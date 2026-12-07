@@ -2,6 +2,12 @@
 name = "sg13g2"
 
 [[layers]]
+name = "prBoundary"
+gds = [189, 0]
+z = 0
+color = [110, 118, 136]
+
+[[layers]]
 name = "Activ"
 gds = [1, 0]
 z = 10

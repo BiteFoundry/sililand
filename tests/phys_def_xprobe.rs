@@ -354,7 +354,8 @@ fn def_applies_all_eight_orientations_in_chip_coordinates() {
         assert_aabb(world_aabb_to_chip(c.bbox), outline);
         let shapes = tagged(&layout, Some(PhysRef::Component(c.id)));
         assert_aabb(rects(&shapes, "prBoundary")[0], outline);
-        let pins = rects(&shapes, "met1");
+        // Under Generic preset, LEF `met1` resolves to canonical layer `metal1`.
+        let pins = rects(&shapes, "metal1");
         assert_eq!(pins.len(), 1, "{o}");
         assert_aabb(pins[0], pin);
     }

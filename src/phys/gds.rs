@@ -141,12 +141,7 @@ pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<Physic
     cells[top_cell].refs = top_refs;
 
     // Only layers this file draws, so the layer panel lists what is on screen.
-    let mut layers: Vec<_> = stack
-        .layers
-        .into_iter()
-        .filter(|l| used.contains(&l.id))
-        .collect();
-    layers.sort_by_key(|l| (l.z_order, l.id));
+    let layers = stack.used_layers(&used);
     Ok(PhysicalLayout {
         title: cells[top_cell].name.clone(),
         top_cell,

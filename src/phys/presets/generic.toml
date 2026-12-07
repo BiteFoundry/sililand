@@ -2,6 +2,12 @@
 name = "generic"
 
 [[layers]]
+name = "prBoundary"
+gds = [235, 4]
+z = 0
+color = [110, 118, 136]
+
+[[layers]]
 name = "nwell"
 gds = [1, 0]
 z = 10

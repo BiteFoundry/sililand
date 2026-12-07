@@ -1,7 +1,7 @@
 //! Pure-Rust LEF/DEF readers producing a flat [`PhysicalLayout`] in chip
 //! coordinates (`+Y` up, μm).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ use crate::phys::{
     Affine2d, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef,
     PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
-use crate::scene::{Aabb, Anchor, Point};
+use crate::scene::{Aabb, Anchor, LayerId, Point};
 
 /// Width of regular `NETS` wiring, which DEF leaves to the LEF routing rule.
 const DEFAULT_WIRE_WIDTH_UM: f64 = 0.2;
@@ -174,6 +174,7 @@ fn parse_def(
         lef,
         dbu: 1000.0,
         pdk: PdkStack::from_preset(pdk),
+        used: HashSet::new(),
         shapes: Vec::new(),
         components: Vec::new(),
         nets: Vec::new(),
@@ -217,7 +218,7 @@ fn parse_def(
         title,
         top_cell: 0,
         bounds: chip_aabb_to_world(top.local_bbox),
-        layers: b.pdk.layers,
+        layers: b.pdk.used_layers(&b.used),
         cells: vec![top],
         components: b.components,
         nets: b.nets,
@@ -247,6 +248,7 @@ struct DefBuilder<'l> {
     /// DEF database units per micron.
     dbu: f64,
     pdk: PdkStack,
+    used: HashSet<LayerId>,
     shapes: Vec<PhysShape>,
     components: Vec<PhysComponentMeta>,
     nets: Vec<PhysNetMeta>,
@@ -262,6 +264,7 @@ impl DefBuilder<'_> {
             meta.bbox = Some(meta.bbox.map_or(world, |b| b.union(world)));
         }
         let layer = self.pdk.resolve_def(layer);
+        self.used.insert(layer);
         self.shapes.push(PhysShape {
             layer,
             ref_id,

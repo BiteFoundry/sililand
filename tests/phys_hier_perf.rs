@@ -68,6 +68,7 @@ fn sky130_preset_maps_gds_pairs_and_def_aliases() {
 fn sg13g2_and_generic_presets_parse_and_resolve() {
     let mut sg = PdkStack::from_preset(PdkPreset::Sg13g2);
     for (name, layer, dt) in [
+        ("prBoundary", 189, 0),
         ("Activ", 1, 0),
         ("GatPoly", 5, 0),
         ("Cont", 6, 0),
@@ -86,7 +87,7 @@ fn sg13g2_and_generic_presets_parse_and_resolve() {
         assert_eq!(name_of(&sg, id), name);
         assert_eq!(sg.resolve_def(&name.to_ascii_uppercase()), id);
     }
-    assert_eq!(sg.layers.len(), 13);
+    assert_eq!(sg.layers.len(), 14);
     assert_eq!(name_of(&sg, sg.clone().resolve_def("M1")), "Metal1");
     assert_distinct_ids_and_z(&sg.layers);
 
