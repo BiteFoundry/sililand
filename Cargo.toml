@@ -2,7 +2,15 @@
 name = "sililand"
 version = "0.1.0"
 edition = "2024"
-description = "Terminal EDA schematic and layout viewer in Rust"
+description = "Terminal EDA schematic, P&R, and physical layout viewer in Rust"
+license = "MIT"
+keywords = ["eda", "verilog", "gdsii", "tui", "rtl"]
+categories = ["command-line-utilities", "visualization"]
+exclude = [
+    "docs/PLAN.md",
+    "docs/PHASE*.md",
+    "docs/REVIEW_*.md",
+]
 
 [dependencies]
 anyhow = "1.0"
@@ -22,6 +30,10 @@ sv-parser = "0.13"
 thiserror = "2.0"
 tiny-skia = "0.12"
 toml = "1.2"
+
+[profile.release]
+lto = "thin"
+strip = true
 
 [lints.rust]
 unsafe_code = "forbid"
