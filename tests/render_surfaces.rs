@@ -1,0 +1,615 @@
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
+use ratatui_image::picker::Picker;
+use sililand::ir::{DesignRef, GateKind, InstanceId, ModuleId, NetId};
+use sililand::render::{
+    BoxSurface, BrailleSurface, HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind,
+    TerminalCaps, available_surfaces, create_surface, rasterize_scene, render_minimap,
+    resolve_surface,
+};
+use sililand::scene::{
+    Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem,
+};
+
+const BLOCK: Rgba = Rgba::rgb(120, 190, 255);
+const BUS: Rgba = Rgba::rgb(250, 200, 90);
+const WIRE: Rgba = Rgba::rgb(140, 220, 160);
+const PORT: Rgba = Rgba::rgb(240, 140, 210);
+const TEXT: Rgba = Rgba::rgb(230, 235, 245);
+const GATE: Rgba = Rgba::rgb(110, 220, 210);
+const FILL: Rgba = Rgba::rgb(20, 30, 45);
+const YELLOW: Color = Color::Rgb(255, 214, 0);
+const BACKGROUND: Rgba = Rgba::rgb(14, 16, 22);
+
+const U_DEC: DesignRef = DesignRef::Instance(InstanceId(0));
+const U_ALU: DesignRef = DesignRef::Instance(InstanceId(1));
+const G_MUX: DesignRef = DesignRef::Instance(InstanceId(2));
+const DATA: DesignRef = DesignRef::Net(ModuleId(0), NetId(0));
+const CTRL: DesignRef = DesignRef::Net(ModuleId(0), NetId(1));
+
+fn p(x: f64, y: f64) -> Point {
+    Point::new(x, y)
+}
+
+fn rgb(c: Rgba) -> Color {
+    Color::Rgb(c.r, c.g, c.b)
+}
+
+fn dim(c: Rgba) -> Color {
+    Color::Rgb(c.r / 3, c.g / 3, c.b / 3)
+}
+
+fn item(layer: LayerId, design_ref: Option<DesignRef>, primitive: Primitive) -> SceneItem {
+    SceneItem {
+        layer,
+        design_ref,
+        primitive,
+    }
+}
+
+fn block(min: Point, max: Point, double: bool, fill: Option<Rgba>, r: DesignRef) -> SceneItem {
+    let primitive = Primitive::Rect {
+        min,
+        max,
+        fill,
+        stroke: BLOCK,
+        double_border: double,
+    };
+    item(LayerId::BLOCKS, Some(r), primitive)
+}
+
+fn wire(points: &[Point], is_bus: bool, r: DesignRef) -> SceneItem {
+    let (layer, stroke) = if is_bus {
+        (LayerId::BUSES, BUS)
+    } else {
+        (LayerId::WIRES, WIRE)
+    };
+    let points = points.to_vec();
+    item(
+        layer,
+        Some(r),
+        Primitive::Polyline {
+            points,
+            is_bus,
+            stroke,
+        },
+    )
+}
+
+fn label(pos: Point, text: &str, anchor: Anchor) -> SceneItem {
+    let primitive = Primitive::Label {
+        pos,
+        text: text.into(),
+        anchor,
+        color: TEXT,
+    };
+    item(LayerId::LABELS, None, primitive)
+}
+
+fn gate(kind: GateKind, min: Point, max: Point, left: &[f64], right: &[f64], id: u32) -> SceneItem {
+    let primitive = Primitive::Symbol {
+        min,
+        max,
+        kind,
+        pin_ys_left: left.to_vec(),
+        pin_ys_right: right.to_vec(),
+        stroke: GATE,
+        fill: None,
+    };
+    item(
+        LayerId::BLOCKS,
+        Some(DesignRef::Instance(InstanceId(id))),
+        primitive,
+    )
+}
+
+/// Blocks joined by a bus and a wire, markers, labels and five gate kinds.
+fn fixture() -> Scene {
+    let mut scene = Scene::new(ModuleId(0), "top");
+    scene.push(block(p(2.0, 1.0), p(12.0, 5.0), false, None, U_DEC));
+    scene.push(block(p(40.0, 1.0), p(52.0, 6.0), true, Some(FILL), U_ALU));
+    scene.push(wire(&[p(12.0, 3.0), p(40.0, 3.0)], true, DATA));
+    let ctrl = [p(7.0, 5.0), p(7.0, 15.0), p(46.0, 15.0), p(46.0, 6.0)];
+    scene.push(wire(&ctrl, false, CTRL));
+    for (pos, kind) in [
+        (p(20.0, 15.0), MarkerKind::Junction),
+        (p(39.0, 3.0), MarkerKind::ArrowRight),
+        (p(3.0, 18.0), MarkerKind::PortIn),
+    ] {
+        let primitive = Primitive::Marker {
+            pos,
+            kind,
+            color: PORT,
+        };
+        scene.push(item(LayerId::PORTS, None, primitive));
+    }
+    scene.push(label(p(7.0, 3.0), "u_dec", Anchor::Center));
+    scene.push(label(p(46.0, 3.0), "u_alu", Anchor::Center));
+    scene.push(gate(
+        GateKind::Mux,
+        p(14.0, 7.0),
+        p(20.0, 12.0),
+        &[8.0, 11.0],
+        &[9.0],
+        2,
+    ));
+    scene.push(gate(
+        GateKind::And,
+        p(22.0, 7.0),
+        p(28.0, 11.0),
+        &[8.0, 10.0],
+        &[9.0],
+        3,
+    ));
+    scene.push(gate(
+        GateKind::Or,
+        p(30.0, 7.0),
+        p(36.0, 11.0),
+        &[8.0, 10.0],
+        &[9.0],
+        4,
+    ));
+    scene.push(gate(
+        GateKind::Not,
+        p(22.0, 16.0),
+        p(28.0, 19.0),
+        &[17.0],
+        &[17.0],
+        5,
+    ));
+    scene.push(gate(
+        GateKind::Dff,
+        p(30.0, 16.0),
+        p(36.0, 19.0),
+        &[17.0, 18.0],
+        &[17.0],
+        6,
+    ));
+    scene
+}
+
+fn draw(
+    surface: &mut dyn RenderSurface,
+    scene: &Scene,
+    camera: Camera,
+    highlight: Option<DesignRef>,
+    w: u16,
+    h: u16,
+) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            surface.render(scene, &camera, highlight, area, frame.buffer_mut());
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn rows(buf: &Buffer) -> Vec<String> {
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+        .collect()
+}
+
+/// Cell symbols of row `y` for columns `x0..x1`.
+fn span(buf: &Buffer, y: u16, x0: u16, x1: u16) -> String {
+    (x0..x1).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+fn is_braille(symbol: &str) -> bool {
+    symbol
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c))
+}
+
+fn cells_with_fg(buf: &Buffer, color: Color) -> Vec<(u16, u16)> {
+    buf.area
+        .positions()
+        .filter(|&pos| buf[pos].fg == color && buf[pos].symbol() != " ")
+        .map(|pos| (pos.x, pos.y))
+        .collect()
+}
+
+#[test]
+fn box_surface_shows_gate_symbol_text() {
+    let buf = draw(&mut BoxSurface, &fixture(), Camera::default(), None, 60, 20);
+    let text = rows(&buf).join("\n");
+    for symbol in ["MUX", "&", "≥1", "~", "DFF"] {
+        assert!(text.contains(symbol), "{symbol} missing:\n{text}");
+    }
+    // Centred between the Mux borders (x 14..=20) on the middle row.
+    assert_eq!(span(&buf, 9, 16, 19), "MUX");
+}
+
+#[test]
+fn box_gate_text_is_cut_to_fit_inside_narrow_symbols() {
+    let mut scene = Scene::new(ModuleId(0), "narrow");
+    scene.push(gate(GateKind::Mux, p(2.0, 1.0), p(5.0, 4.0), &[], &[], 2));
+    let buf = draw(
+        &mut BoxSurface,
+        &scene,
+        Camera::default(),
+        Some(G_MUX),
+        10,
+        6,
+    );
+    assert_eq!(span(&buf, 2, 0, 6), "  │MU│");
+    assert_eq!(buf[(3, 2)].fg, YELLOW);
+    assert!(buf[(3, 2)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn braille_surface_draws_dots_labels_and_gate_text() {
+    let buf = draw(
+        &mut BrailleSurface,
+        &fixture(),
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
+    let dots = buf
+        .content()
+        .iter()
+        .filter(|c| is_braille(c.symbol()))
+        .count();
+    assert!(dots > 100, "only {dots} braille cells");
+    let text = rows(&buf).join("\n");
+    for s in ["u_dec", "u_alu", "MUX", "DFF", "≥1", "&", "~"] {
+        assert!(text.contains(s), "{s} missing:\n{text}");
+    }
+    // Block border, bus, wire and port marker colours all show up.
+    for c in [BLOCK, BUS, WIRE, PORT, GATE] {
+        assert!(!cells_with_fg(&buf, rgb(c)).is_empty(), "no cell in {c:?}");
+    }
+}
+
+#[test]
+fn braille_lead_ins_join_pins_to_the_curved_or_outline() {
+    let with_pins = draw(
+        &mut BrailleSurface,
+        &fixture(),
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
+    // The OR back curve sits right of x=31 at y=8; only the lead-in from the
+    // left edge (x=30) puts dots into cell (30, 8).
+    assert!(is_braille(with_pins[(30, 8)].symbol()));
+    assert_eq!(with_pins[(30, 9)].symbol(), " ");
+
+    let mut scene = Scene::new(ModuleId(0), "no pins");
+    scene.push(gate(GateKind::Or, p(30.0, 7.0), p(36.0, 11.0), &[], &[], 4));
+    let without = draw(&mut BrailleSurface, &scene, Camera::default(), None, 60, 20);
+    assert_eq!(without[(30, 8)].symbol(), " ");
+}
+
+#[test]
+fn braille_highlight_brightens_the_target_and_dims_the_rest() {
+    let buf = draw(
+        &mut BrailleSurface,
+        &fixture(),
+        Camera::default(),
+        Some(G_MUX),
+        60,
+        20,
+    );
+    let mux_corner = &buf[(14, 7)];
+    assert!(is_braille(mux_corner.symbol()));
+    assert_eq!(mux_corner.fg, YELLOW);
+    assert!(mux_corner.modifier.contains(Modifier::BOLD));
+    assert_eq!(buf[(2, 1)].fg, dim(BLOCK));
+    assert!(!buf[(2, 1)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn braille_hidden_layers_are_not_drawn() {
+    let mut scene = fixture();
+    let before = draw(&mut BrailleSurface, &scene, Camera::default(), None, 60, 20);
+    assert!(!cells_with_fg(&before, rgb(BUS)).is_empty());
+    scene.toggle_layer(LayerId::BUSES.index());
+    let after = draw(&mut BrailleSurface, &scene, Camera::default(), None, 60, 20);
+    assert!(cells_with_fg(&after, rgb(BUS)).is_empty());
+}
+
+#[test]
+fn halfblock_surface_encodes_pixel_pairs_and_blends_fills() {
+    let buf = draw(
+        &mut HalfBlockSurface,
+        &fixture(),
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
+    let half = buf.content().iter().filter(|c| c.symbol() == "▀").count();
+    assert!(half > 60 * 20 - 40, "{half} half-block cells");
+    // Inside the filled double-bordered block both pixels are the fill.
+    assert_eq!((buf[(42, 4)].fg, buf[(42, 4)].bg), (rgb(FILL), rgb(FILL)));
+    // Empty canvas is the dark background.
+    assert_eq!(
+        (buf[(58, 19)].fg, buf[(58, 19)].bg),
+        (rgb(BACKGROUND), rgb(BACKGROUND))
+    );
+    // Labels overlay the cell layer.
+    assert!(rows(&buf)[3].contains("u_alu"));
+}
+
+#[test]
+fn halfblock_highlight_and_hidden_layers() {
+    let mut scene = fixture();
+    let buf = draw(
+        &mut HalfBlockSurface,
+        &scene,
+        Camera::default(),
+        Some(U_ALU),
+        60,
+        20,
+    );
+    assert_eq!(buf[(40, 2)].fg, YELLOW);
+    // A highlighted block keeps its fill; other items are dimmed.
+    assert_eq!(buf[(42, 4)].bg, rgb(FILL));
+    assert_eq!(buf[(2, 2)].fg, dim(BLOCK));
+
+    scene.toggle_layer(LayerId::BLOCKS.index());
+    let hidden = draw(
+        &mut HalfBlockSurface,
+        &scene,
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
+    assert_eq!(hidden[(42, 4)].bg, rgb(BACKGROUND));
+    assert_eq!(hidden[(40, 2)].fg, rgb(BACKGROUND));
+}
+
+#[test]
+fn every_text_surface_puts_an_item_in_the_same_cell() {
+    let scene = fixture();
+    let camera = Camera {
+        offset_x: 3.3,
+        offset_y: -1.7,
+        zoom: 1.5,
+    };
+    let (sx, sy) = camera.world_to_screen(p(40.0, 1.0));
+    let corner = (sx.floor() as u16, sy.floor() as u16);
+    // The cell the camera maps the click to resolves to the block.
+    let click = camera.screen_to_world(sx.floor() + 0.75, sy.floor() + 0.75);
+    assert_eq!(scene.hit_test(click, 0.5), Some(U_ALU));
+    let surfaces: [&mut dyn RenderSurface; 3] =
+        [&mut BoxSurface, &mut BrailleSurface, &mut HalfBlockSurface];
+    for surface in surfaces {
+        let buf = draw(surface, &scene, camera, Some(U_ALU), 80, 30);
+        let cell = &buf[corner];
+        assert!(
+            cell.fg == YELLOW || cell.bg == YELLOW,
+            "{:?}: corner cell {corner:?} is {cell:?}",
+            surface.kind()
+        );
+    }
+}
+
+fn pixel(img: &image::RgbaImage, x: u32, y: u32) -> Rgba {
+    let [r, g, b, a] = img.get_pixel(x, y).0;
+    Rgba { r, g, b, a }
+}
+
+#[test]
+fn rasterize_scene_fills_the_canvas_in_pixels() {
+    let area = Rect::new(5, 2, 60, 20);
+    let img = rasterize_scene(&fixture(), &Camera::default(), None, area, (8, 16)).to_rgba8();
+    assert_eq!(img.dimensions(), (480, 320));
+    let drawn = img.pixels().filter(|px| px.0 != [14, 16, 22, 255]).count();
+    assert!(drawn > 2000, "{drawn} drawn pixels");
+    assert!(img.pixels().all(|px| px.0[3] == 255));
+}
+
+#[test]
+fn raster_draws_gate_outlines_and_lead_ins() {
+    let area = Rect::new(0, 0, 60, 20);
+    let img = rasterize_scene(&fixture(), &Camera::default(), None, area, (8, 16)).to_rgba8();
+    // Mux left edge (x=14.9) and the tip of the AND curve (x=27.1, y=9).
+    assert_ne!(pixel(&img, 119, 152), BACKGROUND);
+    assert_ne!(pixel(&img, 216, 144), BACKGROUND);
+    // Lead-in from the OR edge (x=30) toward its curved back at y=8.
+    assert_ne!(pixel(&img, 244, 128), BACKGROUND);
+
+    let mut scene = Scene::new(ModuleId(0), "no pins");
+    scene.push(gate(GateKind::Or, p(30.0, 7.0), p(36.0, 11.0), &[], &[], 4));
+    let bare = rasterize_scene(&scene, &Camera::default(), None, area, (8, 16)).to_rgba8();
+    assert_eq!(pixel(&bare, 244, 128), BACKGROUND);
+}
+
+fn one_label(text: &str) -> image::RgbaImage {
+    let mut scene = Scene::new(ModuleId(0), "label");
+    scene.push(label(p(5.0, 5.0), text, Anchor::Left));
+    let area = Rect::new(0, 0, 12, 8);
+    rasterize_scene(&scene, &Camera::default(), None, area, (8, 16)).to_rgba8()
+}
+
+fn cell_pixels(img: &image::RgbaImage, cx: u32, cy: u32) -> Vec<Rgba> {
+    (cy * 16..(cy + 1) * 16)
+        .flat_map(|y| (cx * 8..(cx + 1) * 8).map(move |x| (x, y)))
+        .map(|(x, y)| pixel(img, x, y))
+        .collect()
+}
+
+#[test]
+fn raster_labels_use_the_embedded_glyphs_with_question_mark_fallback() {
+    let a = cell_pixels(&one_label("A"), 5, 5);
+    let lit = a.iter().filter(|&&c| c == TEXT).count();
+    assert!(lit >= 10, "{lit} text pixels for 'A'");
+    let bus_width = one_label("[31:0]");
+    for cx in 5..11 {
+        assert!(cell_pixels(&bus_width, cx, 5).contains(&TEXT), "glyph {cx}");
+    }
+    assert_eq!(
+        cell_pixels(&one_label("é"), 5, 5),
+        cell_pixels(&one_label("?"), 5, 5)
+    );
+    assert_ne!(cell_pixels(&one_label("?"), 5, 5), a);
+}
+
+#[test]
+fn raster_highlight_changes_pixel_colours() {
+    let area = Rect::new(0, 0, 60, 20);
+    let scene = fixture();
+    let plain = rasterize_scene(&scene, &Camera::default(), None, area, (8, 16)).to_rgba8();
+    let lit = rasterize_scene(&scene, &Camera::default(), Some(DATA), area, (8, 16)).to_rgba8();
+    let yellow =
+        |img: &image::RgbaImage| img.pixels().filter(|px| px.0 == [255, 214, 0, 255]).count();
+    assert_eq!(yellow(&plain), 0);
+    assert!(yellow(&lit) > 100);
+    // The rest is dimmed: the plain block border is brighter than the lit one.
+    let sum = |c: Rgba| u32::from(c.r) + u32::from(c.g) + u32::from(c.b);
+    assert!(sum(pixel(&plain, 16, 40)) > sum(pixel(&lit, 16, 40)));
+}
+
+fn minimap(camera: &Camera) -> Buffer {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 40, 12));
+    let canvas = Rect::new(0, 0, 30, 10);
+    render_minimap(
+        &fixture(),
+        camera,
+        canvas,
+        Rect::new(10, 4, 20, 6),
+        &mut buf,
+    );
+    buf
+}
+
+fn mean_x(cells: &[(u16, u16)]) -> f64 {
+    cells.iter().map(|c| f64::from(c.0)).sum::<f64>() / cells.len() as f64
+}
+
+#[test]
+fn minimap_draws_the_scene_and_moves_the_viewport_with_the_camera() {
+    let buf = minimap(&Camera::default());
+    let inside = Rect::new(10, 4, 20, 6);
+    let dots: Vec<_> = buf
+        .area
+        .positions()
+        .filter(|&pos| is_braille(buf[pos].symbol()))
+        .collect();
+    assert!(dots.len() > 20, "{} dot cells", dots.len());
+    assert!(dots.iter().all(|&pos| inside.contains(pos)));
+
+    let before = cells_with_fg(&buf, YELLOW);
+    assert!(!before.is_empty());
+    let mut panned = Camera::default();
+    panned.pan(20.0, 0.0);
+    let after = cells_with_fg(&minimap(&panned), YELLOW);
+    assert!(!after.is_empty());
+    assert!(
+        mean_x(&after) > mean_x(&before) + 3.0,
+        "{before:?} -> {after:?}"
+    );
+}
+
+fn caps(in_tmux: bool, kitty: bool, sixel: bool) -> TerminalCaps {
+    TerminalCaps {
+        in_tmux,
+        kitty,
+        sixel,
+        picker: (kitty || sixel).then(Picker::halfblocks),
+    }
+}
+
+fn resolved(arg: SurfaceArg, caps: &TerminalCaps) -> SurfaceKind {
+    match resolve_surface(arg, caps) {
+        Ok(surface) => surface.kind(),
+        Err(e) => panic!("{arg:?}: {e}"),
+    }
+}
+
+#[test]
+fn available_surfaces_add_reported_graphics_protocols() {
+    use SurfaceKind::*;
+    assert_eq!(
+        available_surfaces(&caps(false, false, false)),
+        [Box, Braille, HalfBlock]
+    );
+    assert_eq!(
+        available_surfaces(&caps(true, true, true)),
+        [Box, Braille, HalfBlock, Kitty, Sixel]
+    );
+    let all = caps(false, true, true);
+    for kind in available_surfaces(&all) {
+        let surface = create_surface(kind, &all).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        assert_eq!(surface.kind(), kind);
+    }
+}
+
+#[test]
+fn auto_opens_box_in_tmux_or_without_graphics() {
+    assert_eq!(
+        resolved(SurfaceArg::Auto, &caps(true, true, true)),
+        SurfaceKind::Box
+    );
+    assert_eq!(
+        resolved(SurfaceArg::Auto, &caps(false, false, false)),
+        SurfaceKind::Box
+    );
+    assert_eq!(
+        resolved(SurfaceArg::Auto, &caps(false, true, true)),
+        SurfaceKind::Kitty
+    );
+    assert_eq!(
+        resolved(SurfaceArg::Auto, &caps(false, false, true)),
+        SurfaceKind::Sixel
+    );
+}
+
+#[test]
+fn explicit_surfaces_open_exactly_or_fail_with_the_box_command() {
+    let none = caps(false, false, false);
+    assert_eq!(resolved(SurfaceArg::Braille, &none), SurfaceKind::Braille);
+    assert_eq!(
+        resolved(SurfaceArg::HalfBlock, &none),
+        SurfaceKind::HalfBlock
+    );
+    for (arg, name) in [(SurfaceArg::Kitty, "Kitty"), (SurfaceArg::Sixel, "Sixel")] {
+        let err = resolve_surface(arg, &none)
+            .err()
+            .expect("unavailable protocol");
+        let msg = err.to_string();
+        assert!(msg.contains(name) && msg.contains("--surface box"), "{msg}");
+    }
+    // Sixel-only terminal: Kitty still fails rather than opening Sixel.
+    assert!(resolve_surface(SurfaceArg::Kitty, &caps(false, false, true)).is_err());
+    // tmux with passthrough: an explicit, reported protocol opens.
+    assert_eq!(
+        resolved(SurfaceArg::Kitty, &caps(true, true, false)),
+        SurfaceKind::Kitty
+    );
+}
+
+#[test]
+fn graphics_surfaces_emit_terminal_image_sequences() {
+    let all = caps(false, true, true);
+    for (kind, intro) in [
+        (SurfaceKind::Kitty, "\x1b_G"),
+        (SurfaceKind::Sixel, "\x1bP"),
+    ] {
+        let mut surface = create_surface(kind, &all).unwrap();
+        let buf = draw(
+            surface.as_mut(),
+            &fixture(),
+            Camera::default(),
+            None,
+            30,
+            10,
+        );
+        assert!(
+            buf[(0, 0)].symbol().contains(intro),
+            "{kind:?} sends no image"
+        );
+    }
+}
