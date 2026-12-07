@@ -4,6 +4,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use super::pixel::BACKGROUND;
 use crate::ir::DesignRef;
 use crate::scene::{Anchor, Camera, MarkerKind, Point, Primitive, Rgba, Scene};
 
@@ -142,12 +143,21 @@ pub fn render_box(
     };
     let mut prev_layer = None;
     for item in scene.visible_items_in(view) {
-        if item.layer.is_pnr() && prev_layer != Some(item.layer) {
+        if item.layer.is_layout() && prev_layer != Some(item.layer) {
             // Keep metal layers independent so un-via'd M1/M2 crossings do not
             // fuse into a junction glyph.
             painter.wires.clear();
         }
         prev_layer = Some(item.layer);
+        let layer_op = scene.layer_opacity(item.layer);
+        let apply_op = |c: Rgba| {
+            let c = c.with_opacity(layer_op);
+            if c.a < 255 {
+                c.blend_over(BACKGROUND)
+            } else {
+                c
+            }
+        };
         let tone = Tone::of(item.design_ref, highlight);
         match &item.primitive {
             Primitive::Rect {
@@ -157,27 +167,44 @@ pub fn render_box(
                 stroke,
                 double_border,
             } => {
-                let mut style = tone.style(*stroke);
+                let mut style = tone.style(apply_op(*stroke));
                 if let Some(fill) = fill {
-                    style = style.bg(tone.fill(*fill));
+                    style = style.bg(tone.fill(apply_op(*fill)));
                 }
                 painter.rect(*min, *max, fill.is_some(), *double_border, style);
+            }
+            Primitive::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                let mut style = tone.style(apply_op(*stroke));
+                if let Some(fill) = fill {
+                    style = style.bg(tone.fill(apply_op(*fill)));
+                }
+                if !points.is_empty() {
+                    let mut closed = points.clone();
+                    if closed.first() != closed.last() {
+                        closed.push(closed[0]);
+                    }
+                    painter.polyline(&closed, false, style);
+                }
             }
             Primitive::Polyline {
                 points,
                 is_bus,
                 stroke,
-            } => painter.polyline(points, *is_bus, tone.style(*stroke)),
+            } => painter.polyline(points, *is_bus, tone.style(apply_op(*stroke))),
             Primitive::Marker { pos, kind, color } => {
                 let (x, y) = painter.cell(*pos);
-                painter.put(x, y, marker_glyph(*kind), tone.style(*color));
+                painter.put(x, y, marker_glyph(*kind), tone.style(apply_op(*color)));
             }
             Primitive::Label {
                 pos,
                 text,
                 anchor,
                 color,
-            } => painter.label(*pos, text, *anchor, tone.style(*color)),
+            } => painter.label(*pos, text, *anchor, tone.style(apply_op(*color))),
             Primitive::Symbol {
                 min,
                 max,
@@ -186,9 +213,9 @@ pub fn render_box(
                 fill,
                 ..
             } => {
-                let mut style = tone.style(*stroke);
+                let mut style = tone.style(apply_op(*stroke));
                 if let Some(fill) = fill {
-                    style = style.bg(tone.fill(*fill));
+                    style = style.bg(tone.fill(apply_op(*fill)));
                 }
                 painter.rect(*min, *max, fill.is_some(), false, style);
                 // Centre the gate text between the borders, cut to fit, so a

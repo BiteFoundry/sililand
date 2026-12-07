@@ -57,10 +57,10 @@ impl RenderSurface for GfxSurface {
         }
         let image = rasterize_scene(scene, camera, highlight, area, self.font_size);
         let size = Size::new(area.width, area.height);
+        let kitty_id = KITTY_IMAGE_ID ^ ((u32::from(area.x) << 16) | u32::from(area.y));
         let protocol = match self.kind {
             SurfaceKind::Kitty => {
-                Kitty::new(image, size, KITTY_IMAGE_ID, self.in_tmux, false, false)
-                    .map(Protocol::Kitty)
+                Kitty::new(image, size, kitty_id, self.in_tmux, false, false).map(Protocol::Kitty)
             }
             _ => Sixel::new(image, size, self.in_tmux).map(Protocol::Sixel),
         };

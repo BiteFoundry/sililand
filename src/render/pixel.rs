@@ -43,6 +43,7 @@ pub(super) trait Canvas {
     /// everything inside a filled block, so it draws outlines only.
     const FILLS: bool;
 
+    fn bounds(&self) -> (i32, i32);
     fn plot(&mut self, x: i32, y: i32, ink: Ink);
 }
 
@@ -68,13 +69,23 @@ impl<C: Canvas> Pen<'_, C> {
         self.bresenham(self.dot_i(a), self.dot_i(b), ink);
     }
 
-    fn bresenham(&mut self, (mut x, mut y): (i32, i32), (x1, y1): (i32, i32), ink: Ink) {
-        let (dx, dy) = ((x1 - x).abs(), -(y1 - y).abs());
-        let (step_x, step_y) = ((x1 - x).signum(), (y1 - y).signum());
+    fn bresenham(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), ink: Ink) {
+        let (bw, bh) = self.canvas.bounds();
+        if bw <= 0 || bh <= 0 {
+            return;
+        }
+        // Clip line segment to canvas dot bounds using Liang-Barsky so zoomed-in
+        // huge polygons never waste time walking off-screen pixels.
+        let Some(((mut x, mut y), (ex, ey))) = clip_segment_i32(x0, y0, x1, y1, bw - 1, bh - 1)
+        else {
+            return;
+        };
+        let (dx, dy) = ((ex - x).abs(), -(ey - y).abs());
+        let (step_x, step_y) = ((ex - x).signum(), (ey - y).signum());
         let mut err = dx + dy;
         loop {
             self.canvas.plot(x, y, ink);
-            if x == x1 && y == y1 {
+            if x == ex && y == ey {
                 return;
             }
             let e2 = 2 * err;
@@ -127,13 +138,23 @@ impl<C: Canvas> Pen<'_, C> {
         }
     }
 
-    /// Even-odd scanline fill of a closed polygon, sampled at dot centres.
+    /// Even-odd scanline fill of a closed polygon, sampled at dot centres and
+    /// clamped to canvas dot bounds.
     pub(super) fn fill(&mut self, poly: &[Point], ink: Ink) {
-        let pts: Vec<(f64, f64)> = poly.iter().map(|&p| self.dot(p)).collect();
+        let (bw, bh) = self.canvas.bounds();
+        if bw <= 0 || bh <= 0 || poly.len() < 3 {
+            return;
+        }
+        let mut pts: Vec<(f64, f64)> = poly.iter().map(|&p| self.dot(p)).collect();
+        if pts.first() != pts.last() {
+            pts.push(pts[0]);
+        }
         let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
             (lo.min(p.1), hi.max(p.1))
         });
-        for row in lo.floor() as i32..=hi.ceil() as i32 {
+        let row_min = (lo.floor() as i32).max(0);
+        let row_max = (hi.ceil() as i32).min(bh - 1);
+        for row in row_min..=row_max {
             let yc = f64::from(row) + 0.5;
             let mut xs: Vec<f64> = pts
                 .windows(2)
@@ -142,12 +163,69 @@ impl<C: Canvas> Pen<'_, C> {
                 .collect();
             xs.sort_by(f64::total_cmp);
             for [x0, x1] in xs.as_chunks::<2>().0 {
-                for x in (x0 - 0.5).ceil() as i32..=(x1 - 0.5).floor() as i32 {
+                let c0 = ((x0 - 0.5).ceil() as i32).max(0);
+                let c1 = ((x1 - 0.5).floor() as i32).min(bw - 1);
+                for x in c0..=c1 {
                     self.canvas.plot(x, row, ink);
                 }
             }
         }
     }
+}
+
+fn clip_segment_i32(
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    max_x: i32,
+    max_y: i32,
+) -> Option<((i32, i32), (i32, i32))> {
+    let (fx0, fy0, fx1, fy1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+    let dx = fx1 - fx0;
+    let dy = fy1 - fy0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, fx0),
+        (dx, f64::from(max_x) - fx0),
+        (-dy, fy0),
+        (dy, f64::from(max_y) - fy0),
+    ];
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        (
+            (fx0 + t0 * dx).round() as i32,
+            (fy0 + t0 * dy).round() as i32,
+        ),
+        (
+            (fx0 + t1 * dx).round() as i32,
+            (fy0 + t1 * dy).round() as i32,
+        ),
+    ))
 }
 
 /// Text drawn on the cell layer after the dots, so it stays legible.
@@ -177,8 +255,9 @@ pub(super) fn draw_scene<'s, C: Canvas>(
     };
     let mut texts = Vec::new();
     for item in scene.visible_items_in(view) {
+        let layer_op = scene.layer_opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
-        let ink = |c: Rgba| Ink::new(tone, c);
+        let ink = |c: Rgba| Ink::new(tone, c.with_opacity(layer_op));
         match &item.primitive {
             Primitive::Rect {
                 min,
@@ -190,9 +269,25 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 if let Some(fill) = fill.filter(|_| C::FILLS) {
                     let (a, b) = (*min, *max);
                     let corners = [a, Point::new(b.x, a.y), b, Point::new(a.x, b.y), a];
-                    pen.fill(&corners, Ink::fill(tone, fill));
+                    pen.fill(&corners, Ink::fill(tone, fill.with_opacity(layer_op)));
                 }
                 pen.rect(*min, *max, *double_border, ink(*stroke));
+            }
+            Primitive::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                if points.len() >= 2 {
+                    let mut closed = points.clone();
+                    if closed.first() != closed.last() {
+                        closed.push(closed[0]);
+                    }
+                    if let Some(fill) = fill.filter(|_| C::FILLS) {
+                        pen.fill(&closed, Ink::fill(tone, fill.with_opacity(layer_op)));
+                    }
+                    pen.polyline(&closed, false, ink(*stroke));
+                }
             }
             Primitive::Polyline {
                 points,
@@ -211,12 +306,20 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 text,
                 anchor,
                 color,
-            } => texts.push(Text {
-                pos: *pos,
-                text,
-                anchor: *anchor,
-                style: tone.style(*color),
-            }),
+            } => {
+                let c = color.with_opacity(layer_op);
+                let c = if c.a < 255 {
+                    c.blend_over(BACKGROUND)
+                } else {
+                    c
+                };
+                texts.push(Text {
+                    pos: *pos,
+                    text,
+                    anchor: *anchor,
+                    style: tone.style(c),
+                });
+            }
             Primitive::Symbol {
                 min,
                 max,
@@ -228,7 +331,7 @@ pub(super) fn draw_scene<'s, C: Canvas>(
             } => {
                 let outline = gate_outline(*kind, *min, *max);
                 if let Some(fill) = fill.filter(|_| C::FILLS) {
-                    pen.fill(&outline[0], Ink::fill(tone, fill));
+                    pen.fill(&outline[0], Ink::fill(tone, fill.with_opacity(layer_op)));
                 }
                 for part in &outline {
                     pen.polyline(part, false, ink(*stroke));
@@ -236,11 +339,17 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 for (a, b) in lead_ins(&outline, *min, *max, pin_ys_left, pin_ys_right) {
                     pen.line(a, b, ink(*stroke));
                 }
+                let sc = stroke.with_opacity(layer_op);
+                let sc = if sc.a < 255 {
+                    sc.blend_over(BACKGROUND)
+                } else {
+                    sc
+                };
                 texts.push(Text {
                     pos: Point::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5),
                     text: kind.symbol_text(),
                     anchor: Anchor::Center,
-                    style: tone.style(*stroke),
+                    style: tone.style(sc),
                 });
             }
         }

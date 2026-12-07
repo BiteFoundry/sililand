@@ -20,6 +20,10 @@ struct Pixels {
 impl Canvas for Pixels {
     const FILLS: bool = true;
 
+    fn bounds(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
     /// Alpha-blends `ink` over the pixel.
     fn plot(&mut self, x: i32, y: i32, ink: Ink) {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {

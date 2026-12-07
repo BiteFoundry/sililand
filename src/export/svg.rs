@@ -37,6 +37,9 @@ const HATCH_INSET: f64 = 4.0;
 /// Renders every visible layer of `scene` as a standalone SVG document with
 /// one `<g id="layer-...">` per layer in `z_order`.
 pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
+    if scene.isotropic_svg {
+        return export_physical_svg(scene, theme);
+    }
     let b = scene.bounds.expand(PAD);
     let (x, y) = (num(b.min_x * CELL_W), num(b.min_y * CELL_H));
     let (w, h) = (num(b.width() * CELL_W), num(b.height() * CELL_H));
@@ -70,7 +73,7 @@ pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
         {
             match &item.primitive {
                 Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. }
-                    if !item.layer.is_pnr() =>
+                    if !item.layer.is_layout() =>
                 {
                     masks.push(bbox(*min, *max));
                 }
@@ -88,12 +91,21 @@ pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
         }
     }
     for layer in layers {
-        let _ = writeln!(
-            out,
-            r#"  <g id="layer-{}">"#,
-            escape(&layer.name.to_lowercase())
-        );
-        let layer_masks: &[[f64; 4]] = if layer.id.is_pnr() { &[] } else { &masks };
+        if layer.opacity < 255 && theme != SvgTheme::Plotter {
+            let _ = writeln!(
+                out,
+                r#"  <g id="layer-{}" opacity="{:.2}">"#,
+                escape(&layer.name.to_lowercase()),
+                f64::from(layer.opacity) / 255.0
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                r#"  <g id="layer-{}">"#,
+                escape(&layer.name.to_lowercase())
+            );
+        }
+        let layer_masks: &[[f64; 4]] = if layer.id.is_layout() { &[] } else { &masks };
         for item in scene.items.iter().filter(|i| i.layer == layer.id) {
             let s = primitive(&item.primitive, theme, layer_masks, &text);
             if !s.is_empty() {
@@ -230,6 +242,28 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
                 );
             }
             s
+        }
+        Primitive::Polygon {
+            points,
+            fill,
+            stroke,
+        } => {
+            if points.len() < 2 {
+                return String::new();
+            }
+            let pts: Vec<String> = points
+                .iter()
+                .map(|p| {
+                    let (x, y) = px(*p);
+                    format!("{},{}", num(x), num(y))
+                })
+                .collect();
+            format!(
+                r#"<polygon points="{}" {} stroke="{}" stroke-width="1.5" stroke-linejoin="round"/>"#,
+                pts.join(" "),
+                paint(*fill, theme),
+                ink(*stroke, theme),
+            )
         }
         Primitive::Polyline {
             points,
@@ -649,6 +683,171 @@ fn lerp(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
 
 fn num(v: f64) -> String {
     format!("{v:.1}")
+}
+
+fn num3(v: f64) -> String {
+    format!("{v:.3}")
+}
+
+/// Isotropic 1:1 μm SVG export for GDSII / DEF physical layouts: no 10×20
+/// terminal aspect scaling, no half-cell shift, DBU-level precision.
+fn export_physical_svg(scene: &Scene, theme: SvgTheme) -> String {
+    let scale = 10.0;
+    let margin = (scene.bounds.width().max(scene.bounds.height()) * 0.04).max(1.0);
+    let b = scene.bounds.expand(margin);
+    let (x, y) = (num3(b.min_x * scale), num3(b.min_y * scale));
+    let (w, h) = (
+        num3((b.width() * scale).max(1.0)),
+        num3((b.height() * scale).max(1.0)),
+    );
+    let stroke_w = ((b.width().max(b.height()) * scale) / 1000.0).clamp(0.4, 2.0);
+    let font_sz = ((b.width().max(b.height()) * scale) / 65.0).clamp(4.0, 24.0);
+    let via_r = (stroke_w * 2.5).max(1.5);
+    let background = match theme {
+        SvgTheme::Dark => "#11151c",
+        SvgTheme::Light | SvgTheme::Plotter => "#ffffff",
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {w} {h}" width="{w}" height="{h}" font-family="monospace" font-size="{:.2}">"#,
+        font_sz
+    );
+    let _ = writeln!(
+        out,
+        r#"  <rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{background}"/>"#
+    );
+
+    let mut layers: Vec<&Layer> = scene.layers.iter().filter(|l| l.visible).collect();
+    layers.sort_by_key(|l| l.z_order);
+    for layer in layers {
+        if layer.opacity < 255 && theme != SvgTheme::Plotter {
+            let _ = writeln!(
+                out,
+                r#"  <g id="layer-{}" opacity="{:.2}">"#,
+                escape(&layer.name.to_lowercase()),
+                f64::from(layer.opacity) / 255.0
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                r#"  <g id="layer-{}">"#,
+                escape(&layer.name.to_lowercase())
+            );
+        }
+        for item in scene.items.iter().filter(|i| i.layer == layer.id) {
+            let s = phys_primitive(&item.primitive, theme, scale, stroke_w, via_r);
+            if !s.is_empty() {
+                let _ = writeln!(out, "    {s}");
+            }
+        }
+        out.push_str("  </g>\n");
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+fn phys_primitive(p: &Primitive, theme: SvgTheme, scale: f64, sw: f64, via_r: f64) -> String {
+    let sw_s = num3(sw);
+    match p {
+        Primitive::Rect {
+            min,
+            max,
+            fill,
+            stroke,
+            ..
+        }
+        | Primitive::Symbol {
+            min,
+            max,
+            fill,
+            stroke,
+            ..
+        } => {
+            let x0 = min.x.min(max.x) * scale;
+            let y0 = min.y.min(max.y) * scale;
+            let rw = (max.x - min.x).abs() * scale;
+            let rh = (max.y - min.y).abs() * scale;
+            format!(
+                r#"<rect x="{}" y="{}" width="{}" height="{}" {} stroke="{}" stroke-width="{sw_s}"/>"#,
+                num3(x0),
+                num3(y0),
+                num3(rw),
+                num3(rh),
+                paint(*fill, theme),
+                ink(*stroke, theme),
+            )
+        }
+        Primitive::Polygon {
+            points,
+            fill,
+            stroke,
+        } => {
+            if points.len() < 2 {
+                return String::new();
+            }
+            let pts: Vec<String> = points
+                .iter()
+                .map(|pt| format!("{},{}", num3(pt.x * scale), num3(pt.y * scale)))
+                .collect();
+            format!(
+                r#"<polygon points="{}" {} stroke="{}" stroke-width="{sw_s}" stroke-linejoin="round"/>"#,
+                pts.join(" "),
+                paint(*fill, theme),
+                ink(*stroke, theme),
+            )
+        }
+        Primitive::Polyline { points, stroke, .. } => {
+            if points.len() < 2 {
+                return String::new();
+            }
+            let pts: Vec<String> = points
+                .iter()
+                .map(|pt| format!("{},{}", num3(pt.x * scale), num3(pt.y * scale)))
+                .collect();
+            format!(
+                r#"<polyline points="{}" fill="none" stroke="{}" stroke-width="{sw_s}" stroke-linejoin="round" stroke-linecap="round"/>"#,
+                pts.join(" "),
+                ink(*stroke, theme),
+            )
+        }
+        Primitive::Marker { pos, color, .. } => {
+            let (cx, cy) = (pos.x * scale, pos.y * scale);
+            let c = ink(*color, theme);
+            let f = if theme == SvgTheme::Plotter {
+                format!(r#"fill="none" stroke="{c}" stroke-width="{sw_s}""#)
+            } else {
+                format!(r#"fill="{c}""#)
+            };
+            format!(
+                r#"<rect x="{}" y="{}" width="{}" height="{}" {f}/>"#,
+                num3(cx - via_r),
+                num3(cy - via_r),
+                num3(via_r * 2.0),
+                num3(via_r * 2.0),
+            )
+        }
+        Primitive::Label {
+            pos,
+            text,
+            anchor,
+            color,
+        } => {
+            let anchor = match anchor {
+                Anchor::Left => "start",
+                Anchor::Center => "middle",
+                Anchor::Right => "end",
+            };
+            format!(
+                r#"<text x="{}" y="{}" text-anchor="{anchor}" {}>{}</text>"#,
+                num3(pos.x * scale),
+                num3(pos.y * scale),
+                text_paint(&ink(*color, theme), theme),
+                escape(text),
+            )
+        }
+    }
 }
 
 fn escape(s: &str) -> String {

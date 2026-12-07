@@ -38,6 +38,7 @@ pub fn rasterize_scene(
     };
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     for item in scene.visible_items_in(view) {
+        let layer_op = scene.layer_opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
         match &item.primitive {
             Primitive::Rect {
@@ -58,15 +59,28 @@ pub fn rasterize_scene(
                 };
                 let outer = path(corners(0.0), true);
                 if let Some(fill) = fill {
-                    r.fill(&outer, tone.fill_rgba(*fill));
+                    r.fill(&outer, tone.fill_rgba(fill.with_opacity(layer_op)));
                 }
-                r.stroke(&outer, r.line, tone.rgba(*stroke));
+                r.stroke(&outer, r.line, tone.rgba(stroke.with_opacity(layer_op)));
                 if *double_border {
                     r.stroke(
                         &path(corners(r.line * 3.0), true),
                         r.line,
-                        tone.rgba(*stroke),
+                        tone.rgba(stroke.with_opacity(layer_op)),
                     );
+                }
+            }
+            Primitive::Polygon {
+                points,
+                fill,
+                stroke,
+            } => {
+                if points.len() >= 2 {
+                    let p = path(points.iter().map(|&pt| r.px(pt)), true);
+                    if let Some(fill) = fill {
+                        r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
+                    }
+                    r.stroke(&p, r.line, tone.rgba(stroke.with_opacity(layer_op)));
                 }
             }
             Primitive::Polyline {
@@ -76,22 +90,23 @@ pub fn rasterize_scene(
             } => {
                 let width = if *is_bus { r.line * 2.5 } else { r.line };
                 let p = path(points.iter().map(|&p| r.px(p)), false);
-                r.stroke(&p, width, tone.rgba(*stroke));
+                r.stroke(&p, width, tone.rgba(stroke.with_opacity(layer_op)));
             }
             Primitive::Marker { pos, kind, color } => {
                 let (outline, filled) = marker_outline(*pos, *kind);
                 let p = path(outline.iter().map(|&p| r.px(p)), true);
+                let c = tone.rgba(color.with_opacity(layer_op));
                 if filled {
-                    r.fill(&p, tone.rgba(*color));
+                    r.fill(&p, c);
                 }
-                r.stroke(&p, r.line, tone.rgba(*color));
+                r.stroke(&p, r.line, c);
             }
             Primitive::Label {
                 pos,
                 text,
                 anchor,
                 color,
-            } => r.text(*pos, text, *anchor, tone.rgba(*color)),
+            } => r.text(*pos, text, *anchor, tone.rgba(color.with_opacity(layer_op))),
             Primitive::Symbol {
                 min,
                 max,
@@ -101,13 +116,13 @@ pub fn rasterize_scene(
                 stroke,
                 fill,
             } => {
-                let stroke = tone.rgba(*stroke);
+                let stroke = tone.rgba(stroke.with_opacity(layer_op));
                 let outline = gate_outline(*kind, *min, *max);
                 for (i, part) in outline.iter().enumerate() {
                     let closed = part.first() == part.last();
                     let p = path(part.iter().map(|&p| r.px(p)), closed);
                     if let (0, Some(fill)) = (i, fill) {
-                        r.fill(&p, tone.fill_rgba(*fill));
+                        r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
                     }
                     r.stroke(&p, r.line * 1.5, stroke);
                 }

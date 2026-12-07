@@ -1,5 +1,6 @@
 pub mod export;
 pub mod ir;
+pub mod phys;
 pub mod pnr;
 pub mod render;
 pub mod scene;

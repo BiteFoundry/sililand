@@ -251,6 +251,8 @@ pub enum DesignRef {
     Instance(InstanceId),
     Port(ModuleId, PortId),
     Net(ModuleId, NetId),
+    PhysicalCell(u32),
+    PhysicalNet(u32),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

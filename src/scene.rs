@@ -94,6 +94,21 @@ impl Rgba {
         Self { r, g, b, a: 255 }
     }
 
+    pub const fn with_opacity(self, opacity: u8) -> Self {
+        let a = ((self.a as u16 * opacity as u16) / 255) as u8;
+        Self { a, ..self }
+    }
+
+    pub const fn blend_over(self, bg: Rgba) -> Rgba {
+        let a = self.a as u16;
+        let inv = 255 - a;
+        Rgba::rgb(
+            ((self.r as u16 * a + bg.r as u16 * inv) / 255) as u8,
+            ((self.g as u16 * a + bg.g as u16 * inv) / 255) as u8,
+            ((self.b as u16 * a + bg.b as u16 * inv) / 255) as u8,
+        )
+    }
+
     pub fn to_hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
     }
@@ -120,11 +135,22 @@ impl LayerId {
     pub const PINS: LayerId = LayerId(17);
     pub const PNR_LABELS: LayerId = LayerId(18);
 
+    // Physical layout layers (GDSII / DEF, disjoint from schematic 0..=4 and P&R 10..=18)
+    pub const PHYS_BASE: LayerId = LayerId(100);
+
     pub fn index(self) -> usize {
         self.0 as usize
     }
 
     pub fn is_pnr(self) -> bool {
+        self.0 >= Self::DIE.0 && self.0 < Self::PHYS_BASE.0
+    }
+
+    pub fn is_physical(self) -> bool {
+        self.0 >= Self::PHYS_BASE.0
+    }
+
+    pub fn is_layout(self) -> bool {
         self.0 >= Self::DIE.0
     }
 }
@@ -136,6 +162,7 @@ pub struct Layer {
     pub z_order: i32,
     pub visible: bool,
     pub color: Rgba,
+    pub opacity: u8,
 }
 
 impl Layer {
@@ -147,6 +174,7 @@ impl Layer {
                 z_order: 10,
                 visible: true,
                 color: Rgba::rgb(120, 190, 255),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::BUSES,
@@ -154,6 +182,7 @@ impl Layer {
                 z_order: 20,
                 visible: true,
                 color: Rgba::rgb(250, 200, 90),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::WIRES,
@@ -161,6 +190,7 @@ impl Layer {
                 z_order: 30,
                 visible: true,
                 color: Rgba::rgb(140, 220, 160),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::PORTS,
@@ -168,6 +198,7 @@ impl Layer {
                 z_order: 40,
                 visible: true,
                 color: Rgba::rgb(240, 140, 210),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::LABELS,
@@ -175,6 +206,7 @@ impl Layer {
                 z_order: 50,
                 visible: true,
                 color: Rgba::rgb(230, 235, 245),
+                opacity: 255,
             },
         ]
     }
@@ -187,6 +219,7 @@ impl Layer {
                 z_order: 5,
                 visible: true,
                 color: Rgba::rgb(110, 118, 136),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::STD_CELLS,
@@ -194,6 +227,7 @@ impl Layer {
                 z_order: 10,
                 visible: true,
                 color: Rgba::rgb(110, 168, 254),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::CONGESTION,
@@ -201,6 +235,7 @@ impl Layer {
                 z_order: 15,
                 visible: false,
                 color: Rgba::rgb(255, 160, 60),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::METAL1,
@@ -208,6 +243,7 @@ impl Layer {
                 z_order: 20,
                 visible: true,
                 color: Rgba::rgb(78, 168, 222),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::METAL2,
@@ -215,6 +251,7 @@ impl Layer {
                 z_order: 30,
                 visible: true,
                 color: Rgba::rgb(255, 107, 107),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::METAL3,
@@ -222,6 +259,7 @@ impl Layer {
                 z_order: 40,
                 visible: true,
                 color: Rgba::rgb(81, 207, 102),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::VIAS,
@@ -229,6 +267,7 @@ impl Layer {
                 z_order: 50,
                 visible: true,
                 color: Rgba::rgb(255, 212, 59),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::PINS,
@@ -236,6 +275,7 @@ impl Layer {
                 z_order: 60,
                 visible: true,
                 color: Rgba::rgb(240, 140, 210),
+                opacity: 255,
             },
             Layer {
                 id: LayerId::PNR_LABELS,
@@ -243,6 +283,7 @@ impl Layer {
                 z_order: 70,
                 visible: true,
                 color: Rgba::rgb(230, 235, 245),
+                opacity: 255,
             },
         ]
     }
@@ -274,6 +315,11 @@ pub enum Primitive {
         fill: Option<Rgba>,
         stroke: Rgba,
         double_border: bool,
+    },
+    Polygon {
+        points: Vec<Point>,
+        fill: Option<Rgba>,
+        stroke: Rgba,
     },
     Polyline {
         points: Vec<Point>,
@@ -318,7 +364,7 @@ impl SceneItem {
                 min.x.max(max.x),
                 min.y.max(max.y),
             ),
-            Primitive::Polyline { points, .. } => {
+            Primitive::Polyline { points, .. } | Primitive::Polygon { points, .. } => {
                 let Some(first) = points.first().copied() else {
                     return Aabb::new(0.0, 0.0, 0.0, 0.0);
                 };
@@ -353,6 +399,9 @@ impl SceneItem {
                 min.y.max(max.y),
             )
             .contains(world),
+            Primitive::Polygon { points, .. } => {
+                point_in_polygon(world, points) || polygon_edges_within(world, points, tolerance)
+            }
             Primitive::Polyline { points, .. } => points
                 .windows(2)
                 .any(|seg| point_to_segment_dist(world, seg[0], seg[1]) <= tolerance),
@@ -377,6 +426,37 @@ fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {
     ((p.x - proj_x).powi(2) + (p.y - proj_y).powi(2)).sqrt()
 }
 
+fn point_in_polygon(p: Point, pts: &[Point]) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = pts.len() - 1;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[j];
+        if ((a.y > p.y) != (b.y > p.y)) && (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn polygon_edges_within(p: Point, pts: &[Point], tol: f64) -> bool {
+    if pts.len() < 2 {
+        return false;
+    }
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if point_to_segment_dist(p, a, b) <= tol {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub module_id: ModuleId,
@@ -384,6 +464,9 @@ pub struct Scene {
     pub layers: Vec<Layer>,
     pub items: Vec<SceneItem>,
     pub bounds: Aabb,
+    /// When true (GDSII/DEF physical layouts), SVG export uses isotropic 1:1 μm
+    /// scaling without schematic 10×20 cell distortion or half-cell offset.
+    pub isotropic_svg: bool,
 }
 
 impl Scene {
@@ -394,6 +477,7 @@ impl Scene {
             layers: Layer::default_schematic_layers(),
             items: Vec::new(),
             bounds: Aabb::new(0.0, 0.0, 0.0, 0.0),
+            isotropic_svg: false,
         }
     }
 
@@ -413,6 +497,10 @@ impl Scene {
 
     pub fn layer_visible(&self, id: LayerId) -> bool {
         self.layer(id).is_none_or(|l| l.visible)
+    }
+
+    pub fn layer_opacity(&self, id: LayerId) -> u8 {
+        self.layer(id).map_or(255, |l| l.opacity)
     }
 
     pub fn toggle_layer(&mut self, index: usize) {
@@ -475,11 +563,16 @@ impl Default for Camera {
 
 impl Camera {
     pub fn fit_to(&mut self, bounds: Aabb, view_w: f64, view_h: f64) {
-        let margin = 2.0;
-        let w = (bounds.width() + margin * 2.0).max(1.0);
-        let h = (bounds.height() + margin * 2.0).max(1.0);
-        let zx = (view_w.max(1.0) / w).clamp(0.15, 4.0);
-        let zy = (view_h.max(1.0) / h).clamp(0.15, 4.0);
+        let pad_x = (bounds.width() * 0.05)
+            .max(2.0)
+            .min(bounds.width().max(2.0));
+        let pad_y = (bounds.height() * 0.05)
+            .max(2.0)
+            .min(bounds.height().max(2.0));
+        let w = (bounds.width() + pad_x * 2.0).max(1e-3);
+        let h = (bounds.height() + pad_y * 2.0).max(1e-3);
+        let zx = (view_w.max(1.0) / w).clamp(1e-4, 1000.0);
+        let zy = (view_h.max(1.0) / h).clamp(1e-4, 1000.0);
         self.zoom = zx.min(zy);
         let center = bounds.center();
         self.offset_x = center.x - (view_w * 0.5) / self.zoom;
@@ -513,7 +606,7 @@ impl Camera {
 
     pub fn zoom_at(&mut self, factor: f64, screen_cx: f64, screen_cy: f64) {
         let anchor = self.screen_to_world(screen_cx, screen_cy);
-        self.zoom = (self.zoom * factor).clamp(0.15, 6.0);
+        self.zoom = (self.zoom * factor).clamp(1e-4, 1000.0);
         self.offset_x = anchor.x - screen_cx / self.zoom;
         self.offset_y = anchor.y - screen_cy / self.zoom;
     }

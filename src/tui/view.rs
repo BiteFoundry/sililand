@@ -280,6 +280,12 @@ impl App {
                 out.push(field("Dir", format!("{:?}", port.dir)));
                 out.push(field("Range", range(port.range.as_ref())));
             }
+            Some(DesignRef::PhysicalCell(id)) => {
+                out.push(heading("Physical Cell", &format!("#{id}")));
+            }
+            Some(DesignRef::PhysicalNet(id)) => {
+                out.push(heading("Physical Net", &format!("#{id}")));
+            }
             Some(DesignRef::Module(_)) | None => {
                 out.push(heading("Module", &module.name));
                 out.push(field("Source", source(module.source_span.as_ref())));

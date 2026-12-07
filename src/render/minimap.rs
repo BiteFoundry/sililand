@@ -51,6 +51,15 @@ pub fn render_minimap(
             Primitive::Polyline { points, stroke, .. } => {
                 pen.polyline(points, false, ink(*stroke));
             }
+            Primitive::Polygon { points, stroke, .. } => {
+                if points.len() >= 2 {
+                    let mut closed = points.clone();
+                    if closed.first() != closed.last() {
+                        closed.push(closed[0]);
+                    }
+                    pen.polyline(&closed, false, ink(*stroke));
+                }
+            }
             Primitive::Marker { .. } | Primitive::Label { .. } => {}
         }
     }

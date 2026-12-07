@@ -1,0 +1,132 @@
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+
+MACRO decoder
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 12.0 BY 8.0 ;
+  PIN instr
+    DIRECTION INPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.0 3.0 0.6 5.0 ;
+    END
+  END instr
+  PIN alu_op
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 11.4 1.0 12.0 2.0 ;
+    END
+  END alu_op
+  PIN rs1
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 11.4 3.0 12.0 4.0 ;
+    END
+  END rs1
+  PIN rs2
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 11.4 5.0 12.0 6.0 ;
+    END
+  END rs2
+  PIN rd
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 11.4 6.5 12.0 7.5 ;
+    END
+  END rd
+  OBS
+    LAYER li1 ;
+      RECT 1.0 1.0 11.0 7.0 ;
+  END
+END decoder
+
+MACRO regfile
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 16.0 BY 12.0 ;
+  PIN clk
+    DIRECTION INPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.0 1.0 0.6 2.0 ;
+    END
+  END clk
+  PIN wdata
+    DIRECTION INPUT ;
+    PORT
+      LAYER met2 ;
+        RECT 7.0 11.4 9.0 12.0 ;
+    END
+  END wdata
+  PIN rdata1
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 15.4 3.0 16.0 5.0 ;
+    END
+  END rdata1
+  PIN rdata2
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 15.4 7.0 16.0 9.0 ;
+    END
+  END rdata2
+  OBS
+    LAYER poly ;
+      RECT 2.0 2.0 14.0 10.0 ;
+  END
+END regfile
+
+MACRO alu_core
+  CLASS BLOCK ;
+  ORIGIN 0 0 ;
+  SIZE 14.0 BY 10.0 ;
+  PIN op
+    DIRECTION INPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.0 1.0 0.6 2.0 ;
+    END
+  END op
+  PIN a
+    DIRECTION INPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.0 4.0 0.6 6.0 ;
+    END
+  END a
+  PIN b
+    DIRECTION INPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 0.0 7.0 0.6 9.0 ;
+    END
+  END b
+  PIN y
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 13.4 4.0 14.0 6.0 ;
+    END
+  END y
+  PIN zero
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met1 ;
+        RECT 13.4 8.0 14.0 9.0 ;
+    END
+  END zero
+END alu_core
+
+END LIBRARY

@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
 use super::box_tui::rgb;
-use super::pixel::{Canvas, Ink, draw_scene, draw_texts};
+use super::pixel::{BACKGROUND, Canvas, Ink, draw_scene, draw_texts};
 use super::{RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
@@ -36,7 +36,12 @@ impl Dots {
                 area.x + (i % area.width as usize) as u16,
                 area.y + (i / area.width as usize) as u16,
             );
-            let mut style = Style::new().fg(rgb(ink.color));
+            let color = if ink.color.a < 255 {
+                ink.color.blend_over(BACKGROUND)
+            } else {
+                ink.color
+            };
+            let mut style = Style::new().fg(rgb(color));
             if ink.bold {
                 style = style.add_modifier(Modifier::BOLD);
             }
@@ -48,6 +53,10 @@ impl Dots {
 
 impl Canvas for Dots {
     const FILLS: bool = false;
+
+    fn bounds(&self) -> (i32, i32) {
+        (self.width * 2, self.height * 4)
+    }
 
     fn plot(&mut self, x: i32, y: i32, ink: Ink) {
         if x < 0 || y < 0 || x >= self.width * 2 || y >= self.height * 4 {
