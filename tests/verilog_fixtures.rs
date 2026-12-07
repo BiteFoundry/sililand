@@ -1,0 +1,403 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use sililand::ir::{BitRange, Design, Instance, Module, ModuleKind, NetId, PortConn, PortDir};
+use sililand::verilog::{ParseOptions, parse_verilog};
+
+fn fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures/verilog")
+        .join(rel)
+}
+
+fn parse(
+    paths: &[PathBuf],
+    include_dirs: &[PathBuf],
+    defines: &[&str],
+    top: Option<&str>,
+) -> Result<Design> {
+    parse_verilog(&ParseOptions {
+        paths: paths.to_vec(),
+        include_dirs: include_dirs.to_vec(),
+        defines: defines.iter().map(|d| (d.to_string(), None)).collect(),
+        top: top.map(str::to_string),
+    })
+}
+
+fn module<'d>(design: &'d Design, name: &str) -> &'d Module {
+    let id = design
+        .find_module(name)
+        .unwrap_or_else(|| panic!("module {name} missing"));
+    design.module(id)
+}
+
+fn instance<'m>(module: &'m Module, name: &str) -> &'m Instance {
+    module.instances.iter().find(|i| i.name == name).unwrap()
+}
+
+fn conn<'i>(inst: &'i Instance, port: &str) -> &'i PortConn {
+    inst.connections
+        .iter()
+        .find(|c| c.port_name.as_deref() == Some(port))
+        .unwrap()
+}
+
+fn names<'m>(module: &'m Module, ids: &[NetId]) -> Vec<&'m str> {
+    ids.iter().map(|&id| module.net(id).name.as_str()).collect()
+}
+
+fn module_names(design: &Design) -> Vec<&str> {
+    design.modules.iter().map(|m| m.name.as_str()).collect()
+}
+
+fn port_names(module: &Module) -> Vec<&str> {
+    module.ports.iter().map(|p| p.name.as_str()).collect()
+}
+
+/// Every instance points at the module it names, every named connection
+/// targets an existing port, and every net id is valid in its module.
+fn assert_connected(design: &Design) {
+    for m in &design.modules {
+        for inst in &m.instances {
+            let target = design.module(inst.module_id);
+            assert_eq!(target.name, inst.module_name, "{}.{}", m.name, inst.name);
+            for c in &inst.connections {
+                match &c.port_name {
+                    Some(port) => {
+                        assert!(target.find_port(port).is_some(), "{}.{port}", target.name)
+                    }
+                    None => assert!(c.port_index < target.ports.len()),
+                }
+                assert!(c.net_ids.iter().all(|id| id.index() < m.nets.len()));
+            }
+        }
+    }
+}
+
+fn temp_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for (file, text) in files {
+        fs::write(dir.join(file), text).unwrap();
+    }
+    dir
+}
+
+const GOOD: &str = "module good (input a, output y);\n  assign y = ~a;\nendmodule\n";
+const BROKEN: &str = "module broken (input a);\n  wire w\n  assign w = a;\nendmodule\n";
+
+#[test]
+fn counter_ports_params_and_assign() {
+    let design = parse(&[fixture("01_counter.v")], &[], &[], None).unwrap();
+    assert!(design.diagnostics.is_empty());
+    assert_eq!(module_names(&design), ["counter"]);
+    let counter = module(&design, "counter");
+    assert_eq!(design.top_modules, [counter.id]);
+    assert_eq!(counter.kind, ModuleKind::UserModule);
+
+    let span = counter.source_span.as_ref().unwrap();
+    assert!(span.file.ends_with("01_counter.v"));
+    assert_eq!((span.line, span.col), (1, 1));
+
+    assert_eq!(counter.params.len(), 1);
+    assert_eq!(counter.params[0].name, "WIDTH");
+    assert_eq!(counter.params[0].default.as_deref(), Some("8"));
+
+    assert_eq!(
+        port_names(counter),
+        ["clk", "rst_n", "en", "count", "overflow"]
+    );
+    let dirs: Vec<PortDir> = counter.ports.iter().map(|p| p.dir).collect();
+    use PortDir::{Input, Output};
+    assert_eq!(dirs, [Input, Input, Input, Output, Output]);
+    let count = counter.port(counter.find_port("count").unwrap());
+    assert_eq!(
+        count.range,
+        Some(BitRange {
+            msb: None,
+            lsb: Some(0),
+            expr: Some("WIDTH-1:0".into())
+        })
+    );
+    assert!(count.is_bus());
+    assert_eq!(count.range.as_ref().unwrap().label(), "[WIDTH-1:0]");
+    assert!(
+        counter
+            .port(counter.find_port("clk").unwrap())
+            .range
+            .is_none()
+    );
+
+    assert_eq!(counter.nets.len(), 5);
+    assert!(counter.nets.iter().all(|n| n.is_port));
+
+    assert_eq!(counter.assigns.len(), 1);
+    let assign = &counter.assigns[0];
+    assert_eq!(
+        (assign.lhs_expr.as_str(), assign.rhs_expr.as_str()),
+        ("overflow", "&count")
+    );
+    assert_eq!(names(counter, &assign.lhs_nets), ["overflow"]);
+    assert_eq!(names(counter, &assign.rhs_nets), ["count"]);
+}
+
+#[test]
+fn alu_hier_named_positional_and_feedback() {
+    let design = parse(&[fixture("02_alu_hier.v")], &[], &[], None).unwrap();
+    assert!(design.diagnostics.is_empty());
+    assert_eq!(
+        module_names(&design),
+        ["decoder", "regfile", "alu_core", "alu_top"]
+    );
+    let top = module(&design, "alu_top");
+    assert_eq!(design.top_modules, [top.id]);
+    assert_connected(&design);
+
+    assert_eq!(top.ports.len(), 4);
+    assert_eq!(top.nets.len(), 12);
+    assert_eq!(top.instances.len(), 3);
+    assert_eq!(
+        top.net(top.find_net("alu_op").unwrap()).range,
+        Some(BitRange::numeric(3, 0))
+    );
+
+    // Positional: connection i goes to decoder port i.
+    let dec = instance(top, "u_dec");
+    let decoder = module(&design, "decoder");
+    assert_eq!(dec.module_id, decoder.id);
+    assert_eq!(dec.source_span.as_ref().unwrap().line, 63);
+    assert_eq!(dec.connections.len(), decoder.ports.len());
+    for (i, c) in dec.connections.iter().enumerate() {
+        assert_eq!((c.port_name.as_ref(), c.port_index), (None, i));
+        assert_eq!(names(top, &c.net_ids), [c.expr.as_str()]);
+    }
+    let exprs: Vec<&str> = dec.connections.iter().map(|c| c.expr.as_str()).collect();
+    assert_eq!(exprs, ["instr", "alu_op", "rs1", "rs2", "rd", "reg_we"]);
+
+    // Named, with the loop alu_result -> u_rf.wdata -> op_a/op_b -> u_alu -> alu_result.
+    let rf = instance(top, "u_rf");
+    let alu = instance(top, "u_alu");
+    assert_eq!(rf.module_id, design.find_module("regfile").unwrap());
+    assert_eq!(conn(rf, "we").expr, "reg_we");
+    let alu_result = top.find_net("alu_result").unwrap();
+    assert_eq!(conn(alu, "y").net_ids, [alu_result]);
+    assert_eq!(conn(rf, "wdata").net_ids, [alu_result]);
+    assert_eq!(conn(rf, "rdata1").net_ids, conn(alu, "a").net_ids);
+    assert_eq!(conn(rf, "rdata2").net_ids, conn(alu, "b").net_ids);
+    assert_eq!(names(top, &top.assigns[0].rhs_nets), ["alu_result"]);
+
+    let regfile = module(&design, "regfile");
+    assert_eq!(
+        regfile.net(regfile.find_net("regs").unwrap()).range,
+        Some(BitRange::numeric(31, 0))
+    );
+    assert_eq!(
+        names(regfile, &regfile.assigns[0].rhs_nets),
+        ["regs", "rs1"]
+    );
+    assert_eq!(module(&design, "decoder").assigns.len(), 5);
+}
+
+#[test]
+fn uart_multi_file_with_include_and_black_box() {
+    let dir = [fixture("03_uart_multi")];
+    let inc = [fixture("03_uart_multi/inc")];
+    let design = parse(&dir, &inc, &[], None).unwrap();
+    assert!(design.diagnostics.is_empty());
+    assert_eq!(
+        module_names(&design),
+        ["uart_rx", "uart_top", "uart_tx", "fifo_async_ip"]
+    );
+    let top = module(&design, "uart_top");
+    assert_eq!(design.top_modules, [top.id]);
+    assert_connected(&design);
+
+    // Macro widths from the include are evaluated: `UART_DATA_W-1 -> 7.
+    let range = |name: &str| top.port(top.find_port(name).unwrap()).range.clone();
+    assert_eq!(range("host_wdata"), Some(BitRange::numeric(7, 0)));
+    assert_eq!(range("status"), Some(BitRange::numeric(3, 0)));
+    // The include line does not shift source positions.
+    assert_eq!(top.source_span.as_ref().unwrap().line, 3);
+
+    // Non-ANSI header.
+    let tx = module(&design, "uart_tx");
+    assert_eq!(
+        port_names(tx),
+        [
+            "clk",
+            "rst_n",
+            "tx_data",
+            "tx_valid",
+            "tx_ready",
+            "tx_serial"
+        ]
+    );
+    let dirs: Vec<PortDir> = tx.ports.iter().map(|p| p.dir).collect();
+    use PortDir::{Input, Output};
+    assert_eq!(dirs, [Input, Input, Input, Input, Output, Output]);
+    assert_eq!(
+        tx.port(tx.find_port("tx_data").unwrap()).range,
+        Some(BitRange::numeric(7, 0))
+    );
+    assert_eq!(tx.nets.len(), 6);
+
+    let fifo = module(&design, "fifo_async_ip");
+    assert_eq!(fifo.kind, ModuleKind::BlackBox);
+    assert_eq!(
+        port_names(fifo),
+        [
+            "clk", "rst_n", "din", "wr_en", "rd_en", "dout", "valid", "full", "empty"
+        ]
+    );
+    assert_eq!(instance(top, "u_tx_fifo").module_id, fifo.id);
+    assert_eq!(top.instances.len(), 3);
+    assert!(design.find_module("parity_chk_ip").is_none());
+    let status = top.assigns.iter().find(|a| a.lhs_expr == "status").unwrap();
+    assert_eq!(
+        names(top, &status.rhs_nets),
+        ["tx_ready", "rx_valid", "fifo_full", "fifo_empty"]
+    );
+
+    // Same design with -D USE_PARITY takes the other `ifdef branch.
+    let parity = parse(&dir, &inc, &["USE_PARITY"], None).unwrap();
+    let top = module(&parity, "uart_top");
+    assert_eq!(top.instances.len(), 4);
+    assert_eq!(module(&parity, "parity_chk_ip").kind, ModuleKind::BlackBox);
+    assert_eq!(port_names(module(&parity, "parity_chk_ip")), ["data", "ok"]);
+    let status = top.assigns.iter().find(|a| a.lhs_expr == "status").unwrap();
+    assert_eq!(
+        names(top, &status.rhs_nets),
+        ["parity_ok", "rx_valid", "fifo_full", "fifo_empty"]
+    );
+    assert_eq!(parity.top_modules, [top.id]);
+
+    // Without -I the include cannot be found and nothing parses.
+    let err = parse(&dir, &[], &[], None).unwrap_err().to_string();
+    assert!(err.contains("uart_defs.vh"), "{err}");
+}
+
+#[test]
+fn rv32i_four_level_hierarchy() {
+    let design = parse(&[fixture("04_rv32i_mini")], &[], &[], None).unwrap();
+    assert!(design.diagnostics.is_empty());
+    assert_eq!(
+        module_names(&design),
+        [
+            "rv_alu",
+            "branch_unit",
+            "ex_stage",
+            "rv_regfile",
+            "imm_gen",
+            "id_stage",
+            "pc_reg",
+            "if_stage",
+            "wb_mux",
+            "cpu_core",
+            "rv32i_top",
+            "imem_ip",
+            "dmem_ip",
+        ]
+    );
+    let top = module(&design, "rv32i_top");
+    assert_eq!(design.top_modules, [top.id]);
+    assert_connected(&design);
+
+    for (name, ports) in [
+        ("imem_ip", &["clk", "addr", "rdata"][..]),
+        ("dmem_ip", &["clk", "we", "addr", "wdata", "rdata"]),
+    ] {
+        let bb = module(&design, name);
+        assert_eq!(bb.kind, ModuleKind::BlackBox);
+        assert_eq!(port_names(bb), ports);
+    }
+
+    // rv32i_top > u_core > u_if > u_pc_reg
+    let core = design.module(instance(top, "u_core").module_id);
+    let fetch = design.module(instance(core, "u_if").module_id);
+    let pc_reg = design.module(instance(fetch, "u_pc_reg").module_id);
+    assert_eq!(
+        (
+            core.name.as_str(),
+            fetch.name.as_str(),
+            pc_reg.name.as_str()
+        ),
+        ("cpu_core", "if_stage", "pc_reg")
+    );
+    assert!(pc_reg.instances.is_empty());
+
+    let counts = |m: &Module| {
+        (
+            m.ports.len(),
+            m.nets.len(),
+            m.instances.len(),
+            m.assigns.len(),
+        )
+    };
+    assert_eq!(counts(top), (4, 10, 3, 2));
+    assert_eq!(counts(core), (8, 20, 4, 3));
+    assert_eq!(counts(module(&design, "id_stage")), (12, 14, 2, 6));
+    assert_eq!(counts(module(&design, "ex_stage")), (8, 9, 2, 1));
+
+    // id_stage drives rd_out onto the same net cpu_core feeds back as wb_rd.
+    let id = instance(core, "u_id");
+    assert_eq!(conn(id, "rd_out").net_ids, conn(id, "wb_rd").net_ids);
+    let imm_gen = module(&design, "imm_gen");
+    assert_eq!(
+        imm_gen.assigns[0].rhs_expr,
+        "{{20{instr[31]}}, instr[31:20]}"
+    );
+    assert_eq!(names(imm_gen, &imm_gen.assigns[0].rhs_nets), ["instr"]);
+}
+
+#[test]
+fn top_override_and_unknown_top() {
+    let paths = [fixture("04_rv32i_mini")];
+    let design = parse(&paths, &[], &[], Some("cpu_core")).unwrap();
+    assert_eq!(
+        design.top_modules,
+        [design.find_module("cpu_core").unwrap()]
+    );
+
+    let err = parse(&paths, &[], &[], Some("nope"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("nope") && err.contains("rv32i_top") && err.contains("cpu_core"),
+        "{err}"
+    );
+}
+
+#[test]
+fn broken_file_is_a_diagnostic_and_other_modules_survive() {
+    let dir = temp_dir(
+        "verilog_partial",
+        &[("a_good.v", GOOD), ("b_broken.v", BROKEN)],
+    );
+    let design = parse(&[dir], &[], &[], None).unwrap();
+    assert_eq!(module_names(&design), ["good"]);
+    assert_eq!(design.diagnostics.len(), 1);
+    let diag = &design.diagnostics[0];
+    assert!(diag.file.ends_with("b_broken.v"));
+    assert_eq!(diag.line, Some(3));
+    assert!(diag.col.is_some());
+}
+
+#[test]
+fn no_modules_is_an_error_with_locations() {
+    let dir = temp_dir(
+        "verilog_none",
+        &[
+            ("broken.v", BROKEN),
+            (
+                "defs.vh",
+                "`define X 1
+",
+            ),
+        ],
+    );
+    let err = parse(&[dir], &[], &[], None).unwrap_err().to_string();
+    assert!(err.contains("broken.v:3:"), "{err}");
+    assert!(!err.contains("defs.vh"), "{err}");
+}
