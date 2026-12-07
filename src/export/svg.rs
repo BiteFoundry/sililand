@@ -90,6 +90,35 @@ fn primitive(p: &Primitive, theme: SvgTheme) -> String {
             }
             s
         }
+        Primitive::Symbol {
+            min,
+            max,
+            kind,
+            fill,
+            stroke,
+            ..
+        } => {
+            let (x0, y0) = px(Point::new(min.x.min(max.x), min.y.min(max.y)));
+            let (x1, y1) = px(Point::new(min.x.max(max.x), min.y.max(max.y)));
+            let fill = match (fill, theme) {
+                (None, _) => r#"fill="none""#.to_string(),
+                (Some(c), SvgTheme::Dark) => format!(r#"fill="{}""#, c.to_hex()),
+                (Some(c), SvgTheme::Light) => {
+                    format!(r#"fill="{}" fill-opacity="0.2""#, c.to_hex())
+                }
+            };
+            let stroke = ink(*stroke, theme);
+            let mut s = rect(x0, y0, x1, y1, &fill, &stroke);
+            let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+            let _ = write!(
+                s,
+                r#"<text x="{}" y="{}" fill="{stroke}" text-anchor="middle" dominant-baseline="middle">{}</text>"#,
+                num(cx),
+                num(cy),
+                escape(kind.symbol_text())
+            );
+            s
+        }
         Primitive::Polyline {
             points,
             is_bus,

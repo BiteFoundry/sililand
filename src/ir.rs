@@ -152,9 +152,49 @@ pub struct AssignEdge {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GateKind {
+    And,
+    Or,
+    Xor,
+    Not,
+    Mux,
+    Dff,
+    Add,
+    Sub,
+    Eq,
+    Mem,
+    Other,
+}
+
+impl GateKind {
+    pub fn symbol_text(self) -> &'static str {
+        match self {
+            GateKind::And => "&",
+            GateKind::Or => "≥1",
+            GateKind::Xor => "=1",
+            GateKind::Not => "~",
+            GateKind::Mux => "MUX",
+            GateKind::Dff => "DFF",
+            GateKind::Add => "+",
+            GateKind::Sub => "-",
+            GateKind::Eq => "==",
+            GateKind::Mem => "MEM",
+            GateKind::Other => "CELL",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModuleKind {
     UserModule,
     BlackBox,
+    PrimitiveGate(GateKind),
+}
+
+impl ModuleKind {
+    pub fn is_leaf(self) -> bool {
+        !matches!(self, ModuleKind::UserModule)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -304,9 +304,16 @@ impl App {
             return;
         };
         let inst = self.module().instance(id);
-        if self.design.module(inst.module_id).kind == ModuleKind::BlackBox {
-            self.status = format!("{} is a BlackBox", inst.name);
-            return;
+        match self.design.module(inst.module_id).kind {
+            ModuleKind::BlackBox => {
+                self.status = format!("{} is a BlackBox", inst.name);
+                return;
+            }
+            ModuleKind::PrimitiveGate(_) => {
+                self.status = format!("{} is a primitive gate", inst.name);
+                return;
+            }
+            ModuleKind::UserModule => {}
         }
         let mut path = self.path.clone();
         path.push(id);
@@ -324,9 +331,7 @@ impl App {
     /// Opens a hierarchy path; a BlackBox instance is selected in its parent.
     fn open_path(&mut self, path: Vec<InstanceId>) {
         match path.split_last() {
-            Some((last, parent))
-                if self.design.module(self.module_at(&path)).kind == ModuleKind::BlackBox =>
-            {
+            Some((last, parent)) if self.design.module(self.module_at(&path)).kind.is_leaf() => {
                 self.goto(
                     HierarchyPath(parent.to_vec()),
                     Some(DesignRef::Instance(*last)),
@@ -402,7 +407,7 @@ impl App {
             }
             let id = self.module_at(&path);
             let module = self.design.module(id);
-            if module.kind == ModuleKind::BlackBox {
+            if module.kind.is_leaf() {
                 continue;
             }
             for port in &module.ports {

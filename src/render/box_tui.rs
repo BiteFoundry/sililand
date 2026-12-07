@@ -147,6 +147,22 @@ pub fn render_box(
                 anchor,
                 color,
             } => painter.label(*pos, text, *anchor, tone.style(*color)),
+            Primitive::Symbol {
+                min,
+                max,
+                kind,
+                stroke,
+                fill,
+                ..
+            } => {
+                let mut style = tone.style(*stroke);
+                if let Some(fill) = fill {
+                    style = style.bg(tone.fill(*fill));
+                }
+                painter.rect(*min, *max, fill.is_some(), false, style);
+                let mid = Point::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
+                painter.label(mid, kind.symbol_text(), Anchor::Center, style);
+            }
         }
     }
 }

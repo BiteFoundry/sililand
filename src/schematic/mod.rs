@@ -28,6 +28,7 @@ const RIGHT_PIN_ROW: i64 = 2;
 
 const BLOCK_COLOR: Rgba = Rgba::rgb(120, 190, 255);
 const BLACKBOX_COLOR: Rgba = Rgba::rgb(150, 155, 170);
+const GATE_COLOR: Rgba = Rgba::rgb(110, 220, 210);
 const ASSIGN_COLOR: Rgba = Rgba::rgb(180, 170, 230);
 const PORT_COLOR: Rgba = Rgba::rgb(240, 140, 210);
 const LABEL_COLOR: Rgba = Rgba::rgb(230, 235, 245);
@@ -425,30 +426,49 @@ fn emit_nodes(module_id: ModuleId, nodes: &[Node], scene: &mut Scene) {
             continue;
         }
 
-        let (design_ref, stroke, double) = match node.kind {
-            NodeKind::Instance(id, kind) => (
-                Some(DesignRef::Instance(id)),
-                if kind == ModuleKind::UserModule {
-                    BLOCK_COLOR
-                } else {
-                    BLACKBOX_COLOR
-                },
-                kind == ModuleKind::UserModule,
-            ),
-            _ => {
-                let driven = node.right.first().and_then(|p| p.nets.first());
-                (
-                    driven.map(|&n| DesignRef::Net(module_id, n)),
-                    ASSIGN_COLOR,
-                    false,
-                )
+        match node.kind {
+            NodeKind::Instance(id, ModuleKind::PrimitiveGate(gate)) => {
+                scene.push(SceneItem {
+                    layer: LayerId::BLOCKS,
+                    design_ref: Some(DesignRef::Instance(id)),
+                    primitive: Primitive::Symbol {
+                        min: pt(x0, y0),
+                        max: pt(x1, y0 + node.h),
+                        kind: gate,
+                        pin_ys_left: node.left.iter().map(|p| p.y as f64).collect(),
+                        pin_ys_right: node.right.iter().map(|p| p.y as f64).collect(),
+                        stroke: GATE_COLOR,
+                        fill: None,
+                    },
+                });
             }
-        };
-        scene.push(SceneItem {
-            layer: LayerId::BLOCKS,
-            design_ref,
-            primitive: rect(x0, y0, x1, y0 + node.h, stroke, double),
-        });
+            _ => {
+                let (design_ref, stroke, double) = match node.kind {
+                    NodeKind::Instance(id, kind) => (
+                        Some(DesignRef::Instance(id)),
+                        if kind == ModuleKind::UserModule {
+                            BLOCK_COLOR
+                        } else {
+                            BLACKBOX_COLOR
+                        },
+                        kind == ModuleKind::UserModule,
+                    ),
+                    _ => {
+                        let driven = node.right.first().and_then(|p| p.nets.first());
+                        (
+                            driven.map(|&n| DesignRef::Net(module_id, n)),
+                            ASSIGN_COLOR,
+                            false,
+                        )
+                    }
+                };
+                scene.push(SceneItem {
+                    layer: LayerId::BLOCKS,
+                    design_ref,
+                    primitive: rect(x0, y0, x1, y0 + node.h, stroke, double),
+                });
+            }
+        }
         let center = Point::new((x0 + x1) as f64 / 2.0, (y0 + 1) as f64);
         scene.push(label(center, &node.title, Anchor::Center));
         for p in &node.left {

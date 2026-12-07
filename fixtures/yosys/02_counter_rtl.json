@@ -1,0 +1,112 @@
+{
+  "creator": "Yosys 0.45 (fixture)",
+  "modules": {
+    "inc_unit": {
+      "attributes": {},
+      "ports": {
+        "clk": { "direction": "input", "bits": [2] },
+        "rst": { "direction": "input", "bits": [3] },
+        "en": { "direction": "input", "bits": [4] },
+        "q": { "direction": "output", "bits": [5, 6, 7, 8, 9, 10, 11, 12] },
+        "hit_max": { "direction": "output", "bits": [13] }
+      },
+      "cells": {
+        "$add_inc": {
+          "hide_name": 1,
+          "type": "$add",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": {
+            "A": [5, 6, 7, 8, 9, 10, 11, 12],
+            "B": ["1", "0", "0", "0", "0", "0", "0", "0"],
+            "Y": [14, 15, 16, 17, 18, 19, 20, 21]
+          }
+        },
+        "$mux_en": {
+          "hide_name": 1,
+          "type": "$mux",
+          "port_directions": { "A": "input", "B": "input", "S": "input", "Y": "output" },
+          "connections": {
+            "A": [5, 6, 7, 8, 9, 10, 11, 12],
+            "B": [14, 15, 16, 17, 18, 19, 20, 21],
+            "S": [4],
+            "Y": [22, 23, 24, 25, 26, 27, 28, 29]
+          }
+        },
+        "$sdff_q": {
+          "hide_name": 1,
+          "type": "$sdff",
+          "port_directions": { "CLK": "input", "SRST": "input", "D": "input", "Q": "output" },
+          "connections": {
+            "CLK": [2],
+            "SRST": [3],
+            "D": [22, 23, 24, 25, 26, 27, 28, 29],
+            "Q": [5, 6, 7, 8, 9, 10, 11, 12]
+          }
+        },
+        "$eq_max": {
+          "hide_name": 1,
+          "type": "$eq",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": {
+            "A": [5, 6, 7, 8, 9, 10, 11, 12],
+            "B": ["1", "1", "1", "1", "1", "1", "1", "1"],
+            "Y": [13]
+          }
+        }
+      },
+      "netnames": {
+        "clk": { "hide_name": 0, "bits": [2] },
+        "rst": { "hide_name": 0, "bits": [3] },
+        "en": { "hide_name": 0, "bits": [4] },
+        "q": { "hide_name": 0, "bits": [5, 6, 7, 8, 9, 10, 11, 12] },
+        "hit_max": { "hide_name": 0, "bits": [13] },
+        "q_inc": { "hide_name": 0, "bits": [14, 15, 16, 17, 18, 19, 20, 21] },
+        "q_next": { "hide_name": 0, "bits": [22, 23, 24, 25, 26, 27, 28, 29] }
+      }
+    },
+    "counter_top": {
+      "attributes": {
+        "top": "00000000000000000000000000000001"
+      },
+      "ports": {
+        "clk": { "direction": "input", "bits": [2] },
+        "rst": { "direction": "input", "bits": [3] },
+        "en": { "direction": "input", "bits": [4] },
+        "count_out": { "direction": "output", "bits": [5, 6, 7, 8, 9, 10, 11, 12] },
+        "done": { "direction": "output", "bits": [13] }
+      },
+      "cells": {
+        "u_inc": {
+          "hide_name": 0,
+          "type": "inc_unit",
+          "port_directions": { "clk": "input", "rst": "input", "en": "input", "q": "output", "hit_max": "output" },
+          "connections": {
+            "clk": [2],
+            "rst": [3],
+            "en": [4],
+            "q": [5, 6, 7, 8, 9, 10, 11, 12],
+            "hit_max": [14]
+          }
+        },
+        "$custom_sync": {
+          "hide_name": 1,
+          "type": "$shiftx",
+          "port_directions": { "A": "input", "B": "input", "Y": "output" },
+          "connections": {
+            "A": [14],
+            "B": ["0"],
+            "Y": [13]
+          }
+        }
+      },
+      "netnames": {
+        "clk": { "hide_name": 0, "bits": [2] },
+        "rst": { "hide_name": 0, "bits": [3] },
+        "en": { "hide_name": 0, "bits": [4] },
+        "count_out": { "hide_name": 0, "bits": [5, 6, 7, 8, 9, 10, 11, 12] },
+        "done": { "hide_name": 0, "bits": [13] },
+        "raw_hit": { "hide_name": 0, "bits": [14] }
+      }
+    }
+  }
+}

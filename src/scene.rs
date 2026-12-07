@@ -1,6 +1,6 @@
 use smol_str::SmolStr;
 
-use crate::ir::{DesignRef, ModuleId};
+use crate::ir::{DesignRef, GateKind, ModuleId};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
@@ -207,6 +207,15 @@ pub enum Primitive {
         anchor: Anchor,
         color: Rgba,
     },
+    Symbol {
+        min: Point,
+        max: Point,
+        kind: GateKind,
+        pin_ys_left: Vec<f64>,
+        pin_ys_right: Vec<f64>,
+        stroke: Rgba,
+        fill: Option<Rgba>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -219,7 +228,7 @@ pub struct SceneItem {
 impl SceneItem {
     pub fn bounds(&self) -> Aabb {
         match &self.primitive {
-            Primitive::Rect { min, max, .. } => Aabb::new(
+            Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. } => Aabb::new(
                 min.x.min(max.x),
                 min.y.min(max.y),
                 min.x.max(max.x),
@@ -253,7 +262,7 @@ impl SceneItem {
 
     pub fn hits(&self, world: Point, tolerance: f64) -> bool {
         match &self.primitive {
-            Primitive::Rect { min, max, .. } => Aabb::new(
+            Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. } => Aabb::new(
                 min.x.min(max.x),
                 min.y.min(max.y),
                 min.x.max(max.x),
