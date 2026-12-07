@@ -3,6 +3,7 @@
 
 pub mod cross_probe;
 pub mod def_lef;
+pub mod flow;
 pub mod gds;
 pub mod hier;
 pub mod pdk;
@@ -14,6 +15,10 @@ use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
 
 pub use cross_probe::CrossProbeMap;
 pub use def_lef::{LefLibrary, load_def, load_lef};
+pub use flow::{
+    FlowConfig, FlowEvent, FlowHandle, FlowLog, FlowRun, FlowSnapshot, FlowStage, FlowTool,
+    SharedLog,
+};
 pub use gds::load_gds;
 pub use pdk::{PdkPreset, PdkStack};
 

@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::{Position, Rect};
 use smol_str::SmolStr;
 
-use super::live::{PnrSession, ViewMode};
+use super::live::{FlowSession, PnrSession, ViewMode};
 use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
@@ -163,7 +163,9 @@ pub struct App {
     /// Whole-chip minimap scene, rebuilt when a layer changes.
     pub(super) overview: Option<Scene>,
     /// Levels of cell references below the top cell.
-    phys_levels: usize,
+    pub(super) phys_levels: usize,
+    /// The LibreLane / OpenROAD run whose stages `phys` shows.
+    pub(super) flow: Option<FlowSession>,
 }
 
 impl App {
@@ -227,7 +229,7 @@ impl App {
     }
 
     /// Every field at its starting value, without a design or layout.
-    fn blank(caps: TerminalCaps, surface: Box<dyn RenderSurface>) -> Self {
+    pub(super) fn blank(caps: TerminalCaps, surface: Box<dyn RenderSurface>) -> Self {
         let right_surface =
             create_surface(surface.kind(), &caps).expect("the main surface's kind opens again");
         Self {
@@ -265,6 +267,7 @@ impl App {
             right_canvas: Rect::default(),
             overview: None,
             phys_levels: 0,
+            flow: None,
         }
     }
 
@@ -282,7 +285,9 @@ impl App {
     pub(super) fn pane_view(&self, right: bool) -> ViewMode {
         match (self.view_mode, right) {
             (ViewMode::Split, false) => ViewMode::Schematic,
-            (ViewMode::Split, true) if self.phys.is_some() => ViewMode::Layout,
+            (ViewMode::Split, true) if self.phys.is_some() || self.flow.is_some() => {
+                ViewMode::Layout
+            }
             (ViewMode::Split, true) => ViewMode::Pnr,
             (mode, _) => mode,
         }
@@ -435,6 +440,12 @@ impl App {
             KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
             // Congestion is the third P&R layer, the same as key `3`.
             KeyCode::Char('t') if self.pane_view(right) == ViewMode::Pnr => self.toggle_layer(2),
+            KeyCode::Char('[' | ']')
+                if self.flow.is_some()
+                    && matches!(self.view_mode, ViewMode::Layout | ViewMode::Split) =>
+            {
+                self.step_stage(code == KeyCode::Char(']'));
+            }
             KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => self.playback_key(code),
             KeyCode::Char('v') if self.design.is_some() => self.set_view(self.next_view()),
             KeyCode::Char('c') => {
@@ -475,7 +486,7 @@ impl App {
     /// `v`: RTL alone cycles Schematic, P&R and Split; with a layout, Split,
     /// Layout and Schematic.
     fn next_view(&self) -> ViewMode {
-        match (self.phys.is_some(), self.view_mode) {
+        match (self.phys.is_some() || self.flow.is_some(), self.view_mode) {
             (true, ViewMode::Split) => ViewMode::Layout,
             (true, ViewMode::Layout) => ViewMode::Schematic,
             (true, _) => ViewMode::Split,
@@ -644,7 +655,7 @@ impl App {
         self.requery();
     }
 
-    fn fit_pane(&mut self, right: bool) {
+    pub(super) fn fit_pane(&mut self, right: bool) {
         let bounds = match (&self.phys, self.pane_view(right)) {
             (Some(phys), ViewMode::Layout) => phys.bounds,
             _ if right => self.right_scene.bounds,
@@ -1084,7 +1095,7 @@ fn pan_step(code: KeyCode) -> Option<(f64, f64)> {
 }
 
 /// Levels of cell references below the top cell (0 for a flat layout).
-fn ref_levels(phys: &PhysicalLayout) -> usize {
+pub(super) fn ref_levels(phys: &PhysicalLayout) -> usize {
     fn levels(phys: &PhysicalLayout, cell: usize, memo: &mut [Option<usize>]) -> usize {
         if let Some(n) = memo[cell] {
             return n;

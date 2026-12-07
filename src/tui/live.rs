@@ -1,21 +1,33 @@
-//! Live P&R view: the mini P&R engine runs on a background thread for the
-//! module on screen while [`App`] plays its frames back.
+//! Live views: the mini P&R engine runs on a background thread for the
+//! module on screen while [`App`] plays its frames back, and a LibreLane /
+//! OpenROAD flow run streams its stage layouts in.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
+use anyhow::Result;
 use crossterm::event::KeyCode;
+use smol_str::SmolStr;
 
-use super::app::App;
-use crate::ir::{Design, ModuleId};
+use super::app::{App, ref_levels};
+use crate::ir::{Design, DesignRef, ModuleId};
+use crate::phys::{
+    CrossProbeMap, FlowConfig, FlowEvent, FlowHandle, FlowRun, FlowSnapshot, FlowStage, FlowTool,
+    PhysicalLayout, SharedLog,
+};
 use crate::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist};
+use crate::render::{HalfBlockSurface, RenderSurface, TerminalCaps};
 
 /// Playback interval per frame in ms, slowest first; `[` and `]` step through it.
 pub const SPEEDS_MS: [u64; 5] = [250, 120, 60, 30, 15];
 const DEFAULT_SPEED: usize = 2;
 /// How often a run that is still sending frames is checked when not playing.
 const RECEIVE_MS: u64 = 33;
+/// How often a running flow's log and stages are taken in.
+const FLOW_TICK_MS: u64 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -130,17 +142,19 @@ impl App {
     /// Whether the event loop should wake without input: the P&R view is
     /// receiving or playing frames.
     pub fn needs_tick(&self) -> bool {
-        self.pnr_shown()
-            && self
-                .pnr
-                .as_ref()
-                .is_some_and(|s| s.playing || s.streaming())
+        self.flow.as_ref().is_some_and(|f| f.running)
+            || (self.pnr_shown()
+                && self
+                    .pnr
+                    .as_ref()
+                    .is_some_and(|s| s.playing || s.streaming()))
     }
 
     /// Time between [`App::tick`] calls: the playback speed while playing.
     pub fn tick_interval(&self) -> Duration {
         match &self.pnr {
             Some(s) if s.playing => Duration::from_millis(SPEEDS_MS[s.speed]),
+            _ if self.flow.is_some() => Duration::from_millis(FLOW_TICK_MS),
             _ => Duration::from_millis(RECEIVE_MS),
         }
     }
@@ -148,6 +162,7 @@ impl App {
     /// Takes the frames received so far and shows the next one while playing,
     /// or the newest while following the run.
     pub fn tick(&mut self) {
+        self.receive_flow();
         if !self.pnr_shown() {
             return;
         }
@@ -214,10 +229,11 @@ impl App {
         self.show_frame();
     }
 
-    /// Whether a pane shows the P&R run: the P&R view, or Split without a layout.
+    /// Whether a pane shows the P&R run: the P&R view, or Split without a
+    /// layout or flow run.
     pub(super) fn pnr_shown(&self) -> bool {
         self.view_mode == ViewMode::Pnr
-            || (self.view_mode == ViewMode::Split && self.phys.is_none())
+            || (self.view_mode == ViewMode::Split && self.phys.is_none() && self.flow.is_none())
     }
 
     /// Draws the frame at the playback cursor with the P&R layer visibility
@@ -233,5 +249,244 @@ impl App {
         } else {
             self.scene = scene;
         }
+    }
+}
+
+/// One stage of a flow run. The stage on screen lends its layout to
+/// [`App::phys`], so no layout is ever copied.
+pub struct FlowStageEntry {
+    pub stage: FlowStage,
+    pub path: PathBuf,
+    pub layout: Option<PhysicalLayout>,
+}
+
+/// A LibreLane / OpenROAD run streaming its stages into the Layout or Split view.
+pub struct FlowSession {
+    pub tool: FlowTool,
+    pub run_dir: PathBuf,
+    /// The newest output of each stage so far, in stage order.
+    pub stages: Vec<FlowStageEntry>,
+    /// The stage on screen, once one has arrived.
+    pub cursor: usize,
+    /// Moves to each new stage as it arrives, until `[` steps back.
+    pub follow: bool,
+    pub running: bool,
+    pub error: Option<String>,
+    pub log: SharedLog,
+    rx: Receiver<FlowEvent>,
+    _handle: FlowHandle,
+    /// Visibility and opacity by layer name, carried from stage to stage.
+    layer_prefs: HashMap<SmolStr, (bool, u8)>,
+}
+
+impl App {
+    /// Starts the run in `config` and shows it in the Layout view, or in the
+    /// Split view beside `rtl`.
+    pub fn new_flow(config: FlowConfig, rtl: Option<Design>) -> Result<Self> {
+        let run = FlowRun::start(config)?;
+        Ok(Self::flow_with_surface(
+            run,
+            rtl,
+            TerminalCaps::from_env(),
+            Box::new(HalfBlockSurface),
+        ))
+    }
+
+    pub fn flow_with_surface(
+        run: FlowRun,
+        rtl: Option<Design>,
+        caps: TerminalCaps,
+        surface: Box<dyn RenderSurface>,
+    ) -> Self {
+        let mut app = match rtl {
+            Some(design) => Self::with_surface(design, caps, surface),
+            None => Self::blank(caps, surface),
+        };
+        app.flow = Some(FlowSession {
+            tool: run.tool,
+            run_dir: run.run_dir,
+            stages: Vec::new(),
+            cursor: 0,
+            follow: true,
+            running: true,
+            error: None,
+            log: run.log,
+            rx: run.events,
+            _handle: run.handle,
+            layer_prefs: HashMap::new(),
+        });
+        let mode = if app.design.is_some() {
+            ViewMode::Split
+        } else {
+            ViewMode::Layout
+        };
+        app.set_view(mode);
+        app
+    }
+
+    pub fn flow(&self) -> Option<&FlowSession> {
+        self.flow.as_ref()
+    }
+
+    /// Takes the stages and the end of the run sent since the last tick.
+    fn receive_flow(&mut self) {
+        let Some(flow) = &self.flow else { return };
+        let events: Vec<FlowEvent> = flow.rx.try_iter().collect();
+        for event in events {
+            match event {
+                FlowEvent::Stage(snapshot) => self.add_stage(snapshot),
+                FlowEvent::Done | FlowEvent::Failed(_) => {
+                    let flow = self.flow.as_mut().expect("a flow sent it");
+                    flow.running = false;
+                    if let FlowEvent::Failed(err) = event {
+                        flow.error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Files a stage output: a newer output of the stage on screen replaces
+    /// it there, and while following the run the newest stage goes on screen.
+    fn add_stage(&mut self, snapshot: FlowSnapshot) {
+        let FlowSnapshot {
+            stage,
+            path,
+            layout,
+        } = snapshot;
+        let shown = self.phys.is_some();
+        let flow = self.flow.as_mut().expect("stages arrive for a flow");
+        match flow.stages.binary_search_by_key(&stage, |e| e.stage) {
+            Ok(i) if shown && i == flow.cursor => {
+                flow.stages[i].path = path;
+                self.put_layout(layout);
+                return;
+            }
+            Ok(i) => {
+                flow.stages[i].path = path;
+                flow.stages[i].layout = Some(layout);
+            }
+            Err(i) => {
+                let layout = Some(layout);
+                flow.stages.insert(
+                    i,
+                    FlowStageEntry {
+                        stage,
+                        path,
+                        layout,
+                    },
+                );
+                if shown && i <= flow.cursor {
+                    flow.cursor += 1;
+                }
+            }
+        }
+        let last = flow.stages.len() - 1;
+        if !shown || (flow.follow && flow.cursor != last) {
+            self.show_stage(last);
+        }
+    }
+
+    /// `[` / `]` on a flow's layout: the previous or next stage. Stepping back
+    /// stays put as stages arrive; the last stage follows the run again.
+    pub(super) fn step_stage(&mut self, forward: bool) {
+        let Some(flow) = &mut self.flow else { return };
+        if self.phys.is_none() {
+            return;
+        }
+        let last = flow.stages.len() - 1;
+        let index = if forward {
+            (flow.cursor + 1).min(last)
+        } else {
+            flow.cursor.saturating_sub(1)
+        };
+        flow.follow = index == last;
+        if index != flow.cursor {
+            self.show_stage(index);
+        }
+    }
+
+    /// Swaps the layout of stage `index` with the one on screen.
+    fn show_stage(&mut self, index: usize) {
+        let flow = self.flow.as_mut().expect("stages belong to a flow");
+        let layout = flow.stages[index]
+            .layout
+            .take()
+            .expect("a stage off screen keeps its layout");
+        let previous = std::mem::replace(&mut flow.cursor, index);
+        if let Some(old) = self.put_layout(layout) {
+            let flow = self.flow.as_mut().expect("stages belong to a flow");
+            flow.stages[previous].layout = Some(old);
+        }
+    }
+
+    /// Puts `layout` on screen in place of the current one. Layer visibility
+    /// and opacity carry over by name, the cameras stay (the first layout is
+    /// fitted), and a physical selection moves to the same name or clears.
+    /// Returns the layout it replaced.
+    fn put_layout(&mut self, mut layout: PhysicalLayout) -> Option<PhysicalLayout> {
+        let flow = self.flow.as_mut().expect("flow stages");
+        if let Some(old) = &self.phys {
+            let prefs = old
+                .layers
+                .iter()
+                .map(|l| (l.name.clone(), (l.visible, l.opacity)));
+            flow.layer_prefs.extend(prefs);
+        }
+        for l in &mut layout.layers {
+            if let Some(&(visible, opacity)) = flow.layer_prefs.get(&l.name) {
+                (l.visible, l.opacity) = (visible, opacity);
+            }
+        }
+        let cursor_layer = self
+            .phys
+            .as_ref()
+            .and_then(|p| p.layers.get(self.layer_cursor))
+            .map(|l| l.name.clone());
+        self.layer_cursor = cursor_layer
+            .and_then(|name| layout.layers.iter().position(|l| l.name == name))
+            .unwrap_or_else(|| self.layer_cursor.min(layout.layers.len().saturating_sub(1)));
+        self.selected = carry_selection(self.selected, self.phys.as_ref(), &layout);
+        self.xprobe = self
+            .design
+            .as_ref()
+            .map(|d| CrossProbeMap::build(d, self.top, &layout));
+        self.overview = Some(layout.overview_scene());
+        self.phys_levels = ref_levels(&layout);
+        self.max_depth = self.max_depth.filter(|&d| d < self.phys_levels);
+        let old = self.phys.replace(layout);
+        if old.is_none() && self.layout_shown() {
+            self.fit_pane(self.view_mode == ViewMode::Split);
+        }
+        self.requery();
+        old
+    }
+}
+
+/// The selection on the next layout: RTL references stay, a physical cell or
+/// net moves to the one of the same name there, or clears.
+fn carry_selection(
+    selected: Option<DesignRef>,
+    old: Option<&PhysicalLayout>,
+    new: &PhysicalLayout,
+) -> Option<DesignRef> {
+    fn unique<T>(mut hits: impl Iterator<Item = T>) -> Option<T> {
+        match (hits.next(), hits.next()) {
+            (Some(hit), None) => Some(hit),
+            _ => None,
+        }
+    }
+    match selected? {
+        DesignRef::PhysicalCell(id) => {
+            let name = &old?.components.iter().find(|c| c.id == id)?.inst_name;
+            unique(new.components.iter().filter(|c| &c.inst_name == name))
+                .map(|c| DesignRef::PhysicalCell(c.id))
+        }
+        DesignRef::PhysicalNet(id) => {
+            let name = &old?.nets.iter().find(|n| n.id == id)?.net_name;
+            unique(new.nets.iter().filter(|n| &n.net_name == name))
+                .map(|n| DesignRef::PhysicalNet(n.id))
+        }
+        rtl => Some(rtl),
     }
 }

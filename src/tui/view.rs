@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Sparkline, Wrap};
 
 use super::app::{App, Focus, Modal, Search};
-use super::live::{PnrSession, SPEEDS_MS, ViewMode};
+use super::live::{FlowSession, PnrSession, SPEEDS_MS, ViewMode};
 use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
 };
@@ -22,12 +22,15 @@ const MUTED: Color = Color::DarkGray;
 const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
 const PNR_LEGEND: &str = "Space:Play  .:Step  [/]:Speed  r:Replay  t:Heatmap  v:Schematic  hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  1-9:Layers  e:SVG  ?:Help  q:Quit";
 const LAYOUT_LEGEND: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
+const FLOW_LEGEND: &str = "[/]:Stage  Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
+/// Log lines under the flow's stages in the Inspector.
+const INSPECTOR_LOG_LINES: usize = 8;
 /// P&R HUD: seven text rows and a three-row HPWL sparkline inside a border.
 const HUD_HEIGHT: u16 = 12;
 /// Height of the minimap pane, and the right column height it needs.
 const MINIMAP_HEIGHT: u16 = 10;
 const MINIMAP_MIN_COLUMN: u16 = 14;
-const HELP: [(&str, &str); 28] = [
+const HELP: [(&str, &str); 29] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -49,6 +52,7 @@ const HELP: [(&str, &str); 28] = [
     ("Space", "P&R: play / pause, replay at the end"),
     (".", "P&R: pause and step one frame"),
     ("[ / ]", "P&R: slower / faster playback"),
+    ("[ / ]", "Flow: previous / next stage"),
     ("r", "P&R: replay from the first frame"),
     ("t", "P&R: toggle congestion heatmap"),
     ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
@@ -109,6 +113,13 @@ impl App {
                 right_canvas,
                 frame.buffer_mut(),
             );
+        }
+        if let Some(flow) = &self.flow
+            && self.phys.is_none()
+            && self.pane_view(split) == ViewMode::Layout
+        {
+            let area = if split { right_canvas } else { canvas };
+            frame.render_widget(Paragraph::new(waiting_lines(flow, area.height)), area);
         }
         if let Some(ruler) = self.ruler
             && let Some(a) = ruler.a
@@ -196,8 +207,9 @@ impl App {
     }
 
     fn top_line(&self) -> Line<'static> {
-        let name = match &self.phys {
-            Some(phys) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
+        let name = match (&self.phys, &self.flow) {
+            (Some(phys), _) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
+            (None, Some(flow)) if self.design.is_none() => flow.tool.exe().to_string(),
             _ => self.breadcrumb(),
         };
         let camera = if self.right_active() {
@@ -214,8 +226,28 @@ impl App {
                 ViewMode::Split => " ─ [Split] ",
             }),
             Span::styled(name, Style::new().bold()),
-            Span::raw(format!(" ─ Zoom: {:.0}%", camera.zoom * 100.0)),
         ];
+        if let Some(flow) = &self.flow {
+            let (state, color) = match (flow.running, &flow.error) {
+                (true, _) => ("Running", Color::Yellow),
+                (false, None) => ("Done", Color::Green),
+                (false, Some(_)) => ("Failed", Color::Red),
+            };
+            let stage = match flow.stages.get(flow.cursor) {
+                Some(entry) if self.phys.is_some() => format!(
+                    " | {} {}/{}",
+                    entry.stage.label(),
+                    flow.cursor + 1,
+                    flow.stages.len()
+                ),
+                _ => String::new(),
+            };
+            spans.push(Span::styled(
+                format!(" ─ [Flow: {state}{stage}]"),
+                Style::new().fg(color).bold(),
+            ));
+        }
+        spans.push(Span::raw(format!(" ─ Zoom: {:.0}%", camera.zoom * 100.0)));
         if self.layout_shown() {
             spans.push(Span::raw(match self.max_depth {
                 Some(depth) => format!(" ─ Depth: {depth}"),
@@ -249,6 +281,11 @@ impl App {
                     field("Die", um_size(phys.bounds)),
                 ])
                 .block(self.pane(Focus::Hierarchy, " Chip ")),
+                tree_area,
+            ),
+            (None, None) => frame.render_widget(
+                Paragraph::new(Line::from("Waiting for the first stage").fg(MUTED))
+                    .block(self.pane(Focus::Hierarchy, " Chip ")),
                 tree_area,
             ),
             _ => self.render_tree(frame, tree_area),
@@ -296,6 +333,7 @@ impl App {
         let right = self.right_active();
         match (&self.phys, self.pane_view(right)) {
             (Some(phys), ViewMode::Layout) => &phys.layers,
+            (None, ViewMode::Layout) => &[],
             _ if right => &self.right_scene.layers,
             _ => &self.scene.layers,
         }
@@ -343,6 +381,15 @@ impl App {
     }
 
     fn inspector_lines(&self) -> Vec<Line<'static>> {
+        let mut out = self.item_lines();
+        if let Some(flow) = &self.flow {
+            out.extend(flow_lines(flow, self.phys.is_some()));
+        }
+        out
+    }
+
+    /// The selected item, the current module, or the chip of a lone layout.
+    fn item_lines(&self) -> Vec<Line<'static>> {
         if let Some(phys) = &self.phys {
             match self.selected {
                 Some(DesignRef::PhysicalCell(id)) => return phys_cell_lines(phys, id),
@@ -350,6 +397,9 @@ impl App {
                 _ if self.design.is_none() => return chip_lines(phys),
                 _ => {}
             }
+        }
+        if self.design.is_none() {
+            return Vec::new();
         }
         let module = self.module();
         let mut out = Vec::new();
@@ -453,6 +503,7 @@ impl App {
         let legend = match self.view_mode {
             ViewMode::Schematic => LEGEND,
             ViewMode::Pnr => PNR_LEGEND,
+            ViewMode::Layout | ViewMode::Split if self.flow.is_some() => FLOW_LEGEND,
             ViewMode::Layout | ViewMode::Split => LAYOUT_LEGEND,
         };
         spans.push(Span::styled(legend, Style::new().fg(MUTED)));
@@ -580,6 +631,73 @@ fn draw_ruler(buf: &mut Buffer, area: Rect, camera: &Camera, a: Point, b: Point)
     }
     put(ax, ay, "◆");
     put(bx, by, "◆");
+}
+
+/// The layout pane before the first stage: what the run waits for, the
+/// error if it ended, and as much of its log as fits.
+fn waiting_lines(flow: &FlowSession, height: u16) -> Vec<Line<'static>> {
+    let exe = flow.tool.exe();
+    let title = if flow.running {
+        format!(" Waiting for the first stage from {exe}")
+    } else {
+        format!(" {exe} ended before its first stage")
+    };
+    let mut out = vec![
+        Line::from(title).fg(ACCENT).bold(),
+        Line::from(format!(" Run: {}", flow.run_dir.display())).fg(MUTED),
+    ];
+    if let Some(err) = &flow.error {
+        out.push(Line::from(format!(" {err}")).fg(Color::Red));
+    }
+    out.push(Line::default());
+    let room = usize::from(height).saturating_sub(out.len());
+    out.extend(log_tail(flow, room));
+    out
+}
+
+/// Inspector section of a flow run: its stages with the one on screen
+/// marked, the error that ended it, and the latest log lines.
+fn flow_lines(flow: &FlowSession, shown: bool) -> Vec<Line<'static>> {
+    let mut out = vec![
+        Line::default(),
+        heading("Flow", flow.tool.exe()),
+        field("Run", flow.run_dir.display().to_string()),
+    ];
+    for (i, entry) in flow.stages.iter().enumerate() {
+        let mark = if shown && i == flow.cursor {
+            "▶"
+        } else {
+            " "
+        };
+        let file = entry
+            .path
+            .strip_prefix(&flow.run_dir)
+            .unwrap_or(&entry.path);
+        out.push(Line::from(format!(
+            "{mark} {:<10}{}",
+            entry.stage.label(),
+            file.display()
+        )));
+    }
+    if let Some(err) = &flow.error {
+        out.push(Line::from(err.clone()).fg(Color::Red));
+    }
+    out.push(Line::from("Log").bold());
+    out.extend(log_tail(flow, INSPECTOR_LOG_LINES));
+    out
+}
+
+/// The last `n` lines the tool printed.
+fn log_tail(flow: &FlowSession, n: usize) -> Vec<Line<'static>> {
+    let Ok(log) = flow.log.lock() else {
+        return Vec::new();
+    };
+    let skip = log.lines.len().saturating_sub(n);
+    log.lines
+        .iter()
+        .skip(skip)
+        .map(|l| Line::from(format!(" {l}")).fg(MUTED))
+        .collect()
 }
 
 fn um_size(b: Aabb) -> String {
