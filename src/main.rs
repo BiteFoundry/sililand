@@ -1,14 +1,15 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::Design;
+use sililand::phys::{CrossProbeMap, PdkPreset, PhysicalLayout, load_def, load_gds, load_lef};
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
 use sililand::schematic;
-use sililand::tui::{self, LoadConfig};
+use sililand::tui::{self, LoadConfig, parse_define};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,7 +47,9 @@ enum Command {
     Schematic(ViewArgs),
     /// Place and route the top module and watch it live
     Pnr(PnrArgs),
-    /// Export the schematic or the P&R layout to SVG
+    /// Open a GDSII or DEF/LEF layout, alone or beside its RTL in a Split view
+    Layout(LayoutArgs),
+    /// Export the schematic, the P&R layout or a GDSII/DEF layout to SVG
     Export {
         #[command(flatten)]
         load: LoadConfig,
@@ -60,7 +63,66 @@ enum Command {
         /// P&R placement seed
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        /// LEF libraries for a DEF layout
+        #[arg(long, value_name = "FILE", num_args = 1..)]
+        lef: Vec<PathBuf>,
+        /// PDK layer preset of a GDSII/DEF layout
+        #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
+        pdk: PdkArg,
+        /// Layers of a GDSII/DEF layout to export (all by default)
+        #[arg(long, value_name = "L1,L2,...", value_delimiter = ',')]
+        layers: Vec<String>,
     },
+}
+
+#[derive(Debug, Args)]
+struct LayoutArgs {
+    /// GDSII (.gds, .gds2) or DEF layout
+    #[arg(value_name = "FILE")]
+    file: PathBuf,
+
+    /// LEF libraries for a DEF layout
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    lef: Vec<PathBuf>,
+
+    /// Verilog files or directories, or one Yosys JSON netlist, to cross-probe in a Split view
+    #[arg(long, value_name = "PATH", num_args = 1..)]
+    rtl: Vec<PathBuf>,
+
+    /// Include search directories for --rtl
+    #[arg(short = 'I', value_name = "DIR")]
+    include_dirs: Vec<PathBuf>,
+
+    /// Preprocessor macro definitions for --rtl (NAME or NAME=VALUE)
+    #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
+    defines: Vec<(String, Option<String>)>,
+
+    /// Synthesize --rtl with the installed `yosys`
+    #[arg(long)]
+    yosys: bool,
+
+    /// Top cell of a GDSII layout
+    #[arg(long, value_name = "CELL")]
+    top: Option<String>,
+
+    /// Top module of --rtl
+    #[arg(long, value_name = "MOD")]
+    rtl_top: Option<String>,
+
+    /// PDK layer preset
+    #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
+    pdk: PdkArg,
+
+    /// Canvas drawing surface; `auto` falls back to halfblock
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
+    surface: SurfaceArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PdkArg {
+    Sky130,
+    Sg13g2,
+    Generic,
 }
 
 #[derive(Debug, Args)]
@@ -103,20 +165,29 @@ fn main() -> Result<()> {
             theme,
             mode,
             seed,
+            lef,
+            pdk,
+            layers,
         }) => {
-            let design = load_design(&load)?;
-            let top = design.primary_top().expect("a parsed design has a module");
-            let (scene, routed) = match mode {
-                ModeArg::Schematic => (schematic::layout_module(&design, top), String::new()),
-                ModeArg::Pnr => {
-                    let cfg = PnrConfig {
-                        seed,
-                        ..PnrConfig::default()
-                    };
-                    let (netlist, floorplan, done) = pnr::run_pnr(&design, top, cfg);
-                    let r = done.routing.as_ref().expect("the final frame is routed");
-                    let routed = format!(", routed {}/{} nets", r.routed_nets, r.total_nets);
-                    (pnr::frame_to_scene(&netlist, &floorplan, &done), routed)
+            let (scene, routed) = if let Some(file) = layout_file(&load) {
+                let phys = load_layout(file, &lef, load.top.as_deref(), pdk)?;
+                let filter = (!layers.is_empty()).then_some(layers.as_slice());
+                (phys.export_scene(filter)?, String::new())
+            } else {
+                let design = load_design(&load)?;
+                let top = design.primary_top().expect("a parsed design has a module");
+                match mode {
+                    ModeArg::Schematic => (schematic::layout_module(&design, top), String::new()),
+                    ModeArg::Pnr => {
+                        let cfg = PnrConfig {
+                            seed,
+                            ..PnrConfig::default()
+                        };
+                        let (netlist, floorplan, done) = pnr::run_pnr(&design, top, cfg);
+                        let r = done.routing.as_ref().expect("the final frame is routed");
+                        let routed = format!(", routed {}/{} nets", r.routed_nets, r.total_nets);
+                        (pnr::frame_to_scene(&netlist, &floorplan, &done), routed)
+                    }
                 }
             };
             let theme = match theme {
@@ -135,6 +206,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Schematic(view)) => open(view),
+        Some(Command::Layout(args)) => open_layout(args),
         Some(Command::Pnr(args)) => {
             let design = load_design(&args.load)?;
             tui::run_pnr(design, args.surface, args.seed, args.animate)
@@ -144,8 +216,74 @@ fn main() -> Result<()> {
 }
 
 fn open(view: ViewArgs) -> Result<()> {
+    if let Some(file) = layout_file(&view.load) {
+        let phys = load_layout(file, &[], view.load.top.as_deref(), PdkArg::Sky130)?;
+        return tui::run_layout(phys, None, view.surface);
+    }
     let design = load_design(&view.load)?;
     tui::run(design, &view.load, view.surface, view.watch)
+}
+
+fn open_layout(args: LayoutArgs) -> Result<()> {
+    let phys = load_layout(&args.file, &args.lef, args.top.as_deref(), args.pdk)?;
+    let rtl = if args.rtl.is_empty() {
+        None
+    } else {
+        let design = load_design(&LoadConfig {
+            paths: args.rtl,
+            top: args.rtl_top,
+            include_dirs: args.include_dirs,
+            defines: args.defines,
+            yosys: args.yosys,
+        })?;
+        let top = design.primary_top().expect("a parsed design has a module");
+        let xprobe = CrossProbeMap::build(&design, top, &phys);
+        Some((design, xprobe))
+    };
+    tui::run_layout(phys, rtl, args.surface)
+}
+
+/// The single `.gds`, `.gds2` or `.def` input, opened as a physical layout.
+fn layout_file(load: &LoadConfig) -> Option<&Path> {
+    match load.paths.as_slice() {
+        [path] if !load.yosys => path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                ["gds", "gds2", "def"]
+                    .iter()
+                    .any(|x| e.eq_ignore_ascii_case(x))
+            })
+            .then_some(path.as_path()),
+        _ => None,
+    }
+}
+
+/// Reads a DEF layout with its LEF libraries, or a GDSII layout.
+fn load_layout(
+    file: &Path,
+    lef: &[PathBuf],
+    top: Option<&str>,
+    pdk: PdkArg,
+) -> Result<PhysicalLayout> {
+    let pdk = match pdk {
+        PdkArg::Sky130 => PdkPreset::Sky130,
+        PdkArg::Sg13g2 => PdkPreset::Sg13g2,
+        PdkArg::Generic => PdkPreset::Generic,
+    };
+    if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("def"))
+    {
+        let lib = if lef.is_empty() {
+            None
+        } else {
+            Some(load_lef(lef)?)
+        };
+        load_def(file, lib.as_ref(), pdk)
+    } else {
+        load_gds(file, top, pdk)
+    }
 }
 
 fn load_design(config: &LoadConfig) -> Result<Design> {

@@ -392,6 +392,13 @@ fn v_switches_views_keeping_selection_and_per_view_layers() {
     assert!(h.congestion());
 
     let screen = h.key('v');
+    assert_eq!(h.app.view_mode(), ViewMode::Split);
+    assert!(screen.contains("[Split] alu_top"));
+    assert_eq!(h.app.selected, Some(sel));
+    assert!(!h.app.scene.layer_visible(LayerId::WIRES));
+    assert!(h.app.scene.layer_visible(LayerId::BUSES));
+
+    let screen = h.key('v');
     assert_eq!(h.app.view_mode(), ViewMode::Schematic);
     assert!(screen.contains("[Schematic] alu_top"));
     assert!(!screen.contains(" P&R HUD "));

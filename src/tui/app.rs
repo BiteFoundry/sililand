@@ -12,11 +12,13 @@ use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
+use crate::phys::{CrossProbeMap, PhysicalLayout, world_to_chip};
 use crate::pnr::PnrConfig;
 use crate::render::{
-    BoxSurface, RenderSurface, SurfaceKind, TerminalCaps, available_surfaces, create_surface,
+    BoxSurface, HalfBlockSurface, RenderSurface, SurfaceKind, TerminalCaps, available_surfaces,
+    create_surface,
 };
-use crate::scene::{Aabb, Camera, Layer, Scene};
+use crate::scene::{Aabb, Camera, Layer, Point, Scene};
 use crate::schematic::layout_module;
 
 /// Keyboard pan step in screen cells; `H/J/K/L` pan three times as far.
@@ -27,8 +29,53 @@ const ZOOM_STEP: f64 = 1.25;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Canvas,
+    /// The right pane of the Split view.
+    RightCanvas,
     Hierarchy,
+    /// The layer list of a physical layout.
+    Layers,
     Inspector,
+}
+
+/// Two points measured with `d`, in the world coordinates of one pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ruler {
+    /// Measuring in the right pane of the Split view.
+    pub right: bool,
+    pub a: Option<Point>,
+    pub b: Option<Point>,
+}
+
+impl Ruler {
+    /// `(dx, dy)` from A to B in chip coordinates, `+Y` up.
+    pub fn delta(&self) -> Option<Point> {
+        let (a, b) = (world_to_chip(self.a?), world_to_chip(self.b?));
+        Some(Point::new(b.x - a.x, b.y - a.y))
+    }
+
+    /// The readout shown on the measured pane's border.
+    pub fn label(&self, unit: &str) -> String {
+        match (self.a, self.delta()) {
+            (_, Some(d)) => format!(
+                " dx {:.3}  dy {:.3}  Manhattan {:.3}  Euclidean {:.3} {unit} ",
+                d.x,
+                d.y,
+                d.x.abs() + d.y.abs(),
+                d.x.hypot(d.y)
+            ),
+            (None, _) => " Ruler: click point A ".to_string(),
+            (Some(_), None) => " Ruler: click point B ".to_string(),
+        }
+    }
+
+    /// Sets A, then B; the next point starts a new measurement.
+    fn click(&mut self, p: Point) {
+        if self.a.is_none() || self.b.is_some() {
+            (self.a, self.b) = (Some(p), None);
+        } else {
+            self.b = Some(p);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +112,8 @@ pub enum Modal {
 }
 
 pub struct App {
-    pub design: Design,
+    /// The RTL design; `None` for a physical layout opened on its own.
+    pub design: Option<Design>,
     pub top: ModuleId,
     pub path: HierarchyPath,
     pub scene: Scene,
@@ -85,8 +133,9 @@ pub struct App {
     pub(super) surface: Box<dyn RenderSurface>,
     /// Canvas area of the last frame, used for fitting, zooming and mouse hits.
     pub(super) canvas: Rect,
-    drag: Option<(u16, u16)>,
-    /// Schematic or physical layout of the current module (`v`).
+    /// Last drag position and whether it pans the right pane.
+    drag: Option<(u16, u16, bool)>,
+    /// Schematic, P&R, layout or Split view (`v`).
     pub(super) view_mode: ViewMode,
     /// The run shown in the P&R view; kept while the schematic is shown.
     pub(super) pnr: Option<PnrSession>,
@@ -96,6 +145,25 @@ pub struct App {
     /// Layer visibility of each view, kept across modules and frames.
     schematic_layers: Vec<bool>,
     pub(super) pnr_layers: Vec<bool>,
+    /// The GDSII/DEF layout of the Layout view and of Split's right pane.
+    pub phys: Option<PhysicalLayout>,
+    /// Name matches between `phys` and the top module of `design`.
+    pub xprobe: Option<CrossProbeMap>,
+    /// Cell levels expanded below the top (`<` / `>`); `None` expands all.
+    pub max_depth: Option<usize>,
+    /// Row under the cursor in Layers focus.
+    pub layer_cursor: usize,
+    /// Distance measurement (`d`).
+    pub ruler: Option<Ruler>,
+    /// Right pane of the Split view: the layout, or the P&R run without one.
+    pub right_scene: Scene,
+    pub right_camera: Camera,
+    pub(super) right_surface: Box<dyn RenderSurface>,
+    pub(super) right_canvas: Rect,
+    /// Whole-chip minimap scene, rebuilt when a layer changes.
+    pub(super) overview: Option<Scene>,
+    /// Levels of cell references below the top cell.
+    phys_levels: usize,
 }
 
 impl App {
@@ -115,16 +183,64 @@ impl App {
             n => format!("{n} parse diagnostics, see Inspector"),
         };
         Self {
-            design,
+            design: Some(design),
             top,
-            path: HierarchyPath::default(),
             scene,
+            status,
+            ..Self::blank(caps, surface)
+        }
+    }
+
+    /// A viewer on `phys` alone in the Layout view, or beside its RTL design
+    /// and name matches in the Split view.
+    pub fn new_layout(phys: PhysicalLayout, rtl: Option<(Design, CrossProbeMap)>) -> Self {
+        Self::layout_with_surface(
+            phys,
+            rtl,
+            TerminalCaps::from_env(),
+            Box::new(HalfBlockSurface),
+        )
+    }
+
+    pub fn layout_with_surface(
+        phys: PhysicalLayout,
+        rtl: Option<(Design, CrossProbeMap)>,
+        caps: TerminalCaps,
+        surface: Box<dyn RenderSurface>,
+    ) -> Self {
+        let (design, xprobe) = rtl.unzip();
+        let mut app = match design {
+            Some(design) => Self::with_surface(design, caps, surface),
+            None => Self::blank(caps, surface),
+        };
+        app.overview = Some(phys.overview_scene());
+        app.phys_levels = ref_levels(&phys);
+        app.phys = Some(phys);
+        app.xprobe = xprobe;
+        let mode = if app.design.is_some() {
+            ViewMode::Split
+        } else {
+            ViewMode::Layout
+        };
+        app.set_view(mode);
+        app
+    }
+
+    /// Every field at its starting value, without a design or layout.
+    fn blank(caps: TerminalCaps, surface: Box<dyn RenderSurface>) -> Self {
+        let right_surface =
+            create_surface(surface.kind(), &caps).expect("the main surface's kind opens again");
+        Self {
+            design: None,
+            top: ModuleId(0),
+            path: HierarchyPath::default(),
+            scene: Scene::new(ModuleId(0), ""),
             camera: Camera::default(),
             selected: None,
             focus: Focus::Canvas,
             tree_cursor: 0,
             modal: None,
-            status,
+            status: String::new(),
             export_dir: PathBuf::new(),
             minimap: true,
             quit: false,
@@ -138,11 +254,59 @@ impl App {
             pnr_animate: false,
             schematic_layers: visibility(Layer::default_schematic_layers()),
             pnr_layers: visibility(Layer::default_pnr_layers()),
+            phys: None,
+            xprobe: None,
+            max_depth: None,
+            layer_cursor: 0,
+            ruler: None,
+            right_scene: Scene::new(ModuleId(0), ""),
+            right_camera: Camera::default(),
+            right_surface,
+            right_canvas: Rect::default(),
+            overview: None,
+            phys_levels: 0,
+        }
+    }
+
+    /// The RTL design; only views of a loaded design call this.
+    pub(super) fn rtl(&self) -> &Design {
+        self.design.as_ref().expect("RTL views have a design")
+    }
+
+    /// Whether keys act on the right pane: Split view, focus off the left canvas.
+    pub(super) fn right_active(&self) -> bool {
+        self.view_mode == ViewMode::Split && self.focus != Focus::Canvas
+    }
+
+    /// What the main pane, or the right pane of Split, shows.
+    pub(super) fn pane_view(&self, right: bool) -> ViewMode {
+        match (self.view_mode, right) {
+            (ViewMode::Split, false) => ViewMode::Schematic,
+            (ViewMode::Split, true) if self.phys.is_some() => ViewMode::Layout,
+            (ViewMode::Split, true) => ViewMode::Pnr,
+            (mode, _) => mode,
+        }
+    }
+
+    /// Whether a pane shows the physical layout.
+    pub(super) fn layout_shown(&self) -> bool {
+        self.phys.is_some() && matches!(self.view_mode, ViewMode::Layout | ViewMode::Split)
+    }
+
+    fn pane_mut(&mut self, right: bool) -> (&mut Scene, &mut Camera) {
+        if right {
+            (&mut self.right_scene, &mut self.right_camera)
+        } else {
+            (&mut self.scene, &mut self.camera)
         }
     }
 
     pub fn canvas(&self) -> Rect {
         self.canvas
+    }
+
+    pub fn right_canvas(&self) -> Rect {
+        self.right_canvas
     }
 
     pub fn surface_kind(&self) -> SurfaceKind {
@@ -154,19 +318,19 @@ impl App {
     }
 
     pub fn module(&self) -> &Module {
-        self.design.module(self.module_id())
+        self.rtl().module(self.module_id())
     }
 
     pub(super) fn module_at(&self, path: &[InstanceId]) -> ModuleId {
         path.iter().fold(self.top, |m, id| {
-            self.design.module(m).instance(*id).module_id
+            self.rtl().module(m).instance(*id).module_id
         })
     }
 
     /// The instance a non-empty path ends at.
     pub(super) fn instance_at(&self, path: &[InstanceId]) -> Option<&Instance> {
         let (last, parent) = path.split_last()?;
-        Some(self.design.module(self.module_at(parent)).instance(*last))
+        Some(self.rtl().module(self.module_at(parent)).instance(*last))
     }
 
     pub fn breadcrumb(&self) -> String {
@@ -174,7 +338,7 @@ impl App {
     }
 
     pub(super) fn path_label(&self, path: &[InstanceId]) -> String {
-        let mut parts = vec![self.design.module(self.top).name.to_string()];
+        let mut parts = vec![self.rtl().module(self.top).name.to_string()];
         parts.extend(
             (1..=path.len())
                 .filter_map(|n| self.instance_at(&path[..n]).map(|i| i.name.to_string())),
@@ -188,7 +352,7 @@ impl App {
         let mut stack = vec![Vec::new()];
         while let Some(path) = stack.pop() {
             for inst in self
-                .design
+                .rtl()
                 .module(self.module_at(&path))
                 .instances
                 .iter()
@@ -233,24 +397,35 @@ impl App {
         if self.focus == Focus::Hierarchy && self.tree_key(key.code) {
             return;
         }
-        if let Some((dx, dy)) = pan_step(key.code) {
-            self.camera
-                .pan(dx / self.camera.zoom, dy / self.camera.zoom);
-            return;
+        let right = self.right_active();
+        let consumed = self.focus == Focus::Layers && self.layer_key(key.code);
+        if !consumed && let Some((dx, dy)) = pan_step(key.code) {
+            let camera = self.pane_mut(right).1;
+            camera.pan(dx / camera.zoom, dy / camera.zoom);
+        } else if !consumed {
+            self.command_key(key.code, right);
         }
-        let (w, h) = self.canvas_size();
-        match key.code {
+        self.requery();
+    }
+
+    fn command_key(&mut self, code: KeyCode, right: bool) {
+        let (w, h) = self.canvas_size(right);
+        match code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('+' | '=') => self.camera.zoom_at(ZOOM_STEP, w / 2.0, h / 2.0),
-            KeyCode::Char('-') => self.camera.zoom_at(1.0 / ZOOM_STEP, w / 2.0, h / 2.0),
-            KeyCode::Char('f') => self.fit(),
+            KeyCode::Char('+' | '=') => self.pane_mut(right).1.zoom_at(ZOOM_STEP, w / 2.0, h / 2.0),
+            KeyCode::Char('-') => self
+                .pane_mut(right)
+                .1
+                .zoom_at(1.0 / ZOOM_STEP, w / 2.0, h / 2.0),
+            KeyCode::Char('f') => self.fit_pane(right),
+            KeyCode::Enter if self.ruler.is_some() => self.ruler_at_center(),
             KeyCode::Enter => self.drill_down(),
             KeyCode::Backspace | KeyCode::Char('u') => self.go_up(),
-            KeyCode::Tab => self.focus = cycle_focus(self.focus, 1),
-            KeyCode::BackTab => self.focus = cycle_focus(self.focus, 2),
+            KeyCode::Tab => self.cycle_focus(true),
+            KeyCode::BackTab => self.cycle_focus(false),
             KeyCode::Char('n') => self.cycle_selection(true),
             KeyCode::Char('N') => self.cycle_selection(false),
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if self.design.is_some() => {
                 self.modal = Some(Modal::Search(Search {
                     query: String::new(),
                     cursor: 0,
@@ -259,57 +434,233 @@ impl App {
             }
             KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
             // Congestion is the third P&R layer, the same as key `3`.
-            KeyCode::Char('t') if self.view_mode == ViewMode::Pnr => self.toggle_layer(2),
-            KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => self.playback_key(key.code),
-            KeyCode::Char('v') => self.set_view(match self.view_mode {
-                ViewMode::Schematic => ViewMode::Pnr,
-                ViewMode::Pnr => ViewMode::Schematic,
-            }),
+            KeyCode::Char('t') if self.pane_view(right) == ViewMode::Pnr => self.toggle_layer(2),
+            KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => self.playback_key(code),
+            KeyCode::Char('v') if self.design.is_some() => self.set_view(self.next_view()),
+            KeyCode::Char('c') => {
+                if let Some(target) = self.selected {
+                    self.center_pane(self.view_mode == ViewMode::Split && !right, target);
+                }
+            }
+            KeyCode::Char('d') => {
+                let measurable = matches!(self.pane_view(right), ViewMode::Layout | ViewMode::Pnr);
+                self.ruler = match self.ruler {
+                    None if measurable => Some(Ruler {
+                        right,
+                        a: None,
+                        b: None,
+                    }),
+                    _ => None,
+                };
+            }
+            KeyCode::Char('<') if self.layout_shown() => {
+                self.max_depth = Some(self.max_depth.unwrap_or(self.phys_levels).saturating_sub(1));
+            }
+            KeyCode::Char('>') => {
+                self.max_depth = self
+                    .max_depth
+                    .map(|d| d + 1)
+                    .filter(|&d| d < self.phys_levels);
+            }
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
             KeyCode::Esc => self.selected = None,
             _ => {}
         }
     }
 
+    /// `v`: RTL alone cycles Schematic, P&R and Split; with a layout, Split,
+    /// Layout and Schematic.
+    fn next_view(&self) -> ViewMode {
+        match (self.phys.is_some(), self.view_mode) {
+            (true, ViewMode::Split) => ViewMode::Layout,
+            (true, ViewMode::Layout) => ViewMode::Schematic,
+            (true, _) => ViewMode::Split,
+            (false, ViewMode::Schematic) => ViewMode::Pnr,
+            (false, ViewMode::Pnr) => ViewMode::Split,
+            (false, _) => ViewMode::Schematic,
+        }
+    }
+
+    /// Enter while measuring: a ruler point at the centre of its pane.
+    fn ruler_at_center(&mut self) {
+        let Some(mut ruler) = self.ruler else { return };
+        let (w, h) = self.canvas_size(ruler.right);
+        ruler.click(
+            self.pane_mut(ruler.right)
+                .1
+                .screen_to_world(w / 2.0, h / 2.0),
+        );
+        self.ruler = Some(ruler);
+    }
+
+    /// `j`/`k`, Space/Enter and `o`/`O` in Layers focus; `false` for other keys.
+    fn layer_key(&mut self, code: KeyCode) -> bool {
+        let last = self
+            .phys
+            .as_ref()
+            .map_or(0, |p| p.layers.len().saturating_sub(1));
+        let i = self.layer_cursor;
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.layer_cursor = i.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.layer_cursor = (i + 1).min(last),
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                self.edit_phys_layer(i, |l| l.visible = !l.visible);
+            }
+            KeyCode::Char('o') => self.edit_phys_layer(i, |l| {
+                l.opacity = match l.opacity {
+                    255 => 191,
+                    191 => 128,
+                    128 => 64,
+                    _ => 255,
+                }
+            }),
+            KeyCode::Char('O') => self.edit_phys_layer(i, |l| {
+                l.opacity = match l.opacity {
+                    64 => 128,
+                    128 => 191,
+                    191 => 255,
+                    _ => 64,
+                }
+            }),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Changes a physical layer where every re-query and the minimap read it.
+    fn edit_phys_layer(&mut self, index: usize, edit: impl FnOnce(&mut Layer)) {
+        if let Some(phys) = &mut self.phys
+            && let Some(layer) = phys.layers.get_mut(index)
+        {
+            edit(layer);
+            self.overview = Some(phys.overview_scene());
+        }
+    }
+
+    /// Tab order of the panes on screen.
+    fn focus_order(&self) -> Vec<Focus> {
+        let mut order = vec![Focus::Canvas];
+        if self.view_mode == ViewMode::Split {
+            order.push(Focus::RightCanvas);
+        }
+        if self.design.is_some() {
+            order.push(Focus::Hierarchy);
+        }
+        if self.layout_shown() {
+            order.push(Focus::Layers);
+        }
+        order.push(Focus::Inspector);
+        order
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let order = self.focus_order();
+        let n = order.len();
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = order[if forward { i + 1 } else { i + n - 1 } % n];
+    }
+
+    /// Rebuilds the layout pane's scene for its camera, layers and depth.
+    pub(super) fn requery(&mut self) {
+        let right = match self.view_mode {
+            ViewMode::Layout => false,
+            ViewMode::Split => true,
+            _ => return,
+        };
+        let Some(phys) = &self.phys else { return };
+        let (w, h) = self.canvas_size(right);
+        let camera = if right {
+            self.right_camera
+        } else {
+            self.camera
+        };
+        let scene = phys.query_viewport(
+            camera.viewport_aabb(w, h),
+            camera.zoom,
+            self.max_depth,
+            self.xprobe.as_ref(),
+        );
+        *self.pane_mut(right).0 = scene;
+    }
+
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let c = self.canvas;
-        let inside = c.contains(Position::new(mouse.column, mouse.row));
+        let pos = Position::new(mouse.column, mouse.row);
+        let right = self.view_mode == ViewMode::Split && self.right_canvas.contains(pos);
+        let c = if right {
+            self.right_canvas
+        } else {
+            self.canvas
+        };
+        let inside = c.contains(pos);
         // Centre of the clicked cell, relative to the canvas.
         let sx = f64::from(mouse.column) - f64::from(c.x) + 0.5;
         let sy = f64::from(mouse.row) - f64::from(c.y) + 0.5;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
-                self.focus = Focus::Canvas;
-                let world = self.camera.screen_to_world(sx, sy);
-                self.selected = self.scene.hit_test(world, 0.75 / self.camera.zoom);
-                self.drag = Some((mouse.column, mouse.row));
+                self.focus = if right {
+                    Focus::RightCanvas
+                } else {
+                    Focus::Canvas
+                };
+                let (scene, camera) = self.pane_mut(right);
+                let world = camera.screen_to_world(sx, sy);
+                let hit = scene.hit_test(world, 0.75 / camera.zoom);
+                match &mut self.ruler {
+                    Some(ruler) if ruler.right == right => ruler.click(world),
+                    _ => self.selected = hit,
+                }
+                self.drag = Some((mouse.column, mouse.row, right));
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some((x, y)) = self.drag {
-                    let z = self.camera.zoom;
+                if let Some((x, y, right)) = self.drag {
+                    let camera = self.pane_mut(right).1;
+                    let z = camera.zoom;
                     let dx = f64::from(x) - f64::from(mouse.column);
                     let dy = f64::from(y) - f64::from(mouse.row);
-                    self.camera.pan(dx / z, dy / z);
-                    self.drag = Some((mouse.column, mouse.row));
+                    camera.pan(dx / z, dy / z);
+                    self.drag = Some((mouse.column, mouse.row, right));
                 }
             }
             MouseEventKind::Up(_) => self.drag = None,
-            MouseEventKind::ScrollUp if inside => self.camera.zoom_at(ZOOM_STEP, sx, sy),
-            MouseEventKind::ScrollDown if inside => self.camera.zoom_at(1.0 / ZOOM_STEP, sx, sy),
-            _ => {}
+            MouseEventKind::ScrollUp if inside => self.pane_mut(right).1.zoom_at(ZOOM_STEP, sx, sy),
+            MouseEventKind::ScrollDown if inside => {
+                self.pane_mut(right).1.zoom_at(1.0 / ZOOM_STEP, sx, sy);
+            }
+            _ => return,
         }
+        self.requery();
     }
 
+    /// Fits every pane on screen to its whole scene, a layout to the whole chip.
     pub fn fit(&mut self) {
-        let (w, h) = self.canvas_size();
-        self.camera.fit_to(self.scene.bounds, w, h);
+        self.fit_pane(false);
+        if self.view_mode == ViewMode::Split {
+            self.fit_pane(true);
+        }
+        self.requery();
     }
 
-    fn canvas_size(&self) -> (f64, f64) {
-        (f64::from(self.canvas.width), f64::from(self.canvas.height))
+    fn fit_pane(&mut self, right: bool) {
+        let bounds = match (&self.phys, self.pane_view(right)) {
+            (Some(phys), ViewMode::Layout) => phys.bounds,
+            _ if right => self.right_scene.bounds,
+            _ => self.scene.bounds,
+        };
+        let (w, h) = self.canvas_size(right);
+        self.pane_mut(right).1.fit_to(bounds, w, h);
+    }
+
+    fn canvas_size(&self, right: bool) -> (f64, f64) {
+        let c = if right {
+            self.right_canvas
+        } else {
+            self.canvas
+        };
+        (f64::from(c.width), f64::from(c.height))
     }
 
     /// Shows the module at `path` (fitted, when the level changes) and selects
@@ -322,7 +673,7 @@ impl App {
         }
         self.selected = target;
         if let Some(target) = target {
-            self.center_on(target);
+            self.center_pane(false, target);
         }
     }
 
@@ -365,26 +716,26 @@ impl App {
             .0
             .iter()
             .map(|id| {
-                let inst = self.design.module(module).instance(*id);
+                let inst = self.rtl().module(module).instance(*id);
                 module = inst.module_id;
                 inst.name.clone()
             })
             .collect();
 
         self.top = design.primary_top().expect("a parsed design has a module");
-        self.design = design;
+        self.design = Some(design);
         let mut module = self.top;
         let found: Option<Vec<InstanceId>> = names
             .iter()
             .map(|name| {
                 let inst = self
-                    .design
+                    .rtl()
                     .module(module)
                     .instances
                     .iter()
                     .find(|i| i.name == *name)?;
                 module = inst.module_id;
-                (!self.design.module(module).kind.is_leaf()).then_some(inst.id)
+                (!self.rtl().module(module).kind.is_leaf()).then_some(inst.id)
             })
             .collect();
 
@@ -407,52 +758,65 @@ impl App {
     /// selection, which is kept.
     pub(super) fn set_view(&mut self, mode: ViewMode) {
         self.view_mode = mode;
+        self.ruler = None;
+        if !self.focus_order().contains(&self.focus) {
+            self.focus = Focus::Canvas;
+        }
         self.show_module();
         self.fit();
         if let Some(target) = self.selected {
-            self.center_on(target);
+            self.center_pane(false, target);
         }
     }
 
-    /// Builds the current module's scene in the current view; the P&R view
-    /// starts a new run when the module changed.
+    /// Builds the current module's scenes in the current view; the layout is
+    /// queried by [`App::requery`].
     fn show_module(&mut self) {
-        let module_id = self.module_id();
         match self.view_mode {
-            ViewMode::Schematic => {
-                self.scene = layout_module(&self.design, module_id);
+            ViewMode::Layout => {}
+            ViewMode::Pnr => self.show_pnr(),
+            ViewMode::Schematic | ViewMode::Split => {
+                self.scene = layout_module(self.rtl(), self.module_id());
                 for (layer, &visible) in self.scene.layers.iter_mut().zip(&self.schematic_layers) {
                     layer.visible = visible;
                 }
-            }
-            ViewMode::Pnr => {
-                if self
-                    .pnr
-                    .as_ref()
-                    .is_none_or(|s| s.netlist.module_id != module_id)
-                {
-                    self.pnr = Some(PnrSession::start(
-                        &self.design,
-                        module_id,
-                        self.pnr_seed,
-                        self.pnr_animate,
-                    ));
+                if self.pnr_shown() {
+                    self.show_pnr();
                 }
-                self.show_frame();
             }
         }
     }
 
-    /// Toggles the layer at `index` of the current view.
+    /// Shows the current module's P&R run, starting one when the module changed.
+    fn show_pnr(&mut self) {
+        let module_id = self.module_id();
+        if self
+            .pnr
+            .as_ref()
+            .is_none_or(|s| s.netlist.module_id != module_id)
+        {
+            self.pnr = Some(PnrSession::start(
+                self.rtl(),
+                module_id,
+                self.pnr_seed,
+                self.pnr_animate,
+            ));
+        }
+        self.show_frame();
+    }
+
+    /// Toggles the layer at `index` of the active pane.
     fn toggle_layer(&mut self, index: usize) {
-        let layers = match self.view_mode {
-            ViewMode::Schematic => &mut self.schematic_layers,
+        let right = self.right_active();
+        let layers = match self.pane_view(right) {
+            ViewMode::Layout => return self.edit_phys_layer(index, |l| l.visible = !l.visible),
             ViewMode::Pnr => &mut self.pnr_layers,
+            _ => &mut self.schematic_layers,
         };
         if let Some(visible) = layers.get_mut(index) {
             *visible = !*visible;
         }
-        self.scene.toggle_layer(index);
+        self.pane_mut(right).0.toggle_layer(index);
     }
 
     fn cycle_surface(&mut self) {
@@ -461,29 +825,44 @@ impl App {
             .iter()
             .position(|k| *k == self.surface.kind())
             .map_or(0, |i| (i + 1) % kinds.len());
-        match create_surface(kinds[next], &self.caps) {
-            Ok(surface) => {
-                self.surface = surface;
+        // Each pane draws through its own surface, so Kitty image ids differ.
+        let open = || create_surface(kinds[next], &self.caps);
+        match open().and_then(|left| Ok((left, open()?))) {
+            Ok((left, right)) => {
+                self.surface = left;
+                self.right_surface = right;
                 self.status = format!("Surface: {}", kinds[next].label());
             }
             Err(err) => self.status = err.to_string(),
         }
     }
 
-    fn center_on(&mut self, target: DesignRef) {
-        let bounds = self
-            .scene
-            .items
-            .iter()
-            .filter(|i| i.design_ref == Some(target))
-            .map(|i| i.bounds())
-            .reduce(Aabb::union);
-        if let Some(b) = bounds {
-            let (w, h) = self.canvas_size();
-            let c = b.center();
-            self.camera.offset_x = c.x - w / 2.0 / self.camera.zoom;
-            self.camera.offset_y = c.y - h / 2.0 / self.camera.zoom;
-        }
+    /// Centres one pane on `target`: a layout on the target's whole extent,
+    /// on screen or not; other views on its items in their scene.
+    fn center_pane(&mut self, right: bool, target: DesignRef) {
+        let bounds = match (&self.phys, self.pane_view(right)) {
+            (Some(phys), ViewMode::Layout) => phys.bounds_of(target, self.xprobe.as_ref()),
+            _ => {
+                let scene = if right {
+                    &self.right_scene
+                } else {
+                    &self.scene
+                };
+                scene
+                    .items
+                    .iter()
+                    .filter(|i| i.design_ref == Some(target))
+                    .map(|i| i.bounds())
+                    .reduce(Aabb::union)
+            }
+        };
+        let Some(b) = bounds else { return };
+        let (w, h) = self.canvas_size(right);
+        let camera = self.pane_mut(right).1;
+        let c = b.center();
+        camera.offset_x = c.x - w / 2.0 / camera.zoom;
+        camera.offset_y = c.y - h / 2.0 / camera.zoom;
+        self.requery();
     }
 
     fn drill_down(&mut self) {
@@ -491,7 +870,7 @@ impl App {
             return;
         };
         let inst = self.module().instance(id);
-        match self.design.module(inst.module_id).kind {
+        match self.rtl().module(inst.module_id).kind {
             ModuleKind::BlackBox => {
                 self.status = format!("{} is a BlackBox", inst.name);
                 return;
@@ -518,7 +897,7 @@ impl App {
     /// Opens a hierarchy path; a BlackBox instance is selected in its parent.
     fn open_path(&mut self, path: Vec<InstanceId>) {
         match path.split_last() {
-            Some((last, parent)) if self.design.module(self.module_at(&path)).kind.is_leaf() => {
+            Some((last, parent)) if self.rtl().module(self.module_at(&path)).kind.is_leaf() => {
                 self.goto(
                     HierarchyPath(parent.to_vec()),
                     Some(DesignRef::Instance(*last)),
@@ -572,11 +951,11 @@ impl App {
             (Some(i), false) => (i + n - 1) % n,
         };
         self.selected = Some(refs[next]);
-        self.center_on(refs[next]);
+        self.center_pane(false, refs[next]);
     }
 
     fn search_entries(&self) -> Vec<SearchHit> {
-        let top = self.design.module(self.top);
+        let top = self.rtl().module(self.top);
         let mut out = vec![SearchHit {
             kind: "module",
             label: top.name.to_string(),
@@ -593,7 +972,7 @@ impl App {
                 });
             }
             let id = self.module_at(&path);
-            let module = self.design.module(id);
+            let module = self.rtl().module(id);
             if module.kind.is_leaf() {
                 continue;
             }
@@ -645,11 +1024,22 @@ impl App {
         }
     }
 
+    /// Saves the active pane as SVG: a layout as its whole top cell.
     fn export(&mut self) {
+        let right = self.right_active();
+        let whole;
+        let scene = match (&self.phys, self.pane_view(right)) {
+            (Some(phys), ViewMode::Layout) => {
+                whole = phys.export_scene(None).expect("no layer filter to reject");
+                &whole
+            }
+            _ if right => &self.right_scene,
+            _ => &self.scene,
+        };
         let path = self
             .export_dir
-            .join(format!("{}.svg", file_stem(&self.scene.title)));
-        self.status = match fs::write(&path, export_svg(&self.scene, SvgTheme::Dark)) {
+            .join(format!("{}.svg", file_stem(&scene.title)));
+        self.status = match fs::write(&path, export_svg(scene, SvgTheme::Dark)) {
             Ok(()) => format!("Saved {}", path.display()),
             Err(err) => format!("Export failed: {}: {err}", path.display()),
         };
@@ -693,8 +1083,20 @@ fn pan_step(code: KeyCode) -> Option<(f64, f64)> {
     Some((dx * scale, dy * scale))
 }
 
-fn cycle_focus(focus: Focus, by: usize) -> Focus {
-    const ORDER: [Focus; 3] = [Focus::Canvas, Focus::Hierarchy, Focus::Inspector];
-    let i = ORDER.iter().position(|f| *f == focus).unwrap_or(0);
-    ORDER[(i + by) % ORDER.len()]
+/// Levels of cell references below the top cell (0 for a flat layout).
+fn ref_levels(phys: &PhysicalLayout) -> usize {
+    fn levels(phys: &PhysicalLayout, cell: usize, memo: &mut [Option<usize>]) -> usize {
+        if let Some(n) = memo[cell] {
+            return n;
+        }
+        let n = phys.cells[cell]
+            .refs
+            .iter()
+            .map(|r| 1 + levels(phys, r.cell_idx, memo))
+            .max()
+            .unwrap_or(0);
+        memo[cell] = Some(n);
+        n
+    }
+    levels(phys, phys.top_cell, &mut vec![None; phys.cells.len()])
 }

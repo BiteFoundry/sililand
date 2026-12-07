@@ -147,7 +147,7 @@ fn primitive_gates_are_leaves() {
         .iter()
         .find(|i| {
             matches!(
-                h.app.design.module(i.module_id).kind,
+                h.app.design.as_ref().unwrap().module(i.module_id).kind,
                 ModuleKind::PrimitiveGate(_)
             )
         })

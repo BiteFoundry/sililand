@@ -16,10 +16,11 @@ use crossterm::execute;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 
-pub use app::{App, Focus, Modal, Search, SearchHit};
+pub use app::{App, Focus, Modal, Ruler, Search, SearchHit};
 pub use live::{PnrSession, SPEEDS_MS, ViewMode};
 
 use crate::ir::{Design, Diagnostic};
+use crate::phys::{CrossProbeMap, PhysicalLayout};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
@@ -77,7 +78,8 @@ impl LoadConfig {
     }
 }
 
-fn parse_define(s: &str) -> Result<(String, Option<String>), String> {
+/// `-D` values: `NAME` or `NAME=VALUE`.
+pub fn parse_define(s: &str) -> Result<(String, Option<String>), String> {
     Ok(match s.split_once('=') {
         Some((name, value)) => (name.to_string(), Some(value.to_string())),
         None => (s.to_string(), None),
@@ -105,6 +107,18 @@ pub fn run_pnr(design: Design, surface: SurfaceArg, seed: u64, animate: bool) ->
     let mut app = App::with_surface(design, caps, surface);
     app.open_pnr(seed, animate);
     run_app(app, None)
+}
+
+/// Opens the Layout view of `phys`, or the Split view beside the RTL design
+/// in `rtl`; `Auto` falls back to HalfBlock as for `pnr`.
+pub fn run_layout(
+    phys: PhysicalLayout,
+    rtl: Option<(Design, CrossProbeMap)>,
+    surface: SurfaceArg,
+) -> Result<()> {
+    let caps = TerminalCaps::probe();
+    let surface = resolve_pnr_surface(surface, &caps)?;
+    run_app(App::layout_with_surface(phys, rtl, caps, surface), None)
 }
 
 /// The surface for `pnr --surface`: as [`resolve_surface`], except that

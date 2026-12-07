@@ -21,6 +21,10 @@ const RECEIVE_MS: u64 = 33;
 pub enum ViewMode {
     Schematic,
     Pnr,
+    /// A GDSII/DEF layout.
+    Layout,
+    /// Schematic on the left; the layout, or the P&R run without one, on the right.
+    Split,
 }
 
 /// One P&R run of one module: the frames received so far and the playback
@@ -126,7 +130,7 @@ impl App {
     /// Whether the event loop should wake without input: the P&R view is
     /// receiving or playing frames.
     pub fn needs_tick(&self) -> bool {
-        self.view_mode == ViewMode::Pnr
+        self.pnr_shown()
             && self
                 .pnr
                 .as_ref()
@@ -144,7 +148,7 @@ impl App {
     /// Takes the frames received so far and shows the next one while playing,
     /// or the newest while following the run.
     pub fn tick(&mut self) {
-        if self.view_mode != ViewMode::Pnr {
+        if !self.pnr_shown() {
             return;
         }
         let Some(s) = &mut self.pnr else { return };
@@ -181,7 +185,7 @@ impl App {
 
     /// Space, `.`, `[`, `]` and `r` in the P&R view.
     pub(super) fn playback_key(&mut self, code: KeyCode) {
-        if self.view_mode != ViewMode::Pnr {
+        if !self.pnr_shown() {
             return;
         }
         let Some(s) = &mut self.pnr else { return };
@@ -210,13 +214,24 @@ impl App {
         self.show_frame();
     }
 
-    /// Draws the frame at the playback cursor with the P&R layer visibility,
-    /// keeping the camera.
+    /// Whether a pane shows the P&R run: the P&R view, or Split without a layout.
+    pub(super) fn pnr_shown(&self) -> bool {
+        self.view_mode == ViewMode::Pnr
+            || (self.view_mode == ViewMode::Split && self.phys.is_none())
+    }
+
+    /// Draws the frame at the playback cursor with the P&R layer visibility
+    /// into its pane, keeping the camera.
     pub(super) fn show_frame(&mut self) {
         let s = self.pnr.as_ref().expect("the P&R view has a run");
-        self.scene = pnr::frame_to_scene(&s.netlist, &s.floorplan, s.frame());
-        for (layer, &visible) in self.scene.layers.iter_mut().zip(&self.pnr_layers) {
+        let mut scene = pnr::frame_to_scene(&s.netlist, &s.floorplan, s.frame());
+        for (layer, &visible) in scene.layers.iter_mut().zip(&self.pnr_layers) {
             layer.visible = visible;
+        }
+        if self.view_mode == ViewMode::Split {
+            self.right_scene = scene;
+        } else {
+            self.scene = scene;
         }
     }
 }

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -12,18 +13,21 @@ use super::live::{PnrSession, SPEEDS_MS, ViewMode};
 use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
 };
+use crate::phys::PhysicalLayout;
 use crate::render::render_minimap;
+use crate::scene::{Aabb, Camera, Layer, Point};
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
 const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
 const PNR_LEGEND: &str = "Space:Play  .:Step  [/]:Speed  r:Replay  t:Heatmap  v:Schematic  hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  1-9:Layers  e:SVG  ?:Help  q:Quit";
+const LAYOUT_LEGEND: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
 /// P&R HUD: seven text rows and a three-row HPWL sparkline inside a border.
 const HUD_HEIGHT: u16 = 12;
 /// Height of the minimap pane, and the right column height it needs.
 const MINIMAP_HEIGHT: u16 = 10;
 const MINIMAP_MIN_COLUMN: u16 = 14;
-const HELP: [(&str, &str); 23] = [
+const HELP: [(&str, &str); 28] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -36,7 +40,12 @@ const HELP: [(&str, &str); 23] = [
     ("n / N", "Next / previous item"),
     ("/", "Search modules, instances, ports, nets"),
     ("1-9", "Toggle layer"),
-    ("v", "Switch Schematic / P&R view"),
+    ("j k Space", "Move / toggle in Layers focus"),
+    ("o / O", "Layers focus: lower / raise opacity"),
+    ("< / >", "Layout: less / more cell depth"),
+    ("d", "Ruler: click two points (d / Esc ends)"),
+    ("c", "Center the other pane on the selection"),
+    ("v", "Switch Schematic / P&R view, Split, Layout"),
     ("Space", "P&R: play / pause, replay at the end"),
     (".", "P&R: pause and step one frame"),
     ("[ / ]", "P&R: slower / faster playback"),
@@ -64,12 +73,25 @@ impl App {
         ])
         .areas(body);
 
-        let canvas_block = self.pane(Focus::Canvas, format!(" {} ", self.scene.title));
-        let canvas = canvas_block.inner(main);
-        frame.render_widget(canvas_block, main);
-        // First frame and terminal resizes: fit the schematic to the new canvas.
-        if canvas != self.canvas {
+        let split = self.view_mode == ViewMode::Split;
+        let [left, right] = if split {
+            Layout::horizontal([Constraint::Fill(1); 2]).areas(main)
+        } else {
+            [main, Rect::default()]
+        };
+        let left_block = self.canvas_block(false);
+        let canvas = left_block.inner(left);
+        frame.render_widget(left_block, left);
+        let mut right_canvas = Rect::default();
+        if split {
+            let block = self.canvas_block(true);
+            right_canvas = block.inner(right);
+            frame.render_widget(block, right);
+        }
+        // First frame and terminal resizes: fit the views to the new canvases.
+        if canvas != self.canvas || right_canvas != self.right_canvas {
             self.canvas = canvas;
+            self.right_canvas = right_canvas;
             self.fit();
         }
         self.surface.render(
@@ -79,15 +101,30 @@ impl App {
             canvas,
             frame.buffer_mut(),
         );
+        if split {
+            self.right_surface.render(
+                &self.right_scene,
+                &self.right_camera,
+                self.selected,
+                right_canvas,
+                frame.buffer_mut(),
+            );
+        }
+        if let Some(ruler) = self.ruler
+            && let Some(a) = ruler.a
+        {
+            let (camera, area) = if ruler.right {
+                (&self.right_camera, self.right_canvas)
+            } else {
+                (&self.camera, self.canvas)
+            };
+            draw_ruler(frame.buffer_mut(), area, camera, a, ruler.b.unwrap_or(a));
+        }
 
         frame.render_widget(Paragraph::new(self.top_line()), top);
         self.render_sidebar(frame, side);
         let mut info = info;
-        if let Some(s) = self
-            .pnr
-            .as_ref()
-            .filter(|_| self.view_mode == ViewMode::Pnr)
-        {
+        if let Some(s) = self.pnr.as_ref().filter(|_| self.pnr_shown()) {
             let [hud, rest] =
                 Layout::vertical([Constraint::Length(HUD_HEIGHT), Constraint::Min(0)]).areas(info);
             render_hud(frame, hud, s);
@@ -103,13 +140,18 @@ impl App {
                 .border_style(Style::new().fg(MUTED));
             let inner = block.inner(map);
             frame.render_widget(block, map);
-            render_minimap(
-                &self.scene,
-                &self.camera,
-                self.canvas,
-                inner,
-                frame.buffer_mut(),
-            );
+            // The active pane's overview; a layout shows the whole chip.
+            let right = self.right_active();
+            let (scene, camera, canvas) = if right {
+                (&self.right_scene, &self.right_camera, self.right_canvas)
+            } else {
+                (&self.scene, &self.camera, self.canvas)
+            };
+            let scene = match (&self.overview, self.pane_view(right)) {
+                (Some(overview), ViewMode::Layout) => overview,
+                _ => scene,
+            };
+            render_minimap(scene, camera, canvas, inner, frame.buffer_mut());
         }
         frame.render_widget(
             Paragraph::new(self.inspector_lines())
@@ -132,18 +174,59 @@ impl App {
             .border_style(Style::new().fg(color))
     }
 
+    /// Border of the main pane, or Split's right pane, with the ruler readout.
+    fn canvas_block(&self, right: bool) -> Block<'static> {
+        let (focus, scene) = if right {
+            (Focus::RightCanvas, &self.right_scene)
+        } else {
+            (Focus::Canvas, &self.scene)
+        };
+        let block = self.pane(focus, format!(" {} ", scene.title));
+        match self.ruler.filter(|r| r.right == right) {
+            Some(ruler) => {
+                let unit = if self.pane_view(right) == ViewMode::Layout {
+                    "μm"
+                } else {
+                    "units"
+                };
+                block.title_bottom(Line::from(ruler.label(unit)).fg(Color::Yellow))
+            }
+            None => block,
+        }
+    }
+
     fn top_line(&self) -> Line<'static> {
+        let name = match &self.phys {
+            Some(phys) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
+            _ => self.breadcrumb(),
+        };
+        let camera = if self.right_active() {
+            &self.right_camera
+        } else {
+            &self.camera
+        };
         let mut spans = vec![
             Span::styled(" sililand", Style::new().fg(ACCENT).bold()),
             Span::raw(match self.view_mode {
                 ViewMode::Schematic => " ─ [Schematic] ",
                 ViewMode::Pnr => " ─ [P&R] ",
+                ViewMode::Layout => " ─ [Layout] ",
+                ViewMode::Split => " ─ [Split] ",
             }),
-            Span::styled(self.breadcrumb(), Style::new().bold()),
-            Span::raw(format!(" ─ Zoom: {:.0}%", self.camera.zoom * 100.0)),
-            Span::raw(format!(" ─ Surface: {}", self.surface.kind().label())),
+            Span::styled(name, Style::new().bold()),
+            Span::raw(format!(" ─ Zoom: {:.0}%", camera.zoom * 100.0)),
         ];
-        let n = self.design.diagnostics.len();
+        if self.layout_shown() {
+            spans.push(Span::raw(match self.max_depth {
+                Some(depth) => format!(" ─ Depth: {depth}"),
+                None => " ─ Depth: All".to_string(),
+            }));
+        }
+        spans.push(Span::raw(format!(
+            " ─ Surface: {}",
+            self.surface.kind().label()
+        )));
+        let n = self.design.as_ref().map_or(0, |d| d.diagnostics.len());
         if n > 0 {
             spans.push(Span::styled(
                 format!(" ─ ⚠ {n} diagnostics"),
@@ -154,10 +237,71 @@ impl App {
     }
 
     fn render_sidebar(&self, frame: &mut Frame, area: Rect) {
-        let layers_height = self.scene.layers.len() as u16 + 2;
+        let layer_list = self.layer_list();
+        let layers_height = layer_list.len() as u16 + 2;
         let [tree_area, layer_area] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(layers_height)]).areas(area);
 
+        match (&self.design, &self.phys) {
+            (None, Some(phys)) => frame.render_widget(
+                Paragraph::new(vec![
+                    heading("Top", &phys.title),
+                    field("Die", um_size(phys.bounds)),
+                ])
+                .block(self.pane(Focus::Hierarchy, " Chip ")),
+                tree_area,
+            ),
+            _ => self.render_tree(frame, tree_area),
+        }
+
+        let layers: Vec<ListItem> = layer_list
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| {
+                let (mark, color) = if layer.visible {
+                    ("■", Color::Rgb(layer.color.r, layer.color.g, layer.color.b))
+                } else {
+                    ("□", MUTED)
+                };
+                // Keys 1-9 reach the first nine layers.
+                let key = if i < 9 {
+                    format!("[{}]", i + 1)
+                } else {
+                    "   ".to_string()
+                };
+                let alpha = match layer.opacity {
+                    255 => String::new(),
+                    a => format!(" {}%", u32::from(a) * 100 / 255),
+                };
+                ListItem::new(Line::from(vec![
+                    Span::raw(key),
+                    Span::styled(mark, Style::new().fg(color)),
+                    Span::raw(format!(" {}{alpha}", layer.name)),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default()
+            .with_selected((self.focus == Focus::Layers).then_some(self.layer_cursor));
+        frame.render_stateful_widget(
+            List::new(layers)
+                .block(self.pane(Focus::Layers, " Layers "))
+                .highlight_style(Style::new().reversed()),
+            layer_area,
+            &mut state,
+        );
+    }
+
+    /// Layers of the active pane: the physical layers when it shows the layout.
+    fn layer_list(&self) -> &[Layer] {
+        let right = self.right_active();
+        match (&self.phys, self.pane_view(right)) {
+            (Some(phys), ViewMode::Layout) => &phys.layers,
+            _ if right => &self.right_scene.layers,
+            _ => &self.scene.layers,
+        }
+    }
+
+    fn render_tree(&self, frame: &mut Frame, tree_area: Rect) {
         let rows: Vec<ListItem> = self
             .tree_rows()
             .iter()
@@ -176,37 +320,10 @@ impl App {
             tree_area,
             &mut state,
         );
-
-        let layers: Vec<Line> = self
-            .scene
-            .layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| {
-                let (mark, color) = if layer.visible {
-                    ("■", Color::Rgb(layer.color.r, layer.color.g, layer.color.b))
-                } else {
-                    ("□", MUTED)
-                };
-                Line::from(vec![
-                    Span::raw(format!("[{}]", i + 1)),
-                    Span::styled(mark, Style::new().fg(color)),
-                    Span::raw(format!(" {}", layer.name)),
-                ])
-            })
-            .collect();
-        frame.render_widget(
-            Paragraph::new(layers).block(
-                Block::bordered()
-                    .title(" Layers ")
-                    .border_style(Style::new().fg(MUTED)),
-            ),
-            layer_area,
-        );
     }
 
     fn tree_label(&self, path: &[InstanceId]) -> String {
-        let module = self.design.module(self.module_at(path));
+        let module = self.rtl().module(self.module_at(path));
         let name = self
             .instance_at(path)
             .map_or_else(|| module.name.to_string(), |i| i.name.to_string());
@@ -226,12 +343,20 @@ impl App {
     }
 
     fn inspector_lines(&self) -> Vec<Line<'static>> {
+        if let Some(phys) = &self.phys {
+            match self.selected {
+                Some(DesignRef::PhysicalCell(id)) => return phys_cell_lines(phys, id),
+                Some(DesignRef::PhysicalNet(id)) => return phys_net_lines(phys, id),
+                _ if self.design.is_none() => return chip_lines(phys),
+                _ => {}
+            }
+        }
         let module = self.module();
         let mut out = Vec::new();
         match self.selected {
             Some(DesignRef::Instance(id)) => {
                 let inst = module.instance(id);
-                let child = self.design.module(inst.module_id);
+                let child = self.rtl().module(inst.module_id);
                 out.push(heading("Instance", &inst.name));
                 let kind = match child.kind {
                     ModuleKind::PrimitiveGate(gate) => format!("{gate:?} gate"),
@@ -261,7 +386,7 @@ impl App {
                     ends.push(format!("port {}", net.name));
                 }
                 for inst in &module.instances {
-                    let child = self.design.module(inst.module_id);
+                    let child = self.rtl().module(inst.module_id);
                     for conn in inst.connections.iter().filter(|c| c.net_ids.contains(&id)) {
                         ends.push(format!("{}.{}", inst.name, conn_label(child, conn)));
                     }
@@ -302,7 +427,7 @@ impl App {
                 out.push(field("Instances", module.instances.len().to_string()));
                 out.push(field("Nets", module.nets.len().to_string()));
                 out.push(field("Assigns", module.assigns.len().to_string()));
-                let diags = &self.design.diagnostics;
+                let diags = &self.rtl().diagnostics;
                 if !diags.is_empty() {
                     out.push(
                         Line::from(format!("Diagnostics ({})", diags.len()))
@@ -328,6 +453,7 @@ impl App {
         let legend = match self.view_mode {
             ViewMode::Schematic => LEGEND,
             ViewMode::Pnr => PNR_LEGEND,
+            ViewMode::Layout | ViewMode::Split => LAYOUT_LEGEND,
         };
         spans.push(Span::styled(legend, Style::new().fg(MUTED)));
         Line::from(spans)
@@ -433,6 +559,83 @@ fn render_hud(frame: &mut Frame, area: Rect, s: &PnrSession) {
             .style(Style::new().fg(ACCENT)),
         spark,
     );
+}
+
+/// Line from A to B with both ends marked, over the measured pane.
+fn draw_ruler(buf: &mut Buffer, area: Rect, camera: &Camera, a: Point, b: Point) {
+    let (ax, ay) = camera.world_to_screen(a);
+    let (bx, by) = camera.world_to_screen(b);
+    let steps = (bx - ax).abs().max((by - ay).abs()).ceil().max(1.0);
+    let style = Style::new().fg(Color::Yellow).bold();
+    let mut put = |x: f64, y: f64, symbol: &str| {
+        if x >= 0.0 && y >= 0.0 && x < f64::from(area.width) && y < f64::from(area.height) {
+            buf[(area.x + x as u16, area.y + y as u16)]
+                .set_symbol(symbol)
+                .set_style(style);
+        }
+    };
+    for i in 1..steps as usize {
+        let t = i as f64 / steps;
+        put(ax + (bx - ax) * t, ay + (by - ay) * t, "·");
+    }
+    put(ax, ay, "◆");
+    put(bx, by, "◆");
+}
+
+fn um_size(b: Aabb) -> String {
+    format!("{:.3} × {:.3} μm", b.width(), b.height())
+}
+
+/// Die size and counts of a layout opened without RTL.
+fn chip_lines(phys: &PhysicalLayout) -> Vec<Line<'static>> {
+    vec![
+        heading("Chip", &phys.title),
+        field("Die", um_size(phys.bounds)),
+        field("Cells", phys.cells.len().to_string()),
+        field("Components", phys.components.len().to_string()),
+        field("Nets", phys.nets.len().to_string()),
+        field("Layers", phys.layers.len().to_string()),
+    ]
+}
+
+fn phys_cell_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
+    let c = phys
+        .components
+        .iter()
+        .find(|c| c.id == id)
+        .expect("selected from this layout");
+    vec![
+        heading("Cell", &c.inst_name),
+        field("Macro", c.macro_name.to_string()),
+        field(
+            "Origin",
+            format!("({:.3}, {:.3}) μm", c.origin_um.x, c.origin_um.y),
+        ),
+        field("Orient", c.orient.to_string()),
+        field(
+            "Size",
+            if c.has_lef_size {
+                um_size(c.bbox)
+            } else {
+                "no LEF size".to_string()
+            },
+        ),
+    ]
+}
+
+fn phys_net_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
+    let n = phys
+        .nets
+        .iter()
+        .find(|n| n.id == id)
+        .expect("selected from this layout");
+    vec![
+        heading("Net", &n.net_name),
+        field(
+            "Size",
+            n.bbox.map_or_else(|| "unrouted".to_string(), um_size),
+        ),
+    ]
 }
 
 fn render_help(frame: &mut Frame) {

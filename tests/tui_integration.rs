@@ -310,7 +310,14 @@ fn rv32i_mini_phase1_dod() {
     );
     let screen = h.key(KeyCode::Enter);
     let top = h.app.top;
-    let net = h.app.design.module(top).find_net("imem_addr").unwrap();
+    let net = h
+        .app
+        .design
+        .as_ref()
+        .unwrap()
+        .module(top)
+        .find_net("imem_addr")
+        .unwrap();
     assert_eq!(h.app.selected, Some(DesignRef::Net(top, net)));
     assert!(h.app.modal.is_none());
     assert!(h.highlighted_cells() > 0, "{screen}");
