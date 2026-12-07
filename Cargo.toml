@@ -1,0 +1,18 @@
+[package]
+name = "sililand"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal EDA schematic and layout viewer in Rust"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+petgraph = "0.8"
+ratatui = "0.30"
+smol_str = "0.3"
+sv-parser = "0.13"
+thiserror = "2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
