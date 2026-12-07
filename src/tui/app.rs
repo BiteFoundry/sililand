@@ -2,12 +2,17 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
+use smol_str::SmolStr;
 
 use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
+};
+use crate::render::{
+    BoxSurface, RenderSurface, SurfaceKind, TerminalCaps, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Scene};
 use crate::schematic::layout_module;
@@ -70,7 +75,12 @@ pub struct App {
     pub status: String,
     /// Directory `e` writes `<module>.svg` into; empty means the working directory.
     pub export_dir: PathBuf,
+    /// Whether the Braille overview shows below the Inspector (`m`).
+    pub minimap: bool,
     pub quit: bool,
+    /// Terminal capabilities from startup, for `g` surface cycling.
+    pub caps: TerminalCaps,
+    pub(super) surface: Box<dyn RenderSurface>,
     /// Canvas area of the last frame, used for fitting, zooming and mouse hits.
     pub(super) canvas: Rect,
     drag: Option<(u16, u16)>,
@@ -78,6 +88,14 @@ pub struct App {
 
 impl App {
     pub fn new(design: Design) -> Self {
+        Self::with_surface(design, TerminalCaps::from_env(), Box::new(BoxSurface))
+    }
+
+    pub fn with_surface(
+        design: Design,
+        caps: TerminalCaps,
+        surface: Box<dyn RenderSurface>,
+    ) -> Self {
         let top = design.primary_top().expect("a parsed design has a module");
         let scene = layout_module(&design, top);
         let status = match design.diagnostics.len() {
@@ -96,7 +114,10 @@ impl App {
             modal: None,
             status,
             export_dir: PathBuf::new(),
+            minimap: true,
             quit: false,
+            caps,
+            surface,
             canvas: Rect::default(),
             drag: None,
         }
@@ -104,6 +125,10 @@ impl App {
 
     pub fn canvas(&self) -> Rect {
         self.canvas
+    }
+
+    pub fn surface_kind(&self) -> SurfaceKind {
+        self.surface.kind()
     }
 
     pub fn module_id(&self) -> ModuleId {
@@ -216,6 +241,8 @@ impl App {
             }
             KeyCode::Char(c @ '1'..='9') => self.scene.toggle_layer(c as usize - '1' as usize),
             KeyCode::Char('e') => self.export(),
+            KeyCode::Char('g') => self.cycle_surface(),
+            KeyCode::Char('m') => self.minimap = !self.minimap,
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Esc => self.selected = None,
             _ => {}
@@ -265,21 +292,107 @@ impl App {
     pub fn goto(&mut self, path: HierarchyPath, target: Option<DesignRef>) {
         if path != self.path {
             self.path = path;
-            let mut scene = layout_module(&self.design, self.module_id());
-            for (layer, old) in scene.layers.iter_mut().zip(&self.scene.layers) {
-                layer.visible = old.visible;
-            }
-            self.scene = scene;
+            self.relayout();
             self.fit();
-            self.tree_cursor = self
-                .tree_rows()
-                .iter()
-                .position(|p| *p == self.path.0)
-                .unwrap_or(0);
         }
         self.selected = target;
         if let Some(target) = target {
             self.center_on(target);
+        }
+    }
+
+    /// Lays out the module at `self.path`, keeping the layer visibility.
+    fn relayout(&mut self) {
+        let mut scene = layout_module(&self.design, self.module_id());
+        for (layer, old) in scene.layers.iter_mut().zip(&self.scene.layers) {
+            layer.visible = old.visible;
+        }
+        self.scene = scene;
+        self.tree_cursor = self
+            .tree_rows()
+            .iter()
+            .position(|p| *p == self.path.0)
+            .unwrap_or(0);
+    }
+
+    /// Replaces the design after its files changed. A failed or partial parse
+    /// keeps the current view; a clean one reopens the same instance path by
+    /// name with the same camera, or the top when that path is gone.
+    pub fn reload(&mut self, result: Result<Design>) {
+        let design = match result {
+            Ok(design) if design.diagnostics.is_empty() => design,
+            Ok(design) => {
+                self.status = format!(
+                    "Reload skipped, {} parse diagnostics: {}",
+                    design.diagnostics.len(),
+                    super::describe(&design.diagnostics[0])
+                );
+                return;
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                self.status = format!(
+                    "Reload failed: {}",
+                    msg.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+                );
+                return;
+            }
+        };
+        let mut module = self.top;
+        let names: Vec<SmolStr> = self
+            .path
+            .0
+            .iter()
+            .map(|id| {
+                let inst = self.design.module(module).instance(*id);
+                module = inst.module_id;
+                inst.name.clone()
+            })
+            .collect();
+
+        self.top = design.primary_top().expect("a parsed design has a module");
+        self.design = design;
+        let mut module = self.top;
+        let found: Option<Vec<InstanceId>> = names
+            .iter()
+            .map(|name| {
+                let inst = self
+                    .design
+                    .module(module)
+                    .instances
+                    .iter()
+                    .find(|i| i.name == *name)?;
+                module = inst.module_id;
+                (!self.design.module(module).kind.is_leaf()).then_some(inst.id)
+            })
+            .collect();
+
+        self.selected = None;
+        if matches!(self.modal, Some(Modal::Search(_))) {
+            self.modal = None;
+        }
+        self.path = HierarchyPath(found.clone().unwrap_or_default());
+        self.relayout();
+        self.status = if found.is_some() {
+            "Reloaded".to_string()
+        } else {
+            self.fit();
+            "Reloaded (path removed, returned to top)".to_string()
+        };
+    }
+
+    fn cycle_surface(&mut self) {
+        let kinds = available_surfaces(&self.caps);
+        let next = kinds
+            .iter()
+            .position(|k| *k == self.surface.kind())
+            .map_or(0, |i| (i + 1) % kinds.len());
+        match create_surface(kinds[next], &self.caps) {
+            Ok(surface) => {
+                self.surface = surface;
+                self.status = format!("Surface: {}", kinds[next].label());
+            }
+            Err(err) => self.status = err.to_string(),
         }
     }
 
@@ -459,11 +572,33 @@ impl App {
     }
 
     fn export(&mut self) {
-        let path = self.export_dir.join(format!("{}.svg", self.scene.title));
+        let path = self
+            .export_dir
+            .join(format!("{}.svg", file_stem(&self.scene.title)));
         self.status = match fs::write(&path, export_svg(&self.scene, SvgTheme::Dark)) {
             Ok(()) => format!("Saved {}", path.display()),
             Err(err) => format!("Export failed: {}: {err}", path.display()),
         };
+    }
+}
+
+/// `title` as one file name component: characters outside `A-Za-z0-9_.-`
+/// and leading dots become `_`, so Yosys names like `$paramod\foo/bar` stay
+/// inside the export directory.
+fn file_stem(title: &str) -> String {
+    let mut leading = true;
+    let stem: String = title
+        .chars()
+        .map(|c| {
+            let keep = c.is_ascii_alphanumeric() || c == '_' || c == '-' || (c == '.' && !leading);
+            leading &= c == '.';
+            if keep { c } else { '_' }
+        })
+        .collect();
+    if stem.is_empty() {
+        "schematic".to_string()
+    } else {
+        stem
     }
 }
 

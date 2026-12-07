@@ -2,11 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::Design;
-use sililand::verilog::{ParseOptions, parse_verilog};
-use sililand::{schematic, tui};
+use sililand::render::SurfaceArg;
+use sililand::schematic;
+use sililand::tui::{self, LoadConfig};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -20,37 +21,34 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 
-    /// Verilog/SystemVerilog files or directories to open
-    #[arg(value_name = "PATH", required = true)]
-    paths: Vec<PathBuf>,
+    #[command(flatten)]
+    view: ViewArgs,
+}
 
-    /// Top module name
+#[derive(Debug, Args)]
+struct ViewArgs {
+    #[command(flatten)]
+    load: LoadConfig,
+
+    /// Canvas drawing surface
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
+    surface: SurfaceArg,
+
+    /// Reload the schematic when the input files change
     #[arg(long)]
-    top: Option<String>,
-
-    /// Include search directories
-    #[arg(short = 'I', value_name = "DIR")]
-    include_dirs: Vec<PathBuf>,
-
-    /// Preprocessor macro definitions (NAME or NAME=VALUE)
-    #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
-    defines: Vec<(String, Option<String>)>,
+    watch: bool,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Open the interactive schematic viewer (the default without a subcommand)
+    Schematic(ViewArgs),
     /// Export schematic to SVG
     Export {
-        #[arg(required = true, value_name = "PATH")]
-        paths: Vec<PathBuf>,
+        #[command(flatten)]
+        load: LoadConfig,
         #[arg(short = 'o', long)]
         output: PathBuf,
-        #[arg(long)]
-        top: Option<String>,
-        #[arg(short = 'I', value_name = "DIR")]
-        include_dirs: Vec<PathBuf>,
-        #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
-        defines: Vec<(String, Option<String>)>,
         #[arg(long, value_enum, default_value_t = ThemeArg::Dark)]
         theme: ThemeArg,
     },
@@ -60,37 +58,24 @@ enum Command {
 enum ThemeArg {
     Dark,
     Light,
-}
-
-fn parse_define(s: &str) -> Result<(String, Option<String>), String> {
-    Ok(match s.split_once('=') {
-        Some((name, value)) => (name.to_string(), Some(value.to_string())),
-        None => (s.to_string(), None),
-    })
+    Plotter,
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Export {
-            paths,
+            load,
             output,
-            top,
-            include_dirs,
-            defines,
             theme,
         }) => {
-            let design = parse(ParseOptions {
-                paths,
-                include_dirs,
-                defines,
-                top,
-            })?;
+            let design = load_design(&load)?;
             let top = design.primary_top().expect("a parsed design has a module");
             let scene = schematic::layout_module(&design, top);
             let theme = match theme {
                 ThemeArg::Dark => SvgTheme::Dark,
                 ThemeArg::Light => SvgTheme::Light,
+                ThemeArg::Plotter => SvgTheme::Plotter,
             };
             fs::write(&output, export_svg(&scene, theme))
                 .with_context(|| format!("writing {}", output.display()))?;
@@ -102,17 +87,18 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        None => tui::run(parse(ParseOptions {
-            paths: cli.paths,
-            include_dirs: cli.include_dirs,
-            defines: cli.defines,
-            top: cli.top,
-        })?),
+        Some(Command::Schematic(view)) => open(view),
+        None => open(cli.view),
     }
 }
 
-fn parse(opts: ParseOptions) -> Result<Design> {
-    let design = parse_verilog(&opts)?;
+fn open(view: ViewArgs) -> Result<()> {
+    let design = load_design(&view.load)?;
+    tui::run(design, &view.load, view.surface, view.watch)
+}
+
+fn load_design(config: &LoadConfig) -> Result<Design> {
+    let design = config.load()?;
     for d in &design.diagnostics {
         eprintln!("warning: {}", tui::describe(d));
     }

@@ -8,13 +8,18 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use super::app::{App, Focus, Modal, Search};
-use crate::ir::{BitRange, DesignRef, InstanceId, Module, PortConn, PortDir, SourceSpan};
-use crate::render::box_tui::render_box;
+use crate::ir::{
+    BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
+};
+use crate::render::render_minimap;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
-const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  e:SVG  ?:Help  q:Quit";
-const HELP: [(&str, &str); 15] = [
+const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
+/// Height of the minimap pane, and the right column height it needs.
+const MINIMAP_HEIGHT: u16 = 10;
+const MINIMAP_MIN_COLUMN: u16 = 14;
+const HELP: [(&str, &str); 17] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -27,6 +32,8 @@ const HELP: [(&str, &str); 15] = [
     ("n / N", "Next / previous item"),
     ("/", "Search modules, instances, ports, nets"),
     ("1-9", "Toggle layer"),
+    ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
+    ("m", "Toggle minimap"),
     ("e", "Save view as <module>.svg"),
     ("Esc", "Close modal / clear selection"),
     ("q, Ctrl+C", "Quit"),
@@ -55,7 +62,7 @@ impl App {
             self.canvas = canvas;
             self.fit();
         }
-        render_box(
+        self.surface.render(
             &self.scene,
             &self.camera,
             self.selected,
@@ -65,6 +72,25 @@ impl App {
 
         frame.render_widget(Paragraph::new(self.top_line()), top);
         self.render_sidebar(frame, side);
+        let mut info = info;
+        if self.minimap && info.height >= MINIMAP_MIN_COLUMN {
+            let [rest, map] =
+                Layout::vertical([Constraint::Min(0), Constraint::Length(MINIMAP_HEIGHT)])
+                    .areas(info);
+            info = rest;
+            let block = Block::bordered()
+                .title(" Minimap ")
+                .border_style(Style::new().fg(MUTED));
+            let inner = block.inner(map);
+            frame.render_widget(block, map);
+            render_minimap(
+                &self.scene,
+                &self.camera,
+                self.canvas,
+                inner,
+                frame.buffer_mut(),
+            );
+        }
         frame.render_widget(
             Paragraph::new(self.inspector_lines())
                 .wrap(Wrap { trim: false })
@@ -92,6 +118,7 @@ impl App {
             Span::raw(" ─ [Schematic] "),
             Span::styled(self.breadcrumb(), Style::new().bold()),
             Span::raw(format!(" ─ Zoom: {:.0}%", self.camera.zoom * 100.0)),
+            Span::raw(format!(" ─ Surface: {}", self.surface.kind().label())),
         ];
         let n = self.design.diagnostics.len();
         if n > 0 {
@@ -183,10 +210,11 @@ impl App {
                 let inst = module.instance(id);
                 let child = self.design.module(inst.module_id);
                 out.push(heading("Instance", &inst.name));
-                out.push(field(
-                    "Module",
-                    format!("{} ({:?})", child.name, child.kind),
-                ));
+                let kind = match child.kind {
+                    ModuleKind::PrimitiveGate(gate) => format!("{gate:?} gate"),
+                    kind => format!("{kind:?}"),
+                };
+                out.push(field("Module", format!("{} ({kind})", child.name)));
                 out.push(field("Source", source(inst.source_span.as_ref())));
                 out.push(Line::from(format!("Ports ({})", inst.connections.len())).bold());
                 for conn in &inst.connections {

@@ -42,12 +42,13 @@ impl SurfaceKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum SurfaceArg {
     #[default]
     Auto,
     Box,
     Braille,
+    #[value(name = "halfblock")]
     HalfBlock,
     Kitty,
     Sixel,
