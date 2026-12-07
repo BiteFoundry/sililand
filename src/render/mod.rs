@@ -1,7 +1,22 @@
 pub mod box_tui;
+pub mod braille;
+mod geom;
+pub mod gfx;
+pub mod halfblock;
+pub mod minimap;
+mod pixel;
+pub mod raster;
 
+use anyhow::{Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui_image::picker::{Capability, Picker};
+
+pub use braille::BrailleSurface;
+pub use gfx::GfxSurface;
+pub use halfblock::HalfBlockSurface;
+pub use minimap::render_minimap;
+pub use raster::rasterize_scene;
 
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
@@ -69,4 +84,97 @@ impl RenderSurface for BoxSurface {
     ) {
         box_tui::render_box(scene, camera, highlight, area, buf);
     }
+}
+
+/// What the terminal can show, queried once at startup and shared by
+/// `--surface auto` and surface cycling.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalCaps {
+    pub in_tmux: bool,
+    pub kitty: bool,
+    pub sixel: bool,
+    /// Cell size in pixels for the graphics surfaces; `None` when the
+    /// terminal did not answer the query.
+    pub picker: Option<Picker>,
+}
+
+impl TerminalCaps {
+    /// Queries the terminal over stdio. Call before reading input events:
+    /// the replies arrive on stdin.
+    pub fn probe() -> Self {
+        match Picker::from_query_stdio() {
+            Ok(picker) => Self {
+                in_tmux: picker.tmux_detected() || Self::from_env().in_tmux,
+                kitty: picker.capabilities().contains(&Capability::Kitty),
+                sixel: picker.capabilities().contains(&Capability::Sixel),
+                picker: Some(picker),
+            },
+            Err(_) => Self::from_env(),
+        }
+    }
+
+    /// Text-only capabilities from the environment, without touching the TTY.
+    pub fn from_env() -> Self {
+        Self {
+            in_tmux: std::env::var_os("TMUX").is_some(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Surfaces this terminal can show, in `g` cycling order.
+pub fn available_surfaces(caps: &TerminalCaps) -> Vec<SurfaceKind> {
+    let mut kinds = vec![
+        SurfaceKind::Box,
+        SurfaceKind::Braille,
+        SurfaceKind::HalfBlock,
+    ];
+    if caps.kitty {
+        kinds.push(SurfaceKind::Kitty);
+    }
+    if caps.sixel {
+        kinds.push(SurfaceKind::Sixel);
+    }
+    kinds
+}
+
+/// The surface for `--surface`. `Auto` picks Kitty, then Sixel, outside
+/// tmux and Box otherwise; an explicit choice opens exactly that surface or
+/// fails.
+pub fn resolve_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<dyn RenderSurface>> {
+    let kind = match arg {
+        SurfaceArg::Auto if caps.in_tmux => SurfaceKind::Box,
+        SurfaceArg::Auto if caps.kitty && caps.picker.is_some() => SurfaceKind::Kitty,
+        SurfaceArg::Auto if caps.sixel && caps.picker.is_some() => SurfaceKind::Sixel,
+        SurfaceArg::Auto | SurfaceArg::Box => SurfaceKind::Box,
+        SurfaceArg::Braille => SurfaceKind::Braille,
+        SurfaceArg::HalfBlock => SurfaceKind::HalfBlock,
+        SurfaceArg::Kitty => SurfaceKind::Kitty,
+        SurfaceArg::Sixel => SurfaceKind::Sixel,
+    };
+    create_surface(kind, caps)
+}
+
+/// Opens `kind`; Kitty and Sixel need the terminal to have reported the
+/// protocol.
+pub fn create_surface(kind: SurfaceKind, caps: &TerminalCaps) -> Result<Box<dyn RenderSurface>> {
+    Ok(match kind {
+        SurfaceKind::Box => Box::new(BoxSurface),
+        SurfaceKind::Braille => Box::new(BrailleSurface),
+        SurfaceKind::HalfBlock => Box::new(HalfBlockSurface),
+        SurfaceKind::Kitty | SurfaceKind::Sixel => {
+            let reported = if kind == SurfaceKind::Kitty {
+                caps.kitty
+            } else {
+                caps.sixel
+            };
+            match &caps.picker {
+                Some(picker) if reported => Box::new(GfxSurface::new(kind, picker, caps.in_tmux)),
+                _ => bail!(
+                    "this terminal did not report {} graphics support; run again with `--surface box`",
+                    kind.label()
+                ),
+            }
+        }
+    })
 }

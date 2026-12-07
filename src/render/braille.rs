@@ -1,0 +1,83 @@
+//! Braille surface: every canvas cell is a 2×4 grid of dots.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+
+use super::box_tui::rgb;
+use super::pixel::{Canvas, Ink, draw_scene, draw_texts};
+use super::{RenderSurface, SurfaceKind};
+use crate::ir::DesignRef;
+use crate::scene::{Camera, Scene};
+
+/// Braille bit of the dot at `[row][column]` inside a cell.
+const BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+/// Dot bits and the last ink per cell; a cell shows one colour.
+pub(super) struct Dots {
+    width: i32,
+    height: i32,
+    cells: Vec<(u8, Option<Ink>)>,
+}
+
+impl Dots {
+    pub(super) fn new(area: Rect) -> Self {
+        Self {
+            width: i32::from(area.width),
+            height: i32::from(area.height),
+            cells: vec![(0, None); usize::from(area.width) * usize::from(area.height)],
+        }
+    }
+
+    pub(super) fn flush(&self, area: Rect, buf: &mut Buffer) {
+        for (i, (bits, ink)) in self.cells.iter().enumerate() {
+            let Some(ink) = ink else { continue };
+            let pos = (
+                area.x + (i % area.width as usize) as u16,
+                area.y + (i / area.width as usize) as u16,
+            );
+            let mut style = Style::new().fg(rgb(ink.color));
+            if ink.bold {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            let glyph = char::from_u32(0x2800 | u32::from(*bits)).unwrap_or(' ');
+            buf[pos].set_char(glyph).set_style(style);
+        }
+    }
+}
+
+impl Canvas for Dots {
+    const FILLS: bool = false;
+
+    fn plot(&mut self, x: i32, y: i32, ink: Ink) {
+        if x < 0 || y < 0 || x >= self.width * 2 || y >= self.height * 4 {
+            return;
+        }
+        let cell = &mut self.cells[(y / 4 * self.width + x / 2) as usize];
+        cell.0 |= BITS[(y % 4) as usize][(x % 2) as usize];
+        cell.1 = Some(ink);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct BrailleSurface;
+
+impl RenderSurface for BrailleSurface {
+    fn kind(&self) -> SurfaceKind {
+        SurfaceKind::Braille
+    }
+
+    fn render(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        highlight: Option<DesignRef>,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
+        let mut dots = Dots::new(area);
+        let texts = draw_scene(scene, camera, highlight, area, (2.0, 4.0), &mut dots);
+        dots.flush(area, buf);
+        draw_texts(camera, area, buf, &texts);
+    }
+}

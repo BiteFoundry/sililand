@@ -7,7 +7,8 @@ use ratatui::style::{Color, Modifier, Style};
 use crate::ir::DesignRef;
 use crate::scene::{Anchor, Camera, MarkerKind, Point, Primitive, Rgba, Scene};
 
-const HIGHLIGHT: Color = Color::Rgb(255, 214, 0);
+pub(super) const HIGHLIGHT_RGBA: Rgba = Rgba::rgb(255, 214, 0);
+const HIGHLIGHT: Color = Color::Rgb(HIGHLIGHT_RGBA.r, HIGHLIGHT_RGBA.g, HIGHLIGHT_RGBA.b);
 
 const UP: u8 = 1;
 const DOWN: u8 = 2;
@@ -50,15 +51,15 @@ impl WireCell {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Tone {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tone {
     Normal,
     Bright,
     Dim,
 }
 
 impl Tone {
-    fn of(item: Option<DesignRef>, highlight: Option<DesignRef>) -> Self {
+    pub(super) fn of(item: Option<DesignRef>, highlight: Option<DesignRef>) -> Self {
         match highlight {
             None => Tone::Normal,
             Some(target) if item == Some(target) => Tone::Bright,
@@ -66,7 +67,7 @@ impl Tone {
         }
     }
 
-    fn style(self, c: Rgba) -> Style {
+    pub(super) fn style(self, c: Rgba) -> Style {
         match self {
             Tone::Normal => Style::new().fg(rgb(c)).remove_modifier(Modifier::BOLD),
             Tone::Bright => Style::new().fg(HIGHLIGHT).add_modifier(Modifier::BOLD),
@@ -80,9 +81,31 @@ impl Tone {
             Tone::Normal | Tone::Bright => rgb(c),
         }
     }
+
+    /// The fill colour as RGBA: only dimming changes a fill, as in [`Tone::fill`].
+    pub(super) fn fill_rgba(self, c: Rgba) -> Rgba {
+        match self {
+            Tone::Dim => Tone::Dim.rgba(c),
+            Tone::Normal | Tone::Bright => c,
+        }
+    }
+
+    /// The stroke colour as RGBA, for the pixel surfaces.
+    pub(super) fn rgba(self, c: Rgba) -> Rgba {
+        match self {
+            Tone::Normal => c,
+            Tone::Bright => HIGHLIGHT_RGBA,
+            Tone::Dim => Rgba {
+                r: c.r / 3,
+                g: c.g / 3,
+                b: c.b / 3,
+                a: c.a,
+            },
+        }
+    }
 }
 
-fn rgb(c: Rgba) -> Color {
+pub(super) fn rgb(c: Rgba) -> Color {
     Color::Rgb(c.r, c.g, c.b)
 }
 
@@ -160,11 +183,44 @@ pub fn render_box(
                     style = style.bg(tone.fill(*fill));
                 }
                 painter.rect(*min, *max, fill.is_some(), false, style);
-                let mid = Point::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
-                painter.label(mid, kind.symbol_text(), Anchor::Center, style);
+                // Centre the gate text between the borders, cut to fit, so a
+                // narrow or zoomed-out symbol does not spill over its neighbours.
+                let ((x0, y0), (x1, y1)) = (painter.cell(*min), painter.cell(*max));
+                let inner = (x1 - x0 - 1).max(0);
+                let text: Vec<char> = kind.symbol_text().chars().take(inner as usize).collect();
+                let start = x0 + 1 + (inner - text.len() as i32) / 2;
+                let mut utf8 = [0u8; 4];
+                for (i, ch) in text.iter().enumerate() {
+                    painter.put(
+                        start + i as i32,
+                        (y0 + y1) / 2,
+                        ch.encode_utf8(&mut utf8),
+                        style,
+                    );
+                }
             }
         }
     }
+}
+
+/// Writes `text` one char per cell from the cell holding `pos`, clipped to
+/// `area`, exactly as the Box surface places labels.
+pub(super) fn draw_label(
+    camera: &Camera,
+    area: Rect,
+    buf: &mut Buffer,
+    pos: Point,
+    text: &str,
+    anchor: Anchor,
+    style: Style,
+) {
+    Painter {
+        camera,
+        area,
+        buf,
+        wires: HashMap::new(),
+    }
+    .label(pos, text, anchor, style);
 }
 
 struct Painter<'a> {
