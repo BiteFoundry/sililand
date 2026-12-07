@@ -1,14 +1,275 @@
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
 
 use crate::ir::DesignRef;
-use crate::scene::{Camera, Scene};
+use crate::scene::{Anchor, Camera, MarkerKind, Point, Primitive, Rgba, Scene};
 
+const HIGHLIGHT: Color = Color::Rgb(255, 214, 0);
+
+const UP: u8 = 1;
+const DOWN: u8 = 2;
+const LEFT: u8 = 4;
+const RIGHT: u8 = 8;
+
+/// Wire glyphs indexed by the direction bits of a cell, then by
+/// `h_bus | v_bus << 1`: [single, horizontal bus, vertical bus, both bus].
+const WIRE_GLYPHS: [[&str; 4]; 16] = [
+    ["─", "═", "─", "═"], // none
+    ["│", "│", "║", "║"], // up
+    ["│", "│", "║", "║"], // down
+    ["│", "│", "║", "║"], // up down
+    ["─", "═", "─", "═"], // left
+    ["┘", "╛", "╜", "╝"], // up left
+    ["┐", "╕", "╖", "╗"], // down left
+    ["┤", "╡", "╢", "╣"], // up down left
+    ["─", "═", "─", "═"], // right
+    ["└", "╘", "╙", "╚"], // up right
+    ["┌", "╒", "╓", "╔"], // down right
+    ["├", "╞", "╟", "╠"], // up down right
+    ["─", "═", "─", "═"], // left right
+    ["┴", "╧", "╨", "╩"], // up left right
+    ["┬", "╤", "╥", "╦"], // down left right
+    ["┼", "╪", "╫", "╬"], // all
+];
+
+/// Wire connections accumulated per screen cell so touching and crossing
+/// wires merge into one glyph; a bus on an axis wins over a 1-bit wire.
+#[derive(Debug, Default, Clone, Copy)]
+struct WireCell {
+    dirs: u8,
+    h_bus: bool,
+    v_bus: bool,
+}
+
+impl WireCell {
+    fn glyph(self) -> &'static str {
+        WIRE_GLYPHS[usize::from(self.dirs)][usize::from(self.h_bus) | usize::from(self.v_bus) << 1]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Tone {
+    Normal,
+    Bright,
+    Dim,
+}
+
+impl Tone {
+    fn of(item: Option<DesignRef>, highlight: Option<DesignRef>) -> Self {
+        match highlight {
+            None => Tone::Normal,
+            Some(target) if item == Some(target) => Tone::Bright,
+            Some(_) => Tone::Dim,
+        }
+    }
+
+    fn style(self, c: Rgba) -> Style {
+        match self {
+            Tone::Normal => Style::new().fg(rgb(c)).remove_modifier(Modifier::BOLD),
+            Tone::Bright => Style::new().fg(HIGHLIGHT).add_modifier(Modifier::BOLD),
+            Tone::Dim => Style::new().fg(dim(c)).remove_modifier(Modifier::BOLD),
+        }
+    }
+
+    fn fill(self, c: Rgba) -> Color {
+        match self {
+            Tone::Dim => dim(c),
+            Tone::Normal | Tone::Bright => rgb(c),
+        }
+    }
+}
+
+fn rgb(c: Rgba) -> Color {
+    Color::Rgb(c.r, c.g, c.b)
+}
+
+fn dim(c: Rgba) -> Color {
+    Color::Rgb(c.r / 3, c.g / 3, c.b / 3)
+}
+
+fn marker_glyph(kind: MarkerKind) -> &'static str {
+    match kind {
+        MarkerKind::Junction => "●",
+        MarkerKind::ArrowRight | MarkerKind::PortOut => "▶",
+        MarkerKind::ArrowLeft => "◀",
+        MarkerKind::PortIn => "▷",
+        MarkerKind::PortInOut => "◆",
+    }
+}
+
+/// Draws the scene items visible through `camera` into `area` of `buf`.
+/// One world unit is one cell at zoom 1; label text is never scaled.
 pub fn render_box(
-    _scene: &Scene,
-    _camera: &Camera,
-    _highlight: Option<DesignRef>,
-    _area: Rect,
-    _buf: &mut Buffer,
+    scene: &Scene,
+    camera: &Camera,
+    highlight: Option<DesignRef>,
+    area: Rect,
+    buf: &mut Buffer,
 ) {
+    let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
+    let mut painter = Painter {
+        camera,
+        area,
+        buf,
+        wires: HashMap::new(),
+    };
+    for item in scene.visible_items_in(view) {
+        let tone = Tone::of(item.design_ref, highlight);
+        match &item.primitive {
+            Primitive::Rect {
+                min,
+                max,
+                fill,
+                stroke,
+                double_border,
+            } => {
+                let mut style = tone.style(*stroke);
+                if let Some(fill) = fill {
+                    style = style.bg(tone.fill(*fill));
+                }
+                painter.rect(*min, *max, fill.is_some(), *double_border, style);
+            }
+            Primitive::Polyline {
+                points,
+                is_bus,
+                stroke,
+            } => painter.polyline(points, *is_bus, tone.style(*stroke)),
+            Primitive::Marker { pos, kind, color } => {
+                let (x, y) = painter.cell(*pos);
+                painter.put(x, y, marker_glyph(*kind), tone.style(*color));
+            }
+            Primitive::Label {
+                pos,
+                text,
+                anchor,
+                color,
+            } => painter.label(*pos, text, *anchor, tone.style(*color)),
+        }
+    }
+}
+
+struct Painter<'a> {
+    camera: &'a Camera,
+    area: Rect,
+    buf: &'a mut Buffer,
+    wires: HashMap<(i32, i32), WireCell>,
+}
+
+impl Painter<'_> {
+    /// Screen cell (absolute buffer coordinates) containing a world point.
+    fn cell(&self, p: Point) -> (i32, i32) {
+        let (sx, sy) = self.camera.world_to_screen(p);
+        (
+            i32::from(self.area.x) + sx.floor() as i32,
+            i32::from(self.area.y) + sy.floor() as i32,
+        )
+    }
+
+    /// Inclusive cell span `lo..=hi` clipped to the area along one axis.
+    fn clip(&self, lo: i32, hi: i32, horizontal: bool) -> std::ops::RangeInclusive<i32> {
+        let (start, end) = if horizontal {
+            (self.area.left(), self.area.right())
+        } else {
+            (self.area.top(), self.area.bottom())
+        };
+        lo.max(i32::from(start))..=hi.min(i32::from(end) - 1)
+    }
+
+    fn put(&mut self, x: i32, y: i32, glyph: &str, style: Style) {
+        let inside = self.clip(x, x, true).contains(&x) && self.clip(y, y, false).contains(&y);
+        if inside && let Some(cell) = self.buf.cell_mut((x as u16, y as u16)) {
+            cell.set_symbol(glyph).set_style(style);
+        }
+    }
+
+    fn rect(&mut self, min: Point, max: Point, filled: bool, double: bool, style: Style) {
+        let (ax, ay) = self.cell(min);
+        let (bx, by) = self.cell(max);
+        let (x0, x1, y0, y1) = (ax.min(bx), ax.max(bx), ay.min(by), ay.max(by));
+        let g = if double {
+            ["╔", "╗", "╚", "╝", "═", "║"]
+        } else {
+            ["┌", "┐", "└", "┘", "─", "│"]
+        };
+        for y in self.clip(y0, y1, false) {
+            for x in self.clip(x0, x1, true) {
+                let glyph = match (x == x0, x == x1, y == y0, y == y1) {
+                    (true, _, true, _) => g[0],
+                    (_, true, true, _) => g[1],
+                    (true, _, _, true) => g[2],
+                    (_, true, _, true) => g[3],
+                    (_, _, true, _) | (_, _, _, true) => g[4],
+                    (true, _, _, _) | (_, true, _, _) => g[5],
+                    _ if filled => " ",
+                    _ => continue,
+                };
+                self.put(x, y, glyph, style);
+            }
+        }
+    }
+
+    fn polyline(&mut self, points: &[Point], is_bus: bool, style: Style) {
+        for seg in points.windows(2) {
+            let (x0, y0) = self.cell(seg[0]);
+            let (x1, y1) = self.cell(seg[1]);
+            // Orthogonal segments are a single run; any other segment is drawn
+            // as an L: horizontal first, then vertical.
+            self.run(x0, x1, y0, true, is_bus, style);
+            self.run(y0, y1, x1, false, is_bus, style);
+        }
+    }
+
+    fn run(
+        &mut self,
+        from: i32,
+        to: i32,
+        fixed: i32,
+        horizontal: bool,
+        is_bus: bool,
+        style: Style,
+    ) {
+        if from == to {
+            return;
+        }
+        let (lo, hi) = (from.min(to), from.max(to));
+        let (back, forward) = if horizontal {
+            (LEFT, RIGHT)
+        } else {
+            (UP, DOWN)
+        };
+        for i in self.clip(lo, hi, horizontal) {
+            let (x, y) = if horizontal { (i, fixed) } else { (fixed, i) };
+            let cell = self.wires.entry((x, y)).or_default();
+            if i > lo {
+                cell.dirs |= back;
+            }
+            if i < hi {
+                cell.dirs |= forward;
+            }
+            if horizontal {
+                cell.h_bus |= is_bus;
+            } else {
+                cell.v_bus |= is_bus;
+            }
+            let glyph = cell.glyph();
+            self.put(x, y, glyph, style);
+        }
+    }
+
+    fn label(&mut self, pos: Point, text: &str, anchor: Anchor, style: Style) {
+        let (x, y) = self.cell(pos);
+        let len = text.chars().count() as i32;
+        let start = match anchor {
+            Anchor::Left => x,
+            Anchor::Center => x - len / 2,
+            Anchor::Right => x - len,
+        };
+        let mut utf8 = [0u8; 4];
+        for (i, ch) in text.chars().enumerate() {
+            self.put(start + i as i32, y, ch.encode_utf8(&mut utf8), style);
+        }
+    }
 }
