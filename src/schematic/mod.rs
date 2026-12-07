@@ -178,7 +178,13 @@ fn build_nodes(design: &Design, module: &Module) -> Vec<Node> {
             };
             if is_load { left.push(p) } else { right.push(p) }
         }
-        let title = format!("{} : {}", inst.name, inst.module_name);
+        // Yosys names its own cells `$type$file:line$n`; the cell type is enough.
+        let title = match kind {
+            ModuleKind::PrimitiveGate(_) if inst.name.starts_with('$') => {
+                inst.module_name.to_string()
+            }
+            _ => format!("{} : {}", inst.name, inst.module_name),
+        };
         nodes.push(Node::new(
             NodeKind::Instance(inst.id, kind),
             title,
