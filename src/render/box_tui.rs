@@ -120,6 +120,7 @@ fn marker_glyph(kind: MarkerKind) -> &'static str {
         MarkerKind::ArrowLeft => "◀",
         MarkerKind::PortIn => "▷",
         MarkerKind::PortInOut => "◆",
+        MarkerKind::Via => "◈",
     }
 }
 
@@ -139,7 +140,14 @@ pub fn render_box(
         buf,
         wires: HashMap::new(),
     };
+    let mut prev_layer = None;
     for item in scene.visible_items_in(view) {
+        if item.layer.is_pnr() && prev_layer != Some(item.layer) {
+            // Keep metal layers independent so un-via'd M1/M2 crossings do not
+            // fuse into a junction glyph.
+            painter.wires.clear();
+        }
+        prev_layer = Some(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
         match &item.primitive {
             Primitive::Rect {

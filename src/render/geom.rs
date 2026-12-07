@@ -137,11 +137,13 @@ pub fn marker_outline(pos: Point, kind: MarkerKind) -> (Vec<Point>, bool) {
     };
     let right = [(-1.0, -1.0), (1.0, 0.0), (-1.0, 1.0)];
     let diamond = [(0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)];
+    let square = [(-0.8, -0.8), (0.8, -0.8), (0.8, 0.8), (-0.8, 0.8)];
     match kind {
         MarkerKind::Junction => (arc(pos, 0.3, 0.3 * CELL_ASPECT, 0.0, 2.0 * PI), true),
         MarkerKind::ArrowRight | MarkerKind::PortOut => (poly(&right), true),
         MarkerKind::ArrowLeft => (poly(&[(1.0, -1.0), (-1.0, 0.0), (1.0, 1.0)]), true),
         MarkerKind::PortIn => (poly(&right), false),
         MarkerKind::PortInOut => (poly(&diamond), true),
+        MarkerKind::Via => (poly(&square), true),
     }
 }

@@ -109,8 +109,23 @@ impl LayerId {
     pub const PORTS: LayerId = LayerId(3);
     pub const LABELS: LayerId = LayerId(4);
 
+    // P&R physical layout layers (disjoint from schematic IDs 0..=4)
+    pub const DIE: LayerId = LayerId(10);
+    pub const STD_CELLS: LayerId = LayerId(11);
+    pub const CONGESTION: LayerId = LayerId(12);
+    pub const METAL1: LayerId = LayerId(13);
+    pub const METAL2: LayerId = LayerId(14);
+    pub const METAL3: LayerId = LayerId(15);
+    pub const VIAS: LayerId = LayerId(16);
+    pub const PINS: LayerId = LayerId(17);
+    pub const PNR_LABELS: LayerId = LayerId(18);
+
     pub fn index(self) -> usize {
         self.0 as usize
+    }
+
+    pub fn is_pnr(self) -> bool {
+        self.0 >= Self::DIE.0
     }
 }
 
@@ -163,6 +178,74 @@ impl Layer {
             },
         ]
     }
+
+    pub fn default_pnr_layers() -> Vec<Layer> {
+        vec![
+            Layer {
+                id: LayerId::DIE,
+                name: SmolStr::new_static("Die"),
+                z_order: 5,
+                visible: true,
+                color: Rgba::rgb(110, 118, 136),
+            },
+            Layer {
+                id: LayerId::STD_CELLS,
+                name: SmolStr::new_static("StdCells"),
+                z_order: 10,
+                visible: true,
+                color: Rgba::rgb(110, 168, 254),
+            },
+            Layer {
+                id: LayerId::CONGESTION,
+                name: SmolStr::new_static("Congestion"),
+                z_order: 15,
+                visible: false,
+                color: Rgba::rgb(255, 160, 60),
+            },
+            Layer {
+                id: LayerId::METAL1,
+                name: SmolStr::new_static("Metal1"),
+                z_order: 20,
+                visible: true,
+                color: Rgba::rgb(78, 168, 222),
+            },
+            Layer {
+                id: LayerId::METAL2,
+                name: SmolStr::new_static("Metal2"),
+                z_order: 30,
+                visible: true,
+                color: Rgba::rgb(255, 107, 107),
+            },
+            Layer {
+                id: LayerId::METAL3,
+                name: SmolStr::new_static("Metal3"),
+                z_order: 40,
+                visible: true,
+                color: Rgba::rgb(81, 207, 102),
+            },
+            Layer {
+                id: LayerId::VIAS,
+                name: SmolStr::new_static("Vias"),
+                z_order: 50,
+                visible: true,
+                color: Rgba::rgb(255, 212, 59),
+            },
+            Layer {
+                id: LayerId::PINS,
+                name: SmolStr::new_static("Pins"),
+                z_order: 60,
+                visible: true,
+                color: Rgba::rgb(240, 140, 210),
+            },
+            Layer {
+                id: LayerId::PNR_LABELS,
+                name: SmolStr::new_static("Labels"),
+                z_order: 70,
+                visible: true,
+                color: Rgba::rgb(230, 235, 245),
+            },
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +256,7 @@ pub enum MarkerKind {
     PortIn,
     PortOut,
     PortInOut,
+    Via,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

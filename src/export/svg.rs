@@ -23,6 +23,7 @@ const PAD: f64 = 2.0;
 const RIGHT_TRIANGLE: [(f64, f64); 3] = [(-5.0, -5.0), (5.0, 0.0), (-5.0, 5.0)];
 const LEFT_TRIANGLE: [(f64, f64); 3] = [(5.0, -5.0), (-5.0, 0.0), (5.0, 5.0)];
 const DIAMOND: [(f64, f64); 4] = [(0.0, -5.0), (5.0, 0.0), (0.0, 5.0), (-5.0, 0.0)];
+const SQUARE: [(f64, f64); 4] = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)];
 
 /// Share of a curved gate's width taken by the pin leads on each side.
 const LEAD: f64 = 0.2;
@@ -68,7 +69,9 @@ pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
             .filter(|i| layers.iter().any(|l| l.id == i.layer))
         {
             match &item.primitive {
-                Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. } => {
+                Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. }
+                    if !item.layer.is_pnr() =>
+                {
                     masks.push(bbox(*min, *max));
                 }
                 Primitive::Label { .. } => {
@@ -90,8 +93,9 @@ pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
             r#"  <g id="layer-{}">"#,
             escape(&layer.name.to_lowercase())
         );
+        let layer_masks: &[[f64; 4]] = if layer.id.is_pnr() { &[] } else { &masks };
         for item in scene.items.iter().filter(|i| i.layer == layer.id) {
-            let s = primitive(&item.primitive, theme, &masks, &text);
+            let s = primitive(&item.primitive, theme, layer_masks, &text);
             if !s.is_empty() {
                 let _ = writeln!(out, "    {s}");
             }
@@ -259,6 +263,7 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
                 MarkerKind::PortIn => (&RIGHT_TRIANGLE, false),
                 MarkerKind::ArrowLeft => (&LEFT_TRIANGLE, true),
                 MarkerKind::PortInOut => (&DIAMOND, true),
+                MarkerKind::Via => (&SQUARE, true),
             };
             let points: Vec<String> = shape
                 .iter()
@@ -329,8 +334,24 @@ fn ink(c: Rgba, theme: SvgTheme) -> String {
 fn paint(fill: Option<Rgba>, theme: SvgTheme) -> String {
     match (fill, theme) {
         (None, _) | (_, SvgTheme::Plotter) => r#"fill="none""#.to_string(),
-        (Some(c), SvgTheme::Dark) => format!(r#"fill="{}""#, c.to_hex()),
-        (Some(c), SvgTheme::Light) => format!(r#"fill="{}" fill-opacity="0.2""#, c.to_hex()),
+        (Some(c), SvgTheme::Dark) if c.a == 255 => format!(r#"fill="{}""#, c.to_hex()),
+        (Some(c), SvgTheme::Dark) => {
+            format!(
+                r#"fill="{}" fill-opacity="{:.2}""#,
+                c.to_hex(),
+                f64::from(c.a) / 255.0
+            )
+        }
+        (Some(c), SvgTheme::Light) if c.a == 255 => {
+            format!(r#"fill="{}" fill-opacity="0.2""#, c.to_hex())
+        }
+        (Some(c), SvgTheme::Light) => {
+            format!(
+                r#"fill="{}" fill-opacity="{:.2}""#,
+                c.to_hex(),
+                0.2 * (f64::from(c.a) / 255.0)
+            )
+        }
     }
 }
 
