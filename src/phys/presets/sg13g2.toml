@@ -1,0 +1,93 @@
+# IHP SG13G2 layer stack (GDS layer/datatype from the open PDK layer map).
+name = "sg13g2"
+
+[[layers]]
+name = "Activ"
+gds = [1, 0]
+z = 10
+color = [70, 200, 90]
+aliases = ["active", "diff"]
+
+[[layers]]
+name = "GatPoly"
+gds = [5, 0]
+z = 20
+color = [230, 70, 70]
+aliases = ["poly"]
+
+[[layers]]
+name = "Cont"
+gds = [6, 0]
+z = 30
+color = [200, 200, 200]
+aliases = ["contact"]
+
+[[layers]]
+name = "Metal1"
+gds = [8, 0]
+z = 40
+color = [78, 168, 222]
+aliases = ["M1", "met1"]
+
+[[layers]]
+name = "Via1"
+gds = [19, 0]
+z = 50
+color = [255, 212, 59]
+aliases = ["V1"]
+
+[[layers]]
+name = "Metal2"
+gds = [10, 0]
+z = 60
+color = [255, 107, 107]
+aliases = ["M2", "met2"]
+
+[[layers]]
+name = "Via2"
+gds = [29, 0]
+z = 70
+color = [255, 170, 60]
+aliases = ["V2"]
+
+[[layers]]
+name = "Metal3"
+gds = [30, 0]
+z = 80
+color = [81, 207, 102]
+aliases = ["M3", "met3"]
+
+[[layers]]
+name = "Via3"
+gds = [49, 0]
+z = 90
+color = [150, 230, 230]
+aliases = ["V3"]
+
+[[layers]]
+name = "Metal4"
+gds = [50, 0]
+z = 100
+color = [200, 120, 255]
+aliases = ["M4", "met4"]
+
+[[layers]]
+name = "Metal5"
+gds = [67, 0]
+z = 110
+color = [255, 230, 120]
+aliases = ["M5", "met5"]
+
+[[layers]]
+name = "TopMetal1"
+gds = [126, 0]
+z = 120
+color = [240, 150, 90]
+aliases = ["TM1"]
+
+[[layers]]
+name = "TopMetal2"
+gds = [134, 0]
+z = 130
+color = [190, 190, 255]
+aliases = ["TM2"]
