@@ -17,10 +17,10 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 
 pub use app::{App, Focus, Modal, Ruler, Search, SearchHit};
-pub use live::{PnrSession, SPEEDS_MS, ViewMode};
+pub use live::{FlowSession, FlowStageEntry, PnrSession, SPEEDS_MS, ViewMode};
 
 use crate::ir::{Design, Diagnostic};
-use crate::phys::{CrossProbeMap, PhysicalLayout};
+use crate::phys::{CrossProbeMap, FlowConfig, FlowRun, PhysicalLayout};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
@@ -121,6 +121,16 @@ pub fn run_layout(
     run_app(App::layout_with_surface(phys, rtl, caps, surface), None)
 }
 
+/// Starts the LibreLane / OpenROAD run before taking the terminal, so a
+/// missing tool prints as a plain error, then streams its stages into the
+/// Layout view, or the Split view beside `rtl`. Quitting stops the run.
+pub fn run_flow(config: FlowConfig, rtl: Option<Design>, surface: SurfaceArg) -> Result<()> {
+    let run = FlowRun::start(config)?;
+    let caps = TerminalCaps::probe();
+    let surface = resolve_pnr_surface(surface, &caps)?;
+    run_app(App::flow_with_surface(run, rtl, caps, surface), None)
+}
+
 /// The surface for `pnr --surface`: as [`resolve_surface`], except that
 /// `Auto` falls back to HalfBlock instead of Box so cells and metal layers
 /// show in colour.
@@ -161,10 +171,10 @@ fn event_loop(
     terminal.draw(|frame| app.render(frame))?;
     let mut last_tick = Instant::now();
     while !app.quit {
+        let mut redraw = false;
         if (watch.is_some() || app.needs_tick())
             && !event::poll(Duration::from_millis(33).min(app.tick_interval()))?
         {
-            let mut redraw = false;
             // One save arrives as several events; drain them and reload once.
             if let Some((config, events)) = watch
                 && events.try_iter().flatten().filter(is_reload_event).count() > 0
@@ -172,22 +182,23 @@ fn event_loop(
                 app.reload(config.load());
                 redraw = true;
             }
-            if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
-                app.tick();
-                last_tick = Instant::now();
-                redraw = true;
+        } else {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                Event::Mouse(mouse) => app.handle_mouse(mouse),
+                _ => {}
             }
-            if redraw {
-                terminal.draw(|frame| app.render(frame))?;
-            }
-            continue;
+            redraw = true;
         }
-        match event::read()? {
-            Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-            Event::Mouse(mouse) => app.handle_mouse(mouse),
-            _ => {}
+        // Due ticks run during a stream of input too, such as a mouse drag.
+        if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
+            app.tick();
+            last_tick = Instant::now();
+            redraw = true;
         }
-        terminal.draw(|frame| app.render(frame))?;
+        if redraw {
+            terminal.draw(|frame| app.render(frame))?;
+        }
     }
     Ok(())
 }

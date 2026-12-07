@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::Design;
-use sililand::phys::{CrossProbeMap, PdkPreset, PhysicalLayout, load_def, load_gds, load_lef};
+use sililand::phys::{
+    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PhysicalLayout, load_def, load_gds, load_lef,
+};
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
 use sililand::schematic;
@@ -15,7 +17,7 @@ use sililand::tui::{self, LoadConfig, parse_define};
 #[command(
     name = "sililand",
     version,
-    about = "Terminal EDA schematic viewer",
+    about = "Terminal EDA schematic, P&R, and physical layout viewer",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true
 )]
@@ -49,6 +51,8 @@ enum Command {
     Pnr(PnrArgs),
     /// Open a GDSII or DEF/LEF layout, alone or beside its RTL in a Split view
     Layout(LayoutArgs),
+    /// Run LibreLane or OpenROAD in the background and watch each stage's layout live
+    Flow(FlowArgs),
     /// Export the schematic, the P&R layout or a GDSII/DEF layout to SVG
     Export {
         #[command(flatten)]
@@ -118,11 +122,71 @@ struct LayoutArgs {
     surface: SurfaceArg,
 }
 
+#[derive(Debug, Args)]
+struct FlowArgs {
+    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv), or one OpenROAD .tcl script
+    #[arg(value_name = "INPUT", required = true)]
+    inputs: Vec<PathBuf>,
+
+    /// Tool to run; `auto` picks OpenROAD for a .tcl script and LibreLane otherwise
+    #[arg(long, value_enum, default_value_t = ToolArg::Auto)]
+    tool: ToolArg,
+
+    /// New or empty directory for the run (OpenROAD scripts see it as $SILILAND_RUN_DIR)
+    #[arg(long, value_name = "DIR")]
+    run_dir: Option<PathBuf>,
+
+    /// LEF libraries for the stage DEFs
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    lef: Vec<PathBuf>,
+
+    /// Verilog files or directories, or one Yosys JSON netlist, to cross-probe in a Split view; Verilog inputs by default
+    #[arg(long, value_name = "PATH", num_args = 1..)]
+    rtl: Vec<PathBuf>,
+
+    /// Include search directories for the Verilog
+    #[arg(short = 'I', value_name = "DIR")]
+    include_dirs: Vec<PathBuf>,
+
+    /// Preprocessor macro definitions for the Verilog (NAME or NAME=VALUE)
+    #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
+    defines: Vec<(String, Option<String>)>,
+
+    /// Top module: LibreLane's DESIGN_NAME for Verilog inputs and the Split view's top
+    #[arg(long, value_name = "MOD")]
+    top: Option<String>,
+
+    /// PDK layer preset for the layouts
+    #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
+    pdk: PdkArg,
+
+    /// Canvas drawing surface; `auto` falls back to halfblock
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
+    surface: SurfaceArg,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToolArg {
+    Auto,
+    Librelane,
+    Openroad,
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PdkArg {
     Sky130,
     Sg13g2,
     Generic,
+}
+
+impl PdkArg {
+    fn preset(self) -> PdkPreset {
+        match self {
+            PdkArg::Sky130 => PdkPreset::Sky130,
+            PdkArg::Sg13g2 => PdkPreset::Sg13g2,
+            PdkArg::Generic => PdkPreset::Generic,
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -207,6 +271,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Schematic(view)) => open(view),
         Some(Command::Layout(args)) => open_layout(args),
+        Some(Command::Flow(args)) => open_flow(args),
         Some(Command::Pnr(args)) => {
             let design = load_design(&args.load)?;
             tui::run_pnr(design, args.surface, args.seed, args.animate)
@@ -243,6 +308,50 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     tui::run_layout(phys, rtl, args.surface)
 }
 
+/// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
+/// as the Verilog inputs.
+fn open_flow(args: FlowArgs) -> Result<()> {
+    let tool = match args.tool {
+        ToolArg::Auto => FlowTool::detect(&args.inputs)?,
+        ToolArg::Librelane => FlowTool::LibreLane,
+        ToolArg::Openroad => FlowTool::OpenRoad,
+    };
+    let verilog = |p: &PathBuf| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("v") || e.eq_ignore_ascii_case("sv"))
+    };
+    let rtl = if !args.rtl.is_empty() {
+        args.rtl
+    } else if args.inputs.iter().all(verilog) {
+        args.inputs.clone()
+    } else {
+        Vec::new()
+    };
+    let design = (!rtl.is_empty())
+        .then(|| {
+            load_design(&LoadConfig {
+                paths: rtl,
+                top: args.top.clone(),
+                include_dirs: args.include_dirs.clone(),
+                defines: args.defines.clone(),
+                yosys: false,
+            })
+        })
+        .transpose()?;
+    let config = FlowConfig {
+        tool,
+        inputs: args.inputs,
+        top: args.top,
+        include_dirs: args.include_dirs,
+        defines: args.defines,
+        run_dir: args.run_dir,
+        lef: args.lef,
+        pdk: args.pdk.preset(),
+        path_env: None,
+    };
+    tui::run_flow(config, design, args.surface)
+}
+
 /// The single `.gds`, `.gds2` or `.def` input, opened as a physical layout.
 fn layout_file(load: &LoadConfig) -> Option<&Path> {
     match load.paths.as_slice() {
@@ -266,11 +375,7 @@ fn load_layout(
     top: Option<&str>,
     pdk: PdkArg,
 ) -> Result<PhysicalLayout> {
-    let pdk = match pdk {
-        PdkArg::Sky130 => PdkPreset::Sky130,
-        PdkArg::Sg13g2 => PdkPreset::Sg13g2,
-        PdkArg::Generic => PdkPreset::Generic,
-    };
+    let pdk = pdk.preset();
     if file
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("def"))
