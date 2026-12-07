@@ -7,14 +7,16 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::layout::{Position, Rect};
 use smol_str::SmolStr;
 
+use super::live::{PnrSession, ViewMode};
 use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
+use crate::pnr::PnrConfig;
 use crate::render::{
     BoxSurface, RenderSurface, SurfaceKind, TerminalCaps, available_surfaces, create_surface,
 };
-use crate::scene::{Aabb, Camera, Scene};
+use crate::scene::{Aabb, Camera, Layer, Scene};
 use crate::schematic::layout_module;
 
 /// Keyboard pan step in screen cells; `H/J/K/L` pan three times as far.
@@ -84,6 +86,16 @@ pub struct App {
     /// Canvas area of the last frame, used for fitting, zooming and mouse hits.
     pub(super) canvas: Rect,
     drag: Option<(u16, u16)>,
+    /// Schematic or physical layout of the current module (`v`).
+    pub(super) view_mode: ViewMode,
+    /// The run shown in the P&R view; kept while the schematic is shown.
+    pub(super) pnr: Option<PnrSession>,
+    /// Seed and playback for runs of newly opened modules.
+    pub(super) pnr_seed: u64,
+    pub(super) pnr_animate: bool,
+    /// Layer visibility of each view, kept across modules and frames.
+    schematic_layers: Vec<bool>,
+    pub(super) pnr_layers: Vec<bool>,
 }
 
 impl App {
@@ -120,6 +132,12 @@ impl App {
             surface,
             canvas: Rect::default(),
             drag: None,
+            view_mode: ViewMode::Schematic,
+            pnr: None,
+            pnr_seed: PnrConfig::default().seed,
+            pnr_animate: false,
+            schematic_layers: visibility(Layer::default_schematic_layers()),
+            pnr_layers: visibility(Layer::default_pnr_layers()),
         }
     }
 
@@ -239,7 +257,14 @@ impl App {
                     entries: self.search_entries(),
                 }));
             }
-            KeyCode::Char(c @ '1'..='9') => self.scene.toggle_layer(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
+            // Congestion is the third P&R layer, the same as key `3`.
+            KeyCode::Char('t') if self.view_mode == ViewMode::Pnr => self.toggle_layer(2),
+            KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => self.playback_key(key.code),
+            KeyCode::Char('v') => self.set_view(match self.view_mode {
+                ViewMode::Schematic => ViewMode::Pnr,
+                ViewMode::Pnr => ViewMode::Schematic,
+            }),
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
@@ -301,13 +326,9 @@ impl App {
         }
     }
 
-    /// Lays out the module at `self.path`, keeping the layer visibility.
+    /// Shows the module at `self.path` in the current view.
     fn relayout(&mut self) {
-        let mut scene = layout_module(&self.design, self.module_id());
-        for (layer, old) in scene.layers.iter_mut().zip(&self.scene.layers) {
-            layer.visible = old.visible;
-        }
-        self.scene = scene;
+        self.show_module();
         self.tree_cursor = self
             .tree_rows()
             .iter()
@@ -368,6 +389,7 @@ impl App {
             .collect();
 
         self.selected = None;
+        self.pnr = None;
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.modal = None;
         }
@@ -379,6 +401,58 @@ impl App {
             self.fit();
             "Reloaded (path removed, returned to top)".to_string()
         };
+    }
+
+    /// Shows the current module in `mode`, fitted and centred on the
+    /// selection, which is kept.
+    pub(super) fn set_view(&mut self, mode: ViewMode) {
+        self.view_mode = mode;
+        self.show_module();
+        self.fit();
+        if let Some(target) = self.selected {
+            self.center_on(target);
+        }
+    }
+
+    /// Builds the current module's scene in the current view; the P&R view
+    /// starts a new run when the module changed.
+    fn show_module(&mut self) {
+        let module_id = self.module_id();
+        match self.view_mode {
+            ViewMode::Schematic => {
+                self.scene = layout_module(&self.design, module_id);
+                for (layer, &visible) in self.scene.layers.iter_mut().zip(&self.schematic_layers) {
+                    layer.visible = visible;
+                }
+            }
+            ViewMode::Pnr => {
+                if self
+                    .pnr
+                    .as_ref()
+                    .is_none_or(|s| s.netlist.module_id != module_id)
+                {
+                    self.pnr = Some(PnrSession::start(
+                        &self.design,
+                        module_id,
+                        self.pnr_seed,
+                        self.pnr_animate,
+                    ));
+                }
+                self.show_frame();
+            }
+        }
+    }
+
+    /// Toggles the layer at `index` of the current view.
+    fn toggle_layer(&mut self, index: usize) {
+        let layers = match self.view_mode {
+            ViewMode::Schematic => &mut self.schematic_layers,
+            ViewMode::Pnr => &mut self.pnr_layers,
+        };
+        if let Some(visible) = layers.get_mut(index) {
+            *visible = !*visible;
+        }
+        self.scene.toggle_layer(index);
     }
 
     fn cycle_surface(&mut self) {
@@ -600,6 +674,10 @@ fn file_stem(title: &str) -> String {
     } else {
         stem
     }
+}
+
+fn visibility(layers: Vec<Layer>) -> Vec<bool> {
+    layers.iter().map(|l| l.visible).collect()
 }
 
 fn pan_step(code: KeyCode) -> Option<(f64, f64)> {

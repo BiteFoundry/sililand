@@ -2,12 +2,13 @@
 //! handling so it can be driven headlessly; [`run`] owns the terminal.
 
 mod app;
+mod live;
 mod view;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
@@ -16,9 +17,12 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 
 pub use app::{App, Focus, Modal, Search, SearchHit};
+pub use live::{PnrSession, SPEEDS_MS, ViewMode};
 
 use crate::ir::{Design, Diagnostic};
-use crate::render::{SurfaceArg, TerminalCaps, resolve_surface};
+use crate::render::{
+    HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
+};
 use crate::verilog::{ParseOptions, parse_verilog};
 use crate::yosys;
 
@@ -88,7 +92,36 @@ pub fn run(design: Design, config: &LoadConfig, surface: SurfaceArg, watch: bool
     let caps = TerminalCaps::probe();
     let surface = resolve_surface(surface, &caps)?;
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
+    let app = App::with_surface(design, caps, surface);
+    let reload = watcher.as_ref().map(|(_, rx)| (config, rx));
+    run_app(app, reload)
+}
 
+/// Opens the live P&R view of the top module with `seed`; `animate` plays
+/// it from the first frame.
+pub fn run_pnr(design: Design, surface: SurfaceArg, seed: u64, animate: bool) -> Result<()> {
+    let caps = TerminalCaps::probe();
+    let surface = resolve_pnr_surface(surface, &caps)?;
+    let mut app = App::with_surface(design, caps, surface);
+    app.open_pnr(seed, animate);
+    run_app(app, None)
+}
+
+/// The surface for `pnr --surface`: as [`resolve_surface`], except that
+/// `Auto` falls back to HalfBlock instead of Box so cells and metal layers
+/// show in colour.
+pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<dyn RenderSurface>> {
+    let surface = resolve_surface(arg, caps)?;
+    Ok(
+        if arg == SurfaceArg::Auto && surface.kind() == SurfaceKind::Box {
+            Box::new(HalfBlockSurface)
+        } else {
+            surface
+        },
+    )
+}
+
+fn run_app(mut app: App, reload: Option<(&LoadConfig, &WatchEvents)>) -> Result<()> {
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; mouse capture is ours to undo.
     let hook = std::panic::take_hook();
@@ -96,8 +129,6 @@ pub fn run(design: Design, config: &LoadConfig, surface: SurfaceArg, watch: bool
         let _ = execute!(io::stdout(), DisableMouseCapture);
         hook(info);
     }));
-    let mut app = App::with_surface(design, caps, surface);
-    let reload = watcher.as_ref().map(|(_, rx)| (config, rx));
     let result = execute!(io::stdout(), EnableMouseCapture)
         .map_err(Into::into)
         .and_then(|()| event_loop(&mut terminal, &mut app, reload));
@@ -114,13 +145,25 @@ fn event_loop(
     watch: Option<(&LoadConfig, &WatchEvents)>,
 ) -> Result<()> {
     terminal.draw(|frame| app.render(frame))?;
+    let mut last_tick = Instant::now();
     while !app.quit {
-        if let Some((config, events)) = watch
-            && !event::poll(Duration::from_millis(100))?
+        if (watch.is_some() || app.needs_tick())
+            && !event::poll(Duration::from_millis(33).min(app.tick_interval()))?
         {
+            let mut redraw = false;
             // One save arrives as several events; drain them and reload once.
-            if events.try_iter().flatten().filter(is_reload_event).count() > 0 {
+            if let Some((config, events)) = watch
+                && events.try_iter().flatten().filter(is_reload_event).count() > 0
+            {
                 app.reload(config.load());
+                redraw = true;
+            }
+            if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
+                app.tick();
+                last_tick = Instant::now();
+                redraw = true;
+            }
+            if redraw {
                 terminal.draw(|frame| app.render(frame))?;
             }
             continue;

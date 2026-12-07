@@ -5,9 +5,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Sparkline, Wrap};
 
 use super::app::{App, Focus, Modal, Search};
+use super::live::{PnrSession, SPEEDS_MS, ViewMode};
 use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
 };
@@ -15,11 +16,14 @@ use crate::render::render_minimap;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::DarkGray;
-const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
+const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
+const PNR_LEGEND: &str = "Space:Play  .:Step  [/]:Speed  r:Replay  t:Heatmap  v:Schematic  hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  1-9:Layers  e:SVG  ?:Help  q:Quit";
+/// P&R HUD: seven text rows and a three-row HPWL sparkline inside a border.
+const HUD_HEIGHT: u16 = 12;
 /// Height of the minimap pane, and the right column height it needs.
 const MINIMAP_HEIGHT: u16 = 10;
 const MINIMAP_MIN_COLUMN: u16 = 14;
-const HELP: [(&str, &str); 17] = [
+const HELP: [(&str, &str); 23] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -32,6 +36,12 @@ const HELP: [(&str, &str); 17] = [
     ("n / N", "Next / previous item"),
     ("/", "Search modules, instances, ports, nets"),
     ("1-9", "Toggle layer"),
+    ("v", "Switch Schematic / P&R view"),
+    ("Space", "P&R: play / pause, replay at the end"),
+    (".", "P&R: pause and step one frame"),
+    ("[ / ]", "P&R: slower / faster playback"),
+    ("r", "P&R: replay from the first frame"),
+    ("t", "P&R: toggle congestion heatmap"),
     ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
     ("m", "Toggle minimap"),
     ("e", "Save view as <module>.svg"),
@@ -73,6 +83,16 @@ impl App {
         frame.render_widget(Paragraph::new(self.top_line()), top);
         self.render_sidebar(frame, side);
         let mut info = info;
+        if let Some(s) = self
+            .pnr
+            .as_ref()
+            .filter(|_| self.view_mode == ViewMode::Pnr)
+        {
+            let [hud, rest] =
+                Layout::vertical([Constraint::Length(HUD_HEIGHT), Constraint::Min(0)]).areas(info);
+            render_hud(frame, hud, s);
+            info = rest;
+        }
         if self.minimap && info.height >= MINIMAP_MIN_COLUMN {
             let [rest, map] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(MINIMAP_HEIGHT)])
@@ -115,7 +135,10 @@ impl App {
     fn top_line(&self) -> Line<'static> {
         let mut spans = vec![
             Span::styled(" sililand", Style::new().fg(ACCENT).bold()),
-            Span::raw(" ─ [Schematic] "),
+            Span::raw(match self.view_mode {
+                ViewMode::Schematic => " ─ [Schematic] ",
+                ViewMode::Pnr => " ─ [P&R] ",
+            }),
             Span::styled(self.breadcrumb(), Style::new().bold()),
             Span::raw(format!(" ─ Zoom: {:.0}%", self.camera.zoom * 100.0)),
             Span::raw(format!(" ─ Surface: {}", self.surface.kind().label())),
@@ -296,7 +319,11 @@ impl App {
             ));
             spans.push(Span::raw(" "));
         }
-        spans.push(Span::styled(LEGEND, Style::new().fg(MUTED)));
+        let legend = match self.view_mode {
+            ViewMode::Schematic => LEGEND,
+            ViewMode::Pnr => PNR_LEGEND,
+        };
+        spans.push(Span::styled(legend, Style::new().fg(MUTED)));
         Line::from(spans)
     }
 
@@ -333,6 +360,73 @@ impl App {
             &mut state,
         );
     }
+}
+
+/// Stage, playback, HPWL and routing figures of the shown frame above a
+/// sparkline of the HPWL up to it.
+fn render_hud(frame: &mut Frame, area: Rect, s: &PnrSession) {
+    let f = s.frame();
+    let shown = &s.frames[..=s.cursor];
+    let best = shown
+        .iter()
+        .map(|f| f.placement.hpwl)
+        .fold(f64::INFINITY, f64::min);
+    let state = if s.playing { "▶" } else { "‖" };
+    let mut lines = vec![
+        field("Stage", f.stage.label().to_string()),
+        field(
+            "Frame",
+            format!(
+                "{}/{} {state} {}ms",
+                s.cursor + 1,
+                s.frames.len(),
+                SPEEDS_MS[s.speed]
+            ),
+        ),
+        field("HPWL", format!("{:.0} (best {best:.0})", f.placement.hpwl)),
+    ];
+    match &f.routing {
+        Some(r) => {
+            let pct = (100 * r.routed_nets)
+                .checked_div(r.total_nets)
+                .unwrap_or(100);
+            lines.push(field(
+                "Routed",
+                format!("{}/{} ({pct}%)", r.routed_nets, r.total_nets),
+            ));
+            lines.push(field("WL", r.wirelength.to_string()));
+            lines.push(field("Vias", r.vias.len().to_string()));
+        }
+        None => {
+            lines.push(field("Routed", format!("-/{}", s.netlist.nets.len())));
+            lines.push(field("WL", "-".to_string()));
+            lines.push(field("Vias", "-".to_string()));
+        }
+    }
+    lines.push(field("Seed", s.seed.to_string()));
+
+    let block = Block::bordered()
+        .title(" P&R HUD ")
+        .border_style(Style::new().fg(MUTED));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [text, spark] =
+        Layout::vertical([Constraint::Length(lines.len() as u16), Constraint::Min(0)]).areas(inner);
+    frame.render_widget(Paragraph::new(lines), text);
+
+    // One column per frame, sampled down to the width; the lowest HPWL so far
+    // is a one-step bar so the trend fills the height.
+    let hpwl: Vec<f64> = shown.iter().map(|f| f.placement.hpwl).collect();
+    let cols = hpwl.len().min(usize::from(spark.width).max(1));
+    let data: Vec<u64> = (0..cols)
+        .map(|i| (hpwl[i * hpwl.len() / cols] - best) as u64 + 1)
+        .collect();
+    frame.render_widget(
+        Sparkline::default()
+            .data(&data)
+            .style(Style::new().fg(ACCENT)),
+        spark,
+    );
 }
 
 fn render_help(frame: &mut Frame) {

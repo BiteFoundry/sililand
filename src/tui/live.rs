@@ -1,0 +1,222 @@
+//! Live P&R view: the mini P&R engine runs on a background thread for the
+//! module on screen while [`App`] plays its frames back.
+
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
+use std::time::Duration;
+
+use crossterm::event::KeyCode;
+
+use super::app::App;
+use crate::ir::{Design, ModuleId};
+use crate::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist};
+
+/// Playback interval per frame in ms, slowest first; `[` and `]` step through it.
+pub const SPEEDS_MS: [u64; 5] = [250, 120, 60, 30, 15];
+const DEFAULT_SPEED: usize = 2;
+/// How often a run that is still sending frames is checked when not playing.
+const RECEIVE_MS: u64 = 33;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Schematic,
+    Pnr,
+}
+
+/// One P&R run of one module: the frames received so far and the playback
+/// position in them.
+pub struct PnrSession {
+    pub netlist: PnrNetlist,
+    pub floorplan: Floorplan,
+    pub seed: u64,
+    pub frames: Vec<PnrFrame>,
+    pub cursor: usize,
+    pub playing: bool,
+    /// Index into [`SPEEDS_MS`].
+    pub speed: usize,
+    /// Shows each frame as it arrives (opened without `--animate`) until
+    /// playback is controlled by hand.
+    follow: bool,
+    /// `None` once the run has sent its last frame.
+    rx: Option<Receiver<PnrFrame>>,
+}
+
+impl PnrSession {
+    /// Prepares the netlist and floorplan here, runs placement and routing on
+    /// a thread, and waits for the initial placement only.
+    pub(super) fn start(design: &Design, module_id: ModuleId, seed: u64, animate: bool) -> Self {
+        let cfg = PnrConfig {
+            seed,
+            ..PnrConfig::default()
+        };
+        let (netlist, floorplan) = pnr::prepare(design, module_id, cfg);
+        let (tx, rx) = mpsc::channel();
+        let (nl, fp) = (netlist.clone(), floorplan.clone());
+        thread::spawn(move || {
+            pnr::run_steps(&nl, &fp, cfg, |f| {
+                let _ = tx.send(f);
+            });
+        });
+        let first = rx.recv().expect("P&R sends its initial placement");
+        Self {
+            netlist,
+            floorplan,
+            seed,
+            frames: vec![first],
+            cursor: 0,
+            playing: animate,
+            speed: DEFAULT_SPEED,
+            follow: !animate,
+            rx: Some(rx),
+        }
+    }
+
+    pub fn frame(&self) -> &PnrFrame {
+        &self.frames[self.cursor]
+    }
+
+    /// Whether the run is still sending frames.
+    pub fn streaming(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    fn receive(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        loop {
+            match rx.try_recv() {
+                Ok(frame) => self.frames.push(frame),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        self.rx = None;
+    }
+}
+
+impl App {
+    /// A viewer opened on the P&R view of the top module, as `sililand pnr`.
+    pub fn new_pnr(design: Design, seed: u64, animate: bool) -> Self {
+        let mut app = Self::new(design);
+        app.open_pnr(seed, animate);
+        app
+    }
+
+    /// Switches to the P&R view, running every module opened from now on with
+    /// `seed`; `animate` plays each run from its first frame, otherwise the
+    /// newest frame is shown.
+    pub fn open_pnr(&mut self, seed: u64, animate: bool) {
+        self.pnr_seed = seed;
+        self.pnr_animate = animate;
+        self.pnr = None;
+        self.set_view(ViewMode::Pnr);
+    }
+
+    pub fn view_mode(&self) -> ViewMode {
+        self.view_mode
+    }
+
+    pub fn pnr(&self) -> Option<&PnrSession> {
+        self.pnr.as_ref()
+    }
+
+    pub fn pnr_cursor(&self) -> Option<usize> {
+        self.pnr.as_ref().map(|s| s.cursor)
+    }
+
+    /// Whether the event loop should wake without input: the P&R view is
+    /// receiving or playing frames.
+    pub fn needs_tick(&self) -> bool {
+        self.view_mode == ViewMode::Pnr
+            && self
+                .pnr
+                .as_ref()
+                .is_some_and(|s| s.playing || s.streaming())
+    }
+
+    /// Time between [`App::tick`] calls: the playback speed while playing.
+    pub fn tick_interval(&self) -> Duration {
+        match &self.pnr {
+            Some(s) if s.playing => Duration::from_millis(SPEEDS_MS[s.speed]),
+            _ => Duration::from_millis(RECEIVE_MS),
+        }
+    }
+
+    /// Takes the frames received so far and shows the next one while playing,
+    /// or the newest while following the run.
+    pub fn tick(&mut self) {
+        if self.view_mode != ViewMode::Pnr {
+            return;
+        }
+        let Some(s) = &mut self.pnr else { return };
+        s.receive();
+        let last = s.frames.len() - 1;
+        let cursor = if s.playing {
+            (s.cursor + 1).min(last)
+        } else if s.follow {
+            last
+        } else {
+            s.cursor
+        };
+        if s.playing && cursor == last && !s.streaming() {
+            s.playing = false;
+        }
+        if cursor != s.cursor {
+            s.cursor = cursor;
+            self.show_frame();
+        }
+    }
+
+    /// Blocks until the P&R run has sent its last frame, showing it when
+    /// following the run, so tests can drive playback frame by frame.
+    pub fn wait_pnr(&mut self) {
+        let Some(s) = &mut self.pnr else { return };
+        if let Some(rx) = s.rx.take() {
+            s.frames.extend(rx);
+        }
+        if s.follow {
+            s.cursor = s.frames.len() - 1;
+            self.show_frame();
+        }
+    }
+
+    /// Space, `.`, `[`, `]` and `r` in the P&R view.
+    pub(super) fn playback_key(&mut self, code: KeyCode) {
+        if self.view_mode != ViewMode::Pnr {
+            return;
+        }
+        let Some(s) = &mut self.pnr else { return };
+        let last = s.frames.len() - 1;
+        match code {
+            KeyCode::Char(' ') if s.cursor == last && !s.streaming() => {
+                s.cursor = 0;
+                s.playing = true;
+            }
+            KeyCode::Char(' ') => s.playing = !s.playing,
+            KeyCode::Char('.') => {
+                s.playing = false;
+                s.cursor = (s.cursor + 1).min(last);
+            }
+            KeyCode::Char('[') => s.speed = s.speed.saturating_sub(1),
+            KeyCode::Char(']') => s.speed = (s.speed + 1).min(SPEEDS_MS.len() - 1),
+            KeyCode::Char('r') => {
+                s.cursor = 0;
+                s.playing = last > 0;
+            }
+            _ => return,
+        }
+        if code != KeyCode::Char('[') && code != KeyCode::Char(']') {
+            s.follow = false;
+        }
+        self.show_frame();
+    }
+
+    /// Draws the frame at the playback cursor with the P&R layer visibility,
+    /// keeping the camera.
+    pub(super) fn show_frame(&mut self) {
+        let s = self.pnr.as_ref().expect("the P&R view has a run");
+        self.scene = pnr::frame_to_scene(&s.netlist, &s.floorplan, s.frame());
+        for (layer, &visible) in self.scene.layers.iter_mut().zip(&self.pnr_layers) {
+            layer.visible = visible;
+        }
+    }
+}
