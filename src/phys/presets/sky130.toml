@@ -1,0 +1,110 @@
+# SkyWater SKY130 layer stack (GDS layer/datatype from the open PDK layer map).
+name = "sky130"
+
+[[layers]]
+name = "prBoundary"
+gds = [235, 4]
+z = 0
+color = [110, 118, 136]
+
+[[layers]]
+name = "nwell"
+gds = [64, 20]
+z = 10
+color = [120, 140, 100]
+
+[[layers]]
+name = "diff"
+gds = [65, 20]
+z = 20
+color = [70, 200, 90]
+aliases = ["active"]
+
+[[layers]]
+name = "poly"
+gds = [66, 20]
+z = 30
+color = [230, 70, 70]
+
+[[layers]]
+name = "licon"
+gds = [66, 44]
+z = 40
+color = [200, 200, 200]
+aliases = ["licon1"]
+
+[[layers]]
+name = "li1"
+gds = [67, 20]
+z = 50
+color = [180, 130, 230]
+aliases = ["li"]
+
+[[layers]]
+name = "mcon"
+gds = [67, 44]
+z = 60
+color = [240, 240, 140]
+
+[[layers]]
+name = "met1"
+gds = [68, 20]
+z = 70
+color = [78, 168, 222]
+aliases = ["M1", "metal1"]
+
+[[layers]]
+name = "via"
+gds = [68, 44]
+z = 80
+color = [255, 212, 59]
+aliases = ["via1", "V1"]
+
+[[layers]]
+name = "met2"
+gds = [69, 20]
+z = 90
+color = [255, 107, 107]
+aliases = ["M2", "metal2"]
+
+[[layers]]
+name = "via2"
+gds = [69, 44]
+z = 100
+color = [255, 170, 60]
+aliases = ["V2"]
+
+[[layers]]
+name = "met3"
+gds = [70, 20]
+z = 110
+color = [81, 207, 102]
+aliases = ["M3", "metal3"]
+
+[[layers]]
+name = "via3"
+gds = [70, 44]
+z = 120
+color = [150, 230, 230]
+aliases = ["V3"]
+
+[[layers]]
+name = "met4"
+gds = [71, 20]
+z = 130
+color = [200, 120, 255]
+aliases = ["M4", "metal4"]
+
+[[layers]]
+name = "via4"
+gds = [71, 44]
+z = 140
+color = [255, 140, 200]
+aliases = ["V4"]
+
+[[layers]]
+name = "met5"
+gds = [72, 20]
+z = 150
+color = [255, 230, 120]
+aliases = ["M5", "metal5"]

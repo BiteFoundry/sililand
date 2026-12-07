@@ -1,0 +1,91 @@
+# Generic CMOS stack for layouts without a known PDK.
+name = "generic"
+
+[[layers]]
+name = "nwell"
+gds = [1, 0]
+z = 10
+color = [120, 140, 100]
+
+[[layers]]
+name = "active"
+gds = [2, 0]
+z = 20
+color = [70, 200, 90]
+aliases = ["diff"]
+
+[[layers]]
+name = "poly"
+gds = [3, 0]
+z = 30
+color = [230, 70, 70]
+
+[[layers]]
+name = "contact"
+gds = [4, 0]
+z = 40
+color = [200, 200, 200]
+aliases = ["cont"]
+
+[[layers]]
+name = "metal1"
+gds = [10, 0]
+z = 50
+color = [78, 168, 222]
+aliases = ["M1", "met1"]
+
+[[layers]]
+name = "via1"
+gds = [11, 0]
+z = 60
+color = [255, 212, 59]
+aliases = ["V1", "via"]
+
+[[layers]]
+name = "metal2"
+gds = [12, 0]
+z = 70
+color = [255, 107, 107]
+aliases = ["M2", "met2"]
+
+[[layers]]
+name = "via2"
+gds = [13, 0]
+z = 80
+color = [255, 170, 60]
+aliases = ["V2"]
+
+[[layers]]
+name = "metal3"
+gds = [14, 0]
+z = 90
+color = [81, 207, 102]
+aliases = ["M3", "met3"]
+
+[[layers]]
+name = "via3"
+gds = [15, 0]
+z = 100
+color = [150, 230, 230]
+aliases = ["V3"]
+
+[[layers]]
+name = "metal4"
+gds = [16, 0]
+z = 110
+color = [200, 120, 255]
+aliases = ["M4", "met4"]
+
+[[layers]]
+name = "via4"
+gds = [17, 0]
+z = 120
+color = [255, 140, 200]
+aliases = ["V4"]
+
+[[layers]]
+name = "metal5"
+gds = [18, 0]
+z = 130
+color = [255, 230, 120]
+aliases = ["M5", "met5"]
