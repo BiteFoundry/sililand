@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-20.0 -200.0 2050.0 1040.0" width="2050.0" height="1040.0" font-family="monospace" font-size="16">
+  <rect x="-20.0" y="-200.0" width="2050.0" height="1040.0" fill="#11151c"/>
+  <g id="layer-blocks">
+    <rect x="1145.0" y="170.0" width="260.0" height="200.0" fill="none" stroke="#78beff" stroke-width="1.5"/><rect x="1148.0" y="173.0" width="254.0" height="194.0" fill="none" stroke="#78beff" stroke-width="1.5"/>
+    <rect x="305.0" y="130.0" width="190.0" height="320.0" fill="none" stroke="#78beff" stroke-width="1.5"/><rect x="308.0" y="133.0" width="184.0" height="314.0" fill="none" stroke="#78beff" stroke-width="1.5"/>
+    <rect x="685.0" y="90.0" width="250.0" height="240.0" fill="none" stroke="#78beff" stroke-width="1.5"/><rect x="688.0" y="93.0" width="244.0" height="234.0" fill="none" stroke="#78beff" stroke-width="1.5"/>
+    <rect x="1145.0" y="450.0" width="210.0" height="160.0" fill="none" stroke="#78beff" stroke-width="1.5"/><rect x="1148.0" y="453.0" width="204.0" height="154.0" fill="none" stroke="#78beff" stroke-width="1.5"/>
+    <rect x="1555.0" y="250.0" width="180.0" height="80.0" fill="none" stroke="#b4aae6" stroke-width="1.5"/>
+    <rect x="1145.0" y="10.0" width="210.0" height="80.0" fill="none" stroke="#b4aae6" stroke-width="1.5"/>
+    <rect x="685.0" y="410.0" width="240.0" height="80.0" fill="none" stroke="#b4aae6" stroke-width="1.5"/>
+  </g>
+  <g id="layer-buses">
+    <polyline points="135.0,370.0 215.0,370.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="305.0,310.0 215.0,310.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="215.0,310.0 215.0,370.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="290.0,305.0 300.0,310.0 290.0,315.0" fill="#fac85a"/>
+    <polyline points="135.0,530.0 215.0,530.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1145.0,590.0 1055.0,590.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="215.0,530.0 215.0,650.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1055.0,590.0 1055.0,650.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="215.0,650.0 1055.0,650.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1130.0,585.0 1140.0,590.0 1130.0,595.0" fill="#fac85a"/>
+    <polyline points="1885.0,230.0 1815.0,230.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1735.0,290.0 1815.0,290.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1815.0,230.0 1815.0,290.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1870.0,225.0 1880.0,230.0 1870.0,235.0" fill="#fac85a"/>
+    <polyline points="1885.0,70.0 1815.0,70.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1355.0,50.0 1505.0,50.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1505.0,-30.0 1505.0,50.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1815.0,-30.0 1815.0,70.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1505.0,-30.0 1815.0,-30.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1870.0,65.0 1880.0,70.0 1870.0,75.0" fill="#fac85a"/>
+    <polyline points="1885.0,550.0 1835.0,550.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="925.0,450.0 1015.0,450.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1015.0,450.0 1015.0,810.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1835.0,550.0 1835.0,810.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1015.0,810.0 1835.0,810.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1870.0,545.0 1880.0,550.0 1870.0,555.0" fill="#fac85a"/>
+    <polyline points="1405.0,250.0 1485.0,250.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="685.0,150.0 575.0,150.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1555.0,310.0 1485.0,310.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="575.0,-150.0 575.0,150.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1485.0,-150.0 1485.0,310.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="575.0,-150.0 1485.0,-150.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="1485.0" cy="250.0" r="3.5" fill="#fac85a"/>
+    <polygon points="670.0,145.0 680.0,150.0 670.0,155.0" fill="#fac85a"/>
+    <polygon points="1540.0,305.0 1550.0,310.0 1540.0,315.0" fill="#fac85a"/>
+    <polyline points="1145.0,310.0 1095.0,310.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="935.0,170.0 1095.0,170.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1095.0,170.0 1095.0,310.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1130.0,305.0 1140.0,310.0 1130.0,315.0" fill="#fac85a"/>
+    <polyline points="495.0,170.0 615.0,170.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="685.0,230.0 615.0,230.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="615.0,170.0 615.0,230.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="670.0,225.0 680.0,230.0 670.0,235.0" fill="#fac85a"/>
+    <polyline points="495.0,330.0 575.0,330.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="685.0,310.0 575.0,310.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="685.0,470.0 575.0,470.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="575.0,310.0 575.0,470.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="575.0" cy="330.0" r="3.5" fill="#fac85a"/>
+    <polygon points="670.0,305.0 680.0,310.0 670.0,315.0" fill="#fac85a"/>
+    <polygon points="670.0,465.0 680.0,470.0 670.0,475.0" fill="#fac85a"/>
+    <polyline points="495.0,210.0 635.0,210.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="685.0,270.0 635.0,270.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="635.0,210.0 635.0,270.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="670.0,265.0 680.0,270.0 670.0,275.0" fill="#fac85a"/>
+    <polyline points="495.0,250.0 575.0,250.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="685.0,190.0 575.0,190.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="575.0,190.0 575.0,250.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="670.0,185.0 680.0,190.0 670.0,195.0" fill="#fac85a"/>
+    <polyline points="305.0,270.0 255.0,270.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="495.0,290.0 595.0,290.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="255.0,-30.0 255.0,270.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="595.0,-30.0 595.0,290.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="255.0,-30.0 595.0,-30.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="290.0,265.0 300.0,270.0 290.0,275.0" fill="#fac85a"/>
+    <polyline points="935.0,210.0 1055.0,210.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1145.0,510.0 1055.0,510.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1145.0,70.0 1055.0,70.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1055.0,70.0 1055.0,510.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="1055.0" cy="210.0" r="3.5" fill="#fac85a"/>
+    <polygon points="1130.0,505.0 1140.0,510.0 1130.0,515.0" fill="#fac85a"/>
+    <polygon points="1130.0,65.0 1140.0,70.0 1130.0,75.0" fill="#fac85a"/>
+    <polyline points="305.0,350.0 235.0,350.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1355.0,490.0 1485.0,490.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="235.0,350.0 235.0,690.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1485.0,490.0 1485.0,690.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="235.0,690.0 1485.0,690.0" fill="none" stroke="#fac85a" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="290.0,345.0 300.0,350.0 290.0,355.0" fill="#fac85a"/>
+  </g>
+  <g id="layer-wires">
+    <polyline points="135.0,50.0 235.0,50.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1145.0,230.0 1035.0,230.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="305.0,190.0 235.0,190.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="235.0,-70.0 235.0,190.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1035.0,-70.0 1035.0,230.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="235.0,-70.0 1035.0,-70.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="235.0" cy="50.0" r="3.5" fill="#8cdca0"/>
+    <polygon points="1130.0,225.0 1140.0,230.0 1130.0,235.0" fill="#8cdca0"/>
+    <polygon points="290.0,185.0 300.0,190.0 290.0,195.0" fill="#8cdca0"/>
+    <polyline points="135.0,210.0 215.0,210.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1145.0,350.0 1015.0,350.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="305.0,230.0 215.0,230.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="215.0,-110.0 215.0,230.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1015.0,-110.0 1015.0,350.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="215.0,-110.0 1015.0,-110.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="215.0" cy="210.0" r="3.5" fill="#8cdca0"/>
+    <polygon points="1130.0,345.0 1140.0,350.0 1130.0,355.0" fill="#8cdca0"/>
+    <polygon points="290.0,225.0 300.0,230.0 290.0,235.0" fill="#8cdca0"/>
+    <polyline points="1885.0,390.0 1815.0,390.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="495.0,370.0 595.0,370.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="595.0,370.0 595.0,770.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1815.0,390.0 1815.0,770.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="595.0,770.0 1815.0,770.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1870.0,385.0 1880.0,390.0 1870.0,395.0" fill="#8cdca0"/>
+    <polyline points="1145.0,270.0 1075.0,270.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="935.0,130.0 1075.0,130.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1075.0,130.0 1075.0,270.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1130.0,265.0 1140.0,270.0 1130.0,275.0" fill="#8cdca0"/>
+    <polyline points="495.0,410.0 615.0,410.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1145.0,550.0 1035.0,550.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="615.0,410.0 615.0,730.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="1035.0,550.0 1035.0,730.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polyline points="615.0,730.0 1035.0,730.0" fill="none" stroke="#8cdca0" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <polygon points="1130.0,545.0 1140.0,550.0 1130.0,555.0" fill="#8cdca0"/>
+  </g>
+  <g id="layer-ports">
+    <rect x="75.0" y="30.0" width="60.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="70.0,45.0 80.0,50.0 70.0,55.0" fill="none" stroke="#f08cd2" stroke-width="1.2"/>
+    <rect x="55.0" y="190.0" width="80.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="50.0,205.0 60.0,210.0 50.0,215.0" fill="none" stroke="#f08cd2" stroke-width="1.2"/>
+    <rect x="5.0" y="350.0" width="130.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="0.0,365.0 10.0,370.0 0.0,375.0" fill="none" stroke="#f08cd2" stroke-width="1.2"/>
+    <rect x="5.0" y="510.0" width="130.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="0.0,525.0 10.0,530.0 0.0,535.0" fill="none" stroke="#f08cd2" stroke-width="1.2"/>
+    <rect x="1885.0" y="210.0" width="120.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="2000.0,225.0 2010.0,230.0 2000.0,235.0" fill="#f08cd2"/>
+    <rect x="1885.0" y="50.0" width="120.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="2000.0,65.0 2010.0,70.0 2000.0,75.0" fill="#f08cd2"/>
+    <rect x="1885.0" y="530.0" width="130.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="2010.0,545.0 2020.0,550.0 2010.0,555.0" fill="#f08cd2"/>
+    <rect x="1885.0" y="370.0" width="100.0" height="40.0" fill="none" stroke="#f08cd2" stroke-width="1.5"/>
+    <polygon points="1980.0,385.0 1990.0,390.0 1980.0,395.0" fill="#f08cd2"/>
+  </g>
+  <g id="layer-labels">
+    <text x="140.0" y="355.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="140.0" y="515.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="1740.0" y="275.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="1360.0" y="35.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="930.0" y="435.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="1410.0" y="235.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="940.0" y="155.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="500.0" y="155.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="500.0" y="315.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="500.0" y="195.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="500.0" y="235.0" text-anchor="start" fill="#e6ebf5">[3:0]</text>
+    <text x="500.0" y="275.0" text-anchor="start" fill="#e6ebf5">[4:0]</text>
+    <text x="940.0" y="195.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="1360.0" y="475.0" text-anchor="start" fill="#e6ebf5">[31:0]</text>
+    <text x="90.0" y="55.0" text-anchor="start" fill="#e6ebf5">clk</text>
+    <text x="70.0" y="215.0" text-anchor="start" fill="#e6ebf5">rst_n</text>
+    <text x="20.0" y="375.0" text-anchor="start" fill="#e6ebf5">imem_rdata</text>
+    <text x="20.0" y="535.0" text-anchor="start" fill="#e6ebf5">dmem_rdata</text>
+    <text x="1900.0" y="235.0" text-anchor="start" fill="#e6ebf5">imem_addr</text>
+    <text x="1900.0" y="75.0" text-anchor="start" fill="#e6ebf5">dmem_addr</text>
+    <text x="1900.0" y="555.0" text-anchor="start" fill="#e6ebf5">dmem_wdata</text>
+    <text x="1900.0" y="395.0" text-anchor="start" fill="#e6ebf5">dmem_we</text>
+    <text x="1270.0" y="195.0" text-anchor="middle" fill="#e6ebf5">u_if : if_stage</text>
+    <text x="1160.0" y="235.0" text-anchor="start" fill="#e6ebf5">clk</text>
+    <text x="1160.0" y="275.0" text-anchor="start" fill="#e6ebf5">branch_taken</text>
+    <text x="1160.0" y="315.0" text-anchor="start" fill="#e6ebf5">branch_target</text>
+    <text x="1160.0" y="355.0" text-anchor="start" fill="#e6ebf5">rst_n</text>
+    <text x="1390.0" y="215.0" text-anchor="end" fill="#e6ebf5">pc_plus4</text>
+    <text x="1390.0" y="255.0" text-anchor="end" fill="#e6ebf5">pc</text>
+    <text x="395.0" y="155.0" text-anchor="middle" fill="#e6ebf5">u_id : id_stage</text>
+    <text x="320.0" y="195.0" text-anchor="start" fill="#e6ebf5">clk</text>
+    <text x="320.0" y="235.0" text-anchor="start" fill="#e6ebf5">wb_we</text>
+    <text x="320.0" y="275.0" text-anchor="start" fill="#e6ebf5">wb_rd</text>
+    <text x="320.0" y="315.0" text-anchor="start" fill="#e6ebf5">instr</text>
+    <text x="320.0" y="355.0" text-anchor="start" fill="#e6ebf5">wb_data</text>
+    <text x="480.0" y="175.0" text-anchor="end" fill="#e6ebf5">rs1_val</text>
+    <text x="480.0" y="215.0" text-anchor="end" fill="#e6ebf5">imm</text>
+    <text x="480.0" y="255.0" text-anchor="end" fill="#e6ebf5">alu_op</text>
+    <text x="480.0" y="295.0" text-anchor="end" fill="#e6ebf5">rd_out</text>
+    <text x="480.0" y="335.0" text-anchor="end" fill="#e6ebf5">rs2_val</text>
+    <text x="480.0" y="375.0" text-anchor="end" fill="#e6ebf5">mem_we</text>
+    <text x="480.0" y="415.0" text-anchor="end" fill="#e6ebf5">wb_sel</text>
+    <text x="805.0" y="115.0" text-anchor="middle" fill="#e6ebf5">u_ex : ex_stage</text>
+    <text x="700.0" y="155.0" text-anchor="start" fill="#e6ebf5">pc</text>
+    <text x="700.0" y="195.0" text-anchor="start" fill="#e6ebf5">alu_op</text>
+    <text x="700.0" y="235.0" text-anchor="start" fill="#e6ebf5">rs1_val</text>
+    <text x="700.0" y="275.0" text-anchor="start" fill="#e6ebf5">imm</text>
+    <text x="700.0" y="315.0" text-anchor="start" fill="#e6ebf5">rs2_val</text>
+    <text x="920.0" y="135.0" text-anchor="end" fill="#e6ebf5">branch_taken</text>
+    <text x="920.0" y="175.0" text-anchor="end" fill="#e6ebf5">branch_target</text>
+    <text x="920.0" y="215.0" text-anchor="end" fill="#e6ebf5">alu_y</text>
+    <text x="1245.0" y="475.0" text-anchor="middle" fill="#e6ebf5">u_wb : wb_mux</text>
+    <text x="1160.0" y="515.0" text-anchor="start" fill="#e6ebf5">alu_y</text>
+    <text x="1160.0" y="555.0" text-anchor="start" fill="#e6ebf5">wb_sel</text>
+    <text x="1160.0" y="595.0" text-anchor="start" fill="#e6ebf5">mem_rdata</text>
+    <text x="1340.0" y="495.0" text-anchor="end" fill="#e6ebf5">wb_data</text>
+    <text x="1640.0" y="275.0" text-anchor="middle" fill="#e6ebf5">imem_addr = pc</text>
+    <text x="1570.0" y="315.0" text-anchor="start" fill="#e6ebf5">pc</text>
+    <text x="1720.0" y="295.0" text-anchor="end" fill="#e6ebf5">imem_addr</text>
+    <text x="1245.0" y="35.0" text-anchor="middle" fill="#e6ebf5">dmem_addr = alu_y</text>
+    <text x="1160.0" y="75.0" text-anchor="start" fill="#e6ebf5">alu_y</text>
+    <text x="1340.0" y="55.0" text-anchor="end" fill="#e6ebf5">dmem_addr</text>
+    <text x="800.0" y="435.0" text-anchor="middle" fill="#e6ebf5">dmem_wdata = rs2_val</text>
+    <text x="700.0" y="475.0" text-anchor="start" fill="#e6ebf5">rs2_val</text>
+    <text x="910.0" y="455.0" text-anchor="end" fill="#e6ebf5">dmem_wdata</text>
+  </g>
+</svg>

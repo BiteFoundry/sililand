@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Terminal EDA schematic, P&R, and physical layout viewer in Rust"
 license = "MIT"
+readme = "README.md"
 keywords = ["eda", "verilog", "gdsii", "tui", "rtl"]
 categories = ["command-line-utilities", "visualization"]
 exclude = [

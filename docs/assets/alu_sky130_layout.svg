@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-37.400 -532.400 874.800 564.800" width="874.800" height="564.800" font-family="monospace" font-size="13.46">
+  <rect x="-37.400" y="-532.400" width="874.800" height="564.800" fill="#11151c"/>
+  <g id="layer-prboundary">
+    <rect x="0.000" y="-500.000" width="800.000" height="500.000" fill="#6e7688" fill-opacity="0.38" stroke="#6e7688" stroke-width="0.875"/>
+    <rect x="60.000" y="-260.000" width="120.000" height="80.000" fill="#6e7688" fill-opacity="0.38" stroke="#6e7688" stroke-width="0.875"/>
+    <text x="120.000" y="-220.000" text-anchor="middle" fill="#6e7688">u_dec</text>
+    <rect x="280.000" y="-280.000" width="160.000" height="120.000" fill="#6e7688" fill-opacity="0.38" stroke="#6e7688" stroke-width="0.875"/>
+    <text x="360.000" y="-220.000" text-anchor="middle" fill="#6e7688">u_rf</text>
+    <rect x="560.000" y="-270.000" width="140.000" height="100.000" fill="#6e7688" fill-opacity="0.38" stroke="#6e7688" stroke-width="0.875"/>
+    <text x="630.000" y="-220.000" text-anchor="middle" fill="#6e7688">u_alu</text>
+  </g>
+  <g id="layer-poly">
+    <rect x="300.000" y="-260.000" width="120.000" height="80.000" fill="#e64646" fill-opacity="0.38" stroke="#e64646" stroke-width="0.875"/>
+  </g>
+  <g id="layer-li1">
+    <rect x="70.000" y="-250.000" width="100.000" height="60.000" fill="#b482e6" fill-opacity="0.38" stroke="#b482e6" stroke-width="0.875"/>
+  </g>
+  <g id="layer-met1">
+    <rect x="60.000" y="-230.000" width="6.000" height="20.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="174.000" y="-200.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="174.000" y="-220.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="174.000" y="-240.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="174.000" y="-255.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="280.000" y="-180.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="434.000" y="-210.000" width="6.000" height="20.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="434.000" y="-250.000" width="6.000" height="20.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="560.000" y="-190.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="560.000" y="-230.000" width="6.000" height="20.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="560.000" y="-260.000" width="6.000" height="20.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="694.000" y="-230.000" width="6.000" height="20.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="694.000" y="-260.000" width="6.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="-5.000" y="-105.000" width="10.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <text x="0.000" y="-100.000" text-anchor="middle" fill="#4ea8de">clk</text>
+    <rect x="-5.000" y="-225.000" width="10.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <text x="0.000" y="-220.000" text-anchor="middle" fill="#4ea8de">instr</text>
+    <rect x="795.000" y="-225.000" width="10.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <text x="800.000" y="-220.000" text-anchor="middle" fill="#4ea8de">result_out</text>
+    <rect x="795.000" y="-260.000" width="10.000" height="10.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <text x="800.000" y="-255.000" text-anchor="middle" fill="#4ea8de">zero_flag</text>
+    <rect x="-1.000" y="-101.000" width="282.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="-1.000" y="-221.000" width="62.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="179.000" y="-196.000" width="42.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="519.000" y="-186.000" width="42.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="179.000" y="-216.000" width="102.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="179.000" y="-236.000" width="102.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="439.000" y="-201.000" width="122.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="439.000" y="-241.000" width="122.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="699.000" y="-221.000" width="102.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+    <rect x="699.000" y="-256.000" width="102.000" height="2.000" fill="#4ea8de" fill-opacity="0.38" stroke="#4ea8de" stroke-width="0.875"/>
+  </g>
+  <g id="layer-via">
+    <rect x="277.813" y="-102.187" width="4.374" height="4.374" fill="#ffd43b"/>
+    <rect x="217.813" y="-197.187" width="4.374" height="4.374" fill="#ffd43b"/>
+    <rect x="517.813" y="-187.187" width="4.374" height="4.374" fill="#ffd43b"/>
+  </g>
+  <g id="layer-met2">
+    <rect x="350.000" y="-280.000" width="20.000" height="6.000" fill="#ff6b6b" fill-opacity="0.38" stroke="#ff6b6b" stroke-width="0.875"/>
+    <rect x="279.000" y="-176.000" width="2.000" height="77.000" fill="#ff6b6b" fill-opacity="0.38" stroke="#ff6b6b" stroke-width="0.875"/>
+    <rect x="219.000" y="-196.000" width="2.000" height="77.000" fill="#ff6b6b" fill-opacity="0.38" stroke="#ff6b6b" stroke-width="0.875"/>
+    <rect x="519.000" y="-186.000" width="2.000" height="67.000" fill="#ff6b6b" fill-opacity="0.38" stroke="#ff6b6b" stroke-width="0.875"/>
+    <rect x="719.000" y="-361.000" width="2.000" height="142.000" fill="#ff6b6b" fill-opacity="0.38" stroke="#ff6b6b" stroke-width="0.875"/>
+    <rect x="359.000" y="-361.000" width="2.000" height="82.000" fill="#ff6b6b" fill-opacity="0.38" stroke="#ff6b6b" stroke-width="0.875"/>
+  </g>
+  <g id="layer-via2">
+    <rect x="217.813" y="-122.187" width="4.374" height="4.374" fill="#ffaa3c"/>
+    <rect x="517.813" y="-122.187" width="4.374" height="4.374" fill="#ffaa3c"/>
+    <rect x="717.813" y="-362.187" width="4.374" height="4.374" fill="#ffaa3c"/>
+    <rect x="357.813" y="-362.187" width="4.374" height="4.374" fill="#ffaa3c"/>
+  </g>
+  <g id="layer-met3">
+    <rect x="219.000" y="-121.000" width="302.000" height="2.000" fill="#51cf66" fill-opacity="0.38" stroke="#51cf66" stroke-width="0.875"/>
+    <rect x="359.000" y="-361.000" width="362.000" height="2.000" fill="#51cf66" fill-opacity="0.38" stroke="#51cf66" stroke-width="0.875"/>
+  </g>
+  <g id="layer-met4">
+    <rect x="14.000" y="-466.000" width="772.000" height="12.000" fill="#c878ff" fill-opacity="0.38" stroke="#c878ff" stroke-width="0.875"/>
+    <rect x="14.000" y="-46.000" width="772.000" height="12.000" fill="#c878ff" fill-opacity="0.38" stroke="#c878ff" stroke-width="0.875"/>
+  </g>
+</svg>
