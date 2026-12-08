@@ -1,9 +1,12 @@
+use std::path::Path;
+
 use sililand::ir::{
     AssignEdge, BitRange, Design, DesignRef, Instance, InstanceId, Module, ModuleId, ModuleKind,
     Net, NetId, Port, PortConn, PortDir, PortId,
 };
 use sililand::scene::{Aabb, LayerId, MarkerKind, Point, Primitive, Scene};
 use sililand::schematic::layout_module;
+use sililand::tui::LoadConfig;
 use smol_str::SmolStr;
 
 // ---- synthetic design builder ----
@@ -568,4 +571,114 @@ fn hit_test_finds_instances_and_nets() {
         scene.hit_test(port.center(), 0.4),
         Some(DesignRef::Port(ModuleId(0), clk))
     );
+}
+
+/// FNV-1a over the `Debug` text of every module's scene, in module order.
+fn scene_digest(design: &Design) -> u64 {
+    design
+        .modules
+        .iter()
+        .flat_map(|m| format!("{:?}", layout_module(design, m.id)).into_bytes())
+        .fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+}
+
+/// Pins every scene, item order included, to the output of the layout before
+/// its hot spots were made linear.
+#[test]
+fn fixture_scenes_match_pinned_digests() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let load = |rel: &str, include: &str| {
+        LoadConfig {
+            paths: vec![root.join(rel)],
+            include_dirs: vec![root.join(include)],
+            ..Default::default()
+        }
+        .load()
+        .unwrap()
+    };
+    let designs = [
+        load("verilog/01_counter.v", "verilog"),
+        load("verilog/02_alu_hier.v", "verilog"),
+        load("verilog/03_uart_multi", "verilog/03_uart_multi/inc"),
+        load("verilog/04_rv32i_mini", "verilog"),
+        load("yosys/01_alu_gates.json", "yosys"),
+        load("yosys/02_counter_rtl.json", "yosys"),
+        alu_design(false),
+        alu_design(true),
+        ports_only_design(true),
+        ports_only_design(false),
+    ];
+    let digests: Vec<String> = designs
+        .iter()
+        .map(|d| format!("{:016x}", scene_digest(d)))
+        .collect();
+    assert_eq!(
+        digests,
+        [
+            "677fb80415bfb5c7",
+            "4ecf2a68e2cc43dd",
+            "41ff20a90dd25a2d",
+            "9d30b1133773a824",
+            "e4a9aba25fd5074f",
+            "97cd0772812106a4",
+            "c12d04480f32258b",
+            "98a6c4b4c8cb180e",
+            "e96b8542c1476c18",
+            "c80cd08e0c523db3",
+        ]
+    );
+}
+
+/// One buffer per column: 50,000 columns lay out without exhausting the
+/// default 2 MiB test-thread stack.
+#[test]
+fn fifty_thousand_column_chain_lays_out() {
+    const N: usize = 50_000;
+    let mut buf = module(1, "buf", ModuleKind::UserModule);
+    add_port(&mut buf, "a", PortDir::Input, 1);
+    add_port(&mut buf, "y", PortDir::Output, 1);
+    let mut top = module(0, "chain", ModuleKind::UserModule);
+    add_port(&mut top, "a", PortDir::Input, 1);
+    add_port(&mut top, "y", PortDir::Output, 1);
+    for k in 1..N {
+        add_net(&mut top, &format!("n{k}"), 1, false);
+    }
+    // Net k of the chain: 0 is port a, N is port y, n1.. sit after the ports.
+    let chain = |k: usize| match k {
+        0 => NetId(0),
+        _ if k == N => NetId(1),
+        _ => NetId(k as u32 + 1),
+    };
+    let conn = |port_index: usize, port: &str, net: NetId| PortConn {
+        port_name: Some(port.into()),
+        port_index,
+        expr: port.into(),
+        net_ids: vec![net],
+    };
+    for k in 0..N {
+        top.instances.push(Instance {
+            id: InstanceId(k as u32),
+            name: format!("u{k}").into(),
+            module_name: "buf".into(),
+            module_id: ModuleId(1),
+            connections: vec![conn(0, "a", chain(k)), conn(1, "y", chain(k + 1))],
+            source_span: None,
+        });
+    }
+    let design = Design {
+        top_modules: vec![ModuleId(0)],
+        modules: vec![top, buf],
+        diagnostics: vec![],
+    };
+
+    let scene = layout_module(&design, ModuleId(0));
+    let boxes: Vec<Aabb> = rects(&scene)
+        .into_iter()
+        .filter(|r| matches!(r.0, Some(DesignRef::Instance(_))))
+        .map(|r| r.1)
+        .collect();
+    assert_eq!(boxes.len(), N);
+    assert!(boxes.windows(2).all(|w| w[0].max_x < w[1].min_x));
 }

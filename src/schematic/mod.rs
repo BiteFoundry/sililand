@@ -12,7 +12,6 @@ mod route;
 use std::collections::{BTreeMap, BTreeSet};
 
 use petgraph::graph::{DiGraph, NodeIndex};
-use petgraph::visit::{DfsEvent, depth_first_search};
 use smol_str::SmolStr;
 
 use crate::ir::{
@@ -109,6 +108,7 @@ pub fn layout_module(design: &Design, module_id: ModuleId) -> Scene {
     let mut scene = Scene::new(module_id, module.name.clone());
     route::route(module_id, module, &mut nodes, &columns, &mut scene);
     emit_nodes(module_id, &nodes, &mut scene);
+    scene.items.shrink_to_fit();
     scene
 }
 
@@ -243,16 +243,37 @@ fn order_columns(nodes: &mut [Node], edges: &BTreeSet<(usize, usize)>) -> Vec<Ve
     }
 
     // DFS from ports first (declaration order), then instances: edges back to
-    // a node still on the stack close a feedback loop.
+    // a node still on the stack close a feedback loop. The explicit stack
+    // visits neighbours in petgraph's `depth_first_search` order.
     let mut back = BTreeSet::new();
     let mut finished = Vec::new();
-    depth_first_search(&graph, graph.node_indices(), |event| match event {
-        DfsEvent::BackEdge(u, v) => {
-            back.insert((u.index(), v.index()));
+    let mut state = vec![0u8; nodes.len()]; // 0 new, 1 on the stack, 2 finished
+    let mut stack = Vec::new();
+    for start in graph.node_indices() {
+        if state[start.index()] != 0 {
+            continue;
         }
-        DfsEvent::Finish(u, _) => finished.push(u.index()),
-        _ => {}
-    });
+        state[start.index()] = 1;
+        stack.push((start, graph.neighbors(start)));
+        while let Some((u, neighbors)) = stack.last_mut() {
+            let u = *u;
+            match neighbors.next().map(|v| (v, state[v.index()])) {
+                Some((v, 0)) => {
+                    state[v.index()] = 1;
+                    stack.push((v, graph.neighbors(v)));
+                }
+                Some((v, 1)) => {
+                    back.insert((u.index(), v.index()));
+                }
+                Some(_) => {}
+                None => {
+                    state[u.index()] = 2;
+                    finished.push(u.index());
+                    stack.pop();
+                }
+            }
+        }
+    }
 
     // Longest path over reverse postorder with back edges left out. Reversing
     // a back edge (u, v) would only require col(v) < col(u), which the DFS
@@ -290,6 +311,7 @@ fn order_columns(nodes: &mut [Node], edges: &BTreeSet<(usize, usize)>) -> Vec<Ve
         adj[a].push(b);
         adj[b].push(a);
     }
+    let mut pos = fractional_positions(&columns, nodes.len());
     for sweep in 0..SWEEPS {
         let forward = sweep % 2 == 0;
         let order: Vec<usize> = if forward {
@@ -298,11 +320,10 @@ fn order_columns(nodes: &mut [Node], edges: &BTreeSet<(usize, usize)>) -> Vec<Ve
             (0..columns.len() - 1).rev().collect()
         };
         for c in order {
-            let pos = fractional_positions(&columns, nodes.len());
             let mut keyed: Vec<(f64, usize)> = columns[c]
                 .iter()
                 .map(|&n| {
-                    let near: Vec<f64> = adj[n]
+                    let (sum, count) = adj[n]
                         .iter()
                         .filter(|&&m| {
                             if forward {
@@ -311,13 +332,21 @@ fn order_columns(nodes: &mut [Node], edges: &BTreeSet<(usize, usize)>) -> Vec<Ve
                                 nodes[m].col > c
                             }
                         })
-                        .map(|&m| pos[m])
-                        .collect();
-                    (mean(&near).unwrap_or(pos[n]), n)
+                        .fold((0.0, 0), |(sum, count), &m| (sum + pos[m], count + 1));
+                    let key = if count > 0 {
+                        sum / count as f64
+                    } else {
+                        pos[n]
+                    };
+                    (key, n)
                 })
                 .collect();
             keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
             columns[c] = keyed.into_iter().map(|(_, n)| n).collect();
+            let len = columns[c].len() as f64;
+            for (i, &n) in columns[c].iter().enumerate() {
+                pos[n] = (i as f64 + 0.5) / len;
+            }
         }
     }
     columns
@@ -331,10 +360,6 @@ fn fractional_positions(columns: &[Vec<usize>], count: usize) -> Vec<f64> {
         }
     }
     pos
-}
-
-fn mean(values: &[f64]) -> Option<f64> {
-    (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
 }
 
 /// Stacks each column top to bottom and centres it against the tallest one.
@@ -357,14 +382,23 @@ fn place_rows(nodes: &mut [Node], columns: &[Vec<usize>]) {
 /// Orders pins on each side by the mean centre of the boxes they connect to,
 /// then fixes their rows.
 fn order_pins(nodes: &mut [Node]) {
-    let mut net_nodes: BTreeMap<NetId, Vec<usize>> = BTreeMap::new();
-    for (i, node) in nodes.iter().enumerate() {
-        for net in node.left.iter().chain(&node.right).flat_map(|p| &p.nets) {
-            net_nodes.entry(*net).or_default().push(i);
+    let centers: Vec<f64> = nodes.iter().map(|n| (n.y + n.h / 2) as f64).collect();
+    // Per net: (sum of centres, count) over every pin occurrence on it.
+    let net_count = nodes.iter().flat_map(pin_nets).max().map_or(0, |n| n + 1);
+    let mut per_net = vec![(0.0, 0usize); net_count];
+    for (node, &center) in nodes.iter().zip(&centers) {
+        for n in pin_nets(node) {
+            per_net[n].0 += center;
+            per_net[n].1 += 1;
         }
     }
-    let centers: Vec<f64> = nodes.iter().map(|n| (n.y + n.h / 2) as f64).collect();
     for (i, node) in nodes.iter_mut().enumerate() {
+        // Node i is left out of its own keys. Centres are integers, so the
+        // sums stay exact and equal the mean over the peers.
+        for n in pin_nets(node) {
+            per_net[n].0 -= centers[i];
+            per_net[n].1 -= 1;
+        }
         for (pins, first_row) in [
             (&mut node.left, LEFT_PIN_ROW),
             (&mut node.right, RIGHT_PIN_ROW),
@@ -373,17 +407,16 @@ fn order_pins(nodes: &mut [Node]) {
                 .drain(..)
                 .enumerate()
                 .map(|(k, p)| {
-                    let peers: Vec<f64> = p
-                        .nets
-                        .iter()
-                        .flat_map(|n| &net_nodes[n])
-                        .filter(|&&m| m != i)
-                        .map(|&m| centers[m])
-                        .collect();
-                    (
-                        mean(&peers).unwrap_or((node.y + first_row) as f64 + k as f64),
-                        p,
-                    )
+                    let (sum, count) = p.nets.iter().fold((0.0, 0), |(sum, count), n| {
+                        let (s, c) = per_net[n.index()];
+                        (sum + s, count + c)
+                    });
+                    let key = if count > 0 {
+                        sum / count as f64
+                    } else {
+                        (node.y + first_row) as f64 + k as f64
+                    };
+                    (key, p)
                 })
                 .collect();
             keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -392,7 +425,19 @@ fn order_pins(nodes: &mut [Node]) {
                 pins.push(p);
             }
         }
+        for n in pin_nets(node) {
+            per_net[n].0 += centers[i];
+            per_net[n].1 += 1;
+        }
     }
+}
+
+fn pin_nets(node: &Node) -> impl Iterator<Item = usize> + '_ {
+    node.left
+        .iter()
+        .chain(&node.right)
+        .flat_map(|p| &p.nets)
+        .map(|n| n.index())
 }
 
 fn emit_nodes(module_id: ModuleId, nodes: &[Node], scene: &mut Scene) {

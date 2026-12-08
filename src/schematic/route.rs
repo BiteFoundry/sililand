@@ -7,7 +7,8 @@
 //! channel it touches. Tracks in a channel and rows outside the boxes are
 //! packed so different nets never overlap.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use crate::ir::{DesignRef, Module, ModuleId, NetId};
 use crate::scene::{Anchor, LayerId, MarkerKind, Primitive, Rgba, Scene, SceneItem};
@@ -128,12 +129,14 @@ pub(super) fn route(
 
     // Vertical tracks per channel; nets sharing a track stay two rows apart.
     let channels = columns.len() - 1;
+    let mut by_channel: Vec<Vec<&mut Span>> = (0..channels).map(|_| Vec::new()).collect();
+    for p in &mut plans {
+        for (&ch, s) in &mut p.spans {
+            by_channel[ch].push(s);
+        }
+    }
     let mut track_count = vec![0usize; channels];
-    for (ch, count) in track_count.iter_mut().enumerate() {
-        let mut spans: Vec<&mut Span> = plans
-            .iter_mut()
-            .filter_map(|p| p.spans.get_mut(&ch))
-            .collect();
+    for (spans, count) in by_channel.iter_mut().zip(&mut track_count) {
         let ranges: Vec<(i64, i64)> = spans.iter().map(|s| (s.lo, s.hi)).collect();
         let (tracks, used) = pack(&ranges, 2);
         for (s, t) in spans.iter_mut().zip(tracks) {
@@ -256,6 +259,14 @@ fn emit_net(
 
 /// Points where three or more wire directions of one net meet.
 fn junctions(segs: &[Seg]) -> Vec<(i64, i64)> {
+    if segs.len() <= 32 {
+        junction_scan(segs)
+    } else {
+        junction_sweep(segs)
+    }
+}
+
+fn junction_scan(segs: &[Seg]) -> Vec<(i64, i64)> {
     let mut points: Vec<(i64, i64)> = segs.iter().flat_map(|&(a, b)| [a, b]).collect();
     points.sort_unstable();
     points.dedup();
@@ -279,25 +290,157 @@ fn junctions(segs: &[Seg]) -> Vec<(i64, i64)> {
     points
 }
 
+/// Same points as [`junction_scan`] for axis-aligned segments, found by binary
+/// search over the endpoints sorted by (x, y) and by (y, x).
+fn junction_sweep(segs: &[Seg]) -> Vec<(i64, i64)> {
+    // A zero-length segment touches its point once.
+    let mut ends: Vec<(i64, i64)> = segs
+        .iter()
+        .flat_map(|&(a, b)| [Some(a), (b != a).then_some(b)])
+        .flatten()
+        .collect();
+    ends.sort_unstable();
+    let mut degree: Vec<u32> = ends
+        .chunk_by(|p, q| p == q)
+        .map(|r| r.len() as u32)
+        .collect();
+    ends.dedup();
+    let points = ends;
+    let mut by_y: Vec<((i64, i64), usize)> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| ((y, x), i))
+        .collect();
+    by_y.sort_unstable();
+    // Endpoints strictly inside a segment gain two wire directions.
+    for &(a, b) in segs {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if a.0 == b.0 {
+            let start = points.partition_point(|&p| p <= lo);
+            let end = start + points[start..].partition_point(|&p| p < hi);
+            degree[start..end].iter_mut().for_each(|d| *d += 2);
+        } else {
+            let start = by_y.partition_point(|&(q, _)| q <= (lo.1, lo.0));
+            let end = start + by_y[start..].partition_point(|&(q, _)| q < (hi.1, hi.0));
+            for &(_, i) in &by_y[start..end] {
+                degree[i] += 2;
+            }
+        }
+    }
+    points
+        .into_iter()
+        .zip(degree)
+        .filter(|&(_, d)| d >= 3)
+        .map(|(p, _)| p)
+        .collect()
+}
+
 /// Left-edge interval packing. Returns a track per interval and the track
 /// count; intervals on one track keep at least `gap` between them.
 fn pack(intervals: &[(i64, i64)], gap: i64) -> (Vec<usize>, usize) {
     let mut order: Vec<usize> = (0..intervals.len()).collect();
     order.sort_by_key(|&i| (intervals[i], i));
-    let mut track_ends: Vec<i64> = Vec::new();
+    // Intervals come in by start, so a track that is free stays free: the
+    // lowest free track is the first fit.
+    let mut busy: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
+    let mut free: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    let mut count = 0;
     let mut tracks = vec![0; intervals.len()];
     for i in order {
         let (lo, hi) = intervals[i];
-        match track_ends.iter().position(|&end| end + gap <= lo) {
-            Some(t) => {
-                track_ends[t] = hi;
-                tracks[i] = t;
-            }
+        while let Some(&Reverse((end, t))) = busy.peek()
+            && end + gap <= lo
+        {
+            busy.pop();
+            free.push(Reverse(t));
+        }
+        let t = match free.pop() {
+            Some(Reverse(t)) => t,
             None => {
-                tracks[i] = track_ends.len();
-                track_ends.push(hi);
+                count += 1;
+                count - 1
             }
+        };
+        tracks[i] = t;
+        busy.push(Reverse((hi, t)));
+    }
+    (tracks, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// xorshift64, for repeatable inputs without a dependency.
+    fn rng(mut s: u64) -> impl FnMut(i64) -> i64 {
+        move |n| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n as u64) as i64
         }
     }
-    (tracks, track_ends.len())
+
+    /// The linear first fit `pack` replaced.
+    fn first_fit(intervals: &[(i64, i64)], gap: i64) -> (Vec<usize>, usize) {
+        let mut order: Vec<usize> = (0..intervals.len()).collect();
+        order.sort_by_key(|&i| (intervals[i], i));
+        let mut track_ends: Vec<i64> = Vec::new();
+        let mut tracks = vec![0; intervals.len()];
+        for i in order {
+            let (lo, hi) = intervals[i];
+            match track_ends.iter().position(|&end| end + gap <= lo) {
+                Some(t) => {
+                    track_ends[t] = hi;
+                    tracks[i] = t;
+                }
+                None => {
+                    tracks[i] = track_ends.len();
+                    track_ends.push(hi);
+                }
+            }
+        }
+        (tracks, track_ends.len())
+    }
+
+    #[test]
+    fn pack_matches_first_fit() {
+        let mut next = rng(7);
+        for _ in 0..500 {
+            let gap = next(3);
+            let intervals: Vec<(i64, i64)> = (0..next(60))
+                .map(|_| {
+                    let lo = next(40);
+                    (lo, lo + next(8))
+                })
+                .collect();
+            assert_eq!(pack(&intervals, gap), first_fit(&intervals, gap));
+        }
+    }
+
+    /// Random axis-aligned segments on a 12 x 12 grid: T-junctions,
+    /// crossings, collinear overlaps, reversed and zero-length segments.
+    #[test]
+    fn junction_sweep_matches_scan() {
+        let mut next = rng(0x9e37_79b9_7f4a_7c15);
+        let mut found = 0;
+        for _ in 0..300 {
+            let segs: Vec<Seg> = (0..33 + next(40))
+                .map(|_| {
+                    let (x, y, d) = (next(12), next(12), next(6));
+                    let b = if next(2) == 0 { (x + d, y) } else { (x, y + d) };
+                    if next(2) == 0 {
+                        ((x, y), b)
+                    } else {
+                        (b, (x, y))
+                    }
+                })
+                .collect();
+            let expected = junction_scan(&segs);
+            found += expected.len();
+            assert_eq!(junction_sweep(&segs), expected);
+            assert_eq!(junctions(&segs), expected);
+        }
+        assert!(found > 0);
+    }
 }
