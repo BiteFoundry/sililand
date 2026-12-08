@@ -1,18 +1,19 @@
 //! Pure-Rust LEF/DEF readers producing a flat [`PhysicalLayout`] in chip
 //! coordinates (`+Y` up, μm).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
+use crate::phys::pdk::UsedLayers;
 use crate::phys::{
     Affine2d, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef,
     PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
-use crate::scene::{Aabb, Anchor, LayerId, Point};
+use crate::scene::{Aabb, Anchor, Point};
 
 /// Width of regular `NETS` wiring, which DEF leaves to the LEF routing rule.
 const DEFAULT_WIRE_WIDTH_UM: f64 = 0.2;
@@ -157,11 +158,34 @@ fn lef_geometry(t: &mut Tokens) -> Result<Vec<(SmolStr, Aabb)>> {
 /// Reads a DEF file. With a LEF macro, components get their real outline, pins and
 /// obstructions; without one, only the placement origin and instance name are drawn.
 pub fn load_def(path: &Path, lef: Option<&LefLibrary>, pdk: PdkPreset) -> Result<PhysicalLayout> {
+    read_def(path, lef, pdk, true)
+}
+
+/// `load_def` without the R-tree, for whole-layout export.
+pub fn load_def_unindexed(
+    path: &Path,
+    lef: Option<&LefLibrary>,
+    pdk: PdkPreset,
+) -> Result<PhysicalLayout> {
+    read_def(path, lef, pdk, false)
+}
+
+fn read_def(
+    path: &Path,
+    lef: Option<&LefLibrary>,
+    pdk: PdkPreset,
+    index: bool,
+) -> Result<PhysicalLayout> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("cannot read DEF file {}", path.display()))?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    parse_def(&text, &stem, lef, pdk)
-        .with_context(|| format!("invalid DEF file {}", path.display()))
+    let mut layout = parse_def(&text, &stem, lef, pdk)
+        .with_context(|| format!("invalid DEF file {}", path.display()))?;
+    drop(text);
+    if index {
+        layout.cells[0].build_index();
+    }
+    Ok(layout)
 }
 
 fn parse_def(
@@ -174,7 +198,7 @@ fn parse_def(
         lef,
         dbu: 1000.0,
         pdk: PdkStack::from_preset(pdk),
-        used: HashSet::new(),
+        used: UsedLayers::default(),
         shapes: Vec::new(),
         components: Vec::new(),
         nets: Vec::new(),
@@ -213,12 +237,12 @@ fn parse_def(
             }
         }
     }
-    let top = PhysCellDef::new(title.clone(), b.shapes, Vec::new());
+    let top = PhysCellDef::new_unindexed(title.clone(), b.shapes, Vec::new());
     Ok(PhysicalLayout {
         title,
         top_cell: 0,
         bounds: chip_aabb_to_world(top.local_bbox),
-        layers: b.pdk.used_layers(&b.used),
+        layers: b.pdk.used_layers(&b.used.to_set()),
         cells: vec![top],
         components: b.components,
         nets: b.nets,
@@ -248,7 +272,7 @@ struct DefBuilder<'l> {
     /// DEF database units per micron.
     dbu: f64,
     pdk: PdkStack,
-    used: HashSet<LayerId>,
+    used: UsedLayers,
     shapes: Vec<PhysShape>,
     components: Vec<PhysComponentMeta>,
     nets: Vec<PhysNetMeta>,

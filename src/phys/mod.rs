@@ -14,12 +14,12 @@ use smol_str::SmolStr;
 use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
 
 pub use cross_probe::CrossProbeMap;
-pub use def_lef::{LefLibrary, load_def, load_lef};
+pub use def_lef::{LefLibrary, load_def, load_def_unindexed, load_lef};
 pub use flow::{
     FlowConfig, FlowEvent, FlowHandle, FlowLog, FlowRun, FlowSnapshot, FlowStage, FlowTool,
     SharedLog,
 };
-pub use gds::load_gds;
+pub use gds::{load_gds, load_gds_unindexed};
 pub use pdk::{PdkPreset, PdkStack};
 
 /// Reference from a physical shape back to a DEF/GDS component or net.
@@ -116,15 +116,18 @@ pub struct PhysCellDef {
 
 impl PhysCellDef {
     pub fn new(name: impl Into<SmolStr>, shapes: Vec<PhysShape>, refs: Vec<CellRef>) -> Self {
-        let indexed: Vec<IndexedShape> = shapes
-            .iter()
-            .enumerate()
-            .map(|(index, s)| IndexedShape {
-                index,
-                bbox: s.bbox,
-            })
-            .collect();
-        let shape_tree = RTree::bulk_load(indexed);
+        let mut cell = Self::new_unindexed(name, shapes, refs);
+        cell.build_index();
+        cell
+    }
+
+    /// A cell with an empty `shape_tree`, for whole-cell walks such as SVG
+    /// export; `build_index` fills it for viewport queries.
+    pub fn new_unindexed(
+        name: impl Into<SmolStr>,
+        shapes: Vec<PhysShape>,
+        refs: Vec<CellRef>,
+    ) -> Self {
         let mut local_bbox: Option<Aabb> = None;
         for s in &shapes {
             local_bbox = Some(match local_bbox {
@@ -142,9 +145,23 @@ impl PhysCellDef {
             name: name.into(),
             local_bbox: local_bbox.unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0)),
             shapes,
-            shape_tree,
+            shape_tree: RTree::new(),
             refs,
         }
+    }
+
+    /// Bulk-loads `shape_tree` from `shapes`.
+    pub fn build_index(&mut self) {
+        let indexed = self
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(index, s)| IndexedShape {
+                index,
+                bbox: s.bbox,
+            })
+            .collect();
+        self.shape_tree = RTree::bulk_load(indexed);
     }
 }
 
@@ -179,6 +196,24 @@ pub struct PhysicalLayout {
     pub cells: Vec<PhysCellDef>,
     pub components: Vec<PhysComponentMeta>,
     pub nets: Vec<PhysNetMeta>,
+}
+
+impl PhysicalLayout {
+    /// Component `id`: its index when ids are dense, a search when they are not.
+    pub fn component(&self, id: u32) -> Option<&PhysComponentMeta> {
+        self.components
+            .get(id as usize)
+            .filter(|c| c.id == id)
+            .or_else(|| self.components.iter().find(|c| c.id == id))
+    }
+
+    /// Net `id`: its index when ids are dense, a search when they are not.
+    pub fn net(&self, id: u32) -> Option<&PhysNetMeta> {
+        self.nets
+            .get(id as usize)
+            .filter(|n| n.id == id)
+            .or_else(|| self.nets.iter().find(|n| n.id == id))
+    }
 }
 
 /// Converts a chip-space point (`+Y` up, μm) into screen-world coordinates (`+Y` down).

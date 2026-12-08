@@ -47,6 +47,8 @@ pub struct PdkStack {
     pub layers: Vec<Layer>,
     gds_map: HashMap<(i16, i16), LayerId>,
     def_map: HashMap<String, LayerId>,
+    /// DEF/LEF names as written, so repeated names skip the lowercase lookup.
+    def_exact: HashMap<String, LayerId>,
     next_id: u32,
     next_z: i32,
 }
@@ -59,6 +61,7 @@ impl PdkStack {
             layers: Vec::with_capacity(file.layers.len()),
             gds_map: HashMap::new(),
             def_map: HashMap::new(),
+            def_exact: HashMap::new(),
             next_id: LayerId::PHYS_BASE.0,
             next_z: 0,
         };
@@ -87,12 +90,19 @@ impl PdkStack {
     /// Preset layer for a DEF/LEF name or alias (case-insensitive); an unknown
     /// name gets a new layer under that name.
     pub fn resolve_def(&mut self, name: &str) -> LayerId {
-        let key = name.to_ascii_lowercase();
-        if let Some(&id) = self.def_map.get(&key) {
+        if let Some(&id) = self.def_exact.get(name) {
             return id;
         }
-        let id = self.push_layer(SmolStr::new(name), self.next_z, auto_color(&key));
-        self.def_map.insert(key, id);
+        let key = name.to_ascii_lowercase();
+        let id = match self.def_map.get(&key) {
+            Some(&id) => id,
+            None => {
+                let id = self.push_layer(SmolStr::new(name), self.next_z, auto_color(&key));
+                self.def_map.insert(key, id);
+                id
+            }
+        };
+        self.def_exact.insert(name.to_string(), id);
         id
     }
 
@@ -122,6 +132,27 @@ impl PdkStack {
             opacity: 255,
         });
         id
+    }
+}
+
+/// Layers a loader has drawn on, flagged by `LayerId` index.
+#[derive(Debug, Default)]
+pub(crate) struct UsedLayers(Vec<bool>);
+
+impl UsedLayers {
+    pub(crate) fn insert(&mut self, id: LayerId) {
+        let i = id.index();
+        if self.0.len() <= i {
+            self.0.resize(i + 1, false);
+        }
+        self.0[i] = true;
+    }
+
+    pub(crate) fn to_set(&self) -> HashSet<LayerId> {
+        (0..self.0.len())
+            .filter(|&i| self.0[i])
+            .map(|i| LayerId(i as u32))
+            .collect()
     }
 }
 
