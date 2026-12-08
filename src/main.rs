@@ -6,7 +6,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::Design;
 use sililand::phys::{
-    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PhysicalLayout, load_def, load_gds, load_lef,
+    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PhysicalLayout, load_def, load_def_unindexed,
+    load_gds, load_gds_unindexed, load_lef,
 };
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
@@ -234,7 +235,8 @@ fn main() -> Result<()> {
             layers,
         }) => {
             let (scene, routed) = if let Some(file) = layout_file(&load) {
-                let phys = load_layout(file, &lef, load.top.as_deref(), pdk)?;
+                // Export walks every shape, so it skips the viewport R-trees.
+                let phys = load_layout(file, &lef, load.top.as_deref(), pdk, false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 (phys.export_scene(filter)?, String::new())
             } else {
@@ -282,7 +284,7 @@ fn main() -> Result<()> {
 
 fn open(view: ViewArgs) -> Result<()> {
     if let Some(file) = layout_file(&view.load) {
-        let phys = load_layout(file, &[], view.load.top.as_deref(), PdkArg::Sky130)?;
+        let phys = load_layout(file, &[], view.load.top.as_deref(), PdkArg::Sky130, true)?;
         return tui::run_layout(phys, None, view.surface);
     }
     let design = load_design(&view.load)?;
@@ -290,7 +292,7 @@ fn open(view: ViewArgs) -> Result<()> {
 }
 
 fn open_layout(args: LayoutArgs) -> Result<()> {
-    let phys = load_layout(&args.file, &args.lef, args.top.as_deref(), args.pdk)?;
+    let phys = load_layout(&args.file, &args.lef, args.top.as_deref(), args.pdk, true)?;
     let rtl = if args.rtl.is_empty() {
         None
     } else {
@@ -311,6 +313,14 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
 /// as the Verilog inputs.
 fn open_flow(args: FlowArgs) -> Result<()> {
+    let surface = args.surface;
+    let (config, design) = flow_setup(args)?;
+    tui::run_flow(config, design, surface)
+}
+
+/// The flow's config and the design shown beside it. Verilog inputs shown
+/// without `--rtl` also give LibreLane its `DESIGN_NAME`, so they are parsed once.
+fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
     let tool = match args.tool {
         ToolArg::Auto => FlowTool::detect(&args.inputs)?,
         ToolArg::Librelane => FlowTool::LibreLane,
@@ -320,12 +330,11 @@ fn open_flow(args: FlowArgs) -> Result<()> {
         p.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("v") || e.eq_ignore_ascii_case("sv"))
     };
-    let rtl = if !args.rtl.is_empty() {
-        args.rtl
-    } else if args.inputs.iter().all(verilog) {
+    let rtl_is_input = args.rtl.is_empty() && args.inputs.iter().all(verilog);
+    let rtl = if rtl_is_input {
         args.inputs.clone()
     } else {
-        Vec::new()
+        args.rtl
     };
     let design = (!rtl.is_empty())
         .then(|| {
@@ -338,10 +347,14 @@ fn open_flow(args: FlowArgs) -> Result<()> {
             })
         })
         .transpose()?;
+    let top = args.top.or_else(|| {
+        let d = design.as_ref().filter(|_| rtl_is_input)?;
+        Some(d.module(d.primary_top()?).name.to_string())
+    });
     let config = FlowConfig {
         tool,
         inputs: args.inputs,
-        top: args.top,
+        top,
         include_dirs: args.include_dirs,
         defines: args.defines,
         run_dir: args.run_dir,
@@ -349,7 +362,7 @@ fn open_flow(args: FlowArgs) -> Result<()> {
         pdk: args.pdk.preset(),
         path_env: None,
     };
-    tui::run_flow(config, design, args.surface)
+    Ok((config, design))
 }
 
 /// The single `.gds`, `.gds2` or `.def` input, opened as a physical layout.
@@ -368,12 +381,14 @@ fn layout_file(load: &LoadConfig) -> Option<&Path> {
     }
 }
 
-/// Reads a DEF layout with its LEF libraries, or a GDSII layout.
+/// Reads a DEF layout with its LEF libraries, or a GDSII layout; `index`
+/// builds the R-trees that viewport queries need.
 fn load_layout(
     file: &Path,
     lef: &[PathBuf],
     top: Option<&str>,
     pdk: PdkArg,
+    index: bool,
 ) -> Result<PhysicalLayout> {
     let pdk = pdk.preset();
     if file
@@ -385,9 +400,11 @@ fn load_layout(
         } else {
             Some(load_lef(lef)?)
         };
-        load_def(file, lib.as_ref(), pdk)
+        let load = if index { load_def } else { load_def_unindexed };
+        load(file, lib.as_ref(), pdk)
     } else {
-        load_gds(file, top, pdk)
+        let load = if index { load_gds } else { load_gds_unindexed };
+        load(file, top, pdk)
     }
 }
 
@@ -397,4 +414,40 @@ fn load_design(config: &LoadConfig) -> Result<Design> {
         eprintln!("warning: {}", tui::describe(d));
     }
     Ok(design)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flow_args(args: &[&str]) -> FlowArgs {
+        match Cli::try_parse_from(args).unwrap().command {
+            Some(Command::Flow(args)) => args,
+            other => panic!("not a flow command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flow_top_comes_from_the_verilog_inputs_only_without_rtl() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let v = format!("{root}/fixtures/verilog/02_alu_hier.v");
+        let json = format!("{root}/fixtures/yosys/02_counter_rtl.json");
+        let top_of = |d: &Design| d.module(d.primary_top().unwrap()).name.to_string();
+
+        // The parsed inputs name DESIGN_NAME, so LibreLane's config skips a second parse.
+        let (config, design) = flow_setup(flow_args(&["sililand", "flow", &v])).unwrap();
+        assert_eq!(config.top.as_deref(), Some("alu_top"));
+        assert_eq!(top_of(&design.unwrap()), "alu_top");
+
+        // --rtl shows another design; its top must not become DESIGN_NAME.
+        let (config, design) =
+            flow_setup(flow_args(&["sililand", "flow", &v, "--rtl", &json])).unwrap();
+        assert_eq!(config.top, None);
+        assert_ne!(top_of(&design.unwrap()), "alu_top");
+
+        // An explicit --top always wins.
+        let (config, _) =
+            flow_setup(flow_args(&["sililand", "flow", &v, "--top", "alu_core"])).unwrap();
+        assert_eq!(config.top.as_deref(), Some("alu_core"));
+    }
 }

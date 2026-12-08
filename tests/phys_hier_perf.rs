@@ -429,9 +429,7 @@ fn rotated_sref_and_placement_refs_resolve_without_touching_cells() {
     assert_eq!(count(&scene, DesignRef::PhysicalNet(5)), 2, "own ref wins");
 
     let mut xprobe = CrossProbeMap::default();
-    xprobe
-        .phys_to_rtl
-        .insert(PhysRef::Component(8), DesignRef::Instance(InstanceId(3)));
+    xprobe.insert_phys(PhysRef::Component(8), DesignRef::Instance(InstanceId(3)));
     let scene = chip.query_viewport(chip.bounds, 4.0, None, Some(&xprobe));
     assert_eq!(count(&scene, DesignRef::PhysicalCell(7)), 1);
     assert_eq!(count(&scene, DesignRef::Instance(InstanceId(3))), 1);
@@ -611,6 +609,48 @@ fn bounds_of_finds_off_screen_components_and_nets() {
         .rtl_to_phys
         .insert(rtl, vec![PhysRef::Component(1), PhysRef::Net(4)]);
     assert_eq!(chip.bounds_of(rtl, Some(&xprobe)), Some(far.union(wire)));
+}
+
+#[test]
+fn component_and_net_lookup_by_dense_and_sparse_ids() {
+    let comp = |id: u32| PhysComponentMeta {
+        id,
+        inst_name: format!("u{id}").into(),
+        macro_name: "inv".into(),
+        bbox: Aabb::new(0.0, 0.0, 1.0, 1.0),
+        origin_um: Point::new(0.0, 0.0),
+        orient: "N".into(),
+        has_lef_size: false,
+    };
+    let net = |id: u32| PhysNetMeta {
+        id,
+        net_name: format!("n{id}").into(),
+        bbox: None,
+    };
+    let mut chip = layout(vec![PhysCellDef::new("top", vec![], vec![])]);
+
+    // Dense: id == index, as the DEF and GDS loaders number them.
+    chip.components = (0..3).map(comp).collect();
+    chip.nets = (0..3).map(net).collect();
+    for id in 0..3 {
+        assert_eq!(chip.component(id).unwrap().id, id);
+        assert_eq!(chip.net(id).unwrap().id, id);
+    }
+    assert!(chip.component(3).is_none() && chip.net(3).is_none());
+
+    // Sparse: ids out of step with their index are still found.
+    chip.components = vec![comp(7), comp(1)];
+    chip.nets = vec![net(4), net(9)];
+    assert_eq!(chip.component(7).unwrap().inst_name, "u7");
+    assert_eq!(chip.component(1).unwrap().inst_name, "u1");
+    assert_eq!(chip.net(4).unwrap().net_name, "n4");
+    assert_eq!(chip.net(9).unwrap().net_name, "n9");
+    for id in [0, 2, 5] {
+        assert!(
+            chip.component(id).is_none() && chip.net(id).is_none(),
+            "{id}"
+        );
+    }
 }
 
 // ------------------------------------------- 100k+ polygon GDSII performance

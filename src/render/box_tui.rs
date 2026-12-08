@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -139,17 +137,18 @@ pub fn render_box(
         camera,
         area,
         buf,
-        wires: HashMap::new(),
+        wires: vec![WireCell::default(); usize::from(area.width) * usize::from(area.height)],
     };
+    let layers = scene.layer_lookup();
     let mut prev_layer = None;
     for item in scene.visible_items_in(view) {
         if item.layer.is_layout() && prev_layer != Some(item.layer) {
             // Keep metal layers independent so un-via'd M1/M2 crossings do not
             // fuse into a junction glyph.
-            painter.wires.clear();
+            painter.wires.fill(WireCell::default());
         }
         prev_layer = Some(item.layer);
-        let layer_op = scene.layer_opacity(item.layer);
+        let layer_op = layers.opacity(item.layer);
         let apply_op = |c: Rgba| {
             let c = c.with_opacity(layer_op);
             if c.a < 255 {
@@ -253,7 +252,7 @@ pub(super) fn draw_label(
         camera,
         area,
         buf,
-        wires: HashMap::new(),
+        wires: Vec::new(),
     }
     .label(pos, text, anchor, style);
 }
@@ -262,7 +261,8 @@ struct Painter<'a> {
     camera: &'a Camera,
     area: Rect,
     buf: &'a mut Buffer,
-    wires: HashMap<(i32, i32), WireCell>,
+    /// One cell per area cell, row-major; empty when only labels are drawn.
+    wires: Vec<WireCell>,
 }
 
 impl Painter<'_> {
@@ -302,6 +302,12 @@ impl Painter<'_> {
             ["┌", "┐", "└", "┘", "─", "│"]
         };
         for y in self.clip(y0, y1, false) {
+            if !filled && y != y0 && y != y1 {
+                // Only the two sides of an unfilled rect's middle rows.
+                self.put(x0, y, g[5], style);
+                self.put(x1, y, g[5], style);
+                continue;
+            }
             for x in self.clip(x0, x1, true) {
                 let glyph = match (x == x0, x == x1, y == y0, y == y1) {
                     (true, _, true, _) => g[0],
@@ -310,8 +316,7 @@ impl Painter<'_> {
                     (_, true, _, true) => g[3],
                     (_, _, true, _) | (_, _, _, true) => g[4],
                     (true, _, _, _) | (_, true, _, _) => g[5],
-                    _ if filled => " ",
-                    _ => continue,
+                    _ => " ",
                 };
                 self.put(x, y, glyph, style);
             }
@@ -347,9 +352,16 @@ impl Painter<'_> {
         } else {
             (UP, DOWN)
         };
+        let (ax, ay) = (i32::from(self.area.x), i32::from(self.area.y));
+        let (w, h) = (i32::from(self.area.width), i32::from(self.area.height));
         for i in self.clip(lo, hi, horizontal) {
             let (x, y) = if horizontal { (i, fixed) } else { (fixed, i) };
-            let cell = self.wires.entry((x, y)).or_default();
+            // `clip` bounds the run's own axis; a run off the area's other
+            // axis has nothing to draw.
+            if !(ay..ay + h).contains(&y) || !(ax..ax + w).contains(&x) {
+                continue;
+            }
+            let cell = &mut self.wires[(y - ay) as usize * w as usize + (x - ax) as usize];
             if i > lo {
                 cell.dirs |= back;
             }

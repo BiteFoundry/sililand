@@ -10,12 +10,13 @@ pub mod raster;
 use anyhow::{Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::picker::{Capability, Picker};
 
 pub use braille::BrailleSurface;
 pub use gfx::GfxSurface;
 pub use halfblock::HalfBlockSurface;
-pub use minimap::render_minimap;
+pub use minimap::{MinimapCache, render_minimap};
 pub use raster::rasterize_scene;
 
 use crate::ir::DesignRef;
@@ -65,6 +66,14 @@ pub trait RenderSurface {
         area: Rect,
         buf: &mut Buffer,
     );
+
+    /// Names the scene the next `render` draws: equal non-zero generations
+    /// mean an unchanged scene (items and layers). 0 means unknown.
+    fn set_scene_generation(&mut self, _generation: u64) {}
+
+    /// Whether an overlay will be drawn over the canvas after the next
+    /// `render`.
+    fn set_overlay_obscured(&mut self, _obscured: bool) {}
 }
 
 #[derive(Debug, Default)]
@@ -103,7 +112,13 @@ impl TerminalCaps {
     /// Queries the terminal over stdio. Call before reading input events:
     /// the replies arrive on stdin.
     pub fn probe() -> Self {
-        match Picker::from_query_stdio() {
+        let options = QueryStdioOptions {
+            kitty_compression: true,
+            #[cfg(not(windows))]
+            kitty_shared_memory_object: QueryStdioOptions::probe_kitty_smo(),
+            ..QueryStdioOptions::default()
+        };
+        match Picker::from_query_stdio_with_options(options) {
             Ok(picker) => Self {
                 in_tmux: picker.tmux_detected() || Self::from_env().in_tmux,
                 kitty: picker.capabilities().contains(&Capability::Kitty),

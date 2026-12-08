@@ -623,3 +623,29 @@ fn run_yosys_reads_paths_with_spaces_and_reports_failures() {
     fs::remove_dir_all(&inc).unwrap();
     fs::remove_dir_all(&src).unwrap();
 }
+
+#[test]
+fn sparse_bit_ids_give_the_same_design() {
+    // Odd IDs moved far past the module's bit count take the sparse lookup.
+    fn spread(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    match item.as_u64() {
+                        Some(id) if id % 2 == 1 => *item = (id + (1 << 40)).into(),
+                        _ => spread(item),
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => map.values_mut().for_each(spread),
+            _ => {}
+        }
+    }
+    for name in ["01_alu_gates.json", "02_counter_rtl.json"] {
+        let text = fs::read_to_string(fixture(name)).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        spread(&mut json);
+        let sparse = parse_text(&format!("sparse-{name}"), &json.to_string(), None).unwrap();
+        assert_eq!(sparse, load(name), "{name}");
+    }
+}

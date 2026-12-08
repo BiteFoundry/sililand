@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sililand::ir::DesignRef;
+use sililand::ir::{DesignRef, InstanceId};
 use sililand::phys::{
     CrossProbeMap, LefLibrary, PdkPreset, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef,
     PhysicalLayout, load_def, load_lef, world_aabb_to_chip,
@@ -456,7 +456,41 @@ fn cross_probe_maps_alu_top_both_ways() {
         let id = net(&layout, name).id;
         assert_eq!(map.resolve(PhysRef::Net(id)), DesignRef::PhysicalNet(id));
     }
-    assert_eq!(map.phys_to_rtl.len(), 3 + 10);
+    assert_eq!(map.phys_len(), 3 + 10);
+}
+
+#[test]
+fn cross_probe_map_insert_overwrites_and_resolves_sparse_ids() {
+    let (a, b) = (
+        DesignRef::Instance(InstanceId(1)),
+        DesignRef::Instance(InstanceId(2)),
+    );
+    let mut map = CrossProbeMap::default();
+    map.insert_phys(PhysRef::Component(5), a);
+    map.insert_phys(PhysRef::Net(9), b);
+    assert_eq!(map.phys_len(), 2);
+    // Replacing a match does not count it twice.
+    map.insert_phys(PhysRef::Component(5), b);
+    assert_eq!(map.phys_len(), 2);
+    assert_eq!(map.resolve(PhysRef::Component(5)), b);
+    assert_eq!(map.resolve(PhysRef::Net(9)), b);
+    // Ids before, between and past the matched ones resolve to themselves.
+    for id in [0, 4, 6, 9, 1000] {
+        if id != 9 {
+            assert_eq!(
+                map.resolve(PhysRef::Net(id)),
+                DesignRef::PhysicalNet(id),
+                "{id}"
+            );
+        }
+        if id != 5 {
+            assert_eq!(
+                map.resolve(PhysRef::Component(id)),
+                DesignRef::PhysicalCell(id),
+                "{id}"
+            );
+        }
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::ir::{Design, DesignRef, InstanceId, ModuleId};
@@ -6,7 +7,11 @@ use crate::phys::{PhysRef, PhysicalLayout};
 #[derive(Debug, Clone, Default)]
 pub struct CrossProbeMap {
     pub module_id: Option<ModuleId>,
-    pub phys_to_rtl: HashMap<PhysRef, DesignRef>,
+    /// RTL match per component / net id; `None` where there is none.
+    comp_to_rtl: Vec<Option<DesignRef>>,
+    net_to_rtl: Vec<Option<DesignRef>>,
+    /// Populated slots of `comp_to_rtl` and `net_to_rtl`.
+    phys_count: usize,
     pub rtl_to_phys: HashMap<DesignRef, Vec<PhysRef>>,
 }
 
@@ -24,7 +29,7 @@ impl CrossProbeMap {
             ..Self::default()
         };
 
-        let insts: HashMap<String, InstanceId> = module
+        let insts: HashMap<Cow<'_, str>, InstanceId> = module
             .instances
             .iter()
             .map(|i| (plain(&i.name), i.id))
@@ -53,7 +58,7 @@ impl CrossProbeMap {
         }
 
         // Ports go in first so a net of the same name replaces them.
-        let nets: HashMap<String, DesignRef> = module
+        let nets: HashMap<Cow<'_, str>, DesignRef> = module
             .ports
             .iter()
             .map(|p| (plain(&p.name), DesignRef::Port(module_id, p.id)))
@@ -77,6 +82,7 @@ impl CrossProbeMap {
             map.link(phys, rtl);
             // Schematic port pins select the port, so it finds the routed net too.
             if let DesignRef::Net(_, id) = rtl
+                && module.net(id).is_port
                 && let Some(port) = module.find_port(&module.net(id).name)
             {
                 map.rtl_to_phys
@@ -89,22 +95,45 @@ impl CrossProbeMap {
     }
 
     pub fn resolve(&self, r: PhysRef) -> DesignRef {
-        if let Some(&rtl) = self.phys_to_rtl.get(&r) {
-            return rtl;
+        let (table, id, own) = match r {
+            PhysRef::Component(id) => (&self.comp_to_rtl, id, DesignRef::PhysicalCell(id)),
+            PhysRef::Net(id) => (&self.net_to_rtl, id, DesignRef::PhysicalNet(id)),
+        };
+        table.get(id as usize).copied().flatten().unwrap_or(own)
+    }
+
+    /// Sets the RTL match of `phys`, replacing an earlier one.
+    pub fn insert_phys(&mut self, phys: PhysRef, rtl: DesignRef) {
+        let (table, id) = match phys {
+            PhysRef::Component(id) => (&mut self.comp_to_rtl, id),
+            PhysRef::Net(id) => (&mut self.net_to_rtl, id),
+        };
+        let i = id as usize;
+        if table.len() <= i {
+            table.resize(i + 1, None);
         }
-        match r {
-            PhysRef::Component(id) => DesignRef::PhysicalCell(id),
-            PhysRef::Net(id) => DesignRef::PhysicalNet(id),
+        if table[i].replace(rtl).is_none() {
+            self.phys_count += 1;
         }
     }
 
+    /// Number of components and nets with an RTL match.
+    pub fn phys_len(&self) -> usize {
+        self.phys_count
+    }
+
     fn link(&mut self, phys: PhysRef, rtl: DesignRef) {
-        self.phys_to_rtl.insert(phys, rtl);
+        self.insert_phys(phys, rtl);
         self.rtl_to_phys.entry(rtl).or_default().push(phys);
     }
 }
 
 /// Name with DEF/Verilog escapes removed (`\\u_alu`, `alu_result\\[0\\]`).
-fn plain(name: &str) -> String {
-    name.trim().replace('\\', "")
+fn plain(name: &str) -> Cow<'_, str> {
+    let trimmed = name.trim();
+    if trimmed.contains('\\') {
+        Cow::Owned(trimmed.replace('\\', ""))
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }

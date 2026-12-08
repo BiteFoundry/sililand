@@ -51,6 +51,16 @@ pub fn parse_verilog(opts: &ParseOptions) -> Result<Design> {
                 .push(diagnostic(&path, err, &mut sources)),
         }
     }
+    // Parsing an empty string clears sv-parser's thread-local packrat cache,
+    // which otherwise keeps ~160 MB alive after a large design.
+    let _ = sv_parser::parse_sv_str(
+        "",
+        Path::new(""),
+        &HashMap::new(),
+        &[] as &[PathBuf],
+        false,
+        false,
+    );
     if design.modules.is_empty() {
         let inputs: Vec<String> = opts.paths.iter().map(|p| p.display().to_string()).collect();
         let mut msg = format!(
@@ -86,9 +96,17 @@ fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
 fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
     for entry in entries {
-        let path = entry?.path();
-        if path.is_dir() {
-            walk_dir(&path, out)?;
+        let entry = entry?;
+        let path = entry.path();
+        // Symlinks are not followed, so a link back up cannot loop. Hidden and
+        // tool output directories (`runs`, `build`, `target`) hold generated
+        // netlists, not sources.
+        if entry.file_type()?.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with('.') && !matches!(&*name, "runs" | "build" | "target") {
+                walk_dir(&path, out)?;
+            }
         } else if matches!(path.extension().and_then(|e| e.to_str()), Some("v" | "sv")) {
             out.push(path);
         }
@@ -96,22 +114,29 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Original source text per file, for turning byte offsets into line/column.
+/// Line start offsets and byte length per file, for turning byte offsets
+/// into line/column.
 #[derive(Default)]
-struct Sources(HashMap<PathBuf, String>);
+struct Sources(HashMap<PathBuf, (Vec<usize>, usize)>);
 
 impl Sources {
     fn line_col(&mut self, path: &Path, offset: usize) -> (usize, usize) {
-        let text = self
-            .0
-            .entry(path.to_path_buf())
-            .or_insert_with(|| fs::read_to_string(path).unwrap_or_default());
-        let before = text.get(..offset).unwrap_or(text);
-        let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-        (
-            before.matches('\n').count() + 1,
-            before.len() - line_start + 1,
-        )
+        let (starts, len) = match self.0.get(path) {
+            Some(index) => index,
+            None => {
+                let text = fs::read_to_string(path).unwrap_or_default();
+                let starts = std::iter::once(0)
+                    .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect();
+                &*self
+                    .0
+                    .entry(path.to_path_buf())
+                    .or_insert((starts, text.len()))
+            }
+        };
+        let offset = offset.min(*len);
+        let line = starts.partition_point(|&start| start <= offset);
+        (line, offset - starts[line - 1] + 1)
     }
 
     fn span(&mut self, tree: &SyntaxTree, locate: Option<&Locate>) -> Option<SourceSpan> {
@@ -557,4 +582,35 @@ fn select_tops(design: &Design, top: Option<&str>) -> Result<Vec<ModuleId>> {
     } else {
         tops
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_col_is_one_based_in_bytes() {
+        let path = std::env::temp_dir().join(format!("sililand-line-col-{}.v", std::process::id()));
+        // Bytes: a b \n ç(2) d \n \n e f, 10 in all.
+        fs::write(&path, "ab\nçd\n\nef").unwrap();
+        let mut sources = Sources::default();
+        let offsets = [0, 1, 2, 3, 5, 6, 7, 8, 10, 99];
+        let got: Vec<_> = offsets.map(|o| sources.line_col(&path, o)).into();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            got,
+            [
+                (1, 1),
+                (1, 2),
+                (1, 3),
+                (2, 1),
+                (2, 3),
+                (2, 4),
+                (3, 1),
+                (4, 1),
+                (4, 3),
+                (4, 3)
+            ]
+        );
+    }
 }

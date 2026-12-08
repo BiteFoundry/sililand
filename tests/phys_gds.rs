@@ -5,7 +5,8 @@ use gds21::{
     GdsStruct, GdsStructRef, GdsTextElem, GdsUnits,
 };
 use sililand::phys::{
-    Affine2d, CellRef, PdkPreset, PdkStack, PhysGeom, PhysicalLayout, chip_aabb_to_world, load_gds,
+    Affine2d, CellRef, PdkPreset, PdkStack, PhysGeom, PhysicalLayout, chip_aabb_to_world, load_def,
+    load_def_unindexed, load_gds, load_gds_unindexed,
 };
 use sililand::scene::{Aabb, Anchor, Point};
 use smol_str::SmolStr;
@@ -302,6 +303,35 @@ fn sample_chip_resolves_sky130_layers() {
             assert_eq!(s.bbox, s.geom.bbox());
         }
         assert_eq!(c.shape_tree.size(), c.shapes.len());
+    }
+}
+
+#[test]
+fn unindexed_loads_skip_the_r_trees_and_export_the_same_scene() {
+    let def = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout/alu_sky130.def");
+    let pdk = PdkPreset::Sky130;
+    for (indexed, unindexed) in [
+        (
+            load_sample(),
+            load_gds_unindexed(&fixture_path(), None, pdk).unwrap(),
+        ),
+        (
+            load_def(&def, None, pdk).unwrap(),
+            load_def_unindexed(&def, None, pdk).unwrap(),
+        ),
+    ] {
+        assert!(unindexed.cells.iter().any(|c| !c.shapes.is_empty()));
+        assert!(unindexed.cells.iter().all(|c| c.shape_tree.size() == 0));
+        assert!(
+            indexed
+                .cells
+                .iter()
+                .all(|c| c.shape_tree.size() == c.shapes.len())
+        );
+        assert_eq!(
+            unindexed.export_scene(None).unwrap().items,
+            indexed.export_scene(None).unwrap().items
+        );
     }
 }
 

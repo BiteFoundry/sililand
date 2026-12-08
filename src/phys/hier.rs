@@ -98,10 +98,8 @@ impl PhysicalLayout {
         };
         refs.iter()
             .filter_map(|r| match *r {
-                PhysRef::Component(id) => {
-                    self.components.iter().find(|c| c.id == id).map(|c| c.bbox)
-                }
-                PhysRef::Net(id) => self.nets.iter().find(|n| n.id == id).and_then(|n| n.bbox),
+                PhysRef::Component(id) => self.component(id).map(|c| c.bbox),
+                PhysRef::Net(id) => self.net(id).and_then(|n| n.bbox),
             })
             .reduce(Aabb::union)
     }
@@ -265,6 +263,10 @@ impl<'a> Walk<'a> {
         depth: usize,
         comp: Option<u32>,
     ) {
+        // `parent_bbox` covers every array instance in this cell's frame.
+        if local_view.is_some_and(|v| !r.parent_bbox.intersects(v)) {
+            return;
+        }
         let layout = self.layout;
         let child = &layout.cells[r.cell_idx];
         let comp = r.comp_id.or(comp);

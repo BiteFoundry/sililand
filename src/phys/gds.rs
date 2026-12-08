@@ -1,13 +1,14 @@
 //! Binary GDSII loader: converts a `gds21` library into a lazy, hierarchical
 //! `PhysicalLayout` in authentic chip coordinates (`+Y` up, μm).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 use gds21::{GdsElement, GdsLibrary, GdsPath, GdsPoint, GdsStrans, GdsStruct};
 use smol_str::SmolStr;
 
+use crate::phys::pdk::UsedLayers;
 use crate::phys::{
     Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysShape,
     PhysicalLayout, chip_aabb_to_world,
@@ -18,16 +19,29 @@ use crate::scene::{Aabb, Anchor, Point};
 const DEFAULT_PATH_WIDTH_UM: f64 = 0.1;
 
 pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    let lib = GdsLibrary::load(path)
+    read_gds(path, top, pdk, true)
+}
+
+/// `load_gds` without the per-cell R-trees, for whole-layout export.
+pub fn load_gds_unindexed(
+    path: &Path,
+    top: Option<&str>,
+    pdk: PdkPreset,
+) -> Result<PhysicalLayout> {
+    read_gds(path, top, pdk, false)
+}
+
+fn read_gds(path: &Path, top: Option<&str>, pdk: PdkPreset, index: bool) -> Result<PhysicalLayout> {
+    let mut lib = GdsLibrary::load(path)
         .map_err(|e| anyhow!("failed to read GDSII file {}: {e}", path.display()))?;
     let db_unit = lib.units.db_unit();
     let dbu = if db_unit > 0.0 { db_unit * 1e6 } else { 0.001 };
 
-    let by_name: HashMap<&str, usize> = lib
+    let by_name: HashMap<SmolStr, usize> = lib
         .structs
         .iter()
         .enumerate()
-        .map(|(i, s)| (s.name.as_str(), i))
+        .map(|(i, s)| (SmolStr::new(&s.name), i))
         .collect();
     let mut children = Vec::with_capacity(lib.structs.len());
     for s in &lib.structs {
@@ -51,13 +65,14 @@ pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<Physic
     }
 
     let mut stack = PdkStack::from_preset(pdk);
-    let mut used = HashSet::new();
+    let mut used = UsedLayers::default();
     let mut cells: Vec<PhysCellDef> = Vec::with_capacity(order.len());
     for &s in &order {
-        let st = &lib.structs[s];
+        let st = &mut lib.structs[s];
+        let elems = std::mem::take(&mut st.elems);
         let mut shapes = Vec::new();
         let mut refs = Vec::new();
-        for elem in &st.elems {
+        for elem in &elems {
             let (layer, datatype, geom) = match elem {
                 GdsElement::GdsBoundary(b) => (b.layer, b.datatype, boundary_geom(&b.xy, dbu)),
                 GdsElement::GdsBox(b) => {
@@ -117,7 +132,14 @@ pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<Physic
                 geom,
             });
         }
-        cells.push(PhysCellDef::new(st.name.as_str(), shapes, refs));
+        cells.push(PhysCellDef::new_unindexed(st.name.as_str(), shapes, refs));
+    }
+    // The R-trees are built only once the gds21 library is freed.
+    drop(lib);
+    if index {
+        for c in &mut cells {
+            c.build_index();
+        }
     }
 
     let top_cell = cells.len() - 1;
@@ -141,7 +163,7 @@ pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<Physic
     cells[top_cell].refs = top_refs;
 
     // Only layers this file draws, so the layer panel lists what is on screen.
-    let layers = stack.used_layers(&used);
+    let layers = stack.used_layers(&used.to_set());
     Ok(PhysicalLayout {
         title: cells[top_cell].name.clone(),
         top_cell,
@@ -165,7 +187,7 @@ fn ref_name(elem: &GdsElement) -> Option<&str> {
 /// (first in file order on ties).
 fn select_top(
     lib: &GdsLibrary,
-    by_name: &HashMap<&str, usize>,
+    by_name: &HashMap<SmolStr, usize>,
     children: &[Vec<usize>],
     top: Option<&str>,
     path: &Path,
@@ -335,13 +357,17 @@ fn path_geom(p: &GdsPath, dbu: f64) -> Option<PhysGeom> {
         ),
         _ => (0.0, 0.0),
     };
-    let mut xy = p.xy.clone();
-    xy.dedup();
-    if xy.len() < 2 {
+    // Centerline with repeated points dropped.
+    let mut c: Vec<Point> = Vec::with_capacity(p.xy.len());
+    for (i, q) in p.xy.iter().enumerate() {
+        if i == 0 || p.xy[i - 1] != *q {
+            c.push(um(q, dbu));
+        }
+    }
+    let n = c.len();
+    if n < 2 {
         return None;
     }
-    let mut c: Vec<Point> = xy.iter().map(|q| um(q, dbu)).collect();
-    let n = c.len();
     // Unit direction of segment `k` (from `c[k]` to `c[k + 1]`).
     let dir = |c: &[Point], k: usize| {
         let (dx, dy) = (c[k + 1].x - c[k].x, c[k + 1].y - c[k].y);
@@ -352,8 +378,8 @@ fn path_geom(p: &GdsPath, dbu: f64) -> Option<PhysGeom> {
     c[0] = Point::new(c[0].x - d0.x * begin_ext, c[0].y - d0.y * begin_ext);
     c[n - 1] = Point::new(c[n - 1].x + dn.x * end_ext, c[n - 1].y + dn.y * end_ext);
 
-    let mut left = Vec::with_capacity(2 * n);
-    let mut right = Vec::with_capacity(n);
+    // Left side forward, then right side backward, closing the ribbon.
+    let mut ring = vec![Point::new(0.0, 0.0); 2 * n];
     for i in 0..n {
         let (d_in, d_out) = (dir(&c, i.saturating_sub(1)), dir(&c, i.min(n - 2)));
         // Left-hand normals of the incoming / outgoing segments.
@@ -366,9 +392,8 @@ fn path_geom(p: &GdsPath, dbu: f64) -> Option<PhysGeom> {
         } else {
             Point::new(n_in.x * hw, n_in.y * hw)
         };
-        left.push(Point::new(c[i].x + v.x, c[i].y + v.y));
-        right.push(Point::new(c[i].x - v.x, c[i].y - v.y));
+        ring[i] = Point::new(c[i].x + v.x, c[i].y + v.y);
+        ring[2 * n - 1 - i] = Point::new(c[i].x - v.x, c[i].y - v.y);
     }
-    left.extend(right.into_iter().rev());
-    Some(PhysGeom::Polygon(left))
+    Some(PhysGeom::Polygon(ring))
 }

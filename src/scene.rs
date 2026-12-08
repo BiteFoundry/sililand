@@ -509,38 +509,94 @@ impl Scene {
         }
     }
 
+    /// `layers` indexed by id, for per-item lookups in a loop.
+    pub fn layer_lookup(&self) -> LayerLookup {
+        let len = self
+            .layers
+            .iter()
+            .map(|l| l.id.index() + 1)
+            .max()
+            .unwrap_or(0);
+        let mut props = vec![LayerProps::default(); len];
+        // Reversed so the first layer with an id wins, as in `Scene::layer`.
+        for l in self.layers.iter().rev() {
+            props[l.id.index()] = LayerProps {
+                visible: l.visible,
+                opacity: l.opacity,
+                z_order: l.z_order,
+            };
+        }
+        LayerLookup(props)
+    }
+
     pub fn visible_items_in(&self, view: Aabb) -> Vec<&SceneItem> {
+        let layers = self.layer_lookup();
         let mut out: Vec<(i32, usize, &SceneItem)> = self
             .items
             .iter()
             .enumerate()
-            .filter(|(_, item)| self.layer_visible(item.layer) && item.bounds().intersects(view))
-            .map(|(idx, item)| {
-                let z = self.layer(item.layer).map_or(0, |l| l.z_order);
-                (z, idx, item)
-            })
+            .filter(|(_, item)| item.bounds().intersects(view) && layers.visible(item.layer))
+            .map(|(idx, item)| (layers.z_order(item.layer), idx, item))
             .collect();
-        out.sort_by_key(|(z, idx, _)| (*z, *idx));
+        out.sort_unstable_by_key(|(z, idx, _)| (*z, *idx));
         out.into_iter().map(|(_, _, item)| item).collect()
     }
 
     pub fn hit_test(&self, world: Point, tolerance: f64) -> Option<DesignRef> {
-        let mut candidates: Vec<(i32, usize, &SceneItem)> = self
-            .items
+        let layers = self.layer_lookup();
+        self.items
             .iter()
             .enumerate()
             .filter(|(_, item)| {
                 item.design_ref.is_some()
-                    && self.layer_visible(item.layer)
+                    && item.bounds().expand(tolerance).contains(world)
+                    && layers.visible(item.layer)
                     && item.hits(world, tolerance)
             })
-            .map(|(idx, item)| {
-                let z = self.layer(item.layer).map_or(0, |l| l.z_order);
-                (z, idx, item)
-            })
-            .collect();
-        candidates.sort_by_key(|(z, idx, _)| (*z, *idx));
-        candidates.last().and_then(|(_, _, item)| item.design_ref)
+            .map(|(idx, item)| (layers.z_order(item.layer), idx, item))
+            .max_by_key(|(z, idx, _)| (*z, *idx))
+            .and_then(|(_, _, item)| item.design_ref)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LayerProps {
+    visible: bool,
+    opacity: u8,
+    z_order: i32,
+}
+
+/// The defaults of an id with no `Layer`: visible, opaque, z-order 0.
+impl Default for LayerProps {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            opacity: 255,
+            z_order: 0,
+        }
+    }
+}
+
+/// Layer visibility, opacity and z-order indexed by [`LayerId`], from
+/// [`Scene::layer_lookup`].
+#[derive(Debug, Clone)]
+pub struct LayerLookup(Vec<LayerProps>);
+
+impl LayerLookup {
+    fn props(&self, id: LayerId) -> LayerProps {
+        self.0.get(id.index()).copied().unwrap_or_default()
+    }
+
+    pub fn visible(&self, id: LayerId) -> bool {
+        self.props(id).visible
+    }
+
+    pub fn opacity(&self, id: LayerId) -> u8 {
+        self.props(id).opacity
+    }
+
+    pub fn z_order(&self, id: LayerId) -> i32 {
+        self.props(id).z_order
     }
 }
 

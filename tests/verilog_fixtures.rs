@@ -401,3 +401,23 @@ fn no_modules_is_an_error_with_locations() {
     assert!(err.contains("broken.v:3:"), "{err}");
     assert!(!err.contains("defs.vh"), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn directory_walk_skips_output_and_hidden_dirs_and_symlinks() {
+    let dir = temp_dir("verilog_walk", &[("top.v", "module top;\nendmodule\n")]);
+    for sub in ["rtl", "runs", "build", "target", ".hidden"] {
+        fs::create_dir(dir.join(sub)).unwrap();
+        let module = format!("module m_{};\nendmodule\n", sub.trim_start_matches('.'));
+        fs::write(dir.join(sub).join("m.v"), module).unwrap();
+    }
+    // A loop back to the root: following it fails with ELOOP.
+    std::os::unix::fs::symlink(&dir, dir.join("rtl/loop")).unwrap();
+    let design = parse(std::slice::from_ref(&dir), &[], &[], None).unwrap();
+    assert_eq!(module_names(&design), ["m_rtl", "top"]);
+
+    // Paths given explicitly are read even inside a skipped directory.
+    let explicit = [dir.join("runs/m.v"), dir.join("build")];
+    let design = parse(&explicit, &[], &[], None).unwrap();
+    assert_eq!(module_names(&design), ["m_runs", "m_build"]);
+}

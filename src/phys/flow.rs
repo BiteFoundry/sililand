@@ -2,7 +2,7 @@
 //! group while one supervisor thread loads each stage's DEF or GDS once the
 //! tool has published it, for the TUI to show live.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{LefLibrary, PdkPreset, PhysicalLayout, load_def, load_gds, load_lef};
@@ -114,6 +115,8 @@ pub enum FlowEvent {
 pub struct FlowLog {
     /// stdout and stderr interleaved, newest last.
     pub lines: VecDeque<String>,
+    /// Lines pushed so far; keeps counting once `lines` is full.
+    pub log_gen: u64,
     stderr: VecDeque<String>,
 }
 
@@ -286,6 +289,7 @@ impl FlowRun {
             pdk: config.pdk,
             loaded: BTreeMap::new(),
             broken: BTreeMap::new(),
+            states: HashMap::new(),
         };
         let supervisor = {
             let (cancel, log) = (cancel.clone(), log.clone());
@@ -388,6 +392,7 @@ fn drain(pipe: impl Read + Send + 'static, log: SharedLog, stderr: bool) -> Join
                     push(&mut log.stderr, line.clone(), ERROR_LINES);
                 }
                 push(&mut log.lines, line, LOG_LINES);
+                log.log_gen += 1;
             }
         }
     })
@@ -408,25 +413,39 @@ struct Scanner {
     pdk: PdkPreset,
     /// Output last loaded per stage, with its modification time.
     loaded: BTreeMap<FlowStage, (PathBuf, SystemTime)>,
-    /// Why a stage's newest output did not load in the last scan.
-    broken: BTreeMap<FlowStage, String>,
+    /// Why a stage's newest output did not load, with the file's path,
+    /// modification time and length; it is read again once they change.
+    broken: BTreeMap<FlowStage, (PathBuf, SystemTime, u64, String)>,
+    /// Parsed LibreLane `state_out.json` files by path, with their modification time.
+    states: HashMap<PathBuf, (SystemTime, StepState)>,
 }
 
 impl Scanner {
     fn scan(&mut self, tx: &Sender<FlowEvent>) {
         let outputs = match self.tool {
-            FlowTool::LibreLane => librelane_outputs(&self.dir),
+            FlowTool::LibreLane => librelane_outputs(&self.dir, &mut self.states),
             FlowTool::OpenRoad => openroad_outputs(&self.dir),
         };
         for (stage, path) in outputs {
-            let Ok(modified) = fs::metadata(&path).and_then(|m| m.modified()) else {
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let len = meta.len();
             let key = (path, modified);
             if self.loaded.get(&stage) == Some(&key) {
                 continue;
             }
             let (path, _) = &key;
+            if self
+                .broken
+                .get(&stage)
+                .is_some_and(|(p, m, l, _)| p == path && *m == modified && *l == len)
+            {
+                continue;
+            }
             let loaded = if extension(path) == "def" {
                 load_def(path, self.lef.as_ref(), self.pdk)
             } else {
@@ -446,7 +465,8 @@ impl Scanner {
                 // Retried next scan: the tool may still be writing it.
                 Err(err) => {
                     let msg = format!("{} did not load: {err:#}", path.display());
-                    self.broken.insert(stage, msg);
+                    self.broken
+                        .insert(stage, (path.clone(), modified, len, msg));
                 }
             }
         }
@@ -456,7 +476,7 @@ impl Scanner {
     fn outcome(&self) -> FlowEvent {
         let exe = self.tool.exe();
         let dir = self.dir.display();
-        if let Some(err) = self.broken.values().next() {
+        if let Some((.., err)) = self.broken.values().next() {
             FlowEvent::Failed(format!("{exe} finished, but {err}"))
         } else if self.loaded.is_empty() {
             let expected = match self.tool {
@@ -481,7 +501,10 @@ impl Scanner {
 /// The newest DEF/GDS per stage of a LibreLane run: numbered step folders in
 /// order, each read once its `state_out.json` is complete JSON. A step whose
 /// output is the one it inherited from the step before adds nothing.
-fn librelane_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
+fn librelane_outputs(
+    dir: &Path,
+    states: &mut HashMap<PathBuf, (SystemTime, StepState)>,
+) -> Vec<(FlowStage, PathBuf)> {
     let mut steps: Vec<(u32, String, PathBuf)> = fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -496,14 +519,11 @@ fn librelane_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
     let mut found = BTreeMap::new();
     let (mut prev_def, mut prev_gds) = (None, None);
     for (_, step, path) in steps {
-        let Some(state) = fs::read_to_string(path.join("state_out.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        else {
+        let Some(state) = step_state(path.join("state_out.json"), states) else {
             continue;
         };
-        let view = |key| state.get(key).and_then(Value::as_str).map(|p| path.join(p));
-        let (def, gds) = (view("def"), view("gds"));
+        let view = |p: &Option<String>| p.as_ref().map(|p| path.join(p));
+        let (def, gds) = (view(&state.def), view(&state.gds));
         if let (Some(stage), Some(def)) = (step_stage(&step), &def)
             && prev_def.as_ref() != Some(def)
         {
@@ -517,6 +537,30 @@ fn librelane_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
         (prev_def, prev_gds) = (def, gds);
     }
     found.into_iter().collect()
+}
+
+/// The views of a LibreLane step's `state_out.json` that hold a layout.
+#[derive(Debug, Clone, Deserialize)]
+struct StepState {
+    def: Option<String>,
+    gds: Option<String>,
+}
+
+/// `file` parsed, or from `states` while its modification time is unchanged;
+/// `None` while it is missing or not yet complete JSON.
+fn step_state(
+    file: PathBuf,
+    states: &mut HashMap<PathBuf, (SystemTime, StepState)>,
+) -> Option<StepState> {
+    let modified = fs::metadata(&file).and_then(|m| m.modified()).ok()?;
+    if let Some((m, state)) = states.get(&file)
+        && *m == modified
+    {
+        return Some(state.clone());
+    }
+    let state: StepState = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
+    states.insert(file, (modified, state.clone()));
+    Some(state)
 }
 
 /// LibreLane step ids: `openroad-globalplacement`, `openroad-detailedrouting`, ...
@@ -645,4 +689,68 @@ fn names(paths: &[PathBuf]) -> String {
         .map(|p| p.display().to_string())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_gen_counts_lines_past_the_ring_buffer() {
+        let log = SharedLog::default();
+        let text: String = (0..LOG_LINES + 5).map(|i| format!("line {i}\n")).collect();
+        drain(std::io::Cursor::new(text), log.clone(), false)
+            .join()
+            .unwrap();
+        let log = log.lock().unwrap();
+        assert_eq!(log.lines.len(), LOG_LINES);
+        assert_eq!(log.log_gen, (LOG_LINES + 5) as u64);
+    }
+
+    #[test]
+    fn scanner_skips_an_unchanged_broken_output_until_it_changes() {
+        let dir = std::env::temp_dir().join(format!("sililand_scanner_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("place.def");
+        // A one-component DEF placed with orientation `orient`, written with `modified`.
+        let put = |orient: &str, modified: SystemTime| {
+            let def =
+                format!("COMPONENTS 1 ;\n- u1 INV + PLACED ( 0 0 ) {orient} ;\nEND COMPONENTS\n");
+            fs::write(&file, def).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
+            f.set_modified(modified).unwrap();
+        };
+        let mut scanner = Scanner {
+            tool: FlowTool::OpenRoad,
+            dir: dir.clone(),
+            lef: None,
+            pdk: PdkPreset::Sky130,
+            loaded: BTreeMap::new(),
+            broken: BTreeMap::new(),
+            states: HashMap::new(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let error = |s: &Scanner| s.broken[&FlowStage::Place].3.clone();
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
+
+        put("XX", t0);
+        scanner.scan(&tx);
+        assert!(error(&scanner).contains("`XX`"), "{}", error(&scanner));
+        // Same length and time: not read again, so the first error stays.
+        put("YY", t0);
+        scanner.scan(&tx);
+        assert!(error(&scanner).contains("`XX`"), "{}", error(&scanner));
+        // A new length is read again.
+        put("YYY", t0);
+        scanner.scan(&tx);
+        assert!(error(&scanner).contains("`YYY`"), "{}", error(&scanner));
+        assert!(rx.try_recv().is_err());
+        // So is a new time, at the same length; the load clears the error.
+        put("N  ", t0 + Duration::from_secs(1));
+        scanner.scan(&tx);
+        assert!(scanner.broken.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(FlowEvent::Stage(s)) if s.stage == FlowStage::Place));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
