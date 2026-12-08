@@ -15,8 +15,8 @@ use crate::ir::{
 use crate::phys::{CrossProbeMap, PhysicalLayout, world_to_chip};
 use crate::pnr::PnrConfig;
 use crate::render::{
-    BoxSurface, HalfBlockSurface, RenderSurface, SurfaceKind, TerminalCaps, available_surfaces,
-    create_surface,
+    BoxSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceKind, TerminalCaps,
+    available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, Point, Scene};
 use crate::schematic::layout_module;
@@ -92,18 +92,41 @@ pub struct Search {
     pub query: String,
     pub cursor: usize,
     entries: Vec<SearchHit>,
+    /// The lowercased label of each entry, and the entries matching `query`.
+    keys: Vec<String>,
+    hits: Vec<usize>,
 }
 
 impl Search {
+    fn new(entries: Vec<SearchHit>) -> Self {
+        Self {
+            query: String::new(),
+            cursor: 0,
+            keys: entries.iter().map(|e| e.label.to_lowercase()).collect(),
+            hits: (0..entries.len()).collect(),
+            entries,
+        }
+    }
+
     /// Entries whose label contains the query, ignoring case.
     pub fn matches(&self) -> Vec<&SearchHit> {
+        self.hits.iter().map(|&i| &self.entries[i]).collect()
+    }
+
+    /// Matches the edited query again, from the first hit.
+    fn refilter(&mut self) {
         let query = self.query.to_lowercase();
-        self.entries
-            .iter()
-            .filter(|e| e.label.to_lowercase().contains(&query))
-            .collect()
+        self.hits = (0..self.keys.len())
+            .filter(|&i| self.keys[i].contains(&query))
+            .collect();
+        self.cursor = 0;
     }
 }
+
+/// A layout query: pane (`true` for the right), viewport and zoom bits, cell
+/// depth, and the overview generation, which changes with the layout and
+/// with layer visibility.
+type QueryKey = (bool, [u64; 5], Option<usize>, u64);
 
 #[derive(Debug, Clone)]
 pub enum Modal {
@@ -166,6 +189,16 @@ pub struct App {
     pub(super) phys_levels: usize,
     /// The LibreLane / OpenROAD run whose stages `phys` shows.
     pub(super) flow: Option<FlowSession>,
+    /// Source of scene generations: `scene_gen`, `right_scene_gen` and
+    /// `overview_gen` take a value never used before whenever their scene
+    /// changes, so the graphics surfaces and the minimap draw it again.
+    next_gen: u64,
+    pub(super) scene_gen: u64,
+    pub(super) right_scene_gen: u64,
+    pub(super) overview_gen: u64,
+    /// The layout query behind the scene of the pane it names.
+    last_query_key: Option<QueryKey>,
+    pub(super) minimap_cache: MinimapCache,
 }
 
 impl App {
@@ -268,6 +301,37 @@ impl App {
             overview: None,
             phys_levels: 0,
             flow: None,
+            next_gen: 4,
+            scene_gen: 1,
+            right_scene_gen: 2,
+            overview_gen: 3,
+            last_query_key: None,
+            minimap_cache: MinimapCache::default(),
+        }
+    }
+
+    /// Gives a pane's scene a new generation after it changed.
+    pub(super) fn touch(&mut self, right: bool) {
+        let generation = self.fresh_gen();
+        if right {
+            self.right_scene_gen = generation;
+        } else {
+            self.scene_gen = generation;
+        }
+    }
+
+    pub(super) fn fresh_gen(&mut self) -> u64 {
+        self.next_gen += 1;
+        self.next_gen - 1
+    }
+
+    /// Shows `scene` in a pane; a layout query kept for that pane no longer
+    /// describes what it shows.
+    pub(super) fn put_scene(&mut self, right: bool, scene: Scene) {
+        *self.pane_mut(right).0 = scene;
+        self.touch(right);
+        if self.last_query_key.is_some_and(|k| k.0 == right) {
+            self.last_query_key = None;
         }
     }
 
@@ -372,48 +436,66 @@ impl App {
         out
     }
 
-    /// Sidebar rows: the top plus the children of every level on the current path.
+    /// Sidebar rows: the top plus the children of every level on the current
+    /// path, depth first; only the levels on the path are expanded.
     pub fn tree_rows(&self) -> Vec<Vec<InstanceId>> {
-        self.hierarchy()
-            .into_iter()
-            .filter(|p| {
-                p.split_last()
-                    .is_none_or(|(_, parent)| self.path.0.starts_with(parent))
-            })
-            .collect()
+        let mut out = Vec::new();
+        let mut stack = vec![Vec::new()];
+        while let Some(path) = stack.pop() {
+            if self.path.0.starts_with(&path) {
+                let module = self.rtl().module(self.module_at(&path));
+                for inst in module.instances.iter().rev() {
+                    let mut child = path.clone();
+                    child.push(inst.id);
+                    stack.push(child);
+                }
+            }
+            out.push(path);
+        }
+        out
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) {
+    /// Applies a key press; returns whether anything on screen changed.
+    pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
-            return;
+            return true;
         }
+        let cleared = !self.status.is_empty();
         self.status.clear();
         match self.modal {
             Some(Modal::Help) => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q')) {
+                let close = matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q'));
+                if close {
                     self.modal = None;
                 }
-                return;
+                return cleared || close;
             }
-            Some(Modal::Search(_)) => return self.search_key(key.code),
+            Some(Modal::Search(_)) => {
+                self.search_key(key.code);
+                return true;
+            }
             None => {}
         }
         if self.focus == Focus::Hierarchy && self.tree_key(key.code) {
-            return;
+            return true;
         }
         let right = self.right_active();
-        let consumed = self.focus == Focus::Layers && self.layer_key(key.code);
-        if !consumed && let Some((dx, dy)) = pan_step(key.code) {
+        let changed = if self.focus == Focus::Layers && self.layer_key(key.code) {
+            true
+        } else if let Some((dx, dy)) = pan_step(key.code) {
             let camera = self.pane_mut(right).1;
             camera.pan(dx / camera.zoom, dy / camera.zoom);
-        } else if !consumed {
-            self.command_key(key.code, right);
-        }
+            true
+        } else {
+            self.command_key(key.code, right)
+        };
         self.requery();
+        cleared || changed
     }
 
-    fn command_key(&mut self, code: KeyCode, right: bool) {
+    /// Runs the command bound to `code`; `false` for an unbound key.
+    fn command_key(&mut self, code: KeyCode, right: bool) -> bool {
         let (w, h) = self.canvas_size(right);
         match code {
             KeyCode::Char('q') => self.quit = true,
@@ -431,11 +513,7 @@ impl App {
             KeyCode::Char('n') => self.cycle_selection(true),
             KeyCode::Char('N') => self.cycle_selection(false),
             KeyCode::Char('/') if self.design.is_some() => {
-                self.modal = Some(Modal::Search(Search {
-                    query: String::new(),
-                    cursor: 0,
-                    entries: self.search_entries(),
-                }));
+                self.modal = Some(Modal::Search(Search::new(self.search_entries())));
             }
             KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
             // Congestion is the third P&R layer, the same as key `3`.
@@ -446,7 +524,7 @@ impl App {
             {
                 self.step_stage(code == KeyCode::Char(']'));
             }
-            KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => self.playback_key(code),
+            KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => return self.playback_key(code),
             KeyCode::Char('v') if self.design.is_some() => self.set_view(self.next_view()),
             KeyCode::Char('c') => {
                 if let Some(target) = self.selected {
@@ -479,8 +557,9 @@ impl App {
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
             KeyCode::Esc => self.selected = None,
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     /// `v`: RTL alone cycles Schematic, P&R and Split; with a layout, Split,
@@ -542,13 +621,26 @@ impl App {
         true
     }
 
-    /// Changes a physical layer where every re-query and the minimap read it.
+    /// Changes a physical layer where every re-query reads it. Visibility
+    /// changes what the query and the minimap's overview hold, so the
+    /// overview is rebuilt and the next [`App::requery`] runs again; opacity
+    /// only tints the layout pane's scene, so it is changed there in place.
     fn edit_phys_layer(&mut self, index: usize, edit: impl FnOnce(&mut Layer)) {
         if let Some(phys) = &mut self.phys
             && let Some(layer) = phys.layers.get_mut(index)
         {
+            let visible = layer.visible;
             edit(layer);
-            self.overview = Some(phys.overview_scene());
+            if layer.visible != visible {
+                self.overview = Some(phys.overview_scene());
+                self.overview_gen = self.fresh_gen();
+            } else {
+                // The layout pane's scene holds a copy of every physical layer.
+                let opacity = layer.opacity;
+                let right = self.view_mode == ViewMode::Split;
+                self.pane_mut(right).0.layers[index].opacity = opacity;
+                self.touch(right);
+            }
         }
     }
 
@@ -589,16 +681,27 @@ impl App {
         } else {
             self.camera
         };
-        let scene = phys.query_viewport(
-            camera.viewport_aabb(w, h),
-            camera.zoom,
-            self.max_depth,
-            self.xprobe.as_ref(),
-        );
-        *self.pane_mut(right).0 = scene;
+        let view = camera.viewport_aabb(w, h);
+        let bits = [view.min_x, view.min_y, view.max_x, view.max_y, camera.zoom].map(f64::to_bits);
+        let key = (right, bits, self.max_depth, self.overview_gen);
+        if self.last_query_key == Some(key) {
+            return;
+        }
+        let scene = phys.query_viewport(view, camera.zoom, self.max_depth, self.xprobe.as_ref());
+        self.put_scene(right, scene);
+        self.last_query_key = Some(key);
     }
 
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+    /// Applies a mouse event; returns whether anything on screen changed.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let changed = self.apply_mouse(mouse);
+        self.requery();
+        changed
+    }
+
+    /// [`App::handle_mouse`] without the layout re-query, so a burst of pans
+    /// and zooms can query once.
+    pub(super) fn apply_mouse(&mut self, mouse: MouseEvent) -> bool {
         let pos = Position::new(mouse.column, mouse.row);
         let right = self.view_mode == ViewMode::Split && self.right_canvas.contains(pos);
         let c = if right {
@@ -634,16 +737,21 @@ impl App {
                     let dy = f64::from(y) - f64::from(mouse.row);
                     camera.pan(dx / z, dy / z);
                     self.drag = Some((mouse.column, mouse.row, right));
+                } else {
+                    return false;
                 }
             }
-            MouseEventKind::Up(_) => self.drag = None,
+            MouseEventKind::Up(_) => {
+                self.drag = None;
+                return false;
+            }
             MouseEventKind::ScrollUp if inside => self.pane_mut(right).1.zoom_at(ZOOM_STEP, sx, sy),
             MouseEventKind::ScrollDown if inside => {
                 self.pane_mut(right).1.zoom_at(1.0 / ZOOM_STEP, sx, sy);
             }
-            _ => return,
+            _ => return false,
         }
-        self.requery();
+        true
     }
 
     /// Fits every pane on screen to its whole scene, a layout to the whole chip.
@@ -787,10 +895,11 @@ impl App {
             ViewMode::Layout => {}
             ViewMode::Pnr => self.show_pnr(),
             ViewMode::Schematic | ViewMode::Split => {
-                self.scene = layout_module(self.rtl(), self.module_id());
-                for (layer, &visible) in self.scene.layers.iter_mut().zip(&self.schematic_layers) {
+                let mut scene = layout_module(self.rtl(), self.module_id());
+                for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
                     layer.visible = visible;
                 }
+                self.put_scene(false, scene);
                 if self.pnr_shown() {
                     self.show_pnr();
                 }
@@ -828,6 +937,7 @@ impl App {
             *visible = !*visible;
         }
         self.pane_mut(right).0.toggle_layer(index);
+        self.touch(right);
     }
 
     fn cycle_surface(&mut self) {
@@ -1014,22 +1124,23 @@ impl App {
         match code {
             KeyCode::Esc => self.modal = None,
             KeyCode::Enter => {
-                if let Some(hit) = search.matches().get(search.cursor).map(|h| (*h).clone()) {
+                if let Some(&i) = search.hits.get(search.cursor) {
+                    let hit = search.entries[i].clone();
                     self.modal = None;
                     self.goto(hit.path, hit.target);
                 }
             }
             KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
             KeyCode::Down => {
-                search.cursor = (search.cursor + 1).min(search.matches().len().saturating_sub(1));
+                search.cursor = (search.cursor + 1).min(search.hits.len().saturating_sub(1));
             }
             KeyCode::Backspace => {
                 search.query.pop();
-                search.cursor = 0;
+                search.refilter();
             }
             KeyCode::Char(c) => {
                 search.query.push(c);
-                search.cursor = 0;
+                search.refilter();
             }
             _ => {}
         }
@@ -1110,4 +1221,105 @@ pub(super) fn ref_levels(phys: &PhysicalLayout) -> usize {
         n
     }
     levels(phys, phys.top_cell, &mut vec![None; phys.cells.len()])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    use super::*;
+    use crate::phys::{PdkPreset, load_gds};
+    use crate::verilog::{ParseOptions, parse_verilog};
+
+    /// Keeps the scene generation and overlay flag of each frame drawn.
+    struct Spy(Rc<RefCell<Vec<(u64, bool)>>>, u64, bool);
+
+    impl RenderSurface for Spy {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::Box
+        }
+
+        fn render(&mut self, _: &Scene, _: &Camera, _: Option<DesignRef>, _: Rect, _: &mut Buffer) {
+            self.0.borrow_mut().push((self.1, self.2));
+        }
+
+        fn set_scene_generation(&mut self, generation: u64) {
+            self.1 = generation;
+        }
+
+        fn set_overlay_obscured(&mut self, obscured: bool) {
+            self.2 = obscured;
+        }
+    }
+
+    fn chip() -> PhysicalLayout {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout/sample_chip.gds");
+        load_gds(&path, None, PdkPreset::Sky130).unwrap()
+    }
+
+    fn press(app: &mut App, c: char) -> bool {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn layer_edits_renew_the_generations_they_change() {
+        let frames = Rc::new(RefCell::new(Vec::new()));
+        let spy = Box::new(Spy(Rc::clone(&frames), 0, false));
+        let mut app = App::layout_with_surface(chip(), None, TerminalCaps::from_env(), spy);
+        let mut term = Terminal::new(TestBackend::new(160, 50)).unwrap();
+        let mut draw = |app: &mut App| {
+            term.draw(|f| app.render(f)).unwrap();
+            *frames.borrow().last().unwrap()
+        };
+        let (first, overview) = (draw(&mut app), app.overview_gen);
+        assert_eq!(draw(&mut app), first);
+
+        // Opacity tints the shown scene in place; the overview stays.
+        app.focus = Focus::Layers;
+        let before = app.phys.as_ref().unwrap().layers[0].opacity;
+        assert!(press(&mut app, 'o'));
+        let tinted = draw(&mut app);
+        let after = app.phys.as_ref().unwrap().layers[0].opacity;
+        assert_ne!(after, before);
+        assert_eq!(app.scene.layers[0].opacity, after);
+        assert_ne!(tinted.0, first.0);
+        assert_eq!(app.overview_gen, overview);
+
+        // Visibility re-queries the scene and rebuilds the overview.
+        assert!(press(&mut app, ' '));
+        assert_ne!(app.overview_gen, overview);
+        assert_ne!(draw(&mut app).0, tinted.0);
+        assert!(press(&mut app, '?'));
+        assert!(draw(&mut app).1, "Help covers the canvas");
+    }
+
+    #[test]
+    fn a_schematic_over_the_layout_pane_drops_its_query() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/verilog/01_counter.v");
+        let options = ParseOptions {
+            paths: vec![path],
+            ..Default::default()
+        };
+        let design = parse_verilog(&options).unwrap();
+        let phys = chip();
+        let title = phys.title.clone();
+        let xprobe = CrossProbeMap::build(&design, design.primary_top().unwrap(), &phys);
+        let mut app = App::new_layout(phys, Some((design, xprobe)));
+        let mut term = Terminal::new(TestBackend::new(160, 50)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+
+        app.set_view(ViewMode::Layout);
+        assert!(app.last_query_key.is_some_and(|k| !k.0));
+        app.set_view(ViewMode::Schematic);
+        assert_eq!(app.last_query_key, None);
+        // Fitted to the same camera, the layout is queried again.
+        app.set_view(ViewMode::Layout);
+        assert_eq!(app.scene.title, title);
+    }
 }

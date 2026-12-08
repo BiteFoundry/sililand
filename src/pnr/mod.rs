@@ -7,6 +7,8 @@ pub mod place;
 pub mod route;
 pub mod scene;
 
+use std::sync::atomic::AtomicBool;
+
 use smol_str::SmolStr;
 
 use crate::ir::{Design, DesignRef, ModuleId, NetId, PortDir};
@@ -248,10 +250,27 @@ pub fn run_steps(
     netlist: &PnrNetlist,
     floorplan: &Floorplan,
     cfg: PnrConfig,
-    mut emit: impl FnMut(PnrFrame),
+    emit: impl FnMut(PnrFrame),
 ) -> PnrFrame {
-    let (placement, next_step) = place::run_placement(netlist, floorplan, cfg.seed, &mut emit);
-    let routing = route::run_routing(netlist, floorplan, &placement, next_step, &mut emit);
+    run_steps_cancelable(netlist, floorplan, cfg, &AtomicBool::new(false), emit)
+        .expect("never cancelled")
+}
+
+/// [`run_steps`] that stops once `cancel` is set, checked every 1,024
+/// annealing moves and before each net is routed, and then returns `None`
+/// without routing or emitting the `Done` frame.
+pub fn run_steps_cancelable(
+    netlist: &PnrNetlist,
+    floorplan: &Floorplan,
+    cfg: PnrConfig,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(PnrFrame),
+) -> Option<PnrFrame> {
+    let (placement, next_step) =
+        place::run_placement_cancelable(netlist, floorplan, cfg.seed, cancel, &mut emit)?;
+    let routing = route::run_routing_cancelable(
+        netlist, floorplan, &placement, next_step, cancel, &mut emit,
+    )?;
     let done = PnrFrame {
         stage: PnrStage::Done,
         step: next_step + routing.total_nets as u32 + 1,
@@ -260,7 +279,7 @@ pub fn run_steps(
         routing: Some(routing),
     };
     emit(done.clone());
-    done
+    Some(done)
 }
 
 /// Runs the full mini P&R flow and returns the final state.

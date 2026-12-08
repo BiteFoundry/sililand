@@ -1,7 +1,8 @@
 //! 3-layer Manhattan A* maze router with rip-up and reroute.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::pnr::{
     Floorplan, Placement, PnrFrame, PnrNetlist, PnrStage, RouteSegment, RoutingResult, ViaPoint,
@@ -18,11 +19,18 @@ const CONG_TILE: i32 = 4;
 /// Rip-up and reroute passes after the first routing pass; routing stops
 /// early once every net is connected.
 const REROUTE_PASSES: usize = 30;
+/// Passes in a row that fail more nets than the best pass so far before
+/// rip-up and reroute stops and keeps the routing of that best pass.
+const STALL_PASSES: usize = 3;
 /// History cost added to a contested node each time it blocks a net.
 const HISTORY_STEP: u32 = 4;
 /// Extra cost of crossing another net's node when looking for blockers.
 const CROSS_COST: u32 = 20;
-
+/// After this many A* pops a search that may not cross other nets also
+/// grows a plain BFS from the net's tree, one node every `BFS_EVERY` pops;
+/// a BFS that runs out without meeting the start proves there is no path.
+const BFS_AFTER: u32 = 4_096;
+const BFS_EVERY: u32 = 8;
 /// Grid nodes and unit edges (as node index pairs) of one routed net.
 struct NetRoute {
     nodes: Vec<usize>,
@@ -38,6 +46,16 @@ struct Router {
     pin: Vec<Option<usize>>,
     history: Vec<u32>,
     routes: Vec<Option<NetRoute>>,
+    /// Search state kept between searches: `dist` and `prev` hold for a
+    /// node only while its `stamp` is the current `generation`, and `seen`
+    /// marks the nodes the BFS reached the same way.
+    dist: Vec<u32>,
+    prev: Vec<u32>,
+    stamp: Vec<u32>,
+    seen: Vec<u32>,
+    generation: u32,
+    heap: BinaryHeap<Reverse<(u32, u32, u32)>>,
+    queue: VecDeque<u32>,
 }
 
 /// Routes every net of `netlist` on a 3-layer grid spanning the die, emitting
@@ -50,6 +68,21 @@ pub fn run_routing(
     start_step: u32,
     emit: &mut impl FnMut(PnrFrame),
 ) -> RoutingResult {
+    let never = AtomicBool::new(false);
+    run_routing_cancelable(netlist, fp, placement, start_step, &never, emit)
+        .expect("never cancelled")
+}
+
+/// [`run_routing`] that returns `None` once `cancel` is set, checked before
+/// each net.
+pub(crate) fn run_routing_cancelable(
+    netlist: &PnrNetlist,
+    fp: &Floorplan,
+    placement: &Placement,
+    start_step: u32,
+    cancel: &AtomicBool,
+    emit: &mut impl FnMut(PnrFrame),
+) -> Option<RoutingResult> {
     let nets = &netlist.nets;
     let (w, h) = (fp.die_w + 1, fp.die_h + 1);
     let size = (w * h) as usize * LAYERS;
@@ -60,6 +93,13 @@ pub fn run_routing(
         pin: vec![None; size],
         history: vec![0; size],
         routes: nets.iter().map(|_| None).collect(),
+        dist: vec![0; size],
+        prev: vec![0; size],
+        stamp: vec![0; size],
+        seen: vec![0; size],
+        generation: 0,
+        heap: BinaryHeap::new(),
+        queue: VecDeque::new(),
     };
     let terms: Vec<Vec<(i32, i32)>> = nets
         .iter()
@@ -92,11 +132,16 @@ pub fn run_routing(
 
     let every = nets.len().div_ceil(20).max(1);
     let (mut routed, mut shown, mut frames) = (0, 0, 0);
+    // The routing after the pass that failed the fewest nets, taken before its rip-up.
+    let (mut best, mut best_failed, mut worse, mut last_failed) = (None, usize::MAX, 0, 0);
     for pass in 0..=REROUTE_PASSES {
         let (mut failed, mut contested) = (Vec::new(), Vec::new());
         for &n in &order {
             if router.routes[n].is_some() {
                 continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return None;
             }
             if let Err(nodes) = router.route_net(n, &terms[n]) {
                 failed.push(n);
@@ -116,8 +161,19 @@ pub fn run_routing(
                 frames += 1;
             }
         }
+        last_failed = failed.len();
         if failed.is_empty() || pass == REROUTE_PASSES {
             break;
+        }
+        if failed.len() < best_failed {
+            (best, best_failed, worse) = (Some(router.result()), failed.len(), 0);
+        } else if failed.len() == best_failed {
+            worse = 0;
+        } else {
+            worse += 1;
+            if worse == STALL_PASSES {
+                break;
+            }
         }
         for i in contested {
             router.history[i] += HISTORY_STEP;
@@ -133,7 +189,10 @@ pub fn run_routing(
         order.retain(|n| !failed.contains(n));
         order.splice(0..0, failed);
     }
-    router.result()
+    Some(
+        best.filter(|_| best_failed < last_failed)
+            .unwrap_or_else(|| router.result()),
+    )
 }
 
 impl Router {
@@ -167,10 +226,12 @@ impl Router {
             }
             let path = match bbox {
                 None => vec![start],
-                Some(b) => match self.search(net, start, b, false) {
+                Some(b) => match self.search(net, start, route.nodes[0], b, false) {
                     Some(path) => path,
                     None => {
-                        let through = self.search(net, start, b, true).unwrap_or_default();
+                        let through = self
+                            .search(net, start, route.nodes[0], b, true)
+                            .unwrap_or_default();
                         let others = |&i: &usize| self.owner[i].is_some_and(|o| o != net);
                         failure = Some(through.into_iter().filter(others).collect());
                         break;
@@ -200,28 +261,52 @@ impl Router {
     }
 
     /// A* from `start` to the nearest node already owned by `net`, whose
-    /// nodes lie inside `bbox`. Returns the path from that node back to
-    /// `start`. With `cross`, other nets' wires (not pin sites) are passable
-    /// at `CROSS_COST` each, to find which nets are in the way.
+    /// nodes lie inside `bbox` and include `tree`. Returns the path from that
+    /// node back to `start`. With `cross`, other nets' wires (not pin sites)
+    /// are passable at `CROSS_COST` each, to find which nets are in the way.
     fn search(
-        &self,
+        &mut self,
         net: usize,
         start: usize,
-        (bx0, by0, bx1, by1): (i32, i32, i32, i32),
+        tree: usize,
+        bbox: (i32, i32, i32, i32),
         cross: bool,
     ) -> Option<Vec<usize>> {
-        let heuristic = |i: usize| {
-            let (x, y, _) = self.coords(i);
-            ((bx0 - x).max(0) + (x - bx1).max(0) + (by0 - y).max(0) + (y - by1).max(0)) as u32
-        };
-        let mut dist = vec![u32::MAX; self.owner.len()];
-        let mut prev = vec![usize::MAX; self.owner.len()];
-        let mut heap = BinaryHeap::new();
-        dist[start] = 0;
-        heap.push(Reverse((heuristic(start), heuristic(start), start)));
-        while let Some(Reverse((f, hv, i))) = heap.pop() {
-            let g = f - hv;
-            if g > dist[i] {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.fill(0);
+            self.seen.fill(0);
+            self.generation = 1;
+        }
+        let generation = self.generation;
+        self.heap.clear();
+        self.stamp[start] = generation;
+        self.dist[start] = 0;
+        let h = self.heuristic(start, bbox);
+        self.heap.push(Reverse((h, h, start as u32)));
+        let (mut pops, mut bfs) = (0, !cross);
+        while let Some(Reverse((f, hv, i))) = self.heap.pop() {
+            pops += 1;
+            // The BFS from the tree passes where this search does; if it
+            // runs out before meeting `start`, the A* would too, only later.
+            if bfs && pops >= BFS_AFTER && pops % BFS_EVERY == 0 {
+                if pops == BFS_AFTER {
+                    self.queue.clear();
+                    self.queue.push_back(tree as u32);
+                    self.seen[tree] = generation;
+                }
+                let b = self.queue.pop_front()? as usize;
+                for (j, _) in self.neighbors(b) {
+                    let free = |o: Option<usize>| o.is_none_or(|o| o == net);
+                    if self.seen[j] != generation && free(self.pin[j]) && free(self.owner[j]) {
+                        bfs &= j != start;
+                        self.seen[j] = generation;
+                        self.queue.push_back(j as u32);
+                    }
+                }
+            }
+            let (i, g) = (i as usize, f - hv);
+            if g > self.dist[i] {
                 continue;
             }
             if self.owner[i] == Some(net) {
@@ -229,40 +314,55 @@ impl Router {
                 while let Some(&last) = path.last()
                     && last != start
                 {
-                    path.push(prev[last]);
+                    path.push(self.prev[last] as usize);
                 }
                 return Some(path);
             }
-            let (x, y, l) = self.coords(i);
-            let planar = [
-                (x - 1, y, l, H_COST[l]),
-                (x + 1, y, l, H_COST[l]),
-                (x, y - 1, l, V_COST[l]),
-                (x, y + 1, l, V_COST[l]),
-            ];
-            let vias = [
-                (l > 0).then(|| (x, y, l - 1, VIA_COST)),
-                (l + 1 < LAYERS).then(|| (x, y, l + 1, VIA_COST)),
-            ];
-            for (nx, ny, nl, cost) in planar.into_iter().chain(vias.into_iter().flatten()) {
-                if nx < 0 || ny < 0 || nx >= self.w || ny >= self.h {
-                    continue;
-                }
-                let j = self.idx(nx, ny, nl);
+            for (j, cost) in self.neighbors(i) {
                 let other = self.owner[j].is_some_and(|o| o != net);
                 if self.pin[j].is_some_and(|o| o != net) || (other && !cross) {
                     continue;
                 }
                 let ng = g + cost + self.history[j] + if other { CROSS_COST } else { 0 };
-                if ng < dist[j] {
-                    dist[j] = ng;
-                    prev[j] = i;
-                    let hj = heuristic(j);
-                    heap.push(Reverse((ng + hj, hj, j)));
+                if self.stamp[j] != generation || ng < self.dist[j] {
+                    self.stamp[j] = generation;
+                    self.dist[j] = ng;
+                    self.prev[j] = i as u32;
+                    let hj = self.heuristic(j, bbox);
+                    self.heap.push(Reverse((ng + hj, hj, j as u32)));
                 }
             }
         }
         None
+    }
+
+    /// Manhattan distance from node `i` to the box `(x0, y0, x1, y1)`.
+    fn heuristic(&self, i: usize, (bx0, by0, bx1, by1): (i32, i32, i32, i32)) -> u32 {
+        let (x, y, _) = self.coords(i);
+        ((bx0 - x).max(0) + (x - bx1).max(0) + (by0 - y).max(0) + (y - by1).max(0)) as u32
+    }
+
+    /// The nodes one grid step or one via from `i`, with the cost of the step.
+    fn neighbors(&self, i: usize) -> impl Iterator<Item = (usize, u32)> + use<> {
+        let ((x, y, l), w, h) = (self.coords(i), self.w, self.h);
+        let planar = [
+            (x - 1, y, l, H_COST[l]),
+            (x + 1, y, l, H_COST[l]),
+            (x, y - 1, l, V_COST[l]),
+            (x, y + 1, l, V_COST[l]),
+        ];
+        let vias = [
+            (l > 0).then(|| (x, y, l - 1, VIA_COST)),
+            (l + 1 < LAYERS).then(|| (x, y, l + 1, VIA_COST)),
+        ];
+        planar
+            .into_iter()
+            .chain(vias.into_iter().flatten())
+            .filter(move |&(nx, ny, _, _)| nx >= 0 && ny >= 0 && nx < w && ny < h)
+            .map(move |(nx, ny, nl, cost)| {
+                let j = (nl * h as usize + ny as usize) * w as usize + nx as usize;
+                (j, cost)
+            })
     }
 
     /// Snapshot of the routed nets: merged segments, vias and congestion.

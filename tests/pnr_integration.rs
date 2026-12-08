@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -114,6 +115,30 @@ fn alu_hier_routes_every_net_legally_and_deterministically() {
 fn alu_gates_routes_every_net_legally_and_deterministically() {
     let design = alu_gates();
     assert_clean_pnr(&design, design.primary_top().unwrap());
+}
+
+#[test]
+fn cancelled_runs_stop_without_done() {
+    let design = alu_gates();
+    let cfg = PnrConfig::default();
+    let (nl, fp) = pnr::prepare(&design, design.primary_top().unwrap(), cfg);
+    // Cancelled as the first frame of `stage` arrives: no frame follows it.
+    for stage in [PnrStage::Floorplan, PnrStage::Routing] {
+        let cancel = AtomicBool::new(false);
+        let mut stages = Vec::new();
+        let done = pnr::run_steps_cancelable(&nl, &fp, cfg, &cancel, |f| {
+            stages.push(f.stage);
+            cancel.store(f.stage == stage, Ordering::Relaxed);
+        });
+        assert_eq!(done, None);
+        assert_eq!(
+            stages.iter().position(|&s| s == stage),
+            Some(stages.len() - 1)
+        );
+    }
+    let never = AtomicBool::new(false);
+    let full = pnr::run_steps_cancelable(&nl, &fp, cfg, &never, |_| {});
+    assert_eq!(full, Some(pnr::run_steps(&nl, &fp, cfg, |_| {})));
 }
 
 fn render_on(surface: &mut dyn RenderSurface, scene: &Scene) -> Buffer {

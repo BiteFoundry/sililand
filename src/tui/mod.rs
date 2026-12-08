@@ -11,7 +11,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind,
+};
 use crossterm::execute;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
@@ -172,35 +174,78 @@ fn event_loop(
     let mut last_tick = Instant::now();
     while !app.quit {
         let mut redraw = false;
-        if (watch.is_some() || app.needs_tick())
-            && !event::poll(Duration::from_millis(33).min(app.tick_interval()))?
+        // Without a watch or a tick to wake for, wait for input.
+        if !(watch.is_some() || app.needs_tick())
+            || event::poll(Duration::from_millis(33).min(app.tick_interval()))?
         {
-            // One save arrives as several events; drain them and reload once.
-            if let Some((config, events)) = watch
-                && events.try_iter().flatten().filter(is_reload_event).count() > 0
-            {
-                app.reload(config.load());
-                redraw = true;
-            }
-        } else {
-            match event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Mouse(mouse) => app.handle_mouse(mouse),
-                _ => {}
-            }
+            redraw = handle_events(app, event::read()?, || {
+                Ok(if event::poll(Duration::ZERO)? {
+                    Some(event::read()?)
+                } else {
+                    None
+                })
+            })?;
+        }
+        // One save arrives as several events; drain them and reload once.
+        if let Some((config, events)) = watch
+            && events.try_iter().flatten().filter(is_reload_event).count() > 0
+        {
+            app.reload(config.load());
             redraw = true;
         }
         // Due ticks run during a stream of input too, such as a mouse drag.
         if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
-            app.tick();
+            redraw |= app.tick();
             last_tick = Instant::now();
-            redraw = true;
         }
         if redraw {
             terminal.draw(|frame| app.render(frame))?;
         }
     }
     Ok(())
+}
+
+/// Handles `first` and the events queued behind it, which `next` yields, in
+/// order; returns whether anything on screen changed. A drag followed by
+/// another drag is left to the later one, which pans from the same start, and
+/// drags and zooms re-query the layout once, before the next other event or
+/// at the end.
+fn handle_events(
+    app: &mut App,
+    first: Event,
+    mut next: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<bool> {
+    use MouseEventKind::{Drag, ScrollDown, ScrollUp};
+    let (mut changed, mut moved) = (false, false);
+    let mut queued = Some(first);
+    while let Some(event) = queued.take() {
+        queued = next()?;
+        match event {
+            Event::Mouse(m) if matches!(m.kind, Drag(_) | ScrollUp | ScrollDown) => {
+                let superseded = matches!(m.kind, Drag(_))
+                    && matches!(&queued, Some(Event::Mouse(n)) if n.kind == m.kind);
+                if !superseded {
+                    moved |= app.apply_mouse(m);
+                }
+            }
+            event => {
+                if std::mem::take(&mut moved) {
+                    app.requery();
+                    changed = true;
+                }
+                changed |= match event {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                    Event::Mouse(mouse) => app.handle_mouse(mouse),
+                    Event::Resize(..) => true,
+                    _ => false,
+                };
+            }
+        }
+    }
+    if moved {
+        app.requery();
+    }
+    Ok(changed || moved)
 }
 
 /// Watches the input directories and the folders holding input files (editors
@@ -226,14 +271,16 @@ pub fn watch_inputs(config: &LoadConfig) -> Result<(RecommendedWatcher, WatchEve
 }
 
 /// Whether a watch event should reload: a change to anything but the `.svg`
-/// files `e` writes next to the sources. Opening a file is not a change, and
-/// the reload itself opens every input.
+/// files `e` writes next to the sources and editor swap and backup files
+/// (`.swp`, `~`). Opening a file is not a change, and the reload itself
+/// opens every input.
 pub fn is_reload_event(event: &notify::Event) -> bool {
     !matches!(event.kind, notify::EventKind::Access(_))
-        && event
-            .paths
-            .iter()
-            .any(|p| !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")))
+        && event.paths.iter().any(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            let name = name.to_ascii_lowercase();
+            !(name.ends_with(".svg") || name.ends_with(".swp") || name.ends_with('~'))
+        })
 }
 
 /// `file:line: message` for a parse diagnostic.
@@ -241,5 +288,72 @@ pub fn describe(d: &Diagnostic) -> String {
     match d.line {
         Some(line) => format!("{}:{line}: {}", d.file.display(), d.message),
         None => format!("{}: {}", d.file.display(), d.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// The counter schematic, drawn once so its canvas is laid out.
+    fn counter() -> App {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/verilog/01_counter.v");
+        let design = parse_verilog(&ParseOptions {
+            paths: vec![path],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut app = App::new(design);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        app
+    }
+
+    fn feed(app: &mut App, events: &[Event]) -> bool {
+        let mut rest = events[1..].iter().cloned();
+        handle_events(app, events[0].clone(), || Ok(rest.next())).unwrap()
+    }
+
+    #[test]
+    fn moves_change_nothing_and_drags_collapse_up_to_the_release() {
+        let mut app = counter();
+        let c = app.canvas();
+        let (x, y) = (c.x + c.width / 2, c.y + c.height / 2);
+        assert!(!feed(&mut app, &[mouse(MouseEventKind::Moved, x, y)]));
+
+        let fitted = app.camera;
+        let left = MouseButton::Left;
+        let events = [
+            mouse(MouseEventKind::Down(left), x, y),
+            mouse(MouseEventKind::Drag(left), x - 2, y),
+            mouse(MouseEventKind::Drag(left), x - 5, y - 1),
+            mouse(MouseEventKind::Drag(left), x - 9, y - 3),
+            mouse(MouseEventKind::Up(left), x - 9, y - 3),
+            // Released: this drag pans nothing.
+            mouse(MouseEventKind::Drag(left), x - 30, y),
+        ];
+        let mut one_by_one = counter();
+        for event in &events {
+            if let Event::Mouse(m) = event {
+                one_by_one.handle_mouse(*m);
+            }
+        }
+        assert!(feed(&mut app, &events));
+        let (a, b) = (app.camera, one_by_one.camera);
+        assert!((a.offset_x - b.offset_x).abs() < 1e-9 && (a.offset_y - b.offset_y).abs() < 1e-9);
+        assert!((a.offset_x - fitted.offset_x) * a.zoom > 8.9);
     }
 }

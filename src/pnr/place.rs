@@ -1,6 +1,8 @@
 //! Deterministic standard-cell placement: barycenter initial placement,
 //! row legalization, and simulated-annealing refinement on unified HPWL.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::pnr::{
     Floorplan, Placement, PnrCell, PnrFrame, PnrNetlist, PnrStage, Terminal, total_hpwl,
 };
@@ -15,6 +17,8 @@ const MOVES_PER_CELL: usize = 20;
 const T_END_RATIO: f64 = 0.01;
 /// Share of swap moves when at least two cells exist.
 const SWAP_RATIO: f64 = 0.5;
+/// Annealing moves between checks of the cancel flag.
+const CANCEL_EVERY: usize = 1_024;
 
 /// SplitMix64: small, seedable, platform-independent PRNG.
 struct SplitMix64(u64);
@@ -48,11 +52,24 @@ pub fn run_placement(
     seed: u64,
     emit: &mut impl FnMut(PnrFrame),
 ) -> (Placement, u32) {
+    run_placement_cancelable(netlist, fp, seed, &AtomicBool::new(false), emit)
+        .expect("never cancelled")
+}
+
+/// [`run_placement`] that returns `None` once `cancel` is set, checked
+/// every [`CANCEL_EVERY`] annealing moves.
+pub(crate) fn run_placement_cancelable(
+    netlist: &PnrNetlist,
+    fp: &Floorplan,
+    seed: u64,
+    cancel: &AtomicBool,
+    emit: &mut impl FnMut(PnrFrame),
+) -> Option<(Placement, u32)> {
     let n = netlist.cells.len();
     if n == 0 {
         let placement = to_placement(netlist, fp, &[]);
         emit(frame(PnrStage::Floorplan, 0, 0.0, placement.clone()));
-        return (placement, 1);
+        return Some((placement, 1));
     }
 
     let mut slots = legalize(&netlist.cells, fp, &initial_slots(netlist, fp));
@@ -66,7 +83,10 @@ pub fn run_placement(
     let mut temp = t_start;
     let mut step = 1;
     for _ in 0..EPOCHS {
-        for _ in 0..MOVES_PER_CELL * n {
+        for m in 0..MOVES_PER_CELL * n {
+            if m % CANCEL_EVERY == 0 && cancel.load(Ordering::Relaxed) {
+                return None;
+            }
             let mut desired = slots.clone();
             let i = rng.below(n);
             if n >= 2 && rng.next_f64() < SWAP_RATIO {
@@ -98,7 +118,7 @@ pub fn run_placement(
         emit(frame(PnrStage::Placing, step, temp, best.clone()));
         step += 1;
     }
-    (best, step)
+    Some((best, step))
 }
 
 fn frame(stage: PnrStage, step: u32, temperature: f64, placement: Placement) -> PnrFrame {

@@ -180,6 +180,29 @@ fn union(parent: &mut HashMap<Node, Node>, a: Node, b: Node) {
 /// Checks geometry, exclusive occupancy, via attachment and that every
 /// terminal of every net is connected through its segments and vias.
 fn assert_valid_routing(nl: &PnrNetlist, fp: &Floorplan, placement: &Placement, r: &RoutingResult) {
+    check_routing(nl, fp, placement, r, &|_| true);
+}
+
+/// [`assert_valid_routing`] for a partial routing: only the nets with
+/// metal must connect, and there are `routed_nets` of them.
+fn assert_valid_partial_routing(
+    nl: &PnrNetlist,
+    fp: &Floorplan,
+    placement: &Placement,
+    r: &RoutingResult,
+) {
+    let routed: HashSet<usize> = r.segments.iter().map(|s| s.net).collect();
+    assert_eq!(routed.len(), r.routed_nets);
+    check_routing(nl, fp, placement, r, &|n| routed.contains(&n));
+}
+
+fn check_routing(
+    nl: &PnrNetlist,
+    fp: &Floorplan,
+    placement: &Placement,
+    r: &RoutingResult,
+    connects: &dyn Fn(usize) -> bool,
+) {
     let mut owner: HashMap<Node, usize> = HashMap::new();
     // How many segments, vias and terminals of the owning net touch each node.
     let mut touches: HashMap<Node, usize> = HashMap::new();
@@ -230,7 +253,7 @@ fn assert_valid_routing(nl: &PnrNetlist, fp: &Floorplan, placement: &Placement, 
         pts.sort_unstable();
         pts.dedup();
         for &p in &pts {
-            if pts.len() > 1 {
+            if pts.len() > 1 && connects(n) {
                 assert_eq!(
                     owner.get(&p),
                     Some(&n),
@@ -249,7 +272,7 @@ fn assert_valid_routing(nl: &PnrNetlist, fp: &Floorplan, placement: &Placement, 
             );
         }
     }
-    for (n, pts) in terminals.iter().enumerate() {
+    for (n, pts) in terminals.iter().enumerate().filter(|(n, _)| connects(*n)) {
         let roots: HashSet<Node> = pts.iter().map(|&p| find(&mut parent, p)).collect();
         assert_eq!(roots.len(), 1, "net {n} terminals are not all connected");
     }
@@ -301,6 +324,87 @@ fn boxed_in_pin_routes_after_rip_up() {
         .map(|f| f.routing.as_ref().unwrap().routed_nets)
         .collect();
     assert_eq!(counts, vec![1, 2, 3]);
+}
+
+/// A `w` × `h` die with `nets` nets of two to four I/O pins each on
+/// distinct sites drawn from an LCG seeded with `seed`.
+fn random_pins(seed: u64, w: i32, h: i32, nets: usize) -> (PnrNetlist, Floorplan, Placement) {
+    let mut state = seed;
+    let mut below = |n: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % n
+    };
+    let mut used = HashSet::new();
+    let (mut io_pos, mut pnets) = (Vec::new(), Vec::new());
+    for n in 0..nets {
+        let mut terms = Vec::new();
+        for _ in 0..2 + below(3) {
+            let p = loop {
+                let p = (below(w as u64 + 1) as i32, below(h as u64 + 1) as i32);
+                if used.insert(p) {
+                    break p;
+                }
+            };
+            terms.push(io(io_pos.len()));
+            io_pos.push(p);
+        }
+        pnets.push(net(n as u32, false, terms));
+    }
+    let pins = (0..io_pos.len() as u32)
+        .map(|i| pin(i, &format!("p{i}"), PortDir::Input))
+        .collect();
+    let placement = Placement {
+        cell_pos: Vec::new(),
+        hpwl: 0.0,
+    };
+    (
+        netlist(Vec::new(), pins, pnets),
+        floorplan(w, h, io_pos),
+        placement,
+    )
+}
+
+fn fnv(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[test]
+fn reused_search_buffers_and_bfs_fail_fast_route_exactly_as_before() {
+    // Digests of the routing from before the search kept its buffers and
+    // gave up early on a BFS from the tree; the 80 x 50 runs give up so.
+    let cases = [
+        ((40, 24, 40, 0), 0x83b1_5627_18f6_3a7c),
+        ((40, 24, 40, 1), 0xf386_f9a2_fd99_b55c),
+        ((80, 50, 80, 1), 0x00c4_7951_e5a7_9466),
+        ((80, 50, 80, 2), 0x166a_5d9e_9a58_b65e),
+    ];
+    for ((w, h, nets, seed), digest) in cases {
+        let (nl, fp, placement) = random_pins(seed * 7919 + w as u64, w, h, nets);
+        let (r, _) = route(&nl, &fp, &placement);
+        assert_eq!(r.routed_nets, nets);
+        assert_valid_routing(&nl, &fp, &placement, &r);
+        assert_eq!(fnv(&format!("{r:?}")), digest, "{w} x {h}, seed {seed}");
+    }
+}
+
+#[test]
+fn congested_routing_keeps_its_best_pass() {
+    let mut counts = Vec::new();
+    for seed in 0..6 {
+        let (nl, fp, placement) = random_pins(seed * 7919 + 16, 16, 10, 30);
+        let (r, frames) = route(&nl, &fp, &placement);
+        assert_valid_partial_routing(&nl, &fp, &placement, &r);
+        for f in &frames {
+            assert!(f.routing.as_ref().unwrap().routed_nets <= r.routed_nets);
+        }
+        counts.push(r.routed_nets);
+    }
+    // The last pass, returned before, routed 16, 13, 13, 15, 17 and 17.
+    assert_eq!(counts, [19, 17, 18, 16, 20, 20]);
 }
 
 #[test]

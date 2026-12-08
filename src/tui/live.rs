@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -55,6 +57,14 @@ pub struct PnrSession {
     follow: bool,
     /// `None` once the run has sent its last frame.
     rx: Option<Receiver<PnrFrame>>,
+    /// Set on drop, which stops the run's thread.
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PnrSession {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl PnrSession {
@@ -68,8 +78,10 @@ impl PnrSession {
         let (netlist, floorplan) = pnr::prepare(design, module_id, cfg);
         let (tx, rx) = mpsc::channel();
         let (nl, fp) = (netlist.clone(), floorplan.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
         thread::spawn(move || {
-            pnr::run_steps(&nl, &fp, cfg, |f| {
+            pnr::run_steps_cancelable(&nl, &fp, cfg, &stop, |f| {
                 let _ = tx.send(f);
             });
         });
@@ -84,6 +96,7 @@ impl PnrSession {
             speed: DEFAULT_SPEED,
             follow: !animate,
             rx: Some(rx),
+            cancel,
         }
     }
 
@@ -160,13 +173,15 @@ impl App {
     }
 
     /// Takes the frames received so far and shows the next one while playing,
-    /// or the newest while following the run.
-    pub fn tick(&mut self) {
-        self.receive_flow();
+    /// or the newest while following the run; returns whether anything on
+    /// screen changed.
+    pub fn tick(&mut self) -> bool {
+        let flow = self.receive_flow();
         if !self.pnr_shown() {
-            return;
+            return flow;
         }
-        let Some(s) = &mut self.pnr else { return };
+        let Some(s) = &mut self.pnr else { return flow };
+        let (frames, playing) = (s.frames.len(), s.playing);
         s.receive();
         let last = s.frames.len() - 1;
         let cursor = if s.playing {
@@ -179,10 +194,14 @@ impl App {
         if s.playing && cursor == last && !s.streaming() {
             s.playing = false;
         }
+        // The HUD shows the frame count and whether playback runs.
+        let changed = flow || s.frames.len() != frames || s.playing != playing;
         if cursor != s.cursor {
             s.cursor = cursor;
             self.show_frame();
+            return true;
         }
+        changed
     }
 
     /// Blocks until the P&R run has sent its last frame, showing it when
@@ -198,13 +217,13 @@ impl App {
         }
     }
 
-    /// Space, `.`, `[`, `]` and `r` in the P&R view.
-    pub(super) fn playback_key(&mut self, code: KeyCode) {
+    /// Space, `.`, `[`, `]` and `r` in the P&R view; `false` when it is not shown.
+    pub(super) fn playback_key(&mut self, code: KeyCode) -> bool {
         if !self.pnr_shown() {
-            return;
+            return false;
         }
-        let Some(s) = &mut self.pnr else { return };
-        let last = s.frames.len() - 1;
+        let Some(s) = &mut self.pnr else { return false };
+        let (last, cursor) = (s.frames.len() - 1, s.cursor);
         match code {
             KeyCode::Char(' ') if s.cursor == last && !s.streaming() => {
                 s.cursor = 0;
@@ -221,12 +240,15 @@ impl App {
                 s.cursor = 0;
                 s.playing = last > 0;
             }
-            _ => return,
+            _ => return false,
         }
         if code != KeyCode::Char('[') && code != KeyCode::Char(']') {
             s.follow = false;
         }
-        self.show_frame();
+        if s.cursor != cursor {
+            self.show_frame();
+        }
+        true
     }
 
     /// Whether a pane shows the P&R run: the P&R view, or Split without a
@@ -244,11 +266,7 @@ impl App {
         for (layer, &visible) in scene.layers.iter_mut().zip(&self.pnr_layers) {
             layer.visible = visible;
         }
-        if self.view_mode == ViewMode::Split {
-            self.right_scene = scene;
-        } else {
-            self.scene = scene;
-        }
+        self.put_scene(self.view_mode == ViewMode::Split, scene);
     }
 }
 
@@ -273,6 +291,8 @@ pub struct FlowSession {
     pub running: bool,
     pub error: Option<String>,
     pub log: SharedLog,
+    /// `log_gen` of the log as last taken in, to tell when lines arrived.
+    log_seen: u64,
     rx: Receiver<FlowEvent>,
     _handle: FlowHandle,
     /// Visibility and opacity by layer name, carried from stage to stage.
@@ -311,6 +331,7 @@ impl App {
             running: true,
             error: None,
             log: run.log,
+            log_seen: 0,
             rx: run.events,
             _handle: run.handle,
             layer_prefs: HashMap::new(),
@@ -328,10 +349,16 @@ impl App {
         self.flow.as_ref()
     }
 
-    /// Takes the stages and the end of the run sent since the last tick.
-    fn receive_flow(&mut self) {
-        let Some(flow) = &self.flow else { return };
+    /// Takes the stages, log lines and the end of the run sent since the last
+    /// tick; returns whether there were any.
+    fn receive_flow(&mut self) -> bool {
+        let Some(flow) = &mut self.flow else {
+            return false;
+        };
+        let log_gen = flow.log.lock().map_or(flow.log_seen, |log| log.log_gen);
+        let logged = std::mem::replace(&mut flow.log_seen, log_gen) != log_gen;
         let events: Vec<FlowEvent> = flow.rx.try_iter().collect();
+        let changed = logged || !events.is_empty();
         for event in events {
             match event {
                 FlowEvent::Stage(snapshot) => self.add_stage(snapshot),
@@ -344,6 +371,7 @@ impl App {
                 }
             }
         }
+        changed
     }
 
     /// Files a stage output: a newer output of the stage on screen replaces
@@ -452,6 +480,7 @@ impl App {
             .as_ref()
             .map(|d| CrossProbeMap::build(d, self.top, &layout));
         self.overview = Some(layout.overview_scene());
+        self.overview_gen = self.fresh_gen();
         self.phys_levels = ref_levels(&layout);
         self.max_depth = self.max_depth.filter(|&d| d < self.phys_levels);
         let old = self.phys.replace(layout);
@@ -478,15 +507,38 @@ fn carry_selection(
     }
     match selected? {
         DesignRef::PhysicalCell(id) => {
-            let name = &old?.components.iter().find(|c| c.id == id)?.inst_name;
+            let name = &old?.component(id)?.inst_name;
             unique(new.components.iter().filter(|c| &c.inst_name == name))
                 .map(|c| DesignRef::PhysicalCell(c.id))
         }
         DesignRef::PhysicalNet(id) => {
-            let name = &old?.nets.iter().find(|n| n.id == id)?.net_name;
+            let name = &old?.net(id)?.net_name;
             unique(new.nets.iter().filter(|n| &n.net_name == name))
                 .map(|n| DesignRef::PhysicalNet(n.id))
         }
         rtl => Some(rtl),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::pnr::PnrStage;
+
+    #[test]
+    fn dropping_a_session_stops_its_run_before_done() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/yosys/01_alu_gates.json");
+        let design = crate::yosys::parse_yosys_json(&path, None).unwrap();
+        let mut session = PnrSession::start(&design, design.primary_top().unwrap(), 42, false);
+        let rx = session.rx.take().expect("the run is sending frames");
+        let dropped = Instant::now();
+        drop(session);
+        // The thread drops its sender when the run returns.
+        let frames: Vec<PnrFrame> = rx.iter().collect();
+        assert!(dropped.elapsed() < Duration::from_secs(2));
+        assert!(frames.iter().all(|f| f.stage != PnrStage::Done));
     }
 }

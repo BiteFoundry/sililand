@@ -14,7 +14,6 @@ use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
 };
 use crate::phys::PhysicalLayout;
-use crate::render::render_minimap;
 use crate::scene::{Aabb, Camera, Layer, Point};
 
 const ACCENT: Color = Color::Cyan;
@@ -98,6 +97,15 @@ impl App {
             self.right_canvas = right_canvas;
             self.fit();
         }
+        // The flow's layout pane before its first stage shows what it waits for.
+        let waiting = self
+            .flow
+            .as_ref()
+            .filter(|_| self.phys.is_none() && self.pane_view(split) == ViewMode::Layout);
+        let modal = self.modal.is_some();
+        self.surface.set_scene_generation(self.scene_gen);
+        self.surface
+            .set_overlay_obscured(modal || (waiting.is_some() && !split));
         self.surface.render(
             &self.scene,
             &self.camera,
@@ -106,6 +114,10 @@ impl App {
             frame.buffer_mut(),
         );
         if split {
+            self.right_surface
+                .set_scene_generation(self.right_scene_gen);
+            self.right_surface
+                .set_overlay_obscured(modal || waiting.is_some());
             self.right_surface.render(
                 &self.right_scene,
                 &self.right_camera,
@@ -114,10 +126,7 @@ impl App {
                 frame.buffer_mut(),
             );
         }
-        if let Some(flow) = &self.flow
-            && self.phys.is_none()
-            && self.pane_view(split) == ViewMode::Layout
-        {
+        if let Some(flow) = waiting {
             let area = if split { right_canvas } else { canvas };
             frame.render_widget(Paragraph::new(waiting_lines(flow, area.height)), area);
         }
@@ -158,11 +167,13 @@ impl App {
             } else {
                 (&self.scene, &self.camera, self.canvas)
             };
-            let scene = match (&self.overview, self.pane_view(right)) {
-                (Some(overview), ViewMode::Layout) => overview,
-                _ => scene,
+            let (scene, generation) = match (&self.overview, self.pane_view(right)) {
+                (Some(overview), ViewMode::Layout) => (overview, self.overview_gen),
+                _ if right => (scene, self.right_scene_gen),
+                _ => (scene, self.scene_gen),
             };
-            render_minimap(scene, camera, canvas, inner, frame.buffer_mut());
+            self.minimap_cache
+                .render(generation, scene, camera, canvas, inner, frame.buffer_mut());
         }
         frame.render_widget(
             Paragraph::new(self.inspector_lines())
@@ -522,8 +533,13 @@ impl App {
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         frame.render_widget(Paragraph::new(format!("/{}", search.query)), input);
         let hits = search.matches();
+        // Only the rows on screen, scrolled so the cursor's row is the last.
+        let height = usize::from(list.height);
+        let offset = (search.cursor + 1).saturating_sub(height);
         let items: Vec<ListItem> = hits
             .iter()
+            .skip(offset)
+            .take(height)
             .map(|hit| {
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{:<7}", hit.kind), Style::new().fg(MUTED)),
@@ -535,8 +551,8 @@ impl App {
                 ]))
             })
             .collect();
-        let mut state =
-            ListState::default().with_selected((!hits.is_empty()).then_some(search.cursor));
+        let mut state = ListState::default()
+            .with_selected((!hits.is_empty()).then_some(search.cursor.saturating_sub(offset)));
         frame.render_stateful_widget(
             List::new(items).highlight_style(Style::new().reversed()),
             list,
@@ -717,11 +733,7 @@ fn chip_lines(phys: &PhysicalLayout) -> Vec<Line<'static>> {
 }
 
 fn phys_cell_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
-    let c = phys
-        .components
-        .iter()
-        .find(|c| c.id == id)
-        .expect("selected from this layout");
+    let c = phys.component(id).expect("selected from this layout");
     vec![
         heading("Cell", &c.inst_name),
         field("Macro", c.macro_name.to_string()),
@@ -742,11 +754,7 @@ fn phys_cell_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
 }
 
 fn phys_net_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
-    let n = phys
-        .nets
-        .iter()
-        .find(|n| n.id == id)
-        .expect("selected from this layout");
+    let n = phys.net(id).expect("selected from this layout");
     vec![
         heading("Net", &n.net_name),
         field(

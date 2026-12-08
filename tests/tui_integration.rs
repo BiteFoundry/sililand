@@ -14,7 +14,7 @@ use sililand::ir::{Design, DesignRef, ModuleKind};
 use sililand::render::box_tui::render_box;
 use sililand::scene::{Camera, LayerId};
 use sililand::schematic::layout_module;
-use sililand::tui::{App, Focus};
+use sililand::tui::{App, Focus, Modal};
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 const HIGHLIGHT: Color = Color::Rgb(255, 214, 0);
@@ -496,6 +496,33 @@ fn cli_defines_reach_the_preprocessor() {
     };
     assert!(!export(&[]).contains("u_parity"));
     assert!(export(&["-D", "USE_PARITY=1"]).contains("u_parity : parity_chk_ip"));
+}
+
+#[test]
+fn search_list_scrolls_to_the_cursor_on_a_short_terminal() {
+    let mut h = Harness::new(parse("04_rv32i_mini", None));
+    // The modal shrinks to 14 rows, which leaves 11 for its list.
+    h.term = Terminal::new(TestBackend::new(120, 14)).unwrap();
+    h.key(KeyCode::Char('/'));
+    for _ in 0..15 {
+        h.app
+            .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let screen = h.draw();
+    let Some(Modal::Search(search)) = &h.app.modal else {
+        panic!("search is open");
+    };
+    assert_eq!(search.cursor, 15);
+    let hit = search.matches()[15];
+    let row = format!("{:<7}{}", hit.kind, hit.label);
+    let buf = h.term.backend().buffer();
+    let list = Rect::new(25, 2, 70, 11);
+    let selected: Vec<String> = (list.top()..list.bottom())
+        .filter(|&y| buf[(list.x, y)].modifier.contains(Modifier::REVERSED))
+        .map(|y| text(buf, Rect::new(list.x, y, list.width, 1)))
+        .collect();
+    assert_eq!(selected.len(), 1, "{screen}");
+    assert!(selected[0].starts_with(&row), "{selected:?} is not {row}");
 }
 
 #[test]
