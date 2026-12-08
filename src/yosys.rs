@@ -66,11 +66,31 @@ struct JsonNet {
 }
 
 /// A signal bit ID, or a constant `"0"`, `"1"`, `"x"`, `"z"`. Vectors are LSB first.
-#[derive(Deserialize, Clone)]
-#[serde(untagged)]
+#[derive(Clone)]
 enum Bit {
     Id(u64),
     Const(String),
+}
+
+// Written out because `#[serde(untagged)]` buffers every bit and builds an
+// error for each constant before it tries the string variant.
+impl<'de> Deserialize<'de> for Bit {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct BitVisitor;
+        impl serde::de::Visitor<'_> for BitVisitor {
+            type Value = Bit;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a bit ID or a constant bit")
+            }
+            fn visit_u64<E: serde::de::Error>(self, id: u64) -> Result<Bit, E> {
+                Ok(Bit::Id(id))
+            }
+            fn visit_str<E: serde::de::Error>(self, c: &str) -> Result<Bit, E> {
+                Ok(Bit::Const(c.to_string()))
+            }
+        }
+        de.deserialize_any(BitVisitor)
+    }
 }
 
 /// Reads a Yosys JSON netlist. `top` picks the top module by name; otherwise
@@ -81,6 +101,7 @@ pub fn parse_yosys_json(path: &Path, top: Option<&str>) -> Result<Design> {
         fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let json: JsonDesign = serde_json::from_str(&text)
         .with_context(|| format!("{} is not a Yosys JSON netlist", path.display()))?;
+    drop(text);
     if json.modules.is_empty() {
         bail!("{} contains no modules", path.display());
     }
@@ -127,7 +148,20 @@ fn build_module(
     leaves: &mut Leaves,
 ) -> Module {
     let mut module = empty_module(id, name, ModuleKind::UserModule);
-    let mut nets = Nets::default();
+    // Yosys numbers a module's bits from 2 up, so its IDs stay below the bit
+    // count + 2 and all land in the dense table; other IDs go to `sparse`.
+    let bit_count: usize = (m.ports.values().map(|p| p.bits.len()))
+        .chain(m.netnames.values().map(|n| n.bits.len()))
+        .chain(
+            m.cells
+                .values()
+                .flat_map(|c| c.connections.values().map(Vec::len)),
+        )
+        .sum();
+    let mut nets = Nets {
+        dense: vec![None; bit_count + 2],
+        ..Nets::default()
+    };
 
     // Inputs claim their bits first, so an output repeating an input's bits
     // (`assign out = in`) is driven from it through an assign.
@@ -187,14 +221,14 @@ fn build_module(
                 net_ids: nets.ids(bits),
             })
             .collect();
-        let module_id = match ids.get(cell.cell_type.as_str()) {
-            Some(&id) => id,
+        let (module_id, module_name) = match ids.get(cell.cell_type.as_str()) {
+            Some(&id) => (id, cell.cell_type.as_str().into()),
             None => leaves.get(cell),
         };
         module.instances.push(Instance {
             id: InstanceId(module.instances.len() as u32),
             name: cell_name.into(),
-            module_name: cell.cell_type.as_str().into(),
+            module_name,
             module_id,
             connections,
             source_span: None,
@@ -212,7 +246,10 @@ fn bus_range(width: usize) -> Option<BitRange> {
 #[derive(Default)]
 struct Nets {
     nets: Vec<Net>,
-    bits: HashMap<u64, (NetId, u32)>,
+    /// Owners of the bit IDs below its length.
+    dense: Vec<Option<(NetId, u32)>>,
+    /// Owners of larger bit IDs.
+    sparse: HashMap<u64, (NetId, u32)>,
 }
 
 impl Nets {
@@ -226,21 +263,37 @@ impl Nets {
         });
         for (i, bit) in bits.iter().enumerate() {
             if let Bit::Id(b) = bit {
-                self.bits.entry(*b).or_insert((id, i as u32));
+                let owner = (id, i as u32);
+                match usize::try_from(*b).ok().and_then(|b| self.dense.get_mut(b)) {
+                    Some(slot) => {
+                        slot.get_or_insert(owner);
+                    }
+                    None => {
+                        self.sparse.entry(*b).or_insert(owner);
+                    }
+                }
             }
         }
         id
     }
 
+    /// The (net, bit index) that owns bit ID `b`.
+    fn bit(&self, b: u64) -> Option<(NetId, u32)> {
+        match usize::try_from(b).ok().and_then(|b| self.dense.get(b)) {
+            Some(&owner) => owner,
+            None => self.sparse.get(&b).copied(),
+        }
+    }
+
     fn owner(&self, bit: &Bit) -> Option<NetId> {
         match bit {
-            Bit::Id(b) => self.bits.get(b).map(|&(net, _)| net),
+            Bit::Id(b) => self.bit(*b).map(|(net, _)| net),
             Bit::Const(_) => None,
         }
     }
 
     fn is_free(&self, bit: &Bit) -> bool {
-        matches!(bit, Bit::Id(b) if !self.bits.contains_key(b))
+        matches!(bit, Bit::Id(b) if self.bit(*b).is_none())
     }
 
     /// Nets touched by `bits`, in order of first appearance.
@@ -256,6 +309,21 @@ impl Nets {
 
     /// Verilog text of an LSB-first bit vector, e.g. `{a[3:1], 1'b0}` or `4'b1000`.
     fn expr(&self, bits: &[Bit]) -> SmolStr {
+        // A single run, the common case: `a`, `a[3]`, `a[3:1]` or one constant bit.
+        match bits {
+            [Bit::Const(c)] => return format_smolstr!("{}'b{c}", c.len()),
+            [Bit::Id(first), rest @ ..] => {
+                if let Some((net, lo)) = self.bit(*first)
+                    && rest
+                        .iter()
+                        .zip(lo + 1..)
+                        .all(|(b, i)| matches!(b, Bit::Id(b) if self.bit(*b) == Some((net, i))))
+                {
+                    return self.slice(net, lo, lo + rest.len() as u32);
+                }
+            }
+            _ => {}
+        }
         enum Run {
             Net(NetId, u32, u32),
             Const(String),
@@ -263,46 +331,51 @@ impl Nets {
         let mut runs: Vec<Run> = Vec::new();
         for bit in bits {
             match (bit, runs.last_mut()) {
-                (Bit::Id(b), Some(Run::Net(net, _, hi))) if self.bits[b] == (*net, *hi + 1) => {
+                (Bit::Id(b), Some(Run::Net(net, _, hi)))
+                    if self.bit(*b) == Some((*net, *hi + 1)) =>
+                {
                     *hi += 1
                 }
                 (Bit::Id(b), _) => {
-                    let (net, i) = self.bits[b];
+                    let (net, i) = self.bit(*b).expect("port and cell bits have nets");
                     runs.push(Run::Net(net, i, i));
                 }
                 (Bit::Const(c), Some(Run::Const(text))) => text.insert_str(0, c),
                 (Bit::Const(c), _) => runs.push(Run::Const(c.clone())),
             }
         }
-        let parts: Vec<String> = runs
+        let parts: Vec<SmolStr> = runs
             .iter()
             .rev()
             .map(|run| match run {
-                Run::Const(text) => format!("{}'b{text}", text.len()),
-                Run::Net(net, lo, hi) => {
-                    let net = &self.nets[net.index()];
-                    let width = net.range.as_ref().and_then(BitRange::width).unwrap_or(1);
-                    if *lo == 0 && hi + 1 == width {
-                        net.name.to_string()
-                    } else if lo == hi {
-                        format!("{}[{lo}]", net.name)
-                    } else {
-                        format!("{}[{hi}:{lo}]", net.name)
-                    }
-                }
+                Run::Const(text) => format_smolstr!("{}'b{text}", text.len()),
+                Run::Net(net, lo, hi) => self.slice(*net, *lo, *hi),
             })
             .collect();
         // Repeated bits (sign extension, enables) become `{n{a[7]}}`.
-        let parts: Vec<String> = parts
+        let parts: Vec<SmolStr> = parts
             .chunk_by(|a, b| a == b)
             .map(|same| match same {
                 [one] => one.clone(),
-                _ => format!("{{{}{{{}}}}}", same.len(), same[0]),
+                _ => format_smolstr!("{{{}{{{}}}}}", same.len(), same[0]),
             })
             .collect();
         match parts.as_slice() {
-            [one] => one.into(),
+            [one] => one.clone(),
             _ => format_smolstr!("{{{}}}", parts.join(", ")),
+        }
+    }
+
+    /// `a`, `a[3]` or `a[3:1]`: bits `lo..=hi` of `net`.
+    fn slice(&self, net: NetId, lo: u32, hi: u32) -> SmolStr {
+        let net = &self.nets[net.index()];
+        let width = net.range.as_ref().and_then(BitRange::width).unwrap_or(1);
+        if lo == 0 && hi + 1 == width {
+            net.name.clone()
+        } else if lo == hi {
+            format_smolstr!("{}[{lo}]", net.name)
+        } else {
+            format_smolstr!("{}[{hi}:{lo}]", net.name)
         }
     }
 }
@@ -311,27 +384,27 @@ impl Nets {
 /// with the pin directions Yosys reports.
 struct Leaves {
     first_id: usize,
-    ids: HashMap<(String, Vec<(String, PortDir)>), ModuleId>,
+    /// Definitions by cell type, one per pin signature.
+    ids: HashMap<String, Vec<ModuleId>>,
     modules: Vec<Module>,
 }
 
 impl Leaves {
-    fn get(&mut self, cell: &JsonCell) -> ModuleId {
-        let pins: Vec<(String, PortDir)> = cell
-            .connections
-            .keys()
-            .map(|pin| {
-                let dir = match cell.port_directions.get(pin).map(String::as_str) {
-                    Some("input") => PortDir::Input,
-                    Some("output") => PortDir::Output,
-                    _ => PortDir::InOut,
-                };
-                (pin.clone(), dir)
-            })
-            .collect();
-        let key = (cell.cell_type.clone(), pins);
-        if let Some(&id) = self.ids.get(&key) {
-            return id;
+    /// The definition for `cell`'s type and pins, and its name.
+    fn get(&mut self, cell: &JsonCell) -> (ModuleId, SmolStr) {
+        let dir = |pin: &str| match cell.port_directions.get(pin).map(String::as_str) {
+            Some("input") => PortDir::Input,
+            Some("output") => PortDir::Output,
+            _ => PortDir::InOut,
+        };
+        for &id in self.ids.get(&cell.cell_type).into_iter().flatten() {
+            let m = &self.modules[id.index() - self.first_id];
+            if m.ports.len() == cell.connections.len()
+                && (m.ports.iter().zip(cell.connections.keys()))
+                    .all(|(p, pin)| p.name == *pin && p.dir == dir(pin))
+            {
+                return (id, m.name.clone());
+            }
         }
         let id = ModuleId((self.first_id + self.modules.len()) as u32);
         let kind = if cell.cell_type.starts_with('$') {
@@ -340,20 +413,18 @@ impl Leaves {
             ModuleKind::BlackBox
         };
         let mut module = empty_module(id, &cell.cell_type, kind);
-        module.ports = key
-            .1
-            .iter()
-            .enumerate()
-            .map(|(i, (name, dir))| Port {
+        module.ports = (cell.connections.keys().enumerate())
+            .map(|(i, pin)| Port {
                 id: PortId(i as u32),
-                name: name.into(),
-                dir: *dir,
+                name: pin.into(),
+                dir: dir(pin),
                 range: None,
             })
             .collect();
+        let name = module.name.clone();
         self.modules.push(module);
-        self.ids.insert(key, id);
-        id
+        self.ids.entry(cell.cell_type.clone()).or_default().push(id);
+        (id, name)
     }
 }
 
@@ -489,4 +560,30 @@ fn run_yosys(opts: &ParseOptions, json: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bit_reads_ids_and_constants() {
+        let json = r#"[2, 18446744073709551615, "0", "1", "x", "z"]"#;
+        let bits: Vec<Bit> = serde_json::from_str(json).unwrap();
+        let shown: Vec<String> = bits
+            .iter()
+            .map(|b| match b {
+                Bit::Id(id) => id.to_string(),
+                Bit::Const(c) => format!("'{c}'"),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            ["2", "18446744073709551615", "'0'", "'1'", "'x'", "'z'"]
+        );
+        // The same inputs the untagged derive rejected.
+        for bad in ["-1", "1.5", "null", "[2]"] {
+            assert!(serde_json::from_str::<Bit>(bad).is_err(), "{bad}");
+        }
+    }
 }
