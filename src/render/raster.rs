@@ -37,8 +37,9 @@ pub fn rasterize_scene(
         line: (fh / 14.0).max(1.0) as f32,
     };
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
+    let layers = scene.layer_lookup();
     for item in scene.visible_items_in(view) {
-        let layer_op = scene.layer_opacity(item.layer);
+        let layer_op = layers.opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
         match &item.primitive {
             Primitive::Rect {
@@ -57,15 +58,24 @@ pub fn rasterize_scene(
                         (a.0 + d, b.1 - d),
                     ]
                 };
-                let outer = path(corners(0.0), true);
                 if let Some(fill) = fill {
-                    r.fill(&outer, tone.fill_rgba(fill.with_opacity(layer_op)));
+                    let rect = tiny_skia::Rect::from_ltrb(
+                        a.0.min(b.0),
+                        a.1.min(b.1),
+                        a.0.max(b.0),
+                        a.1.max(b.1),
+                    );
+                    if let Some(rect) = rect {
+                        let ink = paint(tone.fill_rgba(fill.with_opacity(layer_op)));
+                        r.pixmap.fill_rect(rect, &ink, Transform::identity(), None);
+                    }
                 }
-                r.stroke(&outer, r.line, tone.rgba(stroke.with_opacity(layer_op)));
+                let outer = path(corners(0.0), true);
+                r.stroke(&outer, HAIRLINE, tone.rgba(stroke.with_opacity(layer_op)));
                 if *double_border {
                     r.stroke(
                         &path(corners(r.line * 3.0), true),
-                        r.line,
+                        HAIRLINE,
                         tone.rgba(stroke.with_opacity(layer_op)),
                     );
                 }
@@ -80,7 +90,7 @@ pub fn rasterize_scene(
                     if let Some(fill) = fill {
                         r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
                     }
-                    r.stroke(&p, r.line, tone.rgba(stroke.with_opacity(layer_op)));
+                    r.stroke(&p, HAIRLINE, tone.rgba(stroke.with_opacity(layer_op)));
                 }
             }
             Primitive::Polyline {
@@ -88,7 +98,7 @@ pub fn rasterize_scene(
                 is_bus,
                 stroke,
             } => {
-                let width = if *is_bus { r.line * 2.5 } else { r.line };
+                let width = if *is_bus { r.line * 2.5 } else { HAIRLINE };
                 let p = path(points.iter().map(|&p| r.px(p)), false);
                 r.stroke(&p, width, tone.rgba(stroke.with_opacity(layer_op)));
             }
@@ -99,7 +109,7 @@ pub fn rasterize_scene(
                 if filled {
                     r.fill(&p, c);
                 }
-                r.stroke(&p, r.line, c);
+                r.stroke(&p, HAIRLINE, c);
             }
             Primitive::Label {
                 pos,
@@ -127,7 +137,7 @@ pub fn rasterize_scene(
                     r.stroke(&p, r.line * 1.5, stroke);
                 }
                 for (a, b) in lead_ins(&outline, *min, *max, pin_ys_left, pin_ys_right) {
-                    r.stroke(&path([r.px(a), r.px(b)], false), r.line, stroke);
+                    r.stroke(&path([r.px(a), r.px(b)], false), HAIRLINE, stroke);
                 }
                 // AND/OR/XOR/NOT are told apart by shape; the boxes need text.
                 if !matches!(
@@ -141,7 +151,9 @@ pub fn rasterize_scene(
         }
     }
     let (w, h) = (r.pixmap.width(), r.pixmap.height());
-    let rgba = RgbaImage::from_raw(w, h, r.pixmap.take_demultiplied())
+    // Every pixel is opaque (the background is), so premultiplied RGBA is
+    // already plain RGBA.
+    let rgba = RgbaImage::from_raw(w, h, r.pixmap.take())
         .expect("pixmap holds width * height RGBA pixels");
     DynamicImage::ImageRgba8(rgba)
 }
@@ -151,9 +163,13 @@ struct Raster<'a> {
     camera: &'a Camera,
     fw: f64,
     fh: f64,
-    /// Stroke width of a 1-bit wire in pixels.
+    /// Pixel unit of the bus width, double-border inset and gate outline;
+    /// 1-bit strokes are [`HAIRLINE`]s.
     line: f32,
 }
+
+/// tiny-skia's one-pixel hairline stroke width.
+const HAIRLINE: f32 = 0.0;
 
 impl Raster<'_> {
     fn px(&self, p: Point) -> (f32, f32) {

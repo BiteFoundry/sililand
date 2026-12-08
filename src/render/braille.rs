@@ -14,6 +14,7 @@ use crate::scene::{Camera, Scene};
 const BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
 /// Dot bits and the last ink per cell; a cell shows one colour.
+#[derive(Clone)]
 pub(super) struct Dots {
     width: i32,
     height: i32,

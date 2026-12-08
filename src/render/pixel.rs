@@ -138,6 +138,26 @@ impl<C: Canvas> Pen<'_, C> {
         }
     }
 
+    /// Fills the axis-aligned rect `min`..`max` dot for dot as [`Pen::fill`]
+    /// fills its four corners: rows whose centre lies between the two edges,
+    /// columns whose centre lies between the two sides.
+    pub(super) fn fill_rect(&mut self, min: Point, max: Point, ink: Ink) {
+        let (bw, bh) = self.canvas.bounds();
+        let ((ax, ay), (bx, by)) = (self.dot(min), self.dot(max));
+        let row_min = (ay.min(by).floor() as i32).max(0);
+        let row_max = (ay.max(by).ceil() as i32).min(bh - 1);
+        let c0 = ((ax.min(bx) - 0.5).ceil() as i32).max(0);
+        let c1 = ((ax.max(bx) - 0.5).floor() as i32).min(bw - 1);
+        for row in row_min..=row_max {
+            let yc = f64::from(row) + 0.5;
+            if (ay <= yc) != (by <= yc) {
+                for x in c0..=c1 {
+                    self.canvas.plot(x, row, ink);
+                }
+            }
+        }
+    }
+
     /// Even-odd scanline fill of a closed polygon, sampled at dot centres and
     /// clamped to canvas dot bounds.
     pub(super) fn fill(&mut self, poly: &[Point], ink: Ink) {
@@ -254,8 +274,9 @@ pub(super) fn draw_scene<'s, C: Canvas>(
         sy,
     };
     let mut texts = Vec::new();
+    let layers = scene.layer_lookup();
     for item in scene.visible_items_in(view) {
-        let layer_op = scene.layer_opacity(item.layer);
+        let layer_op = layers.opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
         let ink = |c: Rgba| Ink::new(tone, c.with_opacity(layer_op));
         match &item.primitive {
@@ -267,9 +288,7 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 double_border,
             } => {
                 if let Some(fill) = fill.filter(|_| C::FILLS) {
-                    let (a, b) = (*min, *max);
-                    let corners = [a, Point::new(b.x, a.y), b, Point::new(a.x, b.y), a];
-                    pen.fill(&corners, Ink::fill(tone, fill.with_opacity(layer_op)));
+                    pen.fill_rect(*min, *max, Ink::fill(tone, fill.with_opacity(layer_op)));
                 }
                 pen.rect(*min, *max, *double_border, ink(*stroke));
             }
@@ -360,5 +379,75 @@ pub(super) fn draw_scene<'s, C: Canvas>(
 pub(super) fn draw_texts(camera: &Camera, area: Rect, buf: &mut Buffer, texts: &[Text]) {
     for t in texts {
         draw_label(camera, area, buf, t.pos, t.text, t.anchor, t.style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Grid(Vec<(i32, i32)>);
+
+    impl Canvas for Grid {
+        const FILLS: bool = true;
+
+        fn bounds(&self) -> (i32, i32) {
+            (40, 24)
+        }
+
+        fn plot(&mut self, x: i32, y: i32, _: Ink) {
+            self.0.push((x, y));
+        }
+    }
+
+    fn plotted(camera: &Camera, draw: impl FnOnce(&mut Pen<'_, Grid>)) -> Vec<(i32, i32)> {
+        let mut grid = Grid(Vec::new());
+        draw(&mut Pen {
+            canvas: &mut grid,
+            camera,
+            sx: 2.0,
+            sy: 4.0,
+        });
+        grid.0
+    }
+
+    #[test]
+    fn fill_rect_plots_the_dots_the_scanline_fill_plots() {
+        let ink = Ink {
+            color: BACKGROUND,
+            bold: false,
+        };
+        let cameras = [
+            Camera::default(),
+            Camera {
+                offset_x: -1.3,
+                offset_y: 2.7,
+                zoom: 0.37,
+            },
+            Camera {
+                offset_x: 5.25,
+                offset_y: -0.5,
+                zoom: 3.0,
+            },
+        ];
+        let rects = [
+            ((1.0, 1.0), (9.0, 6.0)),
+            ((9.3, 6.6), (1.2, 0.4)),     // max before min
+            ((-5.0, -3.0), (50.0, 40.0)), // past every canvas edge
+            ((2.0, 3.0), (7.0, 3.0)),     // zero height
+            ((2.25, 1.75), (2.75, 2.5)),  // inside one cell
+        ];
+        let mut total = 0;
+        for camera in &cameras {
+            for ((ax, ay), (bx, by)) in rects {
+                let (a, b) = (Point::new(ax, ay), Point::new(bx, by));
+                let corners = [a, Point::new(b.x, a.y), b, Point::new(a.x, b.y), a];
+                let scan = plotted(camera, |pen| pen.fill(&corners, ink));
+                let rect = plotted(camera, |pen| pen.fill_rect(a, b, ink));
+                assert_eq!(rect, scan, "{a:?}..{b:?} through {camera:?}");
+                total += scan.len();
+            }
+        }
+        assert!(total > 1000, "{total} dots");
     }
 }

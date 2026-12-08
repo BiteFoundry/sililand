@@ -6,8 +6,8 @@ use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::Picker;
 use sililand::ir::{DesignRef, GateKind, InstanceId, ModuleId, NetId};
 use sililand::render::{
-    BoxSurface, BrailleSurface, HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind,
-    TerminalCaps, available_surfaces, create_surface, rasterize_scene, render_minimap,
+    BoxSurface, BrailleSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceArg,
+    SurfaceKind, TerminalCaps, available_surfaces, create_surface, rasterize_scene, render_minimap,
     resolve_surface,
 };
 use sililand::scene::{
@@ -513,6 +513,49 @@ fn minimap_draws_the_scene_and_moves_the_viewport_with_the_camera() {
     );
 }
 
+#[test]
+fn minimap_cache_redraws_only_the_viewport_until_the_generation_changes() {
+    let (canvas, area) = (Rect::new(0, 0, 30, 10), Rect::new(10, 4, 20, 6));
+    let mut cache = MinimapCache::default();
+    let mut cached = |source_gen, scene: &Scene, camera: &Camera| {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 40, 12));
+        cache.render(source_gen, scene, camera, canvas, area, &mut buf);
+        buf
+    };
+    let mut panned = Camera::default();
+    panned.pan(20.0, 0.0);
+    // The uncached minimap, with no outline left over from the last camera.
+    for camera in [Camera::default(), panned, Camera::default()] {
+        assert_eq!(cached(1, &fixture(), &camera), minimap(&camera));
+    }
+    // The same generation keeps the dots drawn for it; a new one redraws.
+    let mut grown = fixture();
+    grown.push(block(p(20.0, 0.0), p(30.0, 19.0), false, None, U_DEC));
+    assert_eq!(cached(1, &grown, &panned), minimap(&panned));
+    assert_ne!(cached(2, &grown, &panned), minimap(&panned));
+}
+
+#[test]
+fn hit_test_reaches_lines_and_markers_within_the_tolerance() {
+    let mut scene = Scene::new(ModuleId(0), "thin");
+    scene.push(wire(&[p(0.0, 5.0), p(20.0, 5.0)], false, DATA));
+    for (pos, r) in [(p(10.0, 10.0), CTRL), (p(15.0, 5.0), U_DEC)] {
+        let primitive = Primitive::Marker {
+            pos,
+            kind: MarkerKind::Junction,
+            color: PORT,
+        };
+        scene.push(item(LayerId::PORTS, Some(r), primitive));
+    }
+    // Both have zero-height bounds; the clicks land beside them.
+    assert_eq!(scene.hit_test(p(5.0, 5.4), 0.5), Some(DATA));
+    assert_eq!(scene.hit_test(p(10.3, 10.3), 0.5), Some(CTRL));
+    assert_eq!(scene.hit_test(p(5.0, 5.6), 0.5), None);
+    // Where the wire and a port marker are both in reach, Ports (above
+    // Wires) wins.
+    assert_eq!(scene.hit_test(p(15.2, 5.1), 0.5), Some(U_DEC));
+}
+
 fn caps(in_tmux: bool, kitty: bool, sixel: bool) -> TerminalCaps {
     TerminalCaps {
         in_tmux,
@@ -612,4 +655,37 @@ fn graphics_surfaces_emit_terminal_image_sequences() {
             "{kind:?} sends no image"
         );
     }
+}
+
+/// Draws one 30×10 frame of the fixture and tells whether it carries a Kitty
+/// image transmission.
+fn transmits(surface: &mut dyn RenderSurface, camera: Camera, hl: Option<DesignRef>) -> bool {
+    let buf = draw(surface, &fixture(), camera, hl, 30, 10);
+    buf[(0, 0)].symbol().contains("\x1b_G")
+}
+
+#[test]
+fn kitty_sends_an_unchanged_frame_once() {
+    let mut kitty = create_surface(SurfaceKind::Kitty, &caps(false, true, false)).unwrap();
+    let s = kitty.as_mut();
+    let (still, mut panned) = (Camera::default(), Camera::default());
+    panned.pan(1.0, 0.0);
+    // Generation 0 is an unknown scene: every frame is sent.
+    assert!(transmits(s, still, None));
+    assert!(transmits(s, still, None));
+    s.set_scene_generation(1);
+    assert!(transmits(s, still, None));
+    assert!(!transmits(s, still, None), "unchanged frame sent again");
+    assert!(transmits(s, panned, None));
+    assert!(!transmits(s, panned, None));
+    assert!(transmits(s, panned, Some(DATA)));
+    s.set_scene_generation(2);
+    assert!(transmits(s, panned, Some(DATA)));
+    // Under an overlay every frame is sent, and the first clear frame too.
+    s.set_overlay_obscured(true);
+    assert!(transmits(s, panned, Some(DATA)));
+    assert!(transmits(s, panned, Some(DATA)));
+    s.set_overlay_obscured(false);
+    assert!(transmits(s, panned, Some(DATA)));
+    assert!(!transmits(s, panned, Some(DATA)));
 }
