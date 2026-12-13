@@ -20,7 +20,10 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{LefLibrary, PdkPreset, PdkStack, PhysicalLayout, load_def, load_gds, load_lef};
+use super::{
+    LefLibrary, PdkPreset, PdkStack, PhysicalLayout, load_def, load_def_with_stack, load_gds,
+    load_gds_with_stack, load_lef,
+};
 use crate::verilog::{ParseOptions, parse_verilog};
 
 /// How often the run directory is scanned when the watcher reports nothing.
@@ -672,12 +675,18 @@ pub fn load_stage(
     path: &Path,
     lef: Option<&LefLibrary>,
     pdk: PdkPreset,
-    _stack: Option<&PdkStack>,
+    stack: Option<&PdkStack>,
 ) -> Result<PhysicalLayout> {
     if extension(path) == "def" {
-        load_def(path, lef, pdk)
+        match stack {
+            Some(stack) => load_def_with_stack(path, lef, stack),
+            None => load_def(path, lef, pdk),
+        }
     } else {
-        load_gds(path, None, pdk)
+        match stack {
+            Some(stack) => load_gds_with_stack(path, None, stack),
+            None => load_gds(path, None, pdk),
+        }
     }
 }
 
@@ -1312,5 +1321,41 @@ mod tests {
         let plain = strip_verbatim(&here);
         assert!(!plain.to_string_lossy().starts_with(r"\\?\"), "{plain:?}");
         assert_eq!(fs::canonicalize(&plain).unwrap(), here);
+    }
+
+    #[test]
+    fn load_stage_applies_custom_layer_stack_to_def_and_gds() {
+        let toml = r#"
+[[layers]]
+name = "custom_m1"
+gds = [68, 20]
+z = 10
+color = [11, 22, 33]
+aliases = ["met1", "metal1"]
+"#;
+        let stack = PdkStack::from_toml(toml, PdkPreset::Generic).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout");
+        let def = load_stage(
+            &root.join("alu_sky130.def"),
+            None,
+            PdkPreset::Sky130,
+            Some(&stack),
+        )
+        .unwrap();
+        let gds = load_stage(
+            &root.join("sample_chip.gds"),
+            None,
+            PdkPreset::Sky130,
+            Some(&stack),
+        )
+        .unwrap();
+        for layout in [&def, &gds] {
+            let layer = layout
+                .layers
+                .iter()
+                .find(|l| l.name == "custom_m1")
+                .expect("custom layer present");
+            assert_eq!((layer.color.r, layer.color.g, layer.color.b), (11, 22, 33));
+        }
     }
 }

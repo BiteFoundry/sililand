@@ -7,8 +7,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
 use sililand::ir::Design;
 use sililand::phys::{
-    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PhysicalLayout, load_def, load_def_unindexed,
-    load_gds, load_gds_unindexed, load_lef,
+    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
+    load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_gds,
+    load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
 };
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
@@ -75,6 +76,9 @@ enum Command {
         /// PDK layer preset of a GDSII/DEF layout
         #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
         pdk: PdkArg,
+        /// Custom TOML layer map for a GDSII/DEF layout (overrides --pdk colors/mappings)
+        #[arg(long, value_name = "FILE")]
+        layer_map: Option<PathBuf>,
         /// Layers of a GDSII/DEF layout to export (all by default)
         #[arg(long, value_name = "L1,L2,...", value_delimiter = ',')]
         layers: Vec<String>,
@@ -119,6 +123,10 @@ struct LayoutArgs {
     #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
     pdk: PdkArg,
 
+    /// Custom TOML layer map (overrides --pdk colors/mappings)
+    #[arg(long, value_name = "FILE")]
+    layer_map: Option<PathBuf>,
+
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
     surface: SurfaceArg,
@@ -158,13 +166,21 @@ struct FlowArgs {
     #[arg(long, value_name = "MOD")]
     top: Option<String>,
 
-    /// PDK layer preset for the layouts
-    #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
-    pdk: PdkArg,
+    /// PDK layer preset; when given for LibreLane, also forwards `--pdk sky130A|ihp-sg13g2`
+    #[arg(long, value_enum)]
+    pdk: Option<PdkArg>,
+
+    /// Custom TOML layer map for stage layouts (overrides --pdk display colors/mappings)
+    #[arg(long, value_name = "FILE")]
+    layer_map: Option<PathBuf>,
 
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
     surface: SurfaceArg,
+
+    /// Extra arguments forwarded to LibreLane after `--` (e.g. `-- --dockerized --pdk sky130B`)
+    #[arg(last = true, value_name = "ARG")]
+    extra_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -187,6 +203,14 @@ impl PdkArg {
             PdkArg::Sky130 => PdkPreset::Sky130,
             PdkArg::Sg13g2 => PdkPreset::Sg13g2,
             PdkArg::Generic => PdkPreset::Generic,
+        }
+    }
+
+    fn librelane_name(self) -> Option<&'static str> {
+        match self {
+            PdkArg::Sky130 => Some("sky130A"),
+            PdkArg::Sg13g2 => Some("ihp-sg13g2"),
+            PdkArg::Generic => None,
         }
     }
 }
@@ -233,11 +257,19 @@ fn main() -> Result<()> {
             seed,
             lef,
             pdk,
+            layer_map,
             layers,
         }) => {
             let (scene, routed) = if let Some(file) = layout_file(&load) {
-                // Export walks every shape, so it skips the viewport R-trees.
-                let phys = load_layout(file, &lef, load.top.as_deref(), pdk, false)?;
+                // Export walks every shape, so it skips the viewport spatial indices.
+                let phys = load_layout(
+                    file,
+                    &lef,
+                    load.top.as_deref(),
+                    pdk,
+                    layer_map.as_deref(),
+                    false,
+                )?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 (phys.export_scene(filter)?, String::new())
             } else {
@@ -287,7 +319,14 @@ fn main() -> Result<()> {
 
 fn open(view: ViewArgs) -> Result<()> {
     if let Some(file) = layout_file(&view.load) {
-        let phys = load_layout(file, &[], view.load.top.as_deref(), PdkArg::Sky130, true)?;
+        let phys = load_layout(
+            file,
+            &[],
+            view.load.top.as_deref(),
+            PdkArg::Sky130,
+            None,
+            true,
+        )?;
         return tui::run_layout(phys, None, view.surface);
     }
     let design = load_design(&view.load)?;
@@ -295,7 +334,14 @@ fn open(view: ViewArgs) -> Result<()> {
 }
 
 fn open_layout(args: LayoutArgs) -> Result<()> {
-    let phys = load_layout(&args.file, &args.lef, args.top.as_deref(), args.pdk, true)?;
+    let phys = load_layout(
+        &args.file,
+        &args.lef,
+        args.top.as_deref(),
+        args.pdk,
+        args.layer_map.as_deref(),
+        true,
+    )?;
     let rtl = if args.rtl.is_empty() {
         None
     } else {
@@ -354,6 +400,18 @@ fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
         let d = design.as_ref().filter(|_| rtl_is_input)?;
         Some(d.module(d.primary_top()?).name.to_string())
     });
+    let layer_stack = args
+        .layer_map
+        .as_deref()
+        .map(PdkStack::from_toml_file)
+        .transpose()?;
+    let librelane_pdk = (tool == FlowTool::LibreLane)
+        .then(|| {
+            args.pdk
+                .and_then(PdkArg::librelane_name)
+                .map(str::to_string)
+        })
+        .flatten();
     let config = FlowConfig {
         tool,
         inputs: args.inputs,
@@ -362,10 +420,10 @@ fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
         defines: args.defines,
         run_dir: args.run_dir,
         lef: args.lef,
-        pdk: args.pdk.preset(),
-        librelane_pdk: None,
-        extra_args: Vec::new(),
-        layer_stack: None,
+        pdk: args.pdk.unwrap_or(PdkArg::Sky130).preset(),
+        librelane_pdk,
+        extra_args: args.extra_args,
+        layer_stack,
         path_env: None,
     };
     Ok((config, design))
@@ -388,14 +446,16 @@ fn layout_file(load: &LoadConfig) -> Option<&Path> {
 }
 
 /// Reads a DEF layout with its LEF libraries, or a GDSII layout; `index`
-/// builds the R-trees that viewport queries need.
+/// builds the spatial indices that viewport queries need.
 fn load_layout(
     file: &Path,
     lef: &[PathBuf],
     top: Option<&str>,
     pdk: PdkArg,
+    layer_map: Option<&Path>,
     index: bool,
 ) -> Result<PhysicalLayout> {
+    let stack = layer_map.map(PdkStack::from_toml_file).transpose()?;
     let pdk = pdk.preset();
     if file
         .extension()
@@ -406,11 +466,19 @@ fn load_layout(
         } else {
             Some(load_lef(lef)?)
         };
-        let load = if index { load_def } else { load_def_unindexed };
-        load(file, lib.as_ref(), pdk)
+        match (stack.as_ref(), index) {
+            (Some(s), true) => load_def_with_stack(file, lib.as_ref(), s),
+            (Some(s), false) => load_def_unindexed_with_stack(file, lib.as_ref(), s),
+            (None, true) => load_def(file, lib.as_ref(), pdk),
+            (None, false) => load_def_unindexed(file, lib.as_ref(), pdk),
+        }
     } else {
-        let load = if index { load_gds } else { load_gds_unindexed };
-        load(file, top, pdk)
+        match (stack.as_ref(), index) {
+            (Some(s), true) => load_gds_with_stack(file, top, s),
+            (Some(s), false) => load_gds_unindexed_with_stack(file, top, s),
+            (None, true) => load_gds(file, top, pdk),
+            (None, false) => load_gds_unindexed(file, top, pdk),
+        }
     }
 }
 
@@ -455,5 +523,51 @@ mod tests {
         let (config, _) =
             flow_setup(flow_args(&["sililand", "flow", &v, "--top", "alu_core"])).unwrap();
         assert_eq!(config.top.as_deref(), Some("alu_core"));
+    }
+
+    #[test]
+    fn flow_pdk_extra_args_and_layer_map_wire_cleanly() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let v = format!("{root}/fixtures/verilog/01_counter.v");
+        let map = format!("{root}/src/phys/presets/sg13g2.toml");
+
+        // Omitting --pdk displays Sky130 without forcing LibreLane --pdk.
+        let (cfg, _) = flow_setup(flow_args(&["sililand", "flow", &v])).unwrap();
+        assert_eq!(cfg.pdk, PdkPreset::Sky130);
+        assert_eq!(cfg.librelane_pdk, None);
+        assert!(cfg.extra_args.is_empty());
+        assert!(cfg.layer_stack.is_none());
+
+        // Explicit --pdk maps Sky130/Sg13g2 for LibreLane; Generic stays display-only.
+        let (cfg, _) = flow_setup(flow_args(&["sililand", "flow", &v, "--pdk", "sky130"])).unwrap();
+        assert_eq!(cfg.librelane_pdk.as_deref(), Some("sky130A"));
+        let (cfg, _) = flow_setup(flow_args(&["sililand", "flow", &v, "--pdk", "sg13g2"])).unwrap();
+        assert_eq!(cfg.librelane_pdk.as_deref(), Some("ihp-sg13g2"));
+        let (cfg, _) = flow_setup(flow_args(&[
+            "sililand",
+            "flow",
+            &v,
+            "--pdk",
+            "generic",
+            "--layer-map",
+            &map,
+        ]))
+        .unwrap();
+        assert_eq!(cfg.librelane_pdk, None);
+        assert!(cfg.layer_stack.is_some());
+
+        // Trailing `-- ...` args stay separated cleanly from inputs.
+        let (cfg, _) = flow_setup(flow_args(&[
+            "sililand",
+            "flow",
+            &v,
+            "--",
+            "--dockerized",
+            "--pdk",
+            "sky130B",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.extra_args, ["--dockerized", "--pdk", "sky130B"]);
+        assert_eq!(cfg.librelane_pdk, None);
     }
 }
