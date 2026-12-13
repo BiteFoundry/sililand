@@ -128,19 +128,23 @@ impl PhysCellDef {
         shapes: Vec<PhysShape>,
         refs: Vec<CellRef>,
     ) -> Self {
-        let mut local_bbox: Option<Aabb> = None;
-        for s in &shapes {
-            local_bbox = Some(match local_bbox {
-                Some(b) => b.union(s.bbox),
-                None => s.bbox,
-            });
-        }
-        for r in &refs {
-            local_bbox = Some(match local_bbox {
-                Some(b) => b.union(r.parent_bbox),
-                None => r.parent_bbox,
-            });
-        }
+        Self::assemble(name, shapes, refs, |_| true)
+    }
+
+    /// `new_unindexed` where `bounded(r)` tells whether reference `r` places
+    /// anything: a reference to an empty cell keeps its place in `refs` but
+    /// does not stretch `local_bbox` toward its placement.
+    pub(crate) fn assemble(
+        name: impl Into<SmolStr>,
+        shapes: Vec<PhysShape>,
+        refs: Vec<CellRef>,
+        bounded: impl Fn(&CellRef) -> bool,
+    ) -> Self {
+        let local_bbox = shapes
+            .iter()
+            .map(|s| s.bbox)
+            .chain(refs.iter().filter(|r| bounded(r)).map(|r| r.parent_bbox))
+            .reduce(Aabb::union);
         Self {
             name: name.into(),
             local_bbox: local_bbox.unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0)),

@@ -1,6 +1,6 @@
 //! Background LibreLane / OpenROAD runs: the tool runs in its own process
-//! group while one supervisor thread loads each stage's DEF or GDS once the
-//! tool has published it, for the TUI to show live.
+//! group (a process tree on Windows) while one supervisor thread loads each
+//! stage's DEF or GDS once the tool has published it, for the TUI to show live.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
@@ -207,7 +207,9 @@ impl FlowRun {
             Input::Tcl(script) => {
                 let script = absolute(&script)?;
                 let dir = fresh_dir()?;
-                cmd.arg("-exit").arg(script).env("SILILAND_RUN_DIR", &dir);
+                cmd.arg("-exit")
+                    .arg(strip_verbatim(&script))
+                    .env("SILILAND_RUN_DIR", strip_verbatim(&dir));
                 dir
             }
             Input::Config(file) => {
@@ -215,7 +217,7 @@ impl FlowRun {
                 let dir = match &config.run_dir {
                     Some(dir) => {
                         let dir = empty_dir(dir)?;
-                        cmd.arg("--force-run-dir").arg(&dir);
+                        cmd.arg("--force-run-dir").arg(strip_verbatim(&dir));
                         dir
                     }
                     None => {
@@ -226,7 +228,7 @@ impl FlowRun {
                             .join(&tag)
                     }
                 };
-                cmd.arg(file);
+                cmd.arg(strip_verbatim(&file));
                 dir
             }
             Input::Rtl(files) => {
@@ -238,7 +240,7 @@ impl FlowRun {
                 let dir = fresh_dir()?;
                 let file = dir.join("sililand_config.json");
                 fs::write(&file, json).with_context(|| format!("writing {}", file.display()))?;
-                cmd.args(["--run-tag", &tag]).arg(&file);
+                cmd.args(["--run-tag", &tag]).arg(strip_verbatim(&file));
                 generated = Some(file);
                 dir.join("runs").join(&tag)
             }
@@ -323,7 +325,7 @@ fn supervise(
         let next = Instant::now() + SCAN_INTERVAL;
         while Instant::now() < next {
             if cancel.load(Ordering::Relaxed) {
-                return stop(&mut child);
+                return stop(&mut child, &readers, scanner.tool.exe());
             }
             match child.try_wait() {
                 Ok(None) => thread::sleep(Duration::from_millis(10)),
@@ -354,31 +356,69 @@ fn supervise(
     let _ = tx.send(event);
 }
 
-/// Stops the tool's whole process group. It is signalled only while the tool
-/// is unreaped, so its id cannot belong to another process yet, then reaped.
-fn stop(child: &mut Child) {
+/// Stops the tool and what it started, then reaps it. Only this thread reaps
+/// `child`, so while it runs unreaped its id is still the tool's.
+fn stop(child: &mut Child, readers: &[JoinHandle<()>], exe: &str) {
     if matches!(child.try_wait(), Ok(None)) {
-        signal_group(child, "TERM");
-        let until = Instant::now() + Duration::from_millis(500);
-        while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
-            thread::sleep(Duration::from_millis(10));
-        }
-        if matches!(child.try_wait(), Ok(None)) {
-            signal_group(child, "KILL");
-            let _ = child.kill();
-        }
+        kill_tree(child, readers, exe);
     }
     let _ = child.wait();
 }
 
-/// `kill -s SIG -- -PGID`; the tool leads its own group (`process_group(0)`).
-fn signal_group(child: &Child, signal: &str) {
-    let _ = Command::new("kill")
-        .args(["-s", signal, "--", &format!("-{}", child.id())])
+/// TERM to the tool's process group (it leads it: `process_group(0)`), then
+/// KILL to whatever ignored it. The leader stays unreaped in between, so the
+/// group id cannot pass to another process before the KILL.
+#[cfg(unix)]
+fn kill_tree(child: &mut Child, readers: &[JoinHandle<()>], _exe: &str) {
+    signal_group(child, "TERM");
+    // The pipe readers end once nothing holds the tool's output open.
+    let until = Instant::now() + Duration::from_millis(500);
+    while !readers.iter().all(JoinHandle::is_finished) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if !signal_group(child, "KILL") {
+        let _ = child.kill();
+    }
+}
+
+/// `kill -SIG -PGID`, from the first `kill` found; whether one ran and succeeded.
+#[cfg(unix)]
+fn signal_group(child: &Child, signal: &str) -> bool {
+    let args = [format!("-{signal}"), format!("-{}", child.id())];
+    for kill in ["/bin/kill", "/usr/bin/kill", "kill"] {
+        let status = Command::new(kill)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match status {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            status => return status.is_ok_and(|s| s.success()),
+        }
+    }
+    false
+}
+
+/// `taskkill /T /F` on the tool's process tree; when that fails, the tool
+/// alone, with word that what it started may still run.
+#[cfg(windows)]
+fn kill_tree(child: &mut Child, _readers: &[JoinHandle<()>], exe: &str) {
+    let status = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+    let why = match status {
+        Ok(status) if status.success() => return,
+        Ok(status) => status.to_string(),
+        Err(err) => err.to_string(),
+    };
+    let _ = child.kill();
+    eprintln!(
+        "taskkill could not stop the processes of {exe} ({why}); {exe} itself was stopped, but programs it started may still run"
+    );
 }
 
 /// Copies a pipe into the shared log line by line until the tool closes it,
@@ -411,13 +451,14 @@ struct Scanner {
     dir: PathBuf,
     lef: Option<LefLibrary>,
     pdk: PdkPreset,
-    /// Output last loaded per stage, with its modification time.
-    loaded: BTreeMap<FlowStage, (PathBuf, SystemTime)>,
+    /// Output last loaded per stage, with its modification time and length.
+    loaded: BTreeMap<FlowStage, (PathBuf, SystemTime, u64)>,
     /// Why a stage's newest output did not load, with the file's path,
     /// modification time and length; it is read again once they change.
     broken: BTreeMap<FlowStage, (PathBuf, SystemTime, u64, String)>,
-    /// Parsed LibreLane `state_out.json` files by path, with their modification time.
-    states: HashMap<PathBuf, (SystemTime, StepState)>,
+    /// Parsed LibreLane `state_out.json` files by path, with their
+    /// modification time and length.
+    states: HashMap<PathBuf, (SystemTime, u64, StepState)>,
 }
 
 impl Scanner {
@@ -434,11 +475,11 @@ impl Scanner {
                 continue;
             };
             let len = meta.len();
-            let key = (path, modified);
+            let key = (path, modified, len);
             if self.loaded.get(&stage) == Some(&key) {
                 continue;
             }
-            let (path, _) = &key;
+            let (path, ..) = &key;
             if self
                 .broken
                 .get(&stage)
@@ -462,7 +503,8 @@ impl Scanner {
                         layout,
                     }));
                 }
-                // Retried next scan: the tool may still be writing it.
+                // Read again once its path, time or length changes: the tool
+                // may still be writing it (a DEF without `END DESIGN`, say).
                 Err(err) => {
                     let msg = format!("{} did not load: {err:#}", path.display());
                     self.broken
@@ -500,10 +542,10 @@ impl Scanner {
 
 /// The newest DEF/GDS per stage of a LibreLane run: numbered step folders in
 /// order, each read once its `state_out.json` is complete JSON. A step whose
-/// output is the one it inherited from the step before adds nothing.
+/// output is the one it inherited from an earlier step adds nothing.
 fn librelane_outputs(
     dir: &Path,
-    states: &mut HashMap<PathBuf, (SystemTime, StepState)>,
+    states: &mut HashMap<PathBuf, (SystemTime, u64, StepState)>,
 ) -> Vec<(FlowStage, PathBuf)> {
     let mut steps: Vec<(u32, String, PathBuf)> = fs::read_dir(dir)
         .into_iter()
@@ -522,19 +564,29 @@ fn librelane_outputs(
         let Some(state) = step_state(path.join("state_out.json"), states) else {
             continue;
         };
-        let view = |p: &Option<String>| p.as_ref().map(|p| path.join(p));
-        let (def, gds) = (view(&state.def), view(&state.gds));
-        if let (Some(stage), Some(def)) = (step_stage(&step), &def)
-            && prev_def.as_ref() != Some(def)
-        {
-            found.insert(stage, def.clone());
+        // Relative to the step folder; one file under two spellings compares
+        // equal once it exists.
+        let view = |p: &Option<String>| {
+            p.as_ref().map(|p| {
+                let p = path.join(p);
+                fs::canonicalize(&p).unwrap_or(p)
+            })
+        };
+        // A step that names no DEF (or GDS) keeps the one before it.
+        if let Some(def) = view(&state.def) {
+            if let Some(stage) = step_stage(&step)
+                && prev_def.as_ref() != Some(&def)
+            {
+                found.insert(stage, def.clone());
+            }
+            prev_def = Some(def);
         }
-        if let Some(gds) = &gds
-            && prev_gds.as_ref() != Some(gds)
-        {
-            found.insert(FlowStage::Gds, gds.clone());
+        if let Some(gds) = view(&state.gds) {
+            if prev_gds.as_ref() != Some(&gds) {
+                found.insert(FlowStage::Gds, gds.clone());
+            }
+            prev_gds = Some(gds);
         }
-        (prev_def, prev_gds) = (def, gds);
     }
     found.into_iter().collect()
 }
@@ -546,29 +598,34 @@ struct StepState {
     gds: Option<String>,
 }
 
-/// `file` parsed, or from `states` while its modification time is unchanged;
-/// `None` while it is missing or not yet complete JSON.
+/// `file` parsed, or from `states` while its modification time and length
+/// are unchanged; `None` while it is missing or not yet complete JSON.
 fn step_state(
     file: PathBuf,
-    states: &mut HashMap<PathBuf, (SystemTime, StepState)>,
+    states: &mut HashMap<PathBuf, (SystemTime, u64, StepState)>,
 ) -> Option<StepState> {
-    let modified = fs::metadata(&file).and_then(|m| m.modified()).ok()?;
-    if let Some((m, state)) = states.get(&file)
-        && *m == modified
+    let meta = fs::metadata(&file).ok()?;
+    let (modified, len) = (meta.modified().ok()?, meta.len());
+    if let Some((m, l, state)) = states.get(&file)
+        && (*m, *l) == (modified, len)
     {
         return Some(state.clone());
     }
     let state: StepState = serde_json::from_str(&fs::read_to_string(&file).ok()?).ok()?;
-    states.insert(file, (modified, state.clone()));
+    states.insert(file, (modified, len, state.clone()));
     Some(state)
 }
 
-/// LibreLane step ids: `openroad-globalplacement`, `openroad-detailedrouting`, ...
-/// Matching the end keeps `odb-addroutingobstructions` (before placement) out.
+/// LibreLane step ids such as `openroad-globalplacement`, by the step name
+/// after the tool. The named steps come first; matching the end of the rest
+/// keeps `odb-addroutingobstructions` (before placement) out.
 fn step_stage(step: &str) -> Option<FlowStage> {
-    Some(match step {
-        "openroad-floorplan" => FlowStage::Floorplan,
-        "openroad-cts" => FlowStage::Cts,
+    let name = step.split_once('-').map_or(step, |(_, name)| name);
+    Some(match name {
+        "floorplan" | "ioplacement" | "generatepdn" => FlowStage::Floorplan,
+        "globalplacementskipio" => FlowStage::Place,
+        "cts" | "resizertimingpostcts" => FlowStage::Cts,
+        "fillinsertion" => FlowStage::Route,
         s if s.ends_with("placement") => FlowStage::Place,
         s if s.ends_with("routing") => FlowStage::Route,
         _ => return None,
@@ -593,7 +650,7 @@ fn openroad_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| matches!(extension(p).as_str(), "gds" | "gds2"))
+        .filter(|p| matches!(extension(p).as_str(), "gds" | "gds2") && p.is_file())
         .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     found.extend(gds.map(|p| (FlowStage::Gds, p)));
     found
@@ -619,12 +676,13 @@ fn rtl_config(config: &FlowConfig, files: Vec<PathBuf>) -> Result<String> {
     };
     let mut cfg = Map::new();
     cfg.insert("DESIGN_NAME".into(), top.into());
+    let files: Vec<PathBuf> = files.iter().map(|f| strip_verbatim(f)).collect();
     cfg.insert("VERILOG_FILES".into(), serde_json::to_value(files)?);
     if !config.include_dirs.is_empty() {
         let dirs = config
             .include_dirs
             .iter()
-            .map(|d| absolute(d))
+            .map(|d| absolute(d).map(|d| strip_verbatim(&d)))
             .collect::<Result<Vec<_>>>()?;
         cfg.insert("VERILOG_INCLUDE_DIRS".into(), serde_json::to_value(dirs)?);
     }
@@ -658,6 +716,42 @@ fn empty_dir(dir: &Path) -> Result<PathBuf> {
 
 fn absolute(path: &Path) -> Result<PathBuf> {
     fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))
+}
+
+/// `path` as handed to the tool: `canonicalize` gives Windows paths a `\\?\`
+/// prefix that tools may not take, so `\\?\C:\..` becomes `C:\..` and
+/// `\\?\UNC\srv\share\..` becomes `\\srv\share\..`. Other prefixes, and names
+/// that a plain path would change (a trailing space or dot), keep it. The
+/// files sililand opens itself keep their original path.
+#[cfg(windows)]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path.to_path_buf();
+    };
+    // UTF-16 units of the prefix dropped: `\\?\`, or `?\UNC\` after `\\`.
+    let (keep, cut) = match prefix.kind() {
+        Prefix::VerbatimDisk(_) => (0, 4),
+        Prefix::VerbatimUNC(..) => (2, 6),
+        _ => return path.to_path_buf(),
+    };
+    let changes = |c: Component| {
+        let name = c.as_os_str().encode_wide().last();
+        matches!(c, Component::Normal(_)) && matches!(name, Some(0x20 | 0x2e))
+    };
+    if parts.any(changes) {
+        return path.to_path_buf();
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let plain = [&wide[..keep], &wide[keep + cut..]].concat();
+    PathBuf::from(OsString::from_wide(&plain))
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: &Path) -> PathBuf {
+    path.to_path_buf()
 }
 
 fn missing_tool(tool: FlowTool, rtl: bool) -> String {
@@ -715,8 +809,9 @@ mod tests {
         let file = dir.join("place.def");
         // A one-component DEF placed with orientation `orient`, written with `modified`.
         let put = |orient: &str, modified: SystemTime| {
-            let def =
-                format!("COMPONENTS 1 ;\n- u1 INV + PLACED ( 0 0 ) {orient} ;\nEND COMPONENTS\n");
+            let def = format!(
+                "COMPONENTS 1 ;\n- u1 INV + PLACED ( 0 0 ) {orient} ;\nEND COMPONENTS\nEND DESIGN\n"
+            );
             fs::write(&file, def).unwrap();
             let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
             f.set_modified(modified).unwrap();
@@ -752,5 +847,195 @@ mod tests {
         assert!(scanner.broken.is_empty());
         assert!(matches!(rx.try_recv(), Ok(FlowEvent::Stage(s)) if s.stage == FlowStage::Place));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A new, empty directory for one test.
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sililand_flow_{}_{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_modified(file: &Path, modified: SystemTime) {
+        let f = fs::OpenOptions::new().write(true).open(file).unwrap();
+        f.set_modified(modified).unwrap();
+    }
+
+    #[test]
+    fn scanner_reloads_an_output_rewritten_at_the_same_time_with_a_new_length() {
+        let dir = temp("same_time");
+        let file = dir.join("place.def");
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let put = |n: usize| {
+            let comps: String = (0..n)
+                .map(|i| format!("- u{i} INV + PLACED ( {} 0 ) N ;\n", i * 10))
+                .collect();
+            fs::write(
+                &file,
+                format!("COMPONENTS {n} ;\n{comps}END COMPONENTS\nEND DESIGN\n"),
+            )
+            .unwrap();
+            set_modified(&file, t0);
+        };
+        let mut scanner = Scanner {
+            tool: FlowTool::OpenRoad,
+            dir: dir.clone(),
+            lef: None,
+            pdk: PdkPreset::Sky130,
+            loaded: BTreeMap::new(),
+            broken: BTreeMap::new(),
+            states: HashMap::new(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut loaded = || {
+            scanner.scan(&tx);
+            rx.try_iter()
+                .map(|e| match e {
+                    FlowEvent::Stage(s) => s.layout.components.len(),
+                    _ => unreachable!("only stages while running"),
+                })
+                .collect::<Vec<_>>()
+        };
+        put(1);
+        assert_eq!(loaded(), [1]);
+        assert!(loaded().is_empty(), "unchanged");
+        put(2);
+        assert_eq!(loaded(), [2], "same time, new length");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn openroad_outputs_skip_a_newer_gds_directory() {
+        let dir = temp("gds_dir");
+        let gds = dir.join("chip.gds");
+        fs::write(&gds, "").unwrap();
+        set_modified(&gds, UNIX_EPOCH + Duration::from_secs(1_000_000));
+        fs::create_dir(dir.join("later.gds")).unwrap();
+        assert_eq!(openroad_outputs(&dir), [(FlowStage::Gds, gds)]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn step_stage_takes_the_named_librelane_steps_before_the_suffixes() {
+        use FlowStage::*;
+        for (step, stage) in [
+            ("openroad-floorplan", Some(Floorplan)),
+            ("openroad-ioplacement", Some(Floorplan)),
+            ("openroad-generatepdn", Some(Floorplan)),
+            ("openroad-globalplacementskipio", Some(Place)),
+            ("odb-customioplacement", Some(Place)),
+            ("openroad-globalplacement", Some(Place)),
+            ("openroad-detailedplacement", Some(Place)),
+            ("openroad-cts", Some(Cts)),
+            ("openroad-resizertimingpostcts", Some(Cts)),
+            ("openroad-globalrouting", Some(Route)),
+            ("openroad-detailedrouting", Some(Route)),
+            ("openroad-fillinsertion", Some(Route)),
+            ("odb-addroutingobstructions", None),
+            ("odb-setpowerconnections", None),
+            ("klayout-streamout", None),
+        ] {
+            assert_eq!(step_stage(step), stage, "{step}");
+        }
+    }
+
+    #[test]
+    fn librelane_outputs_resolve_each_view_and_keep_the_one_a_step_leaves_out() {
+        let dir = temp("librelane");
+        let step = |name: &str, def: Option<&str>, gds: Option<&str>| {
+            let state = serde_json::json!({ "def": def, "gds": gds, "metrics": {} });
+            fs::create_dir_all(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("state_out.json"), state.to_string()).unwrap();
+        };
+        let canon = |p: PathBuf| fs::canonicalize(p).unwrap();
+        let fp = dir.join("13-openroad-floorplan/fp.def");
+        let chip = dir.join("chip.gds");
+        // A relative DEF; a step without one; the same file spelled another way.
+        step("13-openroad-floorplan", Some("fp.def"), None);
+        fs::write(&fp, "").unwrap();
+        step("14-odb-setpowerconnections", None, None);
+        step(
+            "15-openroad-globalplacementskipio",
+            Some("../13-openroad-floorplan/./fp.def"),
+            None,
+        );
+        // A new DEF from a step of no stage is inherited, not new, at CTS.
+        step("16-odb-somethingnew", Some("new.def"), None);
+        fs::write(dir.join("16-odb-somethingnew/new.def"), "").unwrap();
+        step(
+            "30-openroad-cts",
+            Some("../16-odb-somethingnew/new.def"),
+            None,
+        );
+        // An absolute GDS, a step that names only the DEF, the GDS again.
+        let chip_json = chip.to_str().unwrap().to_string();
+        fs::write(&chip, "").unwrap();
+        step("54-klayout-streamout", None, Some(&chip_json));
+        step("55-odb-check", Some("../16-odb-somethingnew/new.def"), None);
+        step("56-magic-streamout", None, Some(&chip_json));
+        let mut states = HashMap::new();
+        assert_eq!(
+            librelane_outputs(&dir, &mut states),
+            [
+                (FlowStage::Floorplan, canon(fp.clone())),
+                (FlowStage::Gds, canon(chip.clone())),
+            ]
+        );
+
+        // A DEF named before it exists, then once it does: no stale lookup.
+        let late = dir.join("43-openroad-detailedrouting/late.def");
+        step("43-openroad-detailedrouting", Some("late.def"), None);
+        let route = |states: &mut _| librelane_outputs(&dir, states)[1].1.clone();
+        assert_eq!(route(&mut states), late);
+        fs::write(&late, "").unwrap();
+        assert_eq!(route(&mut states), canon(late.clone()));
+
+        // A state rewritten at the same time with a new length is read again.
+        let state = dir.join("13-openroad-floorplan/state_out.json");
+        let modified = fs::metadata(&state).unwrap().modified().unwrap();
+        fs::write(dir.join("13-openroad-floorplan/fp2.def"), "").unwrap();
+        step("13-openroad-floorplan", Some("fp2.def"), None);
+        set_modified(&state, modified);
+        assert_eq!(
+            librelane_outputs(&dir, &mut states)[0],
+            (
+                FlowStage::Floorplan,
+                canon(dir.join("13-openroad-floorplan/fp2.def"))
+            )
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn strip_verbatim_unwraps_drive_and_unc_paths_only() {
+        use std::ffi::OsStr;
+        let s = |p: &str| strip_verbatim(Path::new(p)).into_os_string();
+        for (verbatim, plain) in [
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\C:\Users\a b\설계\top.v", r"C:\Users\a b\설계\top.v"),
+            (r"\\?\UNC\srv\share\", r"\\srv\share\"),
+            (
+                r"\\?\UNC\srv\share\run dir\x.tcl",
+                r"\\srv\share\run dir\x.tcl",
+            ),
+        ] {
+            assert_eq!(s(verbatim), OsStr::new(plain), "{verbatim}");
+        }
+        for kept in [
+            r"\\?\C:\dir\name.",
+            r"\\?\C:\dir \x",
+            r"\\.\COM1",
+            r"\\?\Volume{0}\x",
+            r"C:\plain",
+            r"\\srv\share\x",
+        ] {
+            assert_eq!(s(kept), OsStr::new(kept), "{kept}");
+        }
+        let here = fs::canonicalize(".").unwrap();
+        let plain = strip_verbatim(&here);
+        assert!(!plain.to_string_lossy().starts_with(r"\\?\"), "{plain:?}");
+        assert_eq!(fs::canonicalize(&plain).unwrap(), here);
     }
 }

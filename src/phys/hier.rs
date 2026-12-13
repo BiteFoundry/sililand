@@ -49,7 +49,9 @@ impl PhysicalLayout {
 
     /// Whole chip at minimap detail: one level of hierarchy, small shapes dropped.
     pub fn overview_scene(&self) -> Scene {
-        let zoom = OVERVIEW_CELLS / self.bounds.width().max(self.bounds.height());
+        let span = self.bounds.width().max(self.bounds.height());
+        // A single point has no extent to fit; any finite zoom shows it.
+        let zoom = OVERVIEW_CELLS / if span > 0.0 { span } else { 1.0 };
         self.query_viewport(self.bounds, zoom, Some(1), None)
     }
 
@@ -264,10 +266,11 @@ impl<'a> Walk<'a> {
         comp: Option<u32>,
     ) {
         // `parent_bbox` covers every array instance in this cell's frame.
-        if local_view.is_some_and(|v| !r.parent_bbox.intersects(v)) {
+        let layout = self.layout;
+        // An empty cell draws nothing, not even a collapsed box at its placement.
+        if local_view.is_some_and(|v| !r.parent_bbox.intersects(v)) || !draws(layout, r.cell_idx) {
             return;
         }
-        let layout = self.layout;
         let child = &layout.cells[r.cell_idx];
         let comp = r.comp_id.or(comp);
         let base = Affine2d::from_gds(r.origin, r.angle_deg, r.reflect_x, r.mag);
@@ -399,20 +402,28 @@ fn array_range(
     ))
 }
 
+/// Whether cell `idx` holds a shape, itself or through the cells it places.
+fn draws(layout: &PhysicalLayout, idx: usize) -> bool {
+    let cell = &layout.cells[idx];
+    !cell.shapes.is_empty() || cell.refs.iter().any(|r| draws(layout, r.cell_idx))
+}
+
+/// The inverse transform, or `None` when it is singular or not finite.
 fn invert(x: Affine2d) -> Option<Affine2d> {
     let det = x.a * x.d - x.b * x.c;
-    if det == 0.0 {
-        return None;
-    }
     let (a, b, c, d) = (x.d / det, -x.b / det, -x.c / det, x.a / det);
-    Some(Affine2d {
+    let inv = Affine2d {
         a,
         b,
         c,
         d,
         tx: -(a * x.tx + b * x.ty),
         ty: -(c * x.tx + d * x.ty),
-    })
+    };
+    [inv.a, inv.b, inv.c, inv.d, inv.tx, inv.ty]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(inv)
 }
 
 /// Whether the transform keeps rectangles axis-aligned (multiples of 90°).

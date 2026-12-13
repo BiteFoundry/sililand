@@ -1,10 +1,11 @@
 //! Phase 5 flow runner end to end: `sililand flow` checks its inputs before
-//! the TUI, and fake `openroad` / `librelane` scripts on a private PATH
-//! stream their stages into headless Layout and Split views.
-#![cfg(unix)]
+//! the TUI, and fake `openroad` / `librelane` tools on a private PATH (`sh`
+//! scripts on Unix, small compiled `.exe`s on Windows) stream their stages
+//! into headless Layout and Split views.
 
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -16,10 +17,15 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+#[cfg(unix)]
 use sililand::ir::{Design, DesignRef};
 use sililand::phys::{FlowConfig, FlowStage, FlowTool, PdkPreset};
+#[cfg(unix)]
 use sililand::scene::{Aabb, Camera};
-use sililand::tui::{App, Focus, ViewMode};
+#[cfg(unix)]
+use sililand::tui::Focus;
+use sililand::tui::{App, ViewMode};
+#[cfg(unix)]
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 fn root() -> &'static Path {
@@ -39,6 +45,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 /// Writes the executable `sh` script `bin/name`.
+#[cfg(unix)]
 fn script(bin: &Path, name: &str, body: &str) {
     fs::create_dir_all(bin).unwrap();
     let path = bin.join(name);
@@ -49,6 +56,7 @@ fn script(bin: &Path, name: &str, body: &str) {
 /// A fake `librelane`: `$R` is the run folder its arguments name, `own STEP`
 /// copies the fixture DEF into a step folder and prints its path, and
 /// `publish STEP DEF GDS` writes the step's `state_out.json`.
+#[cfg(unix)]
 fn fake_librelane(bin: &Path, body: &str) {
     let def = fixture("layout/alu_sky130.def");
     script(
@@ -69,11 +77,58 @@ publish() {{ mkdir -p "$R/$1"; printf '{{"def": "%s", "gds": %s, "metrics": {{}}
     );
 }
 
+/// Compiles the Rust program `src` to `bin/name.exe`: `Command::new(name)`
+/// finds an `.exe` on PATH, not a script.
+#[cfg(windows)]
+fn exe(bin: &Path, name: &str, src: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+    fs::create_dir_all(bin).unwrap();
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let mut rustc = Command::new(rustc)
+        .args(["--edition=2021", "--crate-name", name, "-o"])
+        .arg(bin.join(format!("{name}.exe")))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    rustc
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(src.as_bytes())
+        .unwrap();
+    assert!(rustc.wait().unwrap().success(), "compiling {name}");
+}
+
+/// A tool `name` in `bin` that only leaves `marker` behind.
+#[cfg(unix)]
+fn marker_tool(bin: &Path, name: &str, marker: &Path) {
+    script(bin, name, &format!("touch {}\n", marker.display()));
+}
+
+#[cfg(windows)]
+fn marker_tool(bin: &Path, name: &str, marker: &Path) {
+    let src = format!("fn main() {{ std::fs::write({marker:?}, \"\").unwrap(); }}");
+    exe(bin, name, &src);
+}
+
 /// PATH with the fake tools in `bin` ahead of the system tools they use.
 fn path_with(bin: &Path) -> OsString {
-    let mut path = bin.as_os_str().to_owned();
-    path.push(":/usr/bin:/bin");
-    path
+    let system: &[&str] = if cfg!(unix) {
+        &["/usr/bin", "/bin"]
+    } else {
+        &[]
+    };
+    std::env::join_paths(std::iter::once(bin).chain(system.iter().map(Path::new))).unwrap()
+}
+
+/// `path` canonical as the tool is given it: without the `\\?\` prefix.
+#[cfg(windows)]
+fn plain(path: &Path) -> String {
+    let path = path.canonicalize().unwrap().display().to_string();
+    path.strip_prefix(r"\\?\")
+        .map_or(path.clone(), str::to_string)
 }
 
 fn config(tool: FlowTool, input: PathBuf, run_dir: Option<PathBuf>, bin: &Path) -> FlowConfig {
@@ -90,6 +145,7 @@ fn config(tool: FlowTool, input: PathBuf, run_dir: Option<PathBuf>, bin: &Path) 
     }
 }
 
+#[cfg(unix)]
 fn alu_hier() -> Design {
     parse_verilog(&ParseOptions {
         paths: vec![fixture("verilog/02_alu_hier.v")],
@@ -127,6 +183,7 @@ impl Harness {
         self.press(KeyCode::Char(c))
     }
 
+    #[cfg(unix)]
     fn keys(&mut self, s: &str) -> String {
         for c in s.chars() {
             self.app
@@ -159,6 +216,7 @@ impl Harness {
     }
 
     /// Visibility and opacity of layer `name` on screen.
+    #[cfg(unix)]
     fn layer(&self, name: &str) -> (bool, u8) {
         let phys = self.app.phys.as_ref().unwrap();
         let l = phys.layers.iter().find(|l| l.name == name).unwrap();
@@ -177,6 +235,7 @@ fn text(buf: &Buffer, area: Rect) -> String {
     out
 }
 
+#[cfg(unix)]
 fn assert_centered(camera: &Camera, canvas: Rect, target: Aabb) {
     let view = camera.viewport_aabb(f64::from(canvas.width), f64::from(canvas.height));
     let (c, t) = (view.center(), target.center());
@@ -187,6 +246,7 @@ fn assert_centered(camera: &Camera, canvas: Rect, target: Aabb) {
 }
 
 /// Whether `pid` still runs; a zombie waiting to be reaped has stopped.
+#[cfg(unix)]
 fn alive(pid: u32) -> bool {
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
@@ -195,6 +255,15 @@ fn alive(pid: u32) -> bool {
     let stat = String::from_utf8_lossy(&out.stdout);
     let stat = stat.trim();
     !stat.is_empty() && !stat.starts_with('Z')
+}
+
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    let out = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
 }
 
 fn pid(file: &Path) -> u32 {
@@ -276,7 +345,7 @@ fn cli_checks_inputs_and_tools_before_the_tui() {
     let bin = dir.join("bin");
     let marker = dir.join("ran");
     for tool in ["librelane", "openroad"] {
-        script(&bin, tool, &format!("touch {}\n", marker.display()));
+        marker_tool(&bin, tool, &marker);
     }
     let path = path_with(&bin);
     for args in [
@@ -307,6 +376,7 @@ fn cli_checks_inputs_and_tools_before_the_tui() {
     assert!(!marker.exists(), "no tool ran");
 }
 
+#[cfg(unix)]
 #[test]
 fn openroad_stages_stream_into_the_layout_and_quit_stops_the_process_group() {
     let dir = tmp("openroad");
@@ -322,6 +392,8 @@ pwd > "$D/cwd"
 echo "$2" > "$D/script"
 sleep 600 &
 echo $! > "$D/sub.pid"
+(trap '' TERM; exec sleep 600) &
+echo $! > "$D/stubborn.pid"
 echo "fake openroad: reading $2"
 publish() {{ cp "{def}" "$D/$1.tmp"; sleep 0.3; mv "$D/$1.tmp" "$D/$1"; echo "wrote $1"; }}
 sleep 0.5
@@ -433,18 +505,21 @@ wait
 
     // q quits, and dropping the viewer stops the tool and what it started.
     let (tool, sub) = (pid(&run.join("tool.pid")), pid(&run.join("sub.pid")));
-    assert!(alive(tool) && alive(sub));
+    let stubborn = pid(&run.join("stubborn.pid"));
+    assert!(alive(tool) && alive(sub) && alive(stubborn));
     h.key('q');
     assert!(h.app.quit);
     drop(h);
     let deadline = Instant::now() + Duration::from_secs(5);
-    while (alive(tool) || alive(sub)) && Instant::now() < deadline {
+    while (alive(tool) || alive(sub) || alive(stubborn)) && Instant::now() < deadline {
         sleep(Duration::from_millis(20));
     }
     assert!(!alive(tool), "the tool was stopped");
     assert!(!alive(sub), "the tool's own child was stopped");
+    assert!(!alive(stubborn), "a child ignoring TERM got KILL");
 }
 
+#[cfg(unix)]
 #[test]
 fn librelane_rtl_run_in_split_view_steps_through_stages() {
     let dir = tmp("librelane");
@@ -644,6 +719,7 @@ echo "[librelane] Flow complete."
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn librelane_failures_show_their_reason() {
     let dir = tmp("failure");
@@ -714,6 +790,168 @@ exit 3
         "{screen}"
     );
     assert!(design.join("runs/earlier").is_dir());
+}
+
+/// A fake `openroad`: records what it was given, starts a copy of itself
+/// that sleeps, publishes three DEFs and a GDS by renaming them into place
+/// next to a newer `later.gds` folder, then waits.
+#[cfg(windows)]
+const OPENROAD_EXE: &str = r##"
+use std::{env, fs, path::PathBuf, process::Command, thread::sleep, time::Duration};
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args[0] == "--sleep" {
+        sleep(Duration::from_secs(600));
+        return;
+    }
+    let d = PathBuf::from(env::var_os("SILILAND_RUN_DIR").unwrap());
+    let put = |name: &str, text: String| fs::write(d.join(name), text).unwrap();
+    put("tool.pid", std::process::id().to_string());
+    put("cwd", env::current_dir().unwrap().display().to_string());
+    put("args", args.join("\n"));
+    put("run_dir", d.display().to_string());
+    let sub = Command::new(env::current_exe().unwrap()).arg("--sleep").spawn().unwrap();
+    put("sub.pid", sub.id().to_string());
+    println!("fake openroad: reading {}", args[1]);
+    // fs::copy keeps the fixture's old time, so the folder is the newest .gds.
+    fs::create_dir(d.join("later.gds")).unwrap();
+    let publish = |from: &str, name: &str| {
+        let tmp = d.join(format!("{name}.tmp"));
+        fs::copy(from, &tmp).unwrap();
+        fs::rename(&tmp, d.join(name)).unwrap();
+        println!("wrote {name}");
+    };
+    for name in ["floorplan.def", "place.def", "route.def"] {
+        publish(@DEF@, name);
+    }
+    publish(@GDS@, "chip.gds");
+    eprintln!("fake openroad: waiting");
+    sleep(Duration::from_secs(600));
+}
+"##;
+
+#[cfg(windows)]
+#[test]
+fn openroad_exe_streams_into_the_layout_and_quit_stops_its_process_tree() {
+    let dir = tmp("openroad_exe");
+    let bin = dir.join("bin");
+    let src = OPENROAD_EXE
+        .replace("@DEF@", &format!("{:?}", fixture("layout/alu_sky130.def")))
+        .replace("@GDS@", &format!("{:?}", fixture("layout/sample_chip.gds")));
+    exe(&bin, "openroad", &src);
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "# write_def ...\n").unwrap();
+    let run = dir.join("run");
+    let app = App::new_flow(
+        config(FlowTool::OpenRoad, tcl.clone(), Some(run.clone()), &bin),
+        None,
+    )
+    .unwrap();
+    let mut h = Harness::new(app);
+    assert_eq!(h.app.view_mode(), ViewMode::Layout);
+
+    // Every stage arrives; the GDS is the file, not the newer folder.
+    h.tick_until("every stage", |app| app.flow().unwrap().stages.len() == 4);
+    assert_eq!(
+        h.stages(),
+        [
+            FlowStage::Floorplan,
+            FlowStage::Place,
+            FlowStage::Route,
+            FlowStage::Gds
+        ]
+    );
+    assert!(h.stage_path(3).ends_with("chip.gds"), "{}", h.stage_path(3));
+    let screen = h.draw();
+    assert!(screen.contains("[Flow: Running | GDS 4/4]"), "{screen}");
+
+    // The tool was given plain paths and ran from our working directory.
+    let read = |f: &str| fs::read_to_string(run.join(f)).unwrap();
+    assert_eq!(read("args"), format!("-exit\n{}", plain(&tcl)));
+    assert_eq!(read("run_dir"), plain(&run));
+    assert_eq!(
+        read("cwd"),
+        std::env::current_dir().unwrap().display().to_string()
+    );
+
+    // q quits, and dropping the viewer stops the tool and the copy it started.
+    let (tool, sub) = (pid(&run.join("tool.pid")), pid(&run.join("sub.pid")));
+    assert!(alive(tool) && alive(sub));
+    h.key('q');
+    assert!(h.app.quit);
+    drop(h);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (alive(tool) || alive(sub)) && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(tool), "the tool was stopped");
+    assert!(!alive(sub), "the tool's own child was stopped");
+}
+
+/// A fake `librelane --run-tag TAG CONFIG`: records its arguments next to
+/// CONFIG and publishes a floorplan with a relative DEF, a step naming the
+/// same DEF another way, and a routed DEF, then succeeds.
+#[cfg(windows)]
+const LIBRELANE_EXE: &str = r##"
+use std::{env, fs, path::Path};
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let config = Path::new(&args[2]);
+    fs::write(config.parent().unwrap().join("args"), args.join("\n")).unwrap();
+    let r = config.parent().unwrap().join("runs").join(&args[1]);
+    let publish = |step: &str, def: &str, own: bool| {
+        let d = r.join(step);
+        fs::create_dir_all(&d).unwrap();
+        if own {
+            fs::copy(@DEF@, d.join("alu_top.def")).unwrap();
+        }
+        let state = format!("{{\"def\": {def:?}, \"gds\": null, \"metrics\": {{}}}}");
+        fs::write(d.join("state_out.json"), state).unwrap();
+    };
+    publish("13-openroad-floorplan", "alu_top.def", true);
+    publish("14-odb-setpowerconnections", "../13-openroad-floorplan/alu_top.def", false);
+    let routed = r.join("43-openroad-detailedrouting").join("alu_top.def");
+    publish("43-openroad-detailedrouting", routed.to_str().unwrap(), true);
+    println!("[librelane] Flow complete.");
+}
+"##;
+
+#[cfg(windows)]
+#[test]
+fn librelane_exe_is_given_plain_paths_and_its_run_completes() {
+    let dir = tmp("librelane_exe");
+    let bin = dir.join("bin");
+    let def = fixture("layout/alu_sky130.def");
+    exe(
+        &bin,
+        "librelane",
+        &LIBRELANE_EXE.replace("@DEF@", &format!("{def:?}")),
+    );
+    let rtl = fixture("verilog/02_alu_hier.v");
+    let run = dir.join("run");
+    let app = App::new_flow(
+        config(FlowTool::LibreLane, rtl.clone(), Some(run.clone()), &bin),
+        None,
+    )
+    .unwrap();
+    let mut h = Harness::new(app);
+    h.tick_until("the end of the run", |app| !app.flow().unwrap().running);
+    assert_eq!(h.app.flow().unwrap().error, None);
+    assert_eq!(h.stages(), [FlowStage::Floorplan, FlowStage::Route]);
+    assert!(h.stage_path(0).contains("13-openroad-floorplan"));
+    assert!(h.draw().contains("[Flow: Done | Route 2/2]"));
+
+    let generated = run.join("sililand_config.json");
+    let cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&generated).unwrap()).unwrap();
+    assert_eq!(cfg["VERILOG_FILES"][0], plain(&rtl));
+    let args = fs::read_to_string(run.join("args")).unwrap();
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(args.len(), 3, "{args:?}");
+    assert_eq!(
+        (args[0], args[2]),
+        ("--run-tag", plain(&generated).as_str())
+    );
 }
 
 #[test]

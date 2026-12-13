@@ -568,3 +568,216 @@ fn add_comp(layout: &mut PhysicalLayout, name: &str) -> u32 {
     layout.components.push(c);
     id
 }
+
+// ---- Lexer, item boundaries and real-world LEF/DEF syntax ----
+
+fn tmp_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("phys_def_xprobe");
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Writes `text` as `name` and loads it without a LEF.
+fn load_text(name: &str, text: &str) -> anyhow::Result<PhysicalLayout> {
+    let path = tmp_dir().join(name);
+    fs::write(&path, text).unwrap();
+    load_def(&path, None, PdkPreset::Sky130)
+}
+
+#[test]
+fn def_lexer_keeps_quotes_escapes_and_entry_boundaries() {
+    let layout = load_text(
+        "lexer.def",
+        r#"VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+PROPERTYDEFINITIONS
+  DESIGN FAB STRING "a ; b" ;
+  COMPONENT weight INTEGER ;
+END PROPERTYDEFINITIONS
+DESIGN glued ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA (0 0) (10000 5000) ; # glued parentheses
+COMPONENTS 3 ;
+- u_한글 blk + SOURCE USER + PROPERTY note "x ) ; # y" + PLACED (1000 1000) N ;
+- \[0\]u blk + UNPLACED ;
+- u_next blk + PLACED ( 3000 1000 ) N ;
+END COMPONENTS
+NETS 1 ;
+- data\[0\] ( u_한글 a ) + ROUTED met1 (1000 2000) (3000 *) ;
+END NETS
+END DESIGN
+"#,
+    )
+    .unwrap();
+    assert_eq!(layout.title, "glued");
+    assert_eq!(
+        rects(&tagged(&layout, None), "prBoundary"),
+        [Aabb::new(0.0, 0.0, 10.0, 5.0)]
+    );
+    // The unplaced component does not take the next one's placement.
+    let names: Vec<&str> = layout
+        .components
+        .iter()
+        .map(|c| c.inst_name.as_str())
+        .collect();
+    assert_eq!(names, ["u_한글", "u_next"]);
+    assert_point(component(&layout, "u_한글").origin_um, 1.0, 1.0);
+    assert_point(component(&layout, "u_next").origin_um, 3.0, 1.0);
+    let bus = net(&layout, r"data\[0\]");
+    let wires = rects(&tagged(&layout, Some(PhysRef::Net(bus.id))), "met1");
+    assert_eq!(wires.len(), 1);
+    assert_aabb(wires[0], [0.9, 1.9, 3.1, 2.1]);
+}
+
+#[test]
+fn def_needs_end_design_and_positive_units() {
+    let body = "DESIGN cut ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 10 10 ) ;\nCOMPONENTS 0 ;\nEND COMPONENTS\n";
+    let err = format!("{:#}", load_text("cut.def", body).unwrap_err());
+    assert!(
+        err.contains("cut.def") && err.contains("END DESIGN"),
+        "{err}"
+    );
+    load_text("whole.def", &format!("{body}END DESIGN\n")).unwrap();
+
+    for units in ["0", "-1000", "inf"] {
+        let text = format!("DESIGN u ;\nUNITS DISTANCE MICRONS {units} ;\nEND DESIGN\n");
+        let err = format!("{:#}", load_text("units.def", &text).unwrap_err());
+        assert!(err.contains("UNITS gives"), "{units}: {err}");
+    }
+}
+
+#[test]
+fn lef_mask_iterate_and_polygons_keep_the_origin_shift() {
+    let path = tmp_dir().join("iterate.lef");
+    fs::write(
+        &path,
+        "PROPERTYDEFINITIONS\n  MACRO CatenaDesignType STRING ;\nEND PROPERTYDEFINITIONS\n\
+         MACRO arr\n  ORIGIN 1 2 ;\n  SIZE 10 BY 10 ;\n  PIN p\n    PORT\n      LAYER met1 ;\n\
+         \x20       RECT MASK 2 ITERATE 0 0 1 1 DO 3 BY 2 STEP 2 4 ;\n    END\n  END p\n\
+         \x20 OBS\n    LAYER met2 ;\n      POLYGON MASK 1 0 0 4 0 4 2 2 3 0 2 ;\n  END\nEND arr\nEND LIBRARY\n",
+    )
+    .unwrap();
+    let lib = load_lef(&[path]).unwrap();
+    assert_eq!(lib.macros.len(), 1, "a property definition is no macro");
+    let m = &lib.macros["arr"];
+    let pins: Vec<Aabb> = m.pins.iter().map(|(_, _, r)| *r).collect();
+    assert_eq!(pins.len(), 6);
+    for (got, (dx, dy)) in pins
+        .iter()
+        .zip([(0, 0), (0, 4), (2, 0), (2, 4), (4, 0), (4, 4)])
+    {
+        let (x, y) = (f64::from(dx) + 1.0, f64::from(dy) + 2.0);
+        assert_aabb(*got, [x, y, x + 1.0, y + 1.0]);
+    }
+    assert_eq!(m.obs.len(), 1);
+    assert_aabb(m.obs[0].1, [1.0, 2.0, 5.0, 5.0]);
+}
+
+#[test]
+fn def_pin_ports_collect_shapes_until_their_placement_ends() {
+    let layout = load_text(
+        "pins.def",
+        "DESIGN pins ;\nUNITS DISTANCE MICRONS 1000 ;\nPINS 2 ;\n\
+         - a + NET a + DIRECTION INPUT + ANTENNAPINGATEAREA 0.5 LAYER met1\n\
+         \x20 + PLACED ( 10000 20000 ) N + LAYER met2 ( -500 -1000 ) ( 500 1000 ) ;\n\
+         - b + NET shared + USE SIGNAL\n\
+         \x20 + PORT + LAYER met1 ( 0 0 ) ( 1000 2000 ) + FIXED ( 50000 50000 ) S\n\
+         \x20 + PORT + POLYGON met3 ( 0 0 ) ( 2000 0 ) ( 0 1000 ) + PLACED ( 60000 10000 ) E ;\n\
+         END PINS\nNETS 1 ;\n- shared ( PIN b ) + ROUTED met1 ( 50000 50000 ) ( 50000 60000 ) ;\n\
+         END NETS\nEND DESIGN\n",
+    )
+    .unwrap();
+    // Placed before its layer, and the antenna `LAYER` is no shape.
+    let a = tagged(&layout, Some(PhysRef::Net(net(&layout, "a").id)));
+    assert!(rects(&a, "met1").is_empty(), "{a:?}");
+    assert_eq!(rects(&a, "met2"), [Aabb::new(9.5, 19.0, 10.5, 21.0)]);
+    assert_eq!(
+        labels(&a),
+        [("a".to_string(), Point::new(10.0, 20.0), Anchor::Center)]
+    );
+
+    // Pin b and the routed net of the same name are one net.
+    assert_eq!(layout.nets.len(), 2);
+    let shared = net(&layout, "shared");
+    let b = tagged(&layout, Some(PhysRef::Net(shared.id)));
+    let met1 = rects(&b, "met1");
+    assert_aabb(met1[0], [49.0, 48.0, 50.0, 50.0]);
+    assert_eq!(met1.len(), 2, "the S-rotated port and the wire");
+    let poly: Vec<&PhysGeom> = b
+        .iter()
+        .filter(|(l, _)| *l == "met3")
+        .map(|(_, g)| *g)
+        .filter(|g| matches!(g, PhysGeom::Polygon(_)))
+        .collect();
+    let [PhysGeom::Polygon(pts)] = poly[..] else {
+        panic!("{b:?}")
+    };
+    // E maps (x, y) to (y, -x) before the move to (60, 10).
+    for (p, (x, y)) in pts.iter().zip([(60.0, 10.0), (60.0, 8.0), (61.0, 10.0)]) {
+        assert_point(*p, x, y);
+    }
+    let names: Vec<String> = labels(&b).into_iter().map(|l| l.0).collect();
+    assert_eq!(names, ["b", "b"]);
+    assert_aabb(shared.bbox.unwrap(), [49.0, -60.1, 61.0, -8.0]);
+}
+
+#[test]
+fn nets_and_special_nets_read_patches_shapes_and_via_arrays() {
+    let layout = load_text(
+        "routes.def",
+        "DESIGN routes ;\nUNITS DISTANCE MICRONS 1000 ;\nSPECIALNETS 1 ;\n\
+         - VDD ( * VDD ) + USE POWER\n\
+         \x20 + ROUTED met1 480 + SHAPE FOLLOWPIN ( 0 1000 ) ( 10000 1000 )\n\
+         \x20   NEW met4 1600 ( 5000 0 ) ( 5000 20000 ) via4_1600 DO 2 BY 3 STEP 1000 2000\n\
+         \x20 + FIXED + RECT met2 ( 100 200 ) ( 300 400 )\n\
+         \x20 + FIXED + POLYGON met3 ( 0 0 ) ( 1000 0 ) ( 1000 1000 ) ;\n\
+         END SPECIALNETS\nNETS 3 ;\n\
+         - n1 ( u1 a ) ( u2 b )\n\
+         \x20 + ROUTED met1 ( 1000 1000 ) ( 5000 * ) via1 FS\n\
+         \x20   NEW met2 ( 5000 1000 ) RECT ( -100 -200 100 200 ) ( 5000 3000 ) ;\n\
+         - MUSTJOIN ( u1 a ) + ROUTED met1 ( 0 0 ) ( 100 0 ) ;\n\
+         - MUSTJOIN ( u2 b ) + ROUTED met1 ( 0 500 ) ( 100 500 ) ;\n\
+         END NETS\nEND DESIGN\n",
+    )
+    .unwrap();
+    let vdd = tagged(&layout, Some(PhysRef::Net(net(&layout, "VDD").id)));
+    assert_eq!(rects(&vdd, "met1"), [Aabb::new(-0.24, 0.76, 10.24, 1.24)]);
+    assert_eq!(rects(&vdd, "met4"), [Aabb::new(4.2, -0.8, 5.8, 20.8)]);
+    assert_eq!(rects(&vdd, "met2"), [Aabb::new(0.1, 0.2, 0.3, 0.4)]);
+    assert!(
+        vdd.iter()
+            .any(|(l, g)| *l == "met3" && matches!(g, PhysGeom::Polygon(p) if p.len() == 3)),
+        "{vdd:?}"
+    );
+    let array: Vec<Point> = vias(&vdd).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(array.len(), 6, "{array:?}");
+    for (p, (x, y)) in array
+        .iter()
+        .zip([(5, 20), (5, 22), (5, 24), (6, 20), (6, 22), (6, 24)])
+    {
+        assert_point(*p, f64::from(x), f64::from(y));
+    }
+
+    let n1 = tagged(&layout, Some(PhysRef::Net(net(&layout, "n1").id)));
+    assert_eq!(rects(&n1, "met1"), [Aabb::new(0.9, 0.9, 5.1, 1.1)]);
+    // The orientation after the via is no second via.
+    let v = vias(&n1);
+    assert_eq!(v.len(), 1, "{v:?}");
+    assert_point(v[0].1, 5.0, 1.0);
+    // The patch sits on the point before it; NEW starts without a segment.
+    let met2 = rects(&n1, "met2");
+    assert_eq!(met2.len(), 2, "{met2:?}");
+    assert_aabb(met2[0], [4.9, 0.8, 5.1, 1.2]);
+    assert_aabb(met2[1], [4.9, 0.9, 5.1, 3.1]);
+
+    // Two unnamed MUSTJOIN entries stay two nets.
+    let joins: Vec<&PhysNetMeta> = layout
+        .nets
+        .iter()
+        .filter(|n| n.net_name == "MUSTJOIN")
+        .collect();
+    assert_eq!(joins.len(), 2);
+    assert_ne!(joins[0].bbox, joins[1].bbox);
+    assert_eq!(layout.nets.len(), 4);
+}
