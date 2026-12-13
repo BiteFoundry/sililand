@@ -8,7 +8,7 @@ use ratatui::style::Style;
 
 use super::box_tui::rgb;
 use super::pixel::{BACKGROUND, Canvas, Ink, draw_scene, draw_texts};
-use super::{RenderSurface, SurfaceKind};
+use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Rgba, Scene};
 
@@ -98,6 +98,7 @@ impl RenderSurface for HalfBlockSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
+        _ctx: FrameContext,
     ) {
         let w = usize::from(area.width);
         self.pixels.reset(area);

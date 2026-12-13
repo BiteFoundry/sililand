@@ -14,7 +14,7 @@ use sililand::phys::{
     chip_aabb_to_world, load_def_unindexed_with_stack, load_def_with_stack,
     load_gds_unindexed_with_stack, load_gds_with_stack,
 };
-use sililand::render::{HalfBlockSurface, RenderSurface};
+use sililand::render::{FrameContext, HalfBlockSurface, RenderSurface};
 use sililand::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point, Primitive, Rgba, Scene};
 
 #[path = "common/gds_gen.rs"]
@@ -968,7 +968,14 @@ fn frame(
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     let scene = chip.query_viewport(view, camera.zoom, None, None);
     let mut buf = Buffer::empty(area);
-    surface.render(&scene, camera, None, area, &mut buf);
+    surface.render(
+        &scene,
+        camera,
+        None,
+        area,
+        &mut buf,
+        FrameContext::default(),
+    );
     (start.elapsed().as_secs_f64() * 1e3, scene.items.len())
 }
 

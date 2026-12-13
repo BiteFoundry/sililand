@@ -14,7 +14,7 @@ use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
 };
 use crate::phys::PhysicalLayout;
-use crate::render::SurfaceKind;
+use crate::render::{FrameContext, SurfaceKind};
 use crate::scene::{Aabb, Camera, Layer, Point};
 
 const ACCENT: Color = Color::Cyan;
@@ -104,26 +104,29 @@ impl App {
             .filter(|_| self.phys.is_none() && self.pane_view(split) == ViewMode::Layout);
         let modal = self.modal.is_some();
         if waiting.is_none() || split {
-            self.surface.set_scene_generation(self.scene_gen);
-            self.surface.set_overlay_obscured(modal);
             self.surface.render(
                 &self.scene,
                 &self.camera,
                 self.selected,
                 canvas,
                 frame.buffer_mut(),
+                FrameContext {
+                    scene_gen: self.scene_gen,
+                    obscured: modal,
+                },
             );
         }
         if split && waiting.is_none() {
-            self.right_surface
-                .set_scene_generation(self.right_scene_gen);
-            self.right_surface.set_overlay_obscured(modal);
             self.right_surface.render(
                 &self.right_scene,
                 &self.right_camera,
                 self.selected,
                 right_canvas,
                 frame.buffer_mut(),
+                FrameContext {
+                    scene_gen: self.right_scene_gen,
+                    obscured: modal,
+                },
             );
         }
         if let Some(flow) = waiting {

@@ -6,9 +6,9 @@ use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::Picker;
 use sililand::ir::{DesignRef, GateKind, InstanceId, ModuleId, NetId};
 use sililand::render::{
-    BoxSurface, BrailleSurface, GfxSurface, HalfBlockSurface, MinimapCache, RenderSurface,
-    SurfaceArg, SurfaceKind, TerminalCaps, available_surfaces, create_surface, rasterize_scene,
-    render_minimap, resolve_surface,
+    BoxSurface, BrailleSurface, FrameContext, GfxSurface, HalfBlockSurface, MinimapCache,
+    RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, available_surfaces, create_surface,
+    rasterize_scene, render_minimap, resolve_surface,
 };
 use sililand::scene::{
     Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem,
@@ -171,6 +171,25 @@ fn fixture() -> Scene {
     scene
 }
 
+fn draw_ctx(
+    surface: &mut dyn RenderSurface,
+    scene: &Scene,
+    camera: Camera,
+    highlight: Option<DesignRef>,
+    w: u16,
+    h: u16,
+    ctx: FrameContext,
+) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            surface.render(scene, &camera, highlight, area, frame.buffer_mut(), ctx);
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
 fn draw(
     surface: &mut dyn RenderSurface,
     scene: &Scene,
@@ -179,14 +198,15 @@ fn draw(
     w: u16,
     h: u16,
 ) -> Buffer {
-    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal
-        .draw(|frame| {
-            let area = frame.area();
-            surface.render(scene, &camera, highlight, area, frame.buffer_mut());
-        })
-        .unwrap();
-    terminal.backend().buffer().clone()
+    draw_ctx(
+        surface,
+        scene,
+        camera,
+        highlight,
+        w,
+        h,
+        FrameContext::default(),
+    )
 }
 
 fn rows(buf: &Buffer) -> Vec<String> {
@@ -427,10 +447,25 @@ fn halfblock_leaves_nothing_of_the_last_frame_in_a_reused_buffer() {
         Some(U_ALU),
         area,
         &mut reused,
+        FrameContext::default(),
     );
-    surface.render(&empty, &Camera::default(), None, area, &mut reused);
+    surface.render(
+        &empty,
+        &Camera::default(),
+        None,
+        area,
+        &mut reused,
+        FrameContext::default(),
+    );
     let mut fresh = Buffer::empty(area);
-    HalfBlockSurface::default().render(&empty, &Camera::default(), None, area, &mut fresh);
+    HalfBlockSurface::default().render(
+        &empty,
+        &Camera::default(),
+        None,
+        area,
+        &mut fresh,
+        FrameContext::default(),
+    );
     assert_eq!(reused, fresh);
 }
 
@@ -944,8 +979,13 @@ fn graphics_surfaces_emit_terminal_image_sequences() {
 
 /// Draws one 30×10 frame of the fixture and tells whether it carries a Kitty
 /// image transmission.
-fn transmits(surface: &mut dyn RenderSurface, camera: Camera, hl: Option<DesignRef>) -> bool {
-    let buf = draw(surface, &fixture(), camera, hl, 30, 10);
+fn transmits(
+    surface: &mut dyn RenderSurface,
+    camera: Camera,
+    hl: Option<DesignRef>,
+    ctx: FrameContext,
+) -> bool {
+    let buf = draw_ctx(surface, &fixture(), camera, hl, 30, 10, ctx);
     buf[(0, 0)].symbol().contains("\x1b_G")
 }
 
@@ -955,17 +995,27 @@ fn kitty_sends_an_unchanged_frame_once() {
     let s = kitty.as_mut();
     let (still, mut panned) = (Camera::default(), Camera::default());
     panned.pan(1.0, 0.0);
+    let gen0 = FrameContext::default();
+    let gen1 = FrameContext {
+        scene_gen: 1,
+        obscured: false,
+    };
+    let gen2 = FrameContext {
+        scene_gen: 2,
+        obscured: false,
+    };
     // Generation 0 is an unknown scene: every frame is sent.
-    assert!(transmits(s, still, None));
-    assert!(transmits(s, still, None));
-    s.set_scene_generation(1);
-    assert!(transmits(s, still, None));
-    assert!(!transmits(s, still, None), "unchanged frame sent again");
-    assert!(transmits(s, panned, None));
-    assert!(!transmits(s, panned, None));
-    assert!(transmits(s, panned, Some(DATA)));
-    s.set_scene_generation(2);
-    assert!(transmits(s, panned, Some(DATA)));
+    assert!(transmits(s, still, None, gen0));
+    assert!(transmits(s, still, None, gen0));
+    assert!(transmits(s, still, None, gen1));
+    assert!(
+        !transmits(s, still, None, gen1),
+        "unchanged frame sent again"
+    );
+    assert!(transmits(s, panned, None, gen1));
+    assert!(!transmits(s, panned, None, gen1));
+    assert!(transmits(s, panned, Some(DATA), gen1));
+    assert!(transmits(s, panned, Some(DATA), gen2));
 }
 
 #[test]
@@ -974,21 +1024,26 @@ fn kitty_reuses_its_image_under_an_overlay_and_resends_a_covered_miss() {
     let s = kitty.as_mut();
     let (still, mut panned) = (Camera::default(), Camera::default());
     panned.pan(1.0, 0.0);
-    s.set_scene_generation(1);
-    assert!(transmits(s, still, None));
+    let clear = FrameContext {
+        scene_gen: 1,
+        obscured: false,
+    };
+    let covered = FrameContext {
+        scene_gen: 1,
+        obscured: true,
+    };
+    assert!(transmits(s, still, None, clear));
     // A cache hit under a modal: the terminal already holds the image.
-    s.set_overlay_obscured(true);
     assert!(
-        !transmits(s, still, None),
+        !transmits(s, still, None, covered),
         "hit under an overlay sent again"
     );
     // A miss under it is sent, but its transmit cell may be covered, so it
     // is not kept: sent again while covered and on the first clear frame.
-    assert!(transmits(s, panned, None));
-    assert!(transmits(s, panned, None));
-    s.set_overlay_obscured(false);
-    assert!(transmits(s, panned, None));
-    assert!(!transmits(s, panned, None));
+    assert!(transmits(s, panned, None, covered));
+    assert!(transmits(s, panned, None, covered));
+    assert!(transmits(s, panned, None, clear));
+    assert!(!transmits(s, panned, None, clear));
 }
 
 /// The Kitty image id an `a=T` transmission in `symbol` sends, if any.
@@ -1000,29 +1055,36 @@ fn sent_id(symbol: &str) -> Option<u32> {
 }
 
 /// Renders one frame of the fixture at `area` into a 40×14 buffer.
-fn frame_at(surface: &mut dyn RenderSurface, area: Rect) -> Buffer {
+fn frame_at(surface: &mut dyn RenderSurface, area: Rect, ctx: FrameContext) -> Buffer {
     let mut buf = Buffer::empty(Rect::new(0, 0, 40, 14));
-    surface.render(&fixture(), &Camera::default(), None, area, &mut buf);
+    surface.render(&fixture(), &Camera::default(), None, area, &mut buf, ctx);
     buf
 }
 
 #[test]
 fn kitty_deletes_a_replaced_image_id_before_sending_the_new_one() {
+    let clear_ctx = FrameContext {
+        scene_gen: 1,
+        obscured: false,
+    };
+    let covered_ctx = FrameContext {
+        scene_gen: 1,
+        obscured: true,
+    };
     for in_tmux in [false, true] {
         let mut kitty = create_surface(SurfaceKind::Kitty, &caps(in_tmux, true, false)).unwrap();
         let s = kitty.as_mut();
-        s.set_scene_generation(1);
         let (a, b, c) = (
             Rect::new(0, 0, 30, 10),
             Rect::new(4, 2, 30, 10),
             Rect::new(6, 3, 30, 10),
         );
-        let first = frame_at(s, a)[(0, 0)].symbol().to_string();
+        let first = frame_at(s, a, clear_ctx)[(0, 0)].symbol().to_string();
         let old = sent_id(&first).expect("first frame transmits");
         assert!(!first.contains("a=d"), "nothing to delete yet: {first:?}");
 
         // The canvas origin moved (sidebar, split): a new id replaces the old.
-        let moved = frame_at(s, b)[(4, 2)].symbol().to_string();
+        let moved = frame_at(s, b, clear_ctx)[(4, 2)].symbol().to_string();
         let new = sent_id(&moved).expect("moved frame transmits");
         assert_ne!(new, old);
         let delete = if in_tmux {
@@ -1033,29 +1095,27 @@ fn kitty_deletes_a_replaced_image_id_before_sending_the_new_one() {
         let at = moved.find(&delete).unwrap_or_else(|| panic!("{moved:?}"));
         assert!(at < moved.find(",a=T").unwrap(), "delete after a=T");
         assert!(
-            !frame_at(s, b)[(4, 2)].symbol().contains("a=d"),
+            !frame_at(s, b, clear_ctx)[(4, 2)].symbol().contains("a=d"),
             "deleted twice"
         );
 
         // Under an overlay the delete may be covered: it goes out again until
         // a clear frame carries it.
-        s.set_overlay_obscured(true);
         for _ in 0..2 {
-            let covered = frame_at(s, c)[(6, 3)].symbol().to_string();
+            let covered = frame_at(s, c, covered_ctx)[(6, 3)].symbol().to_string();
             assert!(
                 covered.contains(&format!("a=d,d=I,i={new},")),
                 "{covered:?}"
             );
         }
-        s.set_overlay_obscured(false);
-        let clear = frame_at(s, c)[(6, 3)].symbol().to_string();
+        let clear = frame_at(s, c, clear_ctx)[(6, 3)].symbol().to_string();
         assert!(clear.contains(&format!("a=d,d=I,i={new},")) && sent_id(&clear).is_some());
-        assert!(!frame_at(s, c)[(6, 3)].symbol().contains("_G"));
+        assert!(!frame_at(s, c, clear_ctx)[(6, 3)].symbol().contains("_G"));
 
         // `clear_graphics` takes the shown id along: the next frame sends
         // the image again with nothing left to delete.
         s.clear_graphics();
-        let reopened = frame_at(s, a)[(0, 0)].symbol().to_string();
+        let reopened = frame_at(s, a, clear_ctx)[(0, 0)].symbol().to_string();
         assert!(
             sent_id(&reopened).is_some() && !reopened.contains("a=d"),
             "{reopened:?}"
@@ -1068,11 +1128,13 @@ fn sixel_redraws_its_origin_once_when_an_overlay_closes() {
     use ratatui::widgets::{Clear, Paragraph, Widget};
     let mut sixel = create_surface(SurfaceKind::Sixel, &caps(false, false, true)).unwrap();
     let s = sixel.as_mut();
-    s.set_scene_generation(1);
     let area = Rect::new(0, 0, 30, 10);
     let frame = |s: &mut dyn RenderSurface, modal: bool| {
-        s.set_overlay_obscured(modal);
-        let mut buf = frame_at(s, area);
+        let ctx = FrameContext {
+            scene_gen: 1,
+            obscured: modal,
+        };
+        let mut buf = frame_at(s, area, ctx);
         if modal {
             // A modal that leaves the image's origin cell alone.
             let popup = Rect::new(8, 3, 14, 4);

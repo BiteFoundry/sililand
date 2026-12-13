@@ -15,7 +15,7 @@ use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::sixel::Sixel;
 
 use super::raster::rasterize_scene;
-use super::{RenderSurface, SurfaceKind};
+use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
 
@@ -41,8 +41,6 @@ pub struct GfxSurface {
     /// Kitty transmission options the terminal confirmed.
     compress: bool,
     shm: bool,
-    scene_gen: u64,
-    obscured: bool,
     was_obscured: bool,
     /// Flips when an overlay goes away, so the Sixel origin cell differs from
     /// the last frame and the terminal draws the image under it again.
@@ -63,8 +61,6 @@ impl std::fmt::Debug for GfxSurface {
             .field("in_tmux", &self.in_tmux)
             .field("compress", &self.compress)
             .field("shm", &self.shm)
-            .field("scene_gen", &self.scene_gen)
-            .field("obscured", &self.obscured)
             .field("shown_id", &self.shown_id)
             .finish_non_exhaustive()
     }
@@ -88,8 +84,6 @@ impl GfxSurface {
             in_tmux,
             compress: caps.contains(&Capability::KittyCompression),
             shm: caps.contains(&Capability::KittySharedMemory),
-            scene_gen: 0,
-            obscured: false,
             was_obscured: false,
             origin_mark: false,
             last: None,
@@ -122,24 +116,25 @@ impl RenderSurface for GfxSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
+        ctx: FrameContext,
     ) {
         if area.is_empty() {
             return;
         }
         let key = GfxFrameKey {
-            scene_gen: self.scene_gen,
+            scene_gen: ctx.scene_gen,
             camera: [camera.offset_x, camera.offset_y, camera.zoom].map(f64::to_bits),
             highlight,
             area,
             font_size: self.font_size,
         };
-        if std::mem::replace(&mut self.was_obscured, self.obscured) && !self.obscured {
+        if std::mem::replace(&mut self.was_obscured, ctx.obscured) && !ctx.obscured {
             self.origin_mark = !self.origin_mark;
         }
         let origin = (area.x, area.y);
         match &self.last {
             // The terminal already holds this frame's image, overlay or not.
-            Some((last, protocol)) if self.scene_gen != 0 && *last == key => {
+            Some((last, protocol)) if ctx.scene_gen != 0 && *last == key => {
                 Image::new(protocol).render(area, buf);
             }
             _ => {
@@ -151,7 +146,7 @@ impl RenderSurface for GfxSurface {
                     SurfaceKind::Kitty => {
                         // An overlay may cover the transmit cell: no shared
                         // memory object nobody would read.
-                        let shm = self.shm && !self.obscured;
+                        let shm = self.shm && !ctx.obscured;
                         Kitty::new(image, size, kitty_id, self.in_tmux, self.compress, shm)
                             .map(Protocol::Kitty)
                     }
@@ -169,7 +164,7 @@ impl RenderSurface for GfxSurface {
                         }
                         // A frame sent under an overlay is sent again once
                         // uncovered, since its transmit cell may be lost.
-                        if self.scene_gen != 0 && !self.obscured {
+                        if ctx.scene_gen != 0 && !ctx.obscured {
                             self.last = Some((key, protocol));
                         }
                     }
@@ -193,18 +188,10 @@ impl RenderSurface for GfxSurface {
         } else if !self.stale_ids.is_empty() {
             let symbol = self.kitty_delete(self.stale_ids.iter().copied()) + cell.symbol();
             cell.set_symbol(&symbol);
-            if !self.obscured {
+            if !ctx.obscured {
                 self.stale_ids.clear();
             }
         }
-    }
-
-    fn set_scene_generation(&mut self, generation: u64) {
-        self.scene_gen = generation;
-    }
-
-    fn set_overlay_obscured(&mut self, obscured: bool) {
-        self.obscured = obscured;
     }
 
     fn clear_graphics(&mut self) {

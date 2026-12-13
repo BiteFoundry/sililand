@@ -18,7 +18,7 @@ use sililand::ir::{
 };
 use sililand::phys::{PdkPreset, PhysicalLayout, chip_to_world, load_def, load_gds, load_lef};
 use sililand::pnr::{self, PnrConfig};
-use sililand::render::{HalfBlockSurface, RenderSurface, rasterize_scene};
+use sililand::render::{FrameContext, HalfBlockSurface, RenderSurface, rasterize_scene};
 use sililand::scene::{Camera, Point};
 use sililand::schematic;
 use sililand::verilog::{ParseOptions, parse_verilog};
@@ -355,7 +355,16 @@ fn phys_100k(c: &mut Criterion) {
     g.bench_function("flat_halfblock_120x40", |b| {
         let mut buf = Buffer::empty(area);
         let mut surface = HalfBlockSurface::default();
-        b.iter(|| surface.render(&full_scene, &full, None, area, &mut buf))
+        b.iter(|| {
+            surface.render(
+                &full_scene,
+                &full,
+                None,
+                area,
+                &mut buf,
+                FrameContext::default(),
+            )
+        })
     });
     // 120 x 40 cells at 4 x 8 px per cell = 480 x 320 px.
     g.bench_function("flat_raster_480x320", |b| {

@@ -6,7 +6,7 @@ use ratatui::style::{Modifier, Style};
 
 use super::box_tui::rgb;
 use super::pixel::{BACKGROUND, Canvas, Ink, draw_scene, draw_texts};
-use super::{RenderSurface, SurfaceKind};
+use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
 
@@ -104,6 +104,7 @@ impl RenderSurface for BrailleSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
+        _ctx: FrameContext,
     ) {
         self.dots.reset(area);
         let texts = draw_scene(

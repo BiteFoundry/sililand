@@ -1,6 +1,6 @@
 pub mod box_tui;
 pub mod braille;
-mod geom;
+pub(crate) mod geom;
 pub mod gfx;
 pub mod halfblock;
 pub mod minimap;
@@ -55,6 +55,17 @@ pub enum SurfaceArg {
     Sixel,
 }
 
+/// Per-frame cache and overlay metadata passed to [`RenderSurface::render`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameContext {
+    /// Names the scene being drawn: equal non-zero generations mean an
+    /// unchanged scene (items and layers). `0` means unknown.
+    pub scene_gen: u64,
+    /// Whether an overlay (modal popup) will be drawn over the canvas after
+    /// this frame.
+    pub obscured: bool,
+}
+
 pub trait RenderSurface {
     fn kind(&self) -> SurfaceKind;
 
@@ -65,15 +76,8 @@ pub trait RenderSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
+        ctx: FrameContext,
     );
-
-    /// Names the scene the next `render` draws: equal non-zero generations
-    /// mean an unchanged scene (items and layers). 0 means unknown.
-    fn set_scene_generation(&mut self, _generation: u64) {}
-
-    /// Whether an overlay will be drawn over the canvas after the next
-    /// `render`.
-    fn set_overlay_obscured(&mut self, _obscured: bool) {}
 
     /// Releases any terminal-side graphic image this surface owns (pane hide,
     /// surface switch, or shutdown before terminal restore).
@@ -98,6 +102,7 @@ impl RenderSurface for BoxSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
+        _ctx: FrameContext,
     ) {
         self.scratch.render(scene, camera, highlight, area, buf);
     }

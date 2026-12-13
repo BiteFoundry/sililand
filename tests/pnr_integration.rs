@@ -14,8 +14,8 @@ use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::{Design, DesignRef, ModuleId};
 use sililand::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist, PnrStage, RoutingResult};
 use sililand::render::{
-    BoxSurface, HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps,
-    resolve_surface,
+    BoxSurface, FrameContext, HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind,
+    TerminalCaps, resolve_surface,
 };
 use sililand::scene::{Camera, LayerId, Primitive, Scene};
 use sililand::tui::{App, ViewMode, resolve_pnr_surface};
@@ -146,7 +146,14 @@ fn render_on(surface: &mut dyn RenderSurface, scene: &Scene) -> Buffer {
     let mut camera = Camera::default();
     camera.fit_to(scene.bounds, 160.0, 60.0);
     let mut buf = Buffer::empty(area);
-    surface.render(scene, &camera, None, area, &mut buf);
+    surface.render(
+        scene,
+        &camera,
+        None,
+        area,
+        &mut buf,
+        FrameContext::default(),
+    );
     buf
 }
 

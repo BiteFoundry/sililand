@@ -1708,23 +1708,23 @@ mod tests {
     use crate::verilog::{ParseOptions, parse_verilog};
 
     /// Keeps the scene generation and overlay flag of each frame drawn.
-    struct Spy(Rc<RefCell<Vec<(u64, bool)>>>, u64, bool);
+    struct Spy(Rc<RefCell<Vec<(u64, bool)>>>);
 
     impl RenderSurface for Spy {
         fn kind(&self) -> SurfaceKind {
             SurfaceKind::Box
         }
 
-        fn render(&mut self, _: &Scene, _: &Camera, _: Option<DesignRef>, _: Rect, _: &mut Buffer) {
-            self.0.borrow_mut().push((self.1, self.2));
-        }
-
-        fn set_scene_generation(&mut self, generation: u64) {
-            self.1 = generation;
-        }
-
-        fn set_overlay_obscured(&mut self, obscured: bool) {
-            self.2 = obscured;
+        fn render(
+            &mut self,
+            _: &Scene,
+            _: &Camera,
+            _: Option<DesignRef>,
+            _: Rect,
+            _: &mut Buffer,
+            ctx: crate::render::FrameContext,
+        ) {
+            self.0.borrow_mut().push((ctx.scene_gen, ctx.obscured));
         }
     }
 
@@ -2009,7 +2009,15 @@ mod tests {
             SurfaceKind::Box
         }
 
-        fn render(&mut self, _: &Scene, _: &Camera, _: Option<DesignRef>, _: Rect, _: &mut Buffer) {
+        fn render(
+            &mut self,
+            _: &Scene,
+            _: &Camera,
+            _: Option<DesignRef>,
+            _: Rect,
+            _: &mut Buffer,
+            _: crate::render::FrameContext,
+        ) {
         }
 
         fn clear_graphics(&mut self) {
@@ -2033,7 +2041,7 @@ mod tests {
     #[test]
     fn layer_edits_renew_the_generations_they_change() {
         let frames = Rc::new(RefCell::new(Vec::new()));
-        let spy = Box::new(Spy(Rc::clone(&frames), 0, false));
+        let spy = Box::new(Spy(Rc::clone(&frames)));
         let mut app = App::layout_with_surface(chip(), None, TerminalCaps::from_env(), spy);
         let mut term = Terminal::new(TestBackend::new(160, 50)).unwrap();
         let mut draw = |app: &mut App| {
