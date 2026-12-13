@@ -396,6 +396,105 @@ fn every_text_surface_puts_an_item_in_the_same_cell() {
     }
 }
 
+/// Dots of a Half-block buffer in `color`: each cell is a top (fg) and a
+/// bottom (bg) dot.
+fn halfblock_dots(buf: &Buffer, color: Color) -> Vec<(i32, i32)> {
+    let mut dots: Vec<(i32, i32)> = buf
+        .area
+        .positions()
+        .flat_map(|pos| {
+            let (x, y) = (i32::from(pos.x), 2 * i32::from(pos.y));
+            [
+                (buf[pos].fg == color).then_some((x, y)),
+                (buf[pos].bg == color).then_some((x, y + 1)),
+            ]
+        })
+        .flatten()
+        .collect();
+    dots.sort_unstable();
+    dots
+}
+
+#[test]
+fn zoomed_in_diagonal_keeps_its_slope_through_the_screen() {
+    // At zoom 1e8 both ends lie 3e9 dots off-screen, past i32. Across the
+    // 40 x 40 Half-block dots the line runs y = 10.25 + x / 2.
+    let ends = [p(-30.0, -7.5 + 5.125e-8), p(30.0, 7.5 + 5.125e-8)];
+    let camera = Camera {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        zoom: 1e8,
+    };
+    let dots = |is_bus: bool| {
+        let mut scene = Scene::new(ModuleId(0), "zoomed");
+        scene.push(wire(&ends, is_bus, DATA));
+        let buf = draw(&mut HalfBlockSurface, &scene, camera, None, 40, 20);
+        halfblock_dots(&buf, rgb(if is_bus { BUS } else { WIRE }))
+    };
+
+    let thin = dots(false);
+    let mut columns: Vec<i32> = thin.iter().map(|&(x, _)| x).collect();
+    columns.dedup();
+    assert_eq!(columns, (0..40).collect::<Vec<_>>(), "{thin:?}");
+    for &(x, y) in &thin {
+        let on_line = 10.25 + (f64::from(x) + 0.5) / 2.0;
+        assert!(
+            (f64::from(y) + 0.5 - on_line).abs() <= 1.0,
+            "dot ({x}, {y}) off the line in {thin:?}"
+        );
+    }
+    // A bus adds the same line one dot below.
+    let mut bus: Vec<(i32, i32)> = thin
+        .iter()
+        .flat_map(|&(x, y)| [(x, y), (x, y + 1)])
+        .collect();
+    bus.sort_unstable();
+    assert_eq!(dots(true), bus);
+}
+
+#[test]
+fn inverted_rects_draw_like_their_normal_form() {
+    let scene_of = |min: Point, max: Point, double: bool| {
+        let mut scene = Scene::new(ModuleId(0), "rect");
+        scene.push(block(min, max, double, None, U_ALU));
+        scene
+    };
+    let normal = scene_of(p(2.0, 1.0), p(12.0, 6.0), true);
+    let inverted = scene_of(p(12.0, 6.0), p(2.0, 1.0), true);
+    let single = scene_of(p(2.0, 1.0), p(12.0, 6.0), false);
+    let surfaces: [&mut dyn RenderSurface; 2] = [&mut BrailleSurface, &mut HalfBlockSurface];
+    for surface in surfaces {
+        let mut frame = |scene: &Scene| draw(surface, scene, Camera::default(), None, 20, 10);
+        let (a, b, c) = (frame(&normal), frame(&inverted), frame(&single));
+        assert_eq!(b, a);
+        assert_ne!(a, c, "no inner border");
+    }
+    let area = Rect::new(0, 0, 20, 10);
+    let raster =
+        |scene: &Scene| rasterize_scene(scene, &Camera::default(), None, area, (8, 16)).to_rgba8();
+    assert_eq!(raster(&inverted), raster(&normal));
+    assert_ne!(raster(&normal), raster(&single), "no inner border");
+}
+
+#[test]
+fn zoomed_out_raster_drops_a_double_border_that_would_turn_inside_out() {
+    let area = Rect::new(0, 0, 20, 10);
+    let camera = Camera {
+        offset_x: 0.0,
+        offset_y: 0.0,
+        zoom: 0.1,
+    };
+    let raster = |max: Point, double: bool| {
+        let mut scene = Scene::new(ModuleId(0), "zoomed out");
+        scene.push(block(p(10.0, 10.0), max, double, None, U_ALU));
+        rasterize_scene(&scene, &camera, None, area, (8, 16)).to_rgba8()
+    };
+    // 1.6 x 1.6 pixels, less than twice the ~3.4 pixel inset.
+    assert_eq!(raster(p(12.0, 11.0), true), raster(p(12.0, 11.0), false));
+    // 16 x 24 pixels keep their inner border.
+    assert_ne!(raster(p(30.0, 25.0), true), raster(p(30.0, 25.0), false));
+}
+
 fn pixel(img: &image::RgbaImage, x: u32, y: u32) -> Rgba {
     let [r, g, b, a] = img.get_pixel(x, y).0;
     Rgba { r, g, b, a }

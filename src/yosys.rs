@@ -3,8 +3,9 @@
 //! Connectivity inside a module follows Yosys bit IDs. Each bit belongs to one
 //! net: ports claim their bits first (inputs before the rest), then named
 //! wires (visible before hidden), then `n<bit>` nets synthesized for bits no
-//! wire names. A wire repeating a port's bits (an alias) therefore resolves to
-//! the port's net, which the schematic routes to the port box.
+//! wire names (`n<bit>_1`, `_2`, ... when that name is taken). A wire repeating
+//! a port's bits (an alias) therefore resolves to the port's net, which the
+//! schematic routes to the port box.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -180,18 +181,23 @@ fn build_module(
             range: bus_range(p.bits.len()),
         });
         let net = nets.add(port_name, &p.bits, true);
-        // Constant bits, or bits another port already owns.
-        if dir != PortDir::Input && p.bits.iter().any(|b| nets.owner(b) != Some(net)) {
-            module.assigns.push(AssignEdge {
-                lhs_nets: vec![net],
-                rhs_nets: nets
-                    .ids(&p.bits)
-                    .into_iter()
-                    .filter(|&n| n != net)
-                    .collect(),
-                lhs_expr: port_name.into(),
-                rhs_expr: nets.expr(&p.bits),
-            });
+        // Each run of constant bits or bits another port already owns gets an
+        // assign to that slice, `y[3:2] = {a[1], 1'b1}`.
+        if dir != PortDir::Input {
+            let foreign = |b: &Bit| nets.owner(b) != Some(net);
+            let mut lo = 0;
+            for run in p.bits.chunk_by(|a, b| foreign(a) && foreign(b)) {
+                let hi = lo + run.len() as u32 - 1;
+                if foreign(&run[0]) {
+                    module.assigns.push(AssignEdge {
+                        lhs_nets: vec![net],
+                        rhs_nets: nets.ids(run),
+                        lhs_expr: nets.slice(net, lo, hi),
+                        rhs_expr: nets.expr(run),
+                    });
+                }
+                lo = hi + 1;
+            }
         }
     }
 
@@ -250,14 +256,22 @@ struct Nets {
     dense: Vec<Option<(NetId, u32)>>,
     /// Owners of larger bit IDs.
     sparse: HashMap<u64, (NetId, u32)>,
+    used_names: HashSet<SmolStr>,
 }
 
 impl Nets {
     fn add(&mut self, name: &str, bits: &[Bit], is_port: bool) -> NetId {
+        let mut unique = SmolStr::from(name);
+        for k in 1.. {
+            if self.used_names.insert(unique.clone()) {
+                break;
+            }
+            unique = format_smolstr!("{name}_{k}");
+        }
         let id = NetId(self.nets.len() as u32);
         self.nets.push(Net {
             id,
-            name: name.into(),
+            name: unique,
             range: bus_range(bits.len()),
             is_port,
         });
@@ -495,20 +509,37 @@ fn select_tops(
 
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 
-/// Synthesizes `opts.paths` with `yosys` (`prep`, generic RTL cells) and
-/// reads the netlist it writes to a temporary JSON file.
+/// Synthesizes `opts.paths` (files, or directories of `.v`/`.sv` files) with
+/// `yosys` (`prep`, generic RTL cells) and reads the netlist it writes to a
+/// temporary JSON file.
 pub fn run_yosys_verilog(opts: &ParseOptions) -> Result<Design> {
+    // The top name goes into the yosys script.
+    if let Some(top) = &opts.top
+        && (top.is_empty()
+            || top.starts_with('-')
+            || top.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(c, ';' | '"' | '\'' | '\\')
+            }))
+    {
+        bail!(
+            "yosys cannot take top module {top:?}: the name must not be empty, start with `-` or contain whitespace, control characters, `;`, quotes or `\\`"
+        );
+    }
     let json = std::env::temp_dir().join(format!(
         "sililand-yosys-{}-{}.json",
         std::process::id(),
         RUNS.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = run_yosys(opts, &json).and_then(|()| parse_yosys_json(&json, opts.top.as_deref()));
+    // Created here, so the cleanup below only removes a file this run made.
+    fs::File::create_new(&json).with_context(|| format!("cannot create {}", json.display()))?;
+    let result = yosys_command(opts, &json)
+        .and_then(run_yosys)
+        .and_then(|()| parse_yosys_json(&json, opts.top.as_deref()));
     let _ = fs::remove_file(&json);
     result
 }
 
-fn run_yosys(opts: &ParseOptions, json: &Path) -> Result<()> {
+fn yosys_command(opts: &ParseOptions, json: &Path) -> Result<Command> {
     // Source paths go to yosys as separate arguments. Include dirs and defines
     // pass through its frontend command line, which splits at whitespace.
     let mut frontend = String::from("verilog -sv");
@@ -531,20 +562,27 @@ fn run_yosys(opts: &ParseOptions, json: &Path) -> Result<()> {
         }
         frontend.push_str(&format!(" -D{define}"));
     }
+    let files = crate::verilog::collect_files(&opts.paths)?;
+    if files.is_empty() {
+        let inputs: Vec<String> = opts.paths.iter().map(|p| p.display().to_string()).collect();
+        bail!("no Verilog files (.v, .sv) in {}", inputs.join(", "));
+    }
     let top = match &opts.top {
         Some(top) => format!("-top {top}"),
         None => "-auto-top".to_string(),
     };
     // `hierarchy` without `-check` keeps undefined modules as black-box cells.
-    let script = format!(
-        "hierarchy {top}; prep -run coarse; write_json \"{}\"",
-        json.display()
-    );
-    let output = Command::new("yosys")
-        .args(["-q", "-f", &frontend, "-p", &script])
-        .args(&opts.paths)
-        .output();
-    let output = match output {
+    // The JSON path stays a separate argument, out of the script's quoting.
+    let script = format!("hierarchy {top}; prep -run coarse");
+    let mut command = Command::new("yosys");
+    (command.args(["-q", "-f", &frontend, "-p", &script, "-b", "json", "-o"]))
+        .arg(json)
+        .args(files);
+    Ok(command)
+}
+
+fn run_yosys(mut command: Command) -> Result<()> {
+    let output = match command.output() {
         Err(err) if err.kind() == ErrorKind::NotFound => {
             bail!(
                 "`--yosys` needs the `yosys` executable, but it was not found on PATH; install Yosys or open a Yosys JSON netlist instead"
@@ -564,7 +602,41 @@ fn run_yosys(opts: &ParseOptions, json: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
     use super::*;
+
+    #[test]
+    fn yosys_command_expands_directories_and_keeps_the_json_path_whole() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/verilog/04_rv32i_mini");
+        let json = Path::new(r"C:\Users\some one\AppData\Local\Temp\sililand yosys;1.json");
+        let opts = ParseOptions {
+            paths: vec![dir.clone()],
+            top: Some("rv32i_top".into()),
+            ..ParseOptions::default()
+        };
+        let command = yosys_command(&opts, json).unwrap();
+        let files: Vec<PathBuf> = ["ex_stage.v", "id_stage.v", "if_stage.v", "rv32i_top.v"]
+            .iter()
+            .map(|f| dir.join(f))
+            .collect();
+        let mut expected: Vec<&OsStr> = [
+            "-q",
+            "-f",
+            "verilog -sv",
+            "-p",
+            "hierarchy -top rv32i_top; prep -run coarse",
+            "-b",
+            "json",
+            "-o",
+        ]
+        .map(OsStr::new)
+        .into();
+        expected.push(json.as_os_str());
+        expected.extend(files.iter().map(|f| f.as_os_str()));
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn bit_reads_ids_and_constants() {

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use ratatui::Frame;
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
@@ -14,6 +14,7 @@ use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
 };
 use crate::phys::PhysicalLayout;
+use crate::render::SurfaceKind;
 use crate::scene::{Aabb, Camera, Layer, Point};
 
 const ACCENT: Color = Color::Cyan;
@@ -133,12 +134,13 @@ impl App {
         if let Some(ruler) = self.ruler
             && let Some(a) = ruler.a
         {
-            let (camera, area) = if ruler.right {
-                (&self.right_camera, self.right_canvas)
+            let (camera, area, surface) = if ruler.right {
+                (&self.right_camera, self.right_canvas, &self.right_surface)
             } else {
-                (&self.camera, self.canvas)
+                (&self.camera, self.canvas, &self.surface)
             };
-            draw_ruler(frame.buffer_mut(), area, camera, a, ruler.b.unwrap_or(a));
+            let b = ruler.b.unwrap_or(a);
+            draw_ruler(frame.buffer_mut(), area, surface.kind(), camera, a, b);
         }
 
         frame.render_widget(Paragraph::new(self.top_line()), top);
@@ -415,8 +417,10 @@ impl App {
         let module = self.module();
         let mut out = Vec::new();
         match self.selected {
-            Some(DesignRef::Instance(_, id)) => {
-                let inst = module.instance(id);
+            Some(DesignRef::Instance(mod_id, id)) => {
+                // A layout click in Split can select an item of the top while
+                // a submodule is shown, so each reference names its module.
+                let inst = self.rtl().module(mod_id).instance(id);
                 let child = self.rtl().module(inst.module_id);
                 out.push(heading("Instance", &inst.name));
                 let kind = match child.kind {
@@ -438,7 +442,8 @@ impl App {
                 let nets: HashSet<_> = inst.connections.iter().flat_map(|c| &c.net_ids).collect();
                 out.push(field("Nets", format!("{} connected", nets.len())));
             }
-            Some(DesignRef::Net(_, id)) => {
+            Some(DesignRef::Net(mod_id, id)) => {
+                let module = self.rtl().module(mod_id);
                 let net = module.net(id);
                 out.push(heading("Net", &net.name));
                 out.push(field("Range", range(net.range.as_ref())));
@@ -460,8 +465,8 @@ impl App {
                 out.push(Line::from(format!("Endpoints ({})", ends.len())).bold());
                 out.extend(ends.into_iter().map(|e| Line::from(format!(" {e}"))));
             }
-            Some(DesignRef::Port(_, id)) => {
-                let port = module.port(id);
+            Some(DesignRef::Port(mod_id, id)) => {
+                let port = self.rtl().module(mod_id).port(id);
                 out.push(heading("Port", &port.name));
                 out.push(field("Dir", format!("{:?}", port.dir)));
                 out.push(field("Range", range(port.range.as_ref())));
@@ -628,25 +633,82 @@ fn render_hud(frame: &mut Frame, area: Rect, s: &PnrSession) {
     );
 }
 
-/// Line from A to B with both ends marked, over the measured pane.
-fn draw_ruler(buf: &mut Buffer, area: Rect, camera: &Camera, a: Point, b: Point) {
+/// Line from A to B with both ends marked, over the measured pane drawn by
+/// a `kind` surface. Only the part on screen is stepped through.
+fn draw_ruler(
+    buf: &mut Buffer,
+    area: Rect,
+    kind: SurfaceKind,
+    camera: &Camera,
+    a: Point,
+    b: Point,
+) {
+    if area.is_empty() {
+        return;
+    }
     let (ax, ay) = camera.world_to_screen(a);
     let (bx, by) = camera.world_to_screen(b);
-    let steps = (bx - ax).abs().max((by - ay).abs()).ceil().max(1.0);
+    let (w, h) = (f64::from(area.width), f64::from(area.height));
+    // A graphics image is sent from the pane's first cell and covers the
+    // others; ruler cells are sent every frame so they show over it.
+    let graphic = matches!(kind, SurfaceKind::Kitty | SurfaceKind::Sixel);
     let style = Style::new().fg(Color::Yellow).bold();
     let mut put = |x: f64, y: f64, symbol: &str| {
-        if x >= 0.0 && y >= 0.0 && x < f64::from(area.width) && y < f64::from(area.height) {
-            buf[(area.x + x as u16, area.y + y as u16)]
-                .set_symbol(symbol)
-                .set_style(style);
+        if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) {
+            return;
+        }
+        let pos = (area.x + x as u16, area.y + y as u16);
+        if graphic && pos == (area.x, area.y) {
+            return;
+        }
+        let cell = &mut buf[pos];
+        cell.set_symbol(symbol).set_style(style);
+        if graphic {
+            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
         }
     };
-    for i in 1..steps as usize {
-        let t = i as f64 / steps;
-        put(ax + (bx - ax) * t, ay + (by - ay) * t, "·");
+    let (dx, dy) = (bx - ax, by - ay);
+    if let Some((t0, t1)) = clip_segment(ax, ay, dx, dy, w, h) {
+        let (x0, y0) = (ax + dx * t0, ay + dy * t0);
+        let (sx, sy) = (dx * (t1 - t0), dy * (t1 - t0));
+        let steps = sx.abs().max(sy.abs()).ceil().max(1.0);
+        for i in 0..=steps as usize {
+            let t = i as f64 / steps;
+            put(x0 + sx * t, y0 + sy * t, "·");
+        }
     }
     put(ax, ay, "◆");
     put(bx, by, "◆");
+    // Sixel paints its image from the first cell alone, the others being
+    // skipped, so marks the ruler leaves are painted over only when that cell
+    // is sent again. Tinted by where the ruler lies (the image leaves it
+    // uncoloured), it differs, and is sent, as the ruler appears, moves and
+    // goes; its symbol and diff option stay as the image set them.
+    if kind == SurfaceKind::Sixel {
+        let key = [ax, ay, bx, by].iter().fold(0_u64, |k, v| {
+            (k ^ v.to_bits()).wrapping_mul(0x0100_0000_01b3)
+        });
+        let [r, g, b, ..] = key.to_le_bytes();
+        buf[(area.x, area.y)].set_fg(Color::Rgb(r, g, b));
+    }
+}
+
+/// Liang-Barsky: the parameters `t0 <= t1` in `[0, 1]` of the part of
+/// `(x, y) + t (dx, dy)` inside `[0, w] × [0, h]`, or `None` when it misses.
+fn clip_segment(x: f64, y: f64, dx: f64, dy: f64, w: f64, h: f64) -> Option<(f64, f64)> {
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-dx, x), (dx, w - x), (-dy, y), (dy, h - y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else if p < 0.0 {
+            t0 = t0.max(q / p);
+        } else {
+            t1 = t1.min(q / p);
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
 }
 
 /// The layout pane before the first stage: what the run waits for, the

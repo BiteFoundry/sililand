@@ -60,26 +60,31 @@ impl<C: Canvas> Pen<'_, C> {
         (x * self.sx, y * self.sy)
     }
 
-    fn dot_i(&self, p: Point) -> (i32, i32) {
-        let (x, y) = self.dot(p);
-        (x.floor() as i32, y.floor() as i32)
-    }
-
     pub(super) fn line(&mut self, a: Point, b: Point, ink: Ink) {
-        self.bresenham(self.dot_i(a), self.dot_i(b), ink);
+        self.segment(self.dot(a), self.dot(b), ink);
     }
 
-    fn bresenham(&mut self, (x0, y0): (i32, i32), (x1, y1): (i32, i32), ink: Ink) {
+    /// Bresenham line between the dots holding `a` and `b` (dot coordinates
+    /// rounded down).
+    fn segment(&mut self, a: (f64, f64), b: (f64, f64), ink: Ink) {
         let (bw, bh) = self.canvas.bounds();
         if bw <= 0 || bh <= 0 {
             return;
         }
-        // Clip line segment to canvas dot bounds using Liang-Barsky so zoomed-in
-        // huge polygons never waste time walking off-screen pixels.
-        let Some(((mut x, mut y), (ex, ey))) = clip_segment_i32(x0, y0, x1, y1, bw - 1, bh - 1)
-        else {
+        // Clip to the canvas dots [0, bw) x [0, bh) before rounding down, so
+        // far off-screen ends of a zoomed-in line keep its slope and never
+        // overflow i32. The clamp only absorbs the clip's rounding.
+        let below = |n: i32| f64::from(n).next_down();
+        let Some((a, b)) = clip_segment(a, b, below(bw), below(bh)) else {
             return;
         };
+        let dot = |(x, y): (f64, f64)| {
+            (
+                (x.floor() as i32).clamp(0, bw - 1),
+                (y.floor() as i32).clamp(0, bh - 1),
+            )
+        };
+        let ((mut x, mut y), (ex, ey)) = (dot(a), dot(b));
         let (dx, dy) = ((ex - x).abs(), -(ey - y).abs());
         let (step_x, step_y) = ((ex - x).signum(), (ey - y).signum());
         let mut err = dx + dy;
@@ -104,15 +109,16 @@ impl<C: Canvas> Pen<'_, C> {
     /// (vertical runs) of the first.
     pub(super) fn polyline(&mut self, points: &[Point], thick: bool, ink: Ink) {
         for seg in points.windows(2) {
-            let (a, b) = (self.dot_i(seg[0]), self.dot_i(seg[1]));
-            self.bresenham(a, b, ink);
+            let (a, b) = (self.dot(seg[0]), self.dot(seg[1]));
+            self.segment(a, b, ink);
             if thick {
-                let (ox, oy) = if (b.0 - a.0).abs() >= (b.1 - a.1).abs() {
-                    (0, 1)
+                let run = |p: f64, q: f64| (q.floor() - p.floor()).abs();
+                let (ox, oy) = if run(a.0, b.0) >= run(a.1, b.1) {
+                    (0.0, 1.0)
                 } else {
-                    (1, 0)
+                    (1.0, 0.0)
                 };
-                self.bresenham((a.0 + ox, a.1 + oy), (b.0 + ox, b.1 + oy), ink);
+                self.segment((a.0 + ox, a.1 + oy), (b.0 + ox, b.1 + oy), ink);
             }
         }
     }
@@ -120,21 +126,21 @@ impl<C: Canvas> Pen<'_, C> {
     /// Rectangle outline; a double border adds a second outline inset by
     /// half a cell.
     pub(super) fn rect(&mut self, min: Point, max: Point, double: bool, ink: Ink) {
-        let (ax, ay) = self.dot_i(min);
-        let (bx, by) = self.dot_i(max);
+        let ((ax, ay), (bx, by)) = (self.dot(min), self.dot(max));
+        let (x0, y0, x1, y1) = (ax.min(bx), ay.min(by), ax.max(bx), ay.max(by));
         let (ix, iy) = (
-            ((self.sx / 2.0) as i32).max(1),
-            ((self.sy / 2.0) as i32).max(1),
+            (self.sx / 2.0).trunc().max(1.0),
+            (self.sy / 2.0).trunc().max(1.0),
         );
-        let mut frame = |x0: i32, y0: i32, x1: i32, y1: i32| {
-            self.bresenham((x0, y0), (x1, y0), ink);
-            self.bresenham((x1, y0), (x1, y1), ink);
-            self.bresenham((x1, y1), (x0, y1), ink);
-            self.bresenham((x0, y1), (x0, y0), ink);
+        let mut frame = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            self.segment((x0, y0), (x1, y0), ink);
+            self.segment((x1, y0), (x1, y1), ink);
+            self.segment((x1, y1), (x0, y1), ink);
+            self.segment((x0, y1), (x0, y0), ink);
         };
-        frame(ax, ay, bx, by);
-        if double && bx - ax > 2 * ix && by - ay > 2 * iy {
-            frame(ax + ix, ay + iy, bx - ix, by - iy);
+        frame(x0, y0, x1, y1);
+        if double && x1 - x0 > 2.0 * ix && y1 - y0 > 2.0 * iy {
+            frame(x0 + ix, y0 + iy, x1 - ix, y1 - iy);
         }
     }
 
@@ -193,25 +199,22 @@ impl<C: Canvas> Pen<'_, C> {
     }
 }
 
-fn clip_segment_i32(
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    max_x: i32,
-    max_y: i32,
-) -> Option<((i32, i32), (i32, i32))> {
-    let (fx0, fy0, fx1, fy1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
-    let dx = fx1 - fx0;
-    let dy = fy1 - fy0;
+/// Liang-Barsky: the part of `a`–`b` inside `[0, w] × [0, h]`, or `None`
+/// when no part is or a coordinate is not finite.
+fn clip_segment(
+    (x0, y0): (f64, f64),
+    (x1, y1): (f64, f64),
+    w: f64,
+    h: f64,
+) -> Option<((f64, f64), (f64, f64))> {
+    if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
     let mut t0 = 0.0_f64;
     let mut t1 = 1.0_f64;
-    let checks = [
-        (-dx, fx0),
-        (dx, f64::from(max_x) - fx0),
-        (-dy, fy0),
-        (dy, f64::from(max_y) - fy0),
-    ];
+    let checks = [(-dx, x0), (dx, w - x0), (-dy, y0), (dy, h - y0)];
     for (p, q) in checks {
         if p == 0.0 {
             if q < 0.0 {
@@ -236,16 +239,7 @@ fn clip_segment_i32(
             }
         }
     }
-    Some((
-        (
-            (fx0 + t0 * dx).round() as i32,
-            (fy0 + t0 * dy).round() as i32,
-        ),
-        (
-            (fx0 + t1 * dx).round() as i32,
-            (fy0 + t1 * dy).round() as i32,
-        ),
-    ))
+    Some(((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy)))
 }
 
 /// Text drawn on the cell layer after the dots, so it stays legible.

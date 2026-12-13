@@ -416,20 +416,22 @@ impl App {
     }
 
     /// Every instance path under the top, depth first, starting with the top.
+    /// An instance of a module already open above it on its path is listed
+    /// but not opened again, so recursive modules end.
     pub fn hierarchy(&self) -> Vec<Vec<InstanceId>> {
         let mut out = Vec::new();
-        let mut stack = vec![Vec::new()];
-        while let Some(path) = stack.pop() {
-            for inst in self
-                .rtl()
-                .module(self.module_at(&path))
-                .instances
-                .iter()
-                .rev()
-            {
-                let mut child = path.clone();
-                child.push(inst.id);
-                stack.push(child);
+        // Each path with the modules from the top down to the one it opens.
+        let mut stack = vec![(Vec::new(), vec![self.top])];
+        while let Some((path, modules)) = stack.pop() {
+            let (&module, ancestors) = modules.split_last().expect("the top is on every path");
+            if !ancestors.contains(&module) {
+                for inst in self.rtl().module(module).instances.iter().rev() {
+                    let mut child = path.clone();
+                    child.push(inst.id);
+                    let mut chain = modules.clone();
+                    chain.push(inst.module_id);
+                    stack.push((child, chain));
+                }
             }
             out.push(path);
         }
@@ -635,10 +637,13 @@ impl App {
                 self.overview = Some(phys.overview_scene());
                 self.overview_gen = self.fresh_gen();
             } else {
-                // The layout pane's scene holds a copy of every physical layer.
-                let opacity = layer.opacity;
+                // The layout pane's scene holds a copy of the physical layers.
+                let (id, opacity) = (layer.id, layer.opacity);
                 let right = self.view_mode == ViewMode::Split;
-                self.pane_mut(right).0.layers[index].opacity = opacity;
+                let layers = &mut self.pane_mut(right).0.layers;
+                if let Some(copy) = layers.iter_mut().find(|l| l.id == id) {
+                    copy.opacity = opacity;
+                }
                 self.touch(right);
             }
         }
@@ -829,6 +834,10 @@ impl App {
                 return;
             }
         };
+        let Some(top) = design.primary_top() else {
+            self.status = "Reload skipped: the design has no modules".to_string();
+            return;
+        };
         let mut module = self.top;
         let names: Vec<SmolStr> = self
             .path
@@ -841,7 +850,7 @@ impl App {
             })
             .collect();
 
-        self.top = design.primary_top().expect("a parsed design has a module");
+        self.top = top;
         self.design = Some(design);
         let mut module = self.top;
         let found: Option<Vec<InstanceId>> = names
@@ -865,6 +874,13 @@ impl App {
         }
         self.path = HierarchyPath(found.clone().unwrap_or_default());
         self.relayout();
+        // The layout's items carry RTL ids of the old design: match the new
+        // one and query the layout pane again, even with the same camera.
+        if let Some(phys) = &self.phys {
+            self.xprobe = Some(CrossProbeMap::build(self.rtl(), self.top, phys));
+            self.last_query_key = None;
+            self.requery();
+        }
         self.status = if found.is_some() {
             "Reloaded".to_string()
         } else {
@@ -987,9 +1003,13 @@ impl App {
     }
 
     fn drill_down(&mut self) {
-        let Some(DesignRef::Instance(_, id)) = self.selected else {
+        let Some(DesignRef::Instance(mod_id, id)) = self.selected else {
             return;
         };
+        // An instance of another level, selected on the layout of Split.
+        if mod_id != self.module_id() {
+            return;
+        }
         let inst = self.module().instance(id);
         match self.rtl().module(inst.module_id).kind {
             ModuleKind::BlackBox => {
@@ -1171,7 +1191,8 @@ impl App {
 
 /// `title` as one file name component: characters outside `A-Za-z0-9_.-`
 /// and leading dots become `_`, so Yosys names like `$paramod\foo/bar` stay
-/// inside the export directory.
+/// inside the export directory. Windows device names (`CON`, `aux.v`,
+/// `COM1`) get a leading `_`, as Windows opens the device for them.
 fn file_stem(title: &str) -> String {
     let mut leading = true;
     let stem: String = title
@@ -1182,8 +1203,18 @@ fn file_stem(title: &str) -> String {
             if keep { c } else { '_' }
         })
         .collect();
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let numbered = base.len() == 4
+        && (base.starts_with("COM") || base.starts_with("LPT"))
+        && matches!(base.as_bytes()[3], b'1'..=b'9');
     if stem.is_empty() {
         "schematic".to_string()
+    } else if numbered || ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str()) {
+        format!("_{stem}")
     } else {
         stem
     }
@@ -1206,22 +1237,33 @@ fn pan_step(code: KeyCode) -> Option<(f64, f64)> {
     Some((dx * scale, dy * scale))
 }
 
-/// Levels of cell references below the top cell (0 for a flat layout).
+/// Levels of cell references below the top cell (0 for a flat layout); a
+/// reference back to a cell on the current path is not followed.
 pub(super) fn ref_levels(phys: &PhysicalLayout) -> usize {
-    fn levels(phys: &PhysicalLayout, cell: usize, memo: &mut [Option<usize>]) -> usize {
-        if let Some(n) = memo[cell] {
-            return n;
+    /// `memo`: `None` unvisited, `Some(None)` on the path, `Some(Some(n))` done.
+    fn levels(
+        phys: &PhysicalLayout,
+        cell: usize,
+        memo: &mut [Option<Option<usize>>],
+    ) -> Option<usize> {
+        if let Some(done) = memo[cell] {
+            return done;
         }
+        memo[cell] = Some(None);
         let n = phys.cells[cell]
             .refs
             .iter()
-            .map(|r| 1 + levels(phys, r.cell_idx, memo))
+            .filter_map(|r| levels(phys, r.cell_idx, memo))
+            .map(|n| n + 1)
             .max()
             .unwrap_or(0);
-        memo[cell] = Some(n);
-        n
+        memo[cell] = Some(Some(n));
+        Some(n)
     }
-    levels(phys, phys.top_cell, &mut vec![None; phys.cells.len()])
+    if phys.top_cell >= phys.cells.len() {
+        return 0;
+    }
+    levels(phys, phys.top_cell, &mut vec![None; phys.cells.len()]).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1235,7 +1277,7 @@ mod tests {
     use ratatui::buffer::Buffer;
 
     use super::*;
-    use crate::phys::{PdkPreset, load_gds};
+    use crate::phys::{CellRef, PdkPreset, load_gds};
     use crate::verilog::{ParseOptions, parse_verilog};
 
     /// Keeps the scene generation and overlay flag of each frame drawn.
@@ -1322,5 +1364,84 @@ mod tests {
         // Fitted to the same camera, the layout is queried again.
         app.set_view(ViewMode::Layout);
         assert_eq!(app.scene.title, title);
+    }
+
+    #[test]
+    fn ref_levels_ends_on_cycles_and_empty_layouts() {
+        let mut phys = chip();
+        assert_eq!(ref_levels(&phys), 1);
+        let top = phys.top_cell;
+        let down = phys.cells[top].refs[0].clone();
+        let child = down.cell_idx;
+        // The child refers back to the top and to itself.
+        for cell_idx in [top, child] {
+            phys.cells[child].refs.push(CellRef {
+                cell_idx,
+                ..down.clone()
+            });
+        }
+        assert_eq!(ref_levels(&phys), 1);
+        // A self-reference on the top is skipped too.
+        phys.cells[top].refs.push(CellRef {
+            cell_idx: top,
+            ..down
+        });
+        assert_eq!(ref_levels(&phys), 1);
+        phys.cells.clear();
+        assert_eq!(ref_levels(&phys), 0);
+    }
+
+    #[test]
+    fn file_stem_prefixes_windows_device_names() {
+        for (title, stem) in [
+            ("CON", "_CON"),
+            ("aux.v", "_aux.v"),
+            ("COM1", "_COM1"),
+            ("LPT9", "_LPT9"),
+            ("prn", "_prn"),
+            ("Nul.tar.gz", "_Nul.tar.gz"),
+            ("COM10", "COM10"),
+            ("COM0", "COM0"),
+            ("console", "console"),
+            ("alu_top", "alu_top"),
+            ("$paramod\\foo/bar", "_paramod_foo_bar"),
+            ("..", "__"),
+            ("", "schematic"),
+        ] {
+            assert_eq!(file_stem(title), stem, "{title}");
+        }
+    }
+
+    #[test]
+    fn opacity_edits_find_the_scene_copy_of_the_layer_by_id() {
+        let mut app =
+            App::layout_with_surface(chip(), None, TerminalCaps::from_env(), Box::new(BoxSurface));
+        let phys_layers = |app: &App| app.phys.as_ref().unwrap().layers.clone();
+        let id = phys_layers(&app)[0].id;
+        assert!(app.scene.layers.len() > 1);
+        // The scene's copies in another order than the physical layers.
+        app.scene.layers.reverse();
+        let others: Vec<_> = app
+            .scene
+            .layers
+            .iter()
+            .filter(|l| l.id != id)
+            .cloned()
+            .collect();
+        app.edit_phys_layer(0, |l| l.opacity = 64);
+        assert_eq!(phys_layers(&app)[0].opacity, 64);
+        assert_eq!(app.scene.layer(id).unwrap().opacity, 64);
+        let after: Vec<_> = app
+            .scene
+            .layers
+            .iter()
+            .filter(|l| l.id != id)
+            .cloned()
+            .collect();
+        assert_eq!(after, others, "other layers keep their opacity");
+        // Without a copy only the physical layer changes.
+        app.scene.layers.clear();
+        app.edit_phys_layer(0, |l| l.opacity = 128);
+        assert_eq!(phys_layers(&app)[0].opacity, 128);
     }
 }

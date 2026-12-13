@@ -587,3 +587,502 @@ fn empty_library_and_undefined_reference_are_errors() {
     let err = load_temp("ghost", &lib, None).unwrap_err().to_string();
     assert!(err.contains("ghost"), "{err}");
 }
+
+// ---- Raw GDSII records, for inputs gds21 cannot write or read ----
+
+/// IBM excess-64 8-byte real.
+fn ibm(v: f64) -> [u8; 8] {
+    if v == 0.0 {
+        return [0; 8];
+    }
+    let (sign, mut m) = if v < 0.0 { (0x80u8, -v) } else { (0, v) };
+    let mut e = 64i32;
+    while m >= 1.0 {
+        m /= 16.0;
+        e += 1;
+    }
+    while m < 1.0 / 16.0 {
+        m *= 16.0;
+        e -= 1;
+    }
+    let mut b = ((m * (1u64 << 56) as f64).round() as u64).to_be_bytes();
+    b[0] = sign | e as u8;
+    b
+}
+
+/// A GDSII byte stream built record by record.
+#[derive(Default)]
+struct Raw(Vec<u8>);
+
+impl Raw {
+    fn rec(mut self, rt: u8, dt: u8, data: &[u8]) -> Self {
+        self.0.extend(((4 + data.len()) as u16).to_be_bytes());
+        self.0.extend([rt, dt]);
+        self.0.extend(data);
+        self
+    }
+
+    fn none(self, rt: u8) -> Self {
+        self.rec(rt, 0, &[])
+    }
+
+    fn i2(self, rt: u8, v: &[i16]) -> Self {
+        let data: Vec<u8> = v.iter().flat_map(|x| x.to_be_bytes()).collect();
+        self.rec(rt, 2, &data)
+    }
+
+    fn i4(self, rt: u8, v: &[i32]) -> Self {
+        let data: Vec<u8> = v.iter().flat_map(|x| x.to_be_bytes()).collect();
+        self.rec(rt, 3, &data)
+    }
+
+    fn real(self, rt: u8, v: &[f64]) -> Self {
+        let data: Vec<u8> = v.iter().flat_map(|&x| ibm(x)).collect();
+        self.rec(rt, 5, &data)
+    }
+
+    /// A string padded with NUL to an even length.
+    fn text(self, rt: u8, s: &[u8]) -> Self {
+        let mut d = s.to_vec();
+        if d.len() % 2 == 1 {
+            d.push(0);
+        }
+        self.rec(rt, 6, &d)
+    }
+
+    /// HEADER, a zero-dated BGNLIB, optional library records and 1 nm UNITS.
+    fn library() -> Self {
+        Raw::default()
+            .i2(0x00, &[600])
+            .i2(0x01, &[0; 12])
+            .text(0x02, b"raw")
+            .text(0x1F, &[0; 88]) // REFLIBS
+            .text(0x20, &[0; 176]) // FONTS
+            .i2(0x22, &[3]) // GENERATIONS
+            .real(0x03, &[1e-3, 1e-9])
+    }
+
+    /// A zero-dated BGNSTR, its name and a STRCLASS.
+    fn bgnstr(self, name: &[u8]) -> Self {
+        self.i2(0x05, &[0; 12]).text(0x06, name).i2(0x34, &[0])
+    }
+
+    fn boundary(self, layer: i16, pts: &[(i32, i32)]) -> Self {
+        self.none(0x08)
+            .i2(0x0D, &[layer])
+            .i2(0x0E, &[20])
+            .i4(0x10, &flat(pts))
+            .none(0x11)
+    }
+
+    fn sref(self, name: &[u8], pts: &[(i32, i32)], mag: Option<f64>) -> Self {
+        let r = self.none(0x0A).text(0x12, name);
+        let r = match mag {
+            Some(m) => r.rec(0x1A, 1, &[0, 0]).real(0x1B, &[m]),
+            None => r,
+        };
+        r.i4(0x10, &flat(pts)).none(0x11)
+    }
+
+    fn end(self) -> Vec<u8> {
+        self.none(0x04).0
+    }
+}
+
+fn flat(pts: &[(i32, i32)]) -> Vec<i32> {
+    pts.iter().flat_map(|&(x, y)| [x, y]).collect()
+}
+
+/// Writes `bytes` to a per-test temp file and loads it.
+fn load_raw(tag: &str, bytes: &[u8], top: Option<&str>) -> anyhow::Result<PhysicalLayout> {
+    let path = std::env::temp_dir().join(format!(
+        "sililand_phys_gds_raw_{}_{tag}.gds",
+        std::process::id()
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    let layout = load_gds(&path, top, PdkPreset::Sky130);
+    std::fs::remove_file(&path).unwrap();
+    layout
+}
+
+fn raw_err(tag: &str, bytes: &[u8]) -> String {
+    format!("{:#}", load_raw(tag, bytes, None).unwrap_err())
+}
+
+#[test]
+fn real_world_records_load_where_gds21_refused_them() {
+    let bytes = Raw::library()
+        .bgnstr(b"top")
+        // One boundary whose points arrive in two XY records.
+        .none(0x08)
+        .i2(0x0D, &[MET1])
+        .i2(0x0E, &[20])
+        .i4(0x10, &flat(&[(0, 0), (4000, 0), (4000, 1000)]))
+        .i4(
+            0x10,
+            &flat(&[(2000, 1000), (2000, 3000), (0, 3000), (0, 0)]),
+        )
+        .none(0x11)
+        // A NODE far away, then a text with an empty STRING: the node's
+        // points must not become the text's position.
+        .none(0x15)
+        .i2(0x0D, &[MET1])
+        .i2(0x2A, &[0])
+        .i4(0x10, &flat(&[(900_000, 900_000), (900_001, 900_000)]))
+        .none(0x11)
+        .none(0x0C)
+        .i2(0x0D, &[MET1])
+        .i2(0x16, &[20])
+        .i4(0x10, &flat(&[(100, 200)]))
+        .rec(0x19, 6, &[])
+        .none(0x11)
+        // A text whose odd-length name is padded with NUL.
+        .none(0x0C)
+        .i2(0x0D, &[MET2])
+        .i2(0x16, &[20])
+        .i4(0x10, &flat(&[(300, 400)]))
+        .text(0x19, b"VDD")
+        .none(0x11)
+        // A boundary without points draws nothing.
+        .none(0x08)
+        .i2(0x0D, &[MET2])
+        .i2(0x0E, &[20])
+        .none(0x11)
+        .none(0x07)
+        .end();
+    let layout = load_raw("records", &bytes, None).unwrap();
+    assert_eq!(layout.title, "top");
+    let shapes = &layout.cells[0].shapes;
+    assert_eq!(shapes.len(), 3, "{shapes:?}");
+    let PhysGeom::Polygon(pts) = &shapes[0].geom else {
+        panic!("{:?}", shapes[0].geom)
+    };
+    assert_eq!(pts.len(), 6, "both XY records, closing point dropped");
+    assert_point(pts[3], Point::new(2.0, 1.0));
+    assert_close(shapes[0].bbox, Aabb::new(0.0, 0.0, 4.0, 3.0));
+    let label = |i: usize| match &shapes[i].geom {
+        PhysGeom::Label { pos, text, .. } => (text.to_string(), *pos),
+        g => panic!("{g:?}"),
+    };
+    let (text, pos) = label(1);
+    assert_eq!(text, "");
+    assert_point(pos, Point::new(0.1, 0.2));
+    assert_eq!(label(2).0, "VDD");
+    assert_close(layout.cells[0].local_bbox, Aabb::new(0.0, 0.0, 4.0, 3.0));
+}
+
+#[test]
+fn truncated_and_malformed_streams_are_errors() {
+    let cell = |r: Raw| {
+        r.bgnstr(b"top")
+            .boundary(MET1, &[(0, 0), (10, 0), (10, 10), (0, 0)])
+    };
+    let good = cell(Raw::library()).none(0x07).end();
+    load_raw("good", &good, None).unwrap();
+
+    // Cut inside the last record, or right before ENDLIB.
+    for (tag, bytes) in [
+        ("cut", &good[..good.len() - 2]),
+        ("no_endlib", &good[..good.len() - 4]),
+    ] {
+        let err = raw_err(tag, bytes);
+        assert!(err.contains("ends before ENDLIB"), "{tag}: {err}");
+    }
+    let err = raw_err("no_endstr", &cell(Raw::library()).end());
+    assert!(err.contains("`top` has no ENDSTR"), "{err}");
+
+    let mut odd = cell(Raw::library()).0;
+    odd.extend([0, 5, 0x11, 0, 0]);
+    let err = raw_err("odd", &odd);
+    assert!(err.contains("invalid length 5"), "{err}");
+
+    let bytes = Raw::library()
+        .bgnstr(b"top")
+        .none(0x08)
+        .rec(0x10, 3, &[0; 12])
+        .none(0x11)
+        .none(0x07)
+        .end();
+    let err = raw_err("xy", &bytes);
+    assert!(err.contains("XY record of 12 bytes"), "{err}");
+
+    let bytes = Raw::default()
+        .i2(0x00, &[600])
+        .real(0x03, &[1e-3, 0.0])
+        .bgnstr(b"top")
+        .none(0x07)
+        .end();
+    let err = raw_err("units", &bytes);
+    assert!(err.contains("UNITS gives 0"), "{err}");
+}
+
+#[test]
+fn references_need_their_points_and_a_positive_mag() {
+    let leaf = |r: Raw| {
+        r.bgnstr(b"leaf")
+            .boundary(MET1, &[(0, 0), (10, 0), (10, 10), (0, 0)])
+            .none(0x07)
+    };
+    let top = |body: fn(Raw) -> Raw| body(leaf(Raw::library()).bgnstr(b"top")).none(0x07).end();
+
+    // An omitted MAG is 1; an explicit one must be positive.
+    let ok = load_raw("mag1", &top(|r| r.sref(b"leaf", &[(5, 5)], None)), None).unwrap();
+    assert_eq!(ok.cells[ok.top_cell].refs[0].mag, 1.0);
+    let ok = load_raw(
+        "mag2",
+        &top(|r| r.sref(b"leaf", &[(5, 5)], Some(0.5))),
+        None,
+    )
+    .unwrap();
+    assert_eq!(ok.cells[ok.top_cell].refs[0].mag, 0.5);
+    for (tag, bytes, want) in [
+        (
+            "mag0",
+            top(|r| r.sref(b"leaf", &[(5, 5)], Some(0.0))),
+            "MAG 0",
+        ),
+        (
+            "magneg",
+            top(|r| r.sref(b"leaf", &[(5, 5)], Some(-2.0))),
+            "MAG -2",
+        ),
+        (
+            "sref_xy",
+            top(|r| r.sref(b"leaf", &[], None)),
+            "has 0 of its 1 XY points",
+        ),
+        (
+            "aref_xy",
+            top(|r| {
+                r.none(0x0B)
+                    .text(0x12, b"leaf")
+                    .i2(0x13, &[2, 2])
+                    .i4(0x10, &flat(&[(0, 0), (100, 0)]))
+                    .none(0x11)
+            }),
+            "has 2 of its 3 XY points",
+        ),
+        (
+            "text_xy",
+            top(|r| r.none(0x0C).i2(0x0D, &[MET1]).text(0x19, b"A").none(0x11)),
+            "TEXT without a position",
+        ),
+    ] {
+        let err = raw_err(tag, &bytes);
+        assert!(err.contains(want) && err.contains("`top`"), "{tag}: {err}");
+    }
+}
+
+#[test]
+fn negative_path_extension_keeps_the_ribbon_direction() {
+    let lib = library(vec![cell(
+        "chip",
+        vec![GdsElement::GdsPath(GdsPath {
+            layer: MET1,
+            datatype: 20,
+            xy: GdsPoint::vec(&[(0, 0), (1000, 0)]),
+            width: Some(200),
+            path_type: Some(4),
+            // Pulls the start past the end of the 1 μm centerline.
+            begin_extn: Some(-1500),
+            end_extn: Some(0),
+            ..Default::default()
+        })],
+    )]);
+    let layout = load_temp("negext", &lib, None).unwrap();
+    let PhysGeom::Polygon(ring) = &layout.cells[0].shapes[0].geom else {
+        panic!()
+    };
+    // Left of the original +X direction is +Y, at the moved start (1.5, 0).
+    assert_point(ring[0], Point::new(1.5, 0.1));
+    assert_point(ring[1], Point::new(1.0, 0.1));
+    assert_point(ring[3], Point::new(1.5, -0.1));
+    assert_close(
+        layout.cells[0].shapes[0].bbox,
+        Aabb::new(1.0, -0.1, 1.5, 0.1),
+    );
+}
+
+#[test]
+fn bends_sharper_than_the_miter_limit_are_bevelled_on_both_sides() {
+    // A 10 μm leg along +X, then a 10 μm leg turned by `deg`.
+    let bend = |deg: f64| {
+        let t = deg.to_radians();
+        let end = (
+            10_000 + (10_000.0 * t.cos()).round() as i32,
+            (10_000.0 * t.sin()).round() as i32,
+        );
+        path(MET1, Some(1000), None, &[(0, 0), (10_000, 0), end])
+    };
+    let lib = library(vec![cell(
+        "chip",
+        vec![bend(110.0), bend(130.0), bend(175.0)],
+    )]);
+    let layout = load_temp("bevel", &lib, None).unwrap();
+    let ring = |i: usize| match &layout.cells[0].shapes[i].geom {
+        PhysGeom::Polygon(p) => p.clone(),
+        g => panic!("{g:?}"),
+    };
+    let hw = 0.5;
+    // 110°: the miter is 1.74 half-widths long, under the limit of 2.
+    let miter = ring(0);
+    assert_eq!(miter.len(), 6);
+    let reach = (miter[1].x - 10.0).hypot(miter[1].y);
+    let cos = 110f64.to_radians().cos();
+    // Loose: the turned leg ends on whole database units.
+    assert!(
+        (reach - hw * (2.0 / (1.0 + cos)).sqrt()).abs() < 1e-3,
+        "{miter:?}"
+    );
+    // 130° and 175°: two points per side at the bend, none past half a width.
+    for i in [1, 2] {
+        let ring = ring(i);
+        assert_eq!(ring.len(), 8, "{ring:?}");
+        let far = ring[1..3]
+            .iter()
+            .chain(&ring[5..7])
+            .map(|p| (p.x - 10.0).hypot(p.y))
+            .fold(0.0, f64::max);
+        assert!((far - hw).abs() < 1e-6, "bend {i}: {ring:?}");
+        let b = layout.cells[0].shapes[i].bbox;
+        assert!(b.max_x <= 10.0 + hw + 1e-9, "no outer spike: {b:?}");
+        assert!(b.min_y >= -hw - 1e-9, "no inner spike: {b:?}");
+    }
+}
+
+#[test]
+fn rotated_box_is_a_polygon() {
+    let lib = library(vec![cell(
+        "chip",
+        vec![GdsElement::GdsBox(GdsBox {
+            layer: MET2,
+            boxtype: 20,
+            xy: [(500, 0), (1000, 500), (500, 1000), (0, 500), (500, 0)]
+                .map(|(x, y)| GdsPoint::new(x, y)),
+            ..Default::default()
+        })],
+    )]);
+    let layout = load_temp("diamond", &lib, None).unwrap();
+    let shape = &layout.cells[0].shapes[0];
+    assert!(
+        matches!(&shape.geom, PhysGeom::Polygon(p) if p.len() == 4),
+        "{shape:?}"
+    );
+    assert_close(shape.bbox, Aabb::new(0.0, 0.0, 1.0, 1.0));
+}
+
+#[test]
+fn only_cells_under_the_top_need_their_references_and_layers() {
+    let lib = library(vec![
+        leaf(),
+        cell(
+            "top",
+            vec![sref("leaf", (0, 0), None), sref("leaf", (5000, 0), None)],
+        ),
+        // An unrelated cell with a broken reference and its own layer.
+        cell(
+            "orphan",
+            vec![
+                sref("ghost", (0, 0), None),
+                rect(DIFF, 20, (0, 0), (10, 10)),
+            ],
+        ),
+    ]);
+    for top in [None, Some("top")] {
+        let layout = load_temp("orphan", &lib, top).unwrap();
+        assert_eq!(layout.title, "top");
+        let names: Vec<SmolStr> = layout.layers.iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names, [pdk_layer_name(MET1, 20)]);
+    }
+    let err = load_temp("orphan_top", &lib, Some("orphan"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("`orphan` references undefined cell `ghost`"),
+        "{err}"
+    );
+}
+
+#[test]
+fn top_pick_counts_every_element_not_just_shapes() {
+    let lib = library(vec![
+        leaf(),
+        // Two shapes, but fewer elements than the cell of three references.
+        cell(
+            "shapes",
+            vec![
+                rect(MET1, 20, (0, 0), (10, 10)),
+                rect(MET1, 20, (20, 0), (30, 10)),
+            ],
+        ),
+        cell(
+            "refs",
+            vec![
+                sref("leaf", (0, 0), None),
+                sref("leaf", (3000, 0), None),
+                sref("leaf", (6000, 0), None),
+            ],
+        ),
+    ]);
+    assert_eq!(load_temp("pick", &lib, None).unwrap().title, "refs");
+}
+
+#[test]
+fn empty_children_add_no_bounds_or_boxes_but_origin_labels_do() {
+    let world = chip_aabb_to_world(Aabb::new(-1e7, -1e7, 1e7, 1e7));
+    let build = |with_dot: bool| {
+        let mut top = vec![
+            rect(MET1, 20, (10_000, 10_000), (20_000, 20_000)),
+            // An empty grandchild at the origin, an empty array moved far off
+            // and an empty cell placed below the origin.
+            sref("mid", (0, 0), None),
+            aref(
+                "empty",
+                [
+                    (1_000_000, 1_000_000),
+                    (1_002_000, 1_000_000),
+                    (1_000_000, 1_002_000),
+                ],
+                2,
+                2,
+            ),
+            sref("empty", (-5000, -5000), None),
+        ];
+        if with_dot {
+            top.push(sref("dot", (0, 0), None));
+        }
+        library(vec![
+            cell("empty", vec![]),
+            cell("mid", vec![sref("empty", (0, 0), None)]),
+            cell("dot", vec![text(MET1, 20, "O", (0, 0))]),
+            cell("top", top),
+        ])
+    };
+
+    let layout = load_temp("empty_kids", &build(false), Some("top")).unwrap();
+    let top = &layout.cells[layout.top_cell];
+    assert_close(top.local_bbox, Aabb::new(10.0, 10.0, 20.0, 20.0));
+    assert_eq!(layout.bounds, chip_aabb_to_world(top.local_bbox));
+    // The references and their component ids stay.
+    assert_eq!((top.refs.len(), layout.components.len()), (3, 3));
+    // Zoomed far out, every placement would collapse to a box: empty ones draw none.
+    let scene = layout.query_viewport(world, 1e-6, None, None);
+    assert!(scene.items.is_empty(), "{:?}", scene.items);
+    assert_eq!(layout.export_scene(None).unwrap().items.len(), 1);
+
+    // A label at the origin is a real point, so it extends the bounds there.
+    let layout = load_temp("origin_dot", &build(true), Some("top")).unwrap();
+    let top = &layout.cells[layout.top_cell];
+    assert_close(top.local_bbox, Aabb::new(0.0, 0.0, 20.0, 20.0));
+    let scene = layout.query_viewport(world, 1e-6, None, None);
+    assert_eq!(scene.items.len(), 1, "one box for the dot cell");
+}
+
+#[test]
+fn overview_of_a_single_point_layout_has_a_finite_zoom() {
+    let lib = library(vec![cell("dot", vec![text(MET1, 20, "O", (0, 0))])]);
+    let layout = load_temp("point", &lib, None).unwrap();
+    assert_eq!(layout.bounds.width(), 0.0);
+    let scene = layout.overview_scene();
+    assert_eq!(scene.items.len(), 1);
+}

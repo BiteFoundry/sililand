@@ -533,3 +533,71 @@ fn cli_without_paths_is_a_usage_error() {
     assert_eq!(run.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&run.stderr).contains("<PATH>"));
 }
+
+#[test]
+fn search_lists_recursive_modules_once_per_branch() {
+    let dir = tmp("recursive");
+    let path = dir.join("ping_pong.v");
+    fs::write(
+        &path,
+        "module top (input wire clk);
+    ping u_ping (.x(clk));
+    pong u_pong (.x(clk));
+endmodule
+
+module ping (input wire x);
+    pong u_pong (.x(x));
+endmodule
+
+module pong (input wire x);
+    ping u_ping (.x(x));
+endmodule
+",
+    )
+    .unwrap();
+    let design = parse_verilog(&ParseOptions {
+        paths: vec![path],
+        ..Default::default()
+    })
+    .unwrap();
+    let mut h = Harness::new(design);
+    h.draw();
+    h.key(KeyCode::Char('/'));
+    let screen = h.keys("u_pong : pong");
+    let Some(Modal::Search(search)) = &h.app.modal else {
+        panic!("search is open\n{screen}");
+    };
+    // Under top, under top > u_ping, and once more under top > u_pong >
+    // u_ping, where the cycle back to pong ends that branch.
+    let mut depths: Vec<usize> = search
+        .matches()
+        .iter()
+        .map(|hit| hit.path.0.len())
+        .collect();
+    depths.sort_unstable();
+    assert_eq!(depths, [0, 1, 2], "{screen}");
+    // Depth first, the first hit is the pong inside top > u_ping.
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.breadcrumb(), "top > u_ping");
+    assert!(h.draw().contains("Instance u_pong"));
+}
+
+#[test]
+fn reloading_an_empty_design_keeps_the_view() {
+    let mut h = Harness::new(parse("04_rv32i_mini", None));
+    h.draw();
+    h.click_instance("u_core");
+    h.key(KeyCode::Enter);
+    let u_ex = h.click_instance("u_ex");
+    let (camera, canvas) = (h.app.camera, h.canvas_text());
+    h.app.reload(Ok(Design::default()));
+    let screen = h.draw();
+    assert!(
+        screen.contains("Reload skipped: the design has no modules"),
+        "{screen}"
+    );
+    assert_eq!(h.app.breadcrumb(), "rv32i_top > u_core");
+    assert_eq!(h.app.selected, Some(u_ex));
+    assert_eq!(h.app.camera, camera);
+    assert_eq!(h.canvas_text(), canvas);
+}

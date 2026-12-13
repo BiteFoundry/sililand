@@ -48,17 +48,22 @@ pub fn load_lef(paths: &[PathBuf]) -> Result<LefLibrary> {
 }
 
 fn parse_lef(text: &str, lib: &mut LefLibrary) -> Result<()> {
-    let mut t = Tokens::new(text);
+    let mut t = Lexer::new(text);
     while let Some(tok) = t.next() {
-        if tok == "MACRO" {
-            let m = parse_macro(&mut t)?;
-            lib.macros.insert(m.name.clone(), m);
+        match tok {
+            "MACRO" => {
+                let m = parse_macro(&mut t)?;
+                lib.macros.insert(m.name.clone(), m);
+            }
+            // Skipped as a block: a property of object type `MACRO` is no macro.
+            "PROPERTYDEFINITIONS" => t.skip_block(tok)?,
+            _ => {}
         }
     }
     Ok(())
 }
 
-fn parse_macro(t: &mut Tokens) -> Result<LefMacro> {
+fn parse_macro(t: &mut Lexer) -> Result<LefMacro> {
     let name = t.word()?;
     let mut m = LefMacro {
         name: name.into(),
@@ -72,13 +77,13 @@ fn parse_macro(t: &mut Tokens) -> Result<LefMacro> {
                 break;
             }
             "SIZE" => {
-                let mut s = t.statement();
+                let mut s = t.stmt();
                 m.width = s.num()?;
                 s.word()?; // BY
                 m.height = s.num()?;
             }
             "ORIGIN" => {
-                let mut s = t.statement();
+                let mut s = t.stmt();
                 origin = Point::new(s.num()?, s.num()?);
             }
             "PIN" => {
@@ -95,61 +100,71 @@ fn parse_macro(t: &mut Tokens) -> Result<LefMacro> {
                             break;
                         }
                         _ => {
-                            t.statement();
+                            t.stmt();
                         }
                     }
                 }
             }
             "OBS" => m.obs.extend(lef_geometry(t)?),
             _ => {
-                t.statement();
+                t.stmt();
             }
         }
     }
     // `ORIGIN` shifts the geometry so the macro's lower-left corner is (0, 0).
-    let shift = |r: Aabb| {
-        Aabb::new(
-            r.min_x + origin.x,
-            r.min_y + origin.y,
-            r.max_x + origin.x,
-            r.max_y + origin.y,
-        )
-    };
     for pin in &mut m.pins {
-        pin.2 = shift(pin.2);
+        pin.2 = moved(pin.2, origin.x, origin.y);
     }
     for obs in &mut m.obs {
-        obs.1 = shift(obs.1);
+        obs.1 = moved(obs.1, origin.x, origin.y);
     }
     Ok(m)
 }
 
-/// Reads `LAYER` / `RECT` statements up to the `END` of a `PORT` or `OBS` block.
-fn lef_geometry(t: &mut Tokens) -> Result<Vec<(SmolStr, Aabb)>> {
+/// Reads `LAYER` / `RECT` / `POLYGON` statements up to the `END` of a `PORT` or
+/// `OBS` block. A polygon keeps its bounding box, and an
+/// `ITERATE ... DO nx BY ny STEP sx sy` shape gives one box per copy.
+fn lef_geometry(t: &mut Lexer) -> Result<Vec<(SmolStr, Aabb)>> {
     let mut layer = SmolStr::default();
     let mut out = Vec::new();
     loop {
         match t.word()? {
             "END" => return Ok(out),
-            "LAYER" => layer = t.statement().word()?.into(),
-            "RECT" => {
-                // `RECT [MASK n] x1 y1 x2 y2`: the corners are the last four numbers.
-                let s = t.statement();
-                let Some(nums) = s
-                    .toks
-                    .get(s.toks.len().saturating_sub(4)..)
-                    .filter(|n| n.len() == 4)
-                else {
-                    bail!("RECT needs four coordinates");
+            "LAYER" => layer = t.stmt().word()?.into(),
+            kind @ ("RECT" | "POLYGON") => {
+                let mut s = t.stmt();
+                let mut xy = Vec::new();
+                let mut copies = ((1, 1), (0.0, 0.0));
+                while let Some(w) = s.next() {
+                    match w {
+                        "MASK" => {
+                            s.next();
+                        }
+                        "ITERATE" | "(" | ")" => {}
+                        "DO" => copies = s.array()?,
+                        w => xy.push(num(w)?),
+                    }
+                }
+                let ok = if kind == "RECT" {
+                    xy.len() == 4
+                } else {
+                    xy.len() >= 6 && xy.len() % 2 == 0
                 };
-                let [x1, y1, x2, y2] = [num(nums[0])?, num(nums[1])?, num(nums[2])?, num(nums[3])?];
-                out.push((
-                    layer.clone(),
-                    corners(Point::new(x1, y1), Point::new(x2, y2)),
-                ));
+                if !ok {
+                    bail!("{kind} has {} coordinates", xy.len());
+                }
+                let b = xy
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&[x, y]| Aabb::from_point(Point::new(x, y)))
+                    .reduce(Aabb::union)
+                    .unwrap_or(Aabb::from_point(ORIGIN));
+                let (n, step) = copies;
+                out.extend(offsets(n, step).map(|(dx, dy)| (layer.clone(), moved(b, dx, dy))));
             }
             _ => {
-                t.statement();
+                t.stmt();
             }
         }
     }
@@ -205,35 +220,34 @@ fn parse_def(
         net_ids: HashMap::new(),
     };
     let mut title = SmolStr::new(stem);
-    let mut t = Tokens::new(text);
-    while let Some(tok) = t.next() {
+    let mut t = Lexer::new(text);
+    loop {
+        // A file cut short, for instance while a flow still writes it, is not a design.
+        let tok = t.next().context("the file ends before END DESIGN")?;
         match tok {
-            "DESIGN" => title = t.statement().word()?.into(),
+            "DESIGN" => title = t.stmt().word()?.into(),
             // `UNITS DISTANCE MICRONS n`
-            "UNITS" => b.dbu = num(t.statement().toks.last().copied().unwrap_or_default())?,
-            "DIEAREA" => b.die_area(t.statement())?,
-            "COMPONENTS" => {
-                for s in section(&mut t)? {
-                    b.component(s)?;
+            "UNITS" => {
+                let dbu = num(t.stmt().last().unwrap_or_default())?;
+                if !(dbu.is_finite() && dbu > 0.0) {
+                    bail!("UNITS gives {dbu} database units per micron");
                 }
+                b.dbu = dbu;
             }
-            "PINS" => {
-                for s in section(&mut t)? {
-                    b.pin(s)?;
-                }
-            }
-            "NETS" | "SPECIALNETS" => {
-                for s in section(&mut t)? {
-                    b.net(s, tok == "SPECIALNETS")?;
-                }
-            }
+            "DIEAREA" => b.die_area(t.stmt())?,
+            "COMPONENTS" => section(&mut t, |s| b.component(s))?,
+            "PINS" => section(&mut t, |s| b.pin(s))?,
+            "NETS" | "SPECIALNETS" => section(&mut t, |s| b.net(s, tok == "SPECIALNETS"))?,
             // Skipped as a block: property names such as `DESIGN` would read as statements.
-            "PROPERTYDEFINITIONS" => while t.word()? != "PROPERTYDEFINITIONS" {},
+            "PROPERTYDEFINITIONS" => t.skip_block(tok)?,
+            // `END DESIGN` ends the file; any other `END` closes a skipped section.
             "END" => {
-                t.next();
+                if t.word()? == "DESIGN" {
+                    break;
+                }
             }
             _ => {
-                t.statement();
+                t.stmt();
             }
         }
     }
@@ -249,19 +263,18 @@ fn parse_def(
     })
 }
 
-/// Reads the `- ... ;` entries of a DEF section up to its `END <SECTION>`.
-fn section<'a>(t: &mut Tokens<'a>) -> Result<Vec<Tokens<'a>>> {
-    t.statement(); // entry count
-    let mut entries = Vec::new();
+/// Hands each `- ... ;` entry of a DEF section to `entry`, up to its `END <SECTION>`.
+fn section<'a>(t: &mut Lexer<'a>, mut entry: impl FnMut(Stmt<'_, 'a>) -> Result<()>) -> Result<()> {
+    t.stmt(); // entry count
     loop {
         match t.word()? {
-            "-" => entries.push(t.statement()),
+            "-" => entry(t.stmt())?,
             "END" => {
                 t.next();
-                return Ok(entries);
+                return Ok(());
             }
             _ => {
-                t.statement();
+                t.stmt();
             }
         }
     }
@@ -297,22 +310,29 @@ impl DefBuilder<'_> {
         });
     }
 
+    /// The net named `name`, shared by every pin and entry that names it.
     fn net_id(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.net_ids.get(name) {
             return id;
         }
+        let id = self.add_net(name);
+        self.net_ids.insert(name.into(), id);
+        id
+    }
+
+    /// A new net that no later entry joins by name.
+    fn add_net(&mut self, name: &str) -> u32 {
         let id = self.nets.len() as u32;
         self.nets.push(PhysNetMeta {
             id,
             net_name: name.into(),
             bbox: None,
         });
-        self.net_ids.insert(name.into(), id);
         id
     }
 
     /// Reads `x y [ext] )` after an opening `(`; `*` repeats the coordinate of `prev`.
-    fn point(&self, s: &mut Tokens, prev: Point) -> Result<Point> {
+    fn point(&self, s: &mut Stmt, prev: Point) -> Result<Point> {
         let coord = |w: &str, prev: f64| {
             if w == "*" {
                 Ok(prev)
@@ -325,28 +345,40 @@ impl DefBuilder<'_> {
         Ok(p)
     }
 
+    /// Reads the `( x y )` points that follow.
+    fn points(&self, s: &mut Stmt) -> Result<Vec<Point>> {
+        let mut pts: Vec<Point> = Vec::new();
+        while s.peek() == Some("(") {
+            s.next();
+            pts.push(self.point(s, pts.last().copied().unwrap_or(ORIGIN))?);
+        }
+        Ok(pts)
+    }
+
+    /// Reads `layer [MASK n | SPACING d | DESIGNRULEWIDTH w] pt pt ...` after
+    /// `LAYER`, `RECT` or `POLYGON`.
+    fn shape<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<(&'a str, PhysGeom)> {
+        let layer = s.word()?;
+        while s.peek().is_some_and(|w| w != "(") {
+            s.next();
+        }
+        Ok((layer, outline(self.points(s)?)?))
+    }
+
     /// Reads `( x y ) orient` after `PLACED` / `FIXED` / `COVER`.
-    fn placement<'a>(&self, s: &mut Tokens<'a>) -> Result<(Point, &'a str)> {
+    fn placement<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<(Point, &'a str)> {
         s.word()?; // (
         let p = self.point(s, ORIGIN)?;
         Ok((p, s.word()?))
     }
 
-    fn die_area(&mut self, mut s: Tokens) -> Result<()> {
-        let mut pts = Vec::new();
-        while s.any(|w| w == "(") {
-            pts.push(self.point(&mut s, ORIGIN)?);
-        }
-        let geom = if pts.len() == 2 {
-            PhysGeom::Rect(corners(pts[0], pts[1]))
-        } else {
-            PhysGeom::Polygon(pts)
-        };
+    fn die_area(&mut self, mut s: Stmt) -> Result<()> {
+        let geom = outline(self.points(&mut s)?)?;
         self.push(BOUNDARY_LAYER, None, geom);
         Ok(())
     }
 
-    fn component(&mut self, mut s: Tokens) -> Result<()> {
+    fn component(&mut self, mut s: Stmt) -> Result<()> {
         let inst = s.word()?;
         let macro_name = s.word()?;
         // UNPLACED components have no location to draw.
@@ -401,70 +433,123 @@ impl DefBuilder<'_> {
         Ok(())
     }
 
-    fn pin(&mut self, mut s: Tokens) -> Result<()> {
+    /// Reads one `PINS` entry. Its ports, the implicit first one and each
+    /// `+ PORT`, gather their shapes in pin coordinates and are drawn at their
+    /// own placement when the next `+ PORT` or the `;` ends them.
+    fn pin(&mut self, mut s: Stmt) -> Result<()> {
         let name = s.word()?;
         let mut net = name;
-        let mut rects = Vec::new();
+        let mut shapes = Vec::new();
+        let mut at = None;
         while let Some(w) = s.next() {
-            match w {
+            if w != "+" {
+                continue;
+            }
+            match s.word()? {
                 "NET" => net = s.word()?,
-                "LAYER" => {
-                    let layer = s.word()?;
-                    s.any(|w| w == "(");
-                    let a = self.point(&mut s, ORIGIN)?;
-                    s.word()?; // (
-                    let b = self.point(&mut s, ORIGIN)?;
-                    rects.push((layer, corners(a, b)));
-                }
-                // A placement applies to the port shapes listed before it.
-                "PLACED" | "FIXED" | "COVER" => {
-                    let (at, orient) = self.placement(&mut s)?;
-                    let xf = Affine2d {
-                        tx: at.x,
-                        ty: at.y,
-                        ..orientation(orient)?
-                    };
-                    let r = Some(PhysRef::Net(self.net_id(net)));
-                    for (layer, rect) in rects.drain(..) {
-                        let rect = xf.apply_aabb(rect);
-                        self.push(layer, r, PhysGeom::Rect(rect));
-                        self.push(layer, r, label(name, rect.center(), Anchor::Center));
-                    }
-                }
+                "PORT" => self.port(name, net, &mut shapes, at.take())?,
+                "LAYER" | "POLYGON" => shapes.push(self.shape(&mut s)?),
+                "PLACED" | "FIXED" | "COVER" => at = Some(self.placement(&mut s)?),
                 _ => {}
             }
+        }
+        self.port(name, net, &mut shapes, at)
+    }
+
+    /// Draws the shapes of one pin port at its placement; an unplaced port draws nothing.
+    fn port(
+        &mut self,
+        pin: &str,
+        net: &str,
+        shapes: &mut Vec<(&str, PhysGeom)>,
+        at: Option<(Point, &str)>,
+    ) -> Result<()> {
+        let Some((at, orient)) = at else {
+            shapes.clear();
+            return Ok(());
+        };
+        let xf = Affine2d {
+            tx: at.x,
+            ty: at.y,
+            ..orientation(orient)?
+        };
+        let r = Some(PhysRef::Net(self.net_id(net)));
+        for (layer, geom) in shapes.drain(..) {
+            let geom = match geom {
+                PhysGeom::Polygon(pts) => {
+                    PhysGeom::Polygon(pts.into_iter().map(|p| xf.apply(p)).collect())
+                }
+                PhysGeom::Rect(b) => PhysGeom::Rect(xf.apply_aabb(b)),
+                g => g,
+            };
+            let center = geom.bbox().center();
+            self.push(layer, r, geom);
+            self.push(layer, r, label(pin, center, Anchor::Center));
         }
         Ok(())
     }
 
     /// Reads one `NETS` / `SPECIALNETS` entry: wires become width-bearing rects,
     /// via names become via markers at the current point.
-    fn net(&mut self, mut s: Tokens, special: bool) -> Result<()> {
-        let r = Some(PhysRef::Net(self.net_id(s.word()?)));
+    fn net(&mut self, mut s: Stmt, special: bool) -> Result<()> {
+        let name = s.word()?;
+        // Each `MUSTJOIN ( comp pin )` entry is a net of its own.
+        let id = if name == "MUSTJOIN" {
+            self.add_net(name)
+        } else {
+            self.net_id(name)
+        };
+        let r = Some(PhysRef::Net(id));
         let mut layer = None;
         let mut width = DEFAULT_WIRE_WIDTH_UM;
         let mut last: Option<Point> = None;
         while let Some(w) = s.next() {
             match w {
-                "ROUTED" | "FIXED" | "COVER" | "NOSHIELD" | "NEW" => {
-                    layer = Some(s.word()?);
-                    if special {
-                        width = s.num()? / self.dbu;
+                "+" => match s.word()? {
+                    // `+ ROUTED + RECT ...` starts no wire of its own.
+                    "ROUTED" | "FIXED" | "COVER" | "NOSHIELD" if s.peek() != Some("+") => {
+                        let (l, w) = self.wire(&mut s, special)?;
+                        (layer, width, last) = (Some(l), w, None);
                     }
-                    last = None;
-                }
-                // `+ SHAPE`, `+ STYLE` and `+ MASK` belong to the wire; other options end it.
-                "+" => {
-                    if !matches!(s.peek(), Some("SHAPE" | "STYLE" | "MASK")) {
+                    // `+ SHAPE`, `+ STYLE` and `+ MASK` belong to the wire.
+                    "SHAPE" | "STYLE" | "MASK" => {
+                        s.next();
+                    }
+                    // Special-net shapes, in absolute coordinates.
+                    "RECT" | "POLYGON" => {
+                        let (l, geom) = self.shape(&mut s)?;
+                        self.push(l, r, geom);
                         layer = None;
                     }
+                    // Any other option ends the wire.
+                    _ => layer = None,
+                },
+                "NEW" => {
+                    let (l, w) = self.wire(&mut s, special)?;
+                    (layer, width, last) = (Some(l), w, None);
                 }
-                "SHAPE" | "STYLE" | "MASK" | "TAPERRULE" => {
+                "TAPERRULE" | "STYLE" | "MASK" => {
                     s.next();
                 }
                 "TAPER" => {}
-                "RECT" | "VIRTUAL" => {
-                    s.any(|w| w == ")");
+                // A patch relative to the current point.
+                "RECT" => {
+                    s.word()?; // (
+                    let mut d = [0.0; 4];
+                    for v in &mut d {
+                        *v = s.num()? / self.dbu;
+                    }
+                    s.word()?; // )
+                    if let (Some(l), Some(p)) = (layer, last) {
+                        let a = Point::new(p.x + d[0], p.y + d[1]);
+                        let b = Point::new(p.x + d[2], p.y + d[3]);
+                        self.push(l, r, PhysGeom::Rect(corners(a, b)));
+                    }
+                }
+                // The wire goes on from here without a segment to it.
+                "VIRTUAL" => {
+                    s.word()?; // (
+                    last = Some(self.point(&mut s, last.unwrap_or(ORIGIN))?);
                 }
                 "(" => match layer {
                     Some(l) => {
@@ -479,12 +564,47 @@ impl DefBuilder<'_> {
                         s.any(|w| w == ")");
                     }
                 },
-                via if layer.is_some() => {
-                    if let Some(p) = last {
-                        self.push(via, r, PhysGeom::Via(p));
-                    }
-                }
+                via if layer.is_some() => self.via(&mut s, via, r, last)?,
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `layer [width]` starting a wire; only special nets give the width.
+    fn wire<'a>(&self, s: &mut Stmt<'_, 'a>, special: bool) -> Result<(&'a str, f64)> {
+        let layer = s.word()?;
+        let width = if special {
+            s.num()? / self.dbu
+        } else {
+            DEFAULT_WIRE_WIDTH_UM
+        };
+        Ok((layer, width))
+    }
+
+    /// Marks via `name` at `at`, with the orientation or `DO nx BY ny STEP sx sy`
+    /// array that may follow it.
+    fn via(
+        &mut self,
+        s: &mut Stmt,
+        name: &str,
+        r: Option<PhysRef>,
+        at: Option<Point>,
+    ) -> Result<()> {
+        if s.peek()
+            .is_some_and(|w| matches!(w, "N" | "S" | "E" | "W" | "FN" | "FS" | "FE" | "FW"))
+        {
+            s.next();
+        }
+        let (n, (sx, sy)) = if s.peek() == Some("DO") {
+            s.next();
+            s.array()?
+        } else {
+            ((1, 1), (0.0, 0.0))
+        };
+        if let Some(p) = at {
+            for (dx, dy) in offsets(n, (sx / self.dbu, sy / self.dbu)) {
+                self.push(name, r, PhysGeom::Via(Point::new(p.x + dx, p.y + dy)));
             }
         }
         Ok(())
@@ -519,6 +639,24 @@ fn corners(a: Point, b: Point) -> Aabb {
     Aabb::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
 }
 
+fn moved(b: Aabb, dx: f64, dy: f64) -> Aabb {
+    Aabb::new(b.min_x + dx, b.min_y + dy, b.max_x + dx, b.max_y + dy)
+}
+
+/// Two points make a rectangle, three or more a polygon.
+fn outline(pts: Vec<Point>) -> Result<PhysGeom> {
+    Ok(match pts.len() {
+        2 => PhysGeom::Rect(corners(pts[0], pts[1])),
+        3.. => PhysGeom::Polygon(pts),
+        n => bail!("a shape needs two or more points, found {n}"),
+    })
+}
+
+/// Offsets of the copies in a `DO nx BY ny STEP sx sy` array.
+fn offsets((nx, ny): (u32, u32), (sx, sy): (f64, f64)) -> impl Iterator<Item = (f64, f64)> {
+    (0..nx).flat_map(move |i| (0..ny).map(move |j| (f64::from(i) * sx, f64::from(j) * sy)))
+}
+
 fn label(text: &str, pos: Point, anchor: Anchor) -> PhysGeom {
     PhysGeom::Label {
         pos,
@@ -532,60 +670,146 @@ fn num(w: &str) -> Result<f64> {
         .with_context(|| format!("expected a number, found `{w}`"))
 }
 
-/// Whitespace-separated LEF/DEF tokens with `#` comments removed and `;` split off.
-struct Tokens<'a> {
-    toks: Vec<&'a str>,
-    pos: usize,
+/// LEF/DEF tokens borrowed from the text, one token ahead. `(`, `)` and `;`
+/// stand alone and a token starting with `#` comments out the rest of the
+/// line, except inside a quoted string or after a backslash; tokens keep
+/// their quotes and escapes, so `a\[0\]` stays as written.
+struct Lexer<'a> {
+    rest: &'a str,
+    ahead: Option<&'a str>,
 }
 
-impl<'a> Tokens<'a> {
+impl<'a> Lexer<'a> {
     fn new(text: &'a str) -> Self {
-        let mut toks = Vec::new();
-        for line in text.lines() {
-            let code = line.split('#').next().unwrap_or_default();
-            for tok in code.split_whitespace() {
-                match tok.strip_suffix(';') {
-                    Some(head) if !head.is_empty() => toks.extend([head, ";"]),
-                    _ => toks.push(tok),
-                }
-            }
-        }
-        Self { toks, pos: 0 }
+        let mut lex = Self {
+            rest: text,
+            ahead: None,
+        };
+        lex.ahead = lex.cut();
+        lex
     }
 
     fn peek(&self) -> Option<&'a str> {
-        self.toks.get(self.pos).copied()
+        self.ahead
     }
 
     fn word(&mut self) -> Result<&'a str> {
         self.next().context("unexpected end of file")
     }
 
+    /// The rest of the current `;`-terminated statement.
+    fn stmt(&mut self) -> Stmt<'_, 'a> {
+        Stmt {
+            lex: self,
+            done: false,
+        }
+    }
+
+    /// Skips to the `END name` that closes the block just opened by `name`.
+    fn skip_block(&mut self, name: &str) -> Result<()> {
+        while self.word()? != "END" || self.peek() != Some(name) {}
+        self.next();
+        Ok(())
+    }
+
+    /// Splits the next token off `rest`.
+    fn cut(&mut self) -> Option<&'a str> {
+        let b = self.rest.as_bytes();
+        let mut i = 0;
+        loop {
+            while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if b.get(i) != Some(&b'#') {
+                break;
+            }
+            while b.get(i).is_some_and(|&c| c != b'\n') {
+                i += 1;
+            }
+        }
+        if i == b.len() {
+            self.rest = "";
+            return None;
+        }
+        let start = i;
+        if matches!(b[i], b'(' | b')' | b';') {
+            i += 1;
+        } else {
+            // Splits only at ASCII bytes, so never inside a UTF-8 character.
+            let mut quoted = false;
+            while let Some(&c) = b.get(i) {
+                match c {
+                    b'\\' => i += 1,
+                    b'"' => quoted = !quoted,
+                    b'(' | b')' | b';' if !quoted => break,
+                    c if !quoted && c.is_ascii_whitespace() => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i = i.min(b.len());
+        }
+        let (tok, rest) = self.rest.split_at(i);
+        self.rest = rest;
+        Some(&tok[start..])
+    }
+}
+
+impl<'a> Iterator for Lexer<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let tok = self.ahead?;
+        self.ahead = self.cut();
+        Some(tok)
+    }
+}
+
+/// The tokens of one `;`-terminated statement, without the `;`; dropping it
+/// skips whatever of the statement is left.
+struct Stmt<'l, 'a> {
+    lex: &'l mut Lexer<'a>,
+    done: bool,
+}
+
+impl<'a> Stmt<'_, 'a> {
+    fn peek(&self) -> Option<&'a str> {
+        self.lex.peek().filter(|&t| !self.done && t != ";")
+    }
+
+    fn word(&mut self) -> Result<&'a str> {
+        self.next().context("unexpected end of statement")
+    }
+
     fn num(&mut self) -> Result<f64> {
         num(self.word()?)
     }
 
-    /// Consumes the rest of the current `;`-terminated statement and returns it.
-    fn statement(&mut self) -> Tokens<'a> {
-        let start = self.pos.min(self.toks.len());
-        let end = self.toks[start..]
-            .iter()
-            .position(|&t| t == ";")
-            .map_or(self.toks.len(), |i| start + i);
-        self.pos = end + 1;
-        Tokens {
-            toks: self.toks[start..end].to_vec(),
-            pos: 0,
-        }
+    /// Reads `nx BY ny STEP sx sy` after `DO`.
+    fn array(&mut self) -> Result<((u32, u32), (f64, f64))> {
+        let nx = self.num()?;
+        self.word()?; // BY
+        let ny = self.num()?;
+        self.word()?; // STEP
+        Ok(((nx as u32, ny as u32), (self.num()?, self.num()?)))
     }
 }
 
-impl<'a> Iterator for Tokens<'a> {
+impl<'a> Iterator for Stmt<'_, 'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<&'a str> {
-        let tok = self.peek()?;
-        self.pos += 1;
-        Some(tok)
+        if self.done {
+            return None;
+        }
+        let tok = self.lex.next().filter(|&t| t != ";");
+        self.done = tok.is_none();
+        tok
+    }
+}
+
+impl Drop for Stmt<'_, '_> {
+    fn drop(&mut self) {
+        while self.next().is_some() {}
     }
 }

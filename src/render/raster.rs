@@ -49,7 +49,8 @@ pub fn rasterize_scene(
                 stroke,
                 double_border,
             } => {
-                let (a, b) = (r.px(*min), r.px(*max));
+                let (p, q) = (r.px(*min), r.px(*max));
+                let (a, b) = ((p.0.min(q.0), p.1.min(q.1)), (p.0.max(q.0), p.1.max(q.1)));
                 let corners = |d: f32| {
                     [
                         (a.0 + d, a.1 + d),
@@ -72,9 +73,10 @@ pub fn rasterize_scene(
                 }
                 let outer = path(corners(0.0), true);
                 r.stroke(&outer, HAIRLINE, tone.rgba(stroke.with_opacity(layer_op)));
-                if *double_border {
+                let inset = r.line * 3.0;
+                if *double_border && b.0 - a.0 > 2.0 * inset && b.1 - a.1 > 2.0 * inset {
                     r.stroke(
-                        &path(corners(r.line * 3.0), true),
+                        &path(corners(inset), true),
                         HAIRLINE,
                         tone.rgba(stroke.with_opacity(layer_op)),
                     );

@@ -381,3 +381,36 @@ fn utilization_is_clamped() {
     assert_floorplan(&nl, &build_floorplan(&nl, 0.85));
     assert_floorplan(&nl, &build_floorplan(&nl, 0.2));
 }
+
+#[test]
+fn non_finite_utilization_uses_the_default() {
+    let design = verilog("04_rv32i_mini");
+    let nl = netlist(&design, "cpu_core");
+    let default = build_floorplan(&nl, 0.6);
+    for u in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(build_floorplan(&nl, u), default, "utilization {u}");
+    }
+}
+
+#[test]
+fn many_pins_spread_along_a_die_taller_than_i32_products() {
+    // 80k inputs grow the die past 2^16 units, where `k * die_h` for the
+    // last pins on an edge no longer fits in an i32.
+    let pins: Vec<PnrPin> = (0..80_000)
+        .map(|i| PnrPin {
+            name: format!("p{i}").into(),
+            dir: PortDir::Input,
+            design_ref: DesignRef::Port(ModuleId(0), PortId(i)),
+        })
+        .collect();
+    let nl = PnrNetlist {
+        module_id: ModuleId(0),
+        module_name: "wide".into(),
+        cells: Vec::new(),
+        pins,
+        nets: Vec::new(),
+    };
+    let fp = build_floorplan(&nl, 0.60);
+    assert!(fp.die_h > 1 << 16, "die_h {}", fp.die_h);
+    assert_floorplan(&nl, &fp);
+}

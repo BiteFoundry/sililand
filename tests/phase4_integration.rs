@@ -12,13 +12,14 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
+use ratatui_image::picker::Picker;
 use sililand::ir::{Design, DesignRef};
 use sililand::phys::{
     CrossProbeMap, PdkPreset, PdkStack, PhysicalLayout, load_def, load_gds, load_lef,
 };
-use sililand::render::{BoxSurface, TerminalCaps};
-use sililand::scene::{Aabb, Camera, LayerId, Point};
-use sililand::tui::{App, Focus, ViewMode};
+use sililand::render::{BoxSurface, SurfaceKind, TerminalCaps, create_surface};
+use sililand::scene::{Aabb, Camera, LayerId, Point, Primitive};
+use sililand::tui::{App, Focus, Ruler, ViewMode};
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 /// Highlight colour of the Box renderer.
@@ -688,4 +689,295 @@ fn cli_layout_help_and_physical_export() {
     // The 80 x 50 μm die keeps its aspect ratio.
     let (w, h) = first_rect_size(&svg, r#"id="layer-prboundary""#);
     assert!((w / h - 80.0 / 50.0).abs() < 1e-9, "{w} x {h}");
+}
+
+/// A point of the layout pane whose screen cell a click resolves to `target`.
+fn layout_point(app: &App, target: DesignRef) -> Point {
+    let (camera, canvas) = (app.right_camera, app.right_canvas());
+    let (w, h) = (f64::from(canvas.width), f64::from(canvas.height));
+    app.right_scene
+        .items
+        .iter()
+        .filter(|i| i.design_ref == Some(target))
+        .flat_map(|i| match &i.primitive {
+            Primitive::Polyline { points, .. } => points
+                .windows(2)
+                .map(|s| Point::new((s[0].x + s[1].x) / 2.0, (s[0].y + s[1].y) / 2.0))
+                .collect(),
+            _ => vec![i.bounds().center()],
+        })
+        .find(|&p| {
+            let (sx, sy) = camera.world_to_screen(p);
+            let cell = camera.screen_to_world(sx.floor() + 0.5, sy.floor() + 0.5);
+            (0.0..w).contains(&sx)
+                && (0.0..h).contains(&sy)
+                && app.right_scene.hit_test(cell, 0.75 / camera.zoom) == Some(target)
+        })
+        .unwrap_or_else(|| panic!("{target:?} can be clicked on the layout"))
+}
+
+#[test]
+fn split_layout_picks_in_the_top_show_under_a_submodule() {
+    let (mut h, phys, xprobe) = alu_split();
+    h.draw();
+    let top = h.app.top;
+    let design = h.app.design.clone().unwrap();
+    let module = design.module(top);
+    let inst = |name: &str| {
+        let id = module.instances.iter().find(|i| i.name == name).unwrap().id;
+        DesignRef::Instance(top, id)
+    };
+    let net = |name: &str| DesignRef::Net(top, module.find_net(name).unwrap());
+
+    // Into u_alu, whose alu_core has fewer instances, nets and ports.
+    h.key('/');
+    h.keys("u_alu");
+    h.press(KeyCode::Enter);
+    assert_eq!(h.app.selected, Some(inst("u_alu")));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.app.breadcrumb(), "alu_top > u_alu");
+    assert_ne!(h.app.module_id(), top);
+
+    // u_dec of the top, clicked on the layout: shown, and Enter stays here.
+    let dec = phys.bounds_of(inst("u_dec"), Some(&xprobe)).unwrap();
+    let screen = h.click_world(true, dec.center());
+    assert_eq!(h.app.selected, Some(inst("u_dec")));
+    assert!(
+        screen.contains("Instance u_dec") && screen.contains("Module    decoder (UserModule)"),
+        "{screen}"
+    );
+    h.press(KeyCode::Enter);
+    assert_eq!(h.app.breadcrumb(), "alu_top > u_alu");
+
+    // alu_result[0] selects the top's bus, with its endpoints there.
+    let alu_result = net("alu_result");
+    let screen = h.click_world(true, layout_point(&h.app, alu_result));
+    assert_eq!(h.app.selected, Some(alu_result));
+    for line in [
+        "Net alu_result",
+        "Endpoints (3)",
+        "u_rf.wdata",
+        "u_alu.y",
+        "assign result_out = alu_result",
+    ] {
+        assert!(screen.contains(line), "{line}\n{screen}");
+    }
+
+    // clk has net id 0, as op does in alu_core.
+    let clk = net("clk");
+    let screen = h.click_world(true, layout_point(&h.app, clk));
+    assert_eq!(h.app.selected, Some(clk));
+    assert!(
+        screen.contains("Net clk") && screen.contains("u_rf.clk"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Net op"), "{screen}");
+
+    // A port of the top, as a schematic pin of the top selects it.
+    h.app.selected = Some(DesignRef::Port(
+        top,
+        module.find_port("result_out").unwrap(),
+    ));
+    let screen = h.draw();
+    assert!(
+        screen.contains("Port result_out") && screen.contains("Dir       Output"),
+        "{screen}"
+    );
+    h.press(KeyCode::Enter);
+    assert_eq!(h.app.breadcrumb(), "alu_top > u_alu");
+}
+
+#[test]
+fn reload_in_split_resolves_layout_clicks_to_the_new_ids() {
+    let (mut h, phys, xprobe) = alu_split();
+    h.draw();
+    let top = h.app.top;
+    let id_in = |design: &Design, name: &str| {
+        let m = design.module(design.primary_top().unwrap());
+        m.instances.iter().find(|i| i.name == name).unwrap().id
+    };
+    let old_dec = id_in(h.app.design.as_ref().unwrap(), "u_dec");
+    let dec = phys
+        .bounds_of(DesignRef::Instance(top, old_dec), Some(&xprobe))
+        .unwrap();
+
+    // The same alu_top with u_dec moved from the first instance to the last.
+    let src = fs::read_to_string(fixture("verilog/02_alu_hier.v")).unwrap();
+    let (head, rest) = src.split_once("    // Positional connection test").unwrap();
+    let (u_dec, rest) = rest.split_once("    // Named connection").unwrap();
+    let (others, tail) = rest.split_once("    assign result_out").unwrap();
+    let path = tmp("reload_order").join("02_alu_hier.v");
+    fs::write(
+        &path,
+        format!(
+            "{head}    // Named connection{others}    // Positional connection test{u_dec}    assign result_out{tail}"
+        ),
+    )
+    .unwrap();
+    let design = parse_verilog(&ParseOptions {
+        paths: vec![path],
+        ..Default::default()
+    })
+    .unwrap();
+    let new_dec = id_in(&design, "u_dec");
+    assert_ne!(new_dec, old_dec);
+
+    let camera = h.app.right_camera;
+    h.app.reload(Ok(design));
+    let screen = h.draw();
+    assert!(screen.contains("Reloaded"), "{screen}");
+    assert_eq!(h.app.right_camera, camera);
+    let screen = h.click_world(true, dec.center());
+    assert_eq!(
+        h.app.selected,
+        Some(DesignRef::Instance(h.app.top, new_dec))
+    );
+    assert!(screen.contains("Instance u_dec"), "{screen}");
+}
+
+/// Canvas cells drawn with a ruler mark.
+fn ruler_cells(buf: &Buffer, area: Rect) -> Vec<(u16, u16)> {
+    (area.top()..area.bottom())
+        .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
+        .filter(|&p| matches!(buf[p].symbol(), "·" | "◆"))
+        .collect()
+}
+
+#[test]
+fn ruler_steps_only_through_the_screen_at_high_zoom() {
+    let chip = sample_chip();
+    let bounds = chip.bounds;
+    let mut h = Harness::new(App::new_layout(chip, None));
+    h.draw();
+    let canvas = h.app.canvas();
+    let (w, h_) = (f64::from(canvas.width), f64::from(canvas.height));
+    let corners = (
+        Point::new(bounds.min_x, bounds.min_y),
+        Point::new(bounds.max_x, bounds.max_y),
+    );
+    // The zoom limit through keys, then far past it.
+    for _ in 0..60 {
+        h.app
+            .handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+    }
+    assert_eq!(h.app.camera.zoom, 1e3);
+    for (zoom, a) in [(1e3, None), (1e8, Some(corners.0))] {
+        let c = bounds.center();
+        h.app.camera = Camera {
+            offset_x: c.x - w / 2.0 / zoom,
+            offset_y: c.y - h_ / 2.0 / zoom,
+            zoom,
+        };
+        // From the centre, or from a corner far off screen, to a far corner.
+        let a = a.unwrap_or(c);
+        h.app.ruler = Some(Ruler {
+            right: false,
+            a: Some(a),
+            b: Some(corners.1),
+        });
+        let screen = h.draw();
+        let buf = h.term.backend().buffer();
+        let marks = ruler_cells(buf, canvas);
+        let ends = marks.iter().filter(|&&p| buf[p].symbol() == "◆").count();
+        assert_eq!(ends, usize::from(a == c), "zoom {zoom}: only real ends");
+        // The dotted part reaches the right or bottom edge of the pane.
+        assert!(
+            marks
+                .iter()
+                .any(|&(x, y)| x == canvas.right() - 1 || y == canvas.bottom() - 1),
+            "zoom {zoom}"
+        );
+        assert!(marks.len() <= usize::from(canvas.width + canvas.height));
+        let d = h.app.ruler.unwrap().delta().unwrap();
+        let readout = format!("dx {:.3}  dy {:.3}", d.x, d.y);
+        assert!(screen.contains(&readout), "{readout}\n{screen}");
+    }
+    let d = h.app.ruler.unwrap().delta().unwrap();
+    assert!((d.x - bounds.width()).abs() < 1e-9 && (d.y + bounds.height()).abs() < 1e-9);
+}
+
+#[test]
+fn ruler_on_graphics_panes_reaches_the_terminal_and_leaves_no_marks() {
+    let caps = TerminalCaps {
+        in_tmux: false,
+        kitty: true,
+        sixel: true,
+        picker: Some(Picker::halfblocks()),
+    };
+    for kind in [SurfaceKind::Kitty, SurfaceKind::Sixel] {
+        let surface = create_surface(kind, &caps).unwrap();
+        let mut app = App::layout_with_surface(sample_chip(), None, caps.clone(), surface);
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut frame = |app: &mut App| term.draw(|f| app.render(f)).unwrap().buffer.clone();
+        let plain = frame(&mut app);
+        let canvas = app.canvas();
+        let origin = (canvas.x, canvas.y);
+        let image = |buf: &Buffer| match kind {
+            SurfaceKind::Kitty => buf[origin].symbol().contains('\u{10EEEE}'),
+            _ => buf[origin].symbol().contains("\x1bP"),
+        };
+        assert!(image(&plain), "{kind:?}");
+        let sent = |prev: &Buffer, next: &Buffer| -> Vec<(u16, u16)> {
+            prev.diff(next)
+                .into_iter()
+                .map(|(x, y, _)| (x, y))
+                .collect()
+        };
+        // Marks left by `old` and gone in `next` are drawn over again: by
+        // Kitty's placeholders in those cells, by Sixel's image from its first cell.
+        let erased = |prev: &Buffer, next: &Buffer, old: &[(u16, u16)]| {
+            let out = sent(prev, next);
+            let gone: Vec<_> = old
+                .iter()
+                .filter(|p| !ruler_cells(next, canvas).contains(p))
+                .collect();
+            assert!(!gone.is_empty(), "{kind:?}");
+            match kind {
+                SurfaceKind::Kitty => gone
+                    .iter()
+                    .all(|&&p| out.contains(&p) && next[p].symbol().starts_with('\u{10EEEE}')),
+                _ => out.contains(&origin) && image(next),
+            }
+        };
+
+        // From the pane's first cell across it: every mark is sent, also
+        // again in the next, unchanged frame; the first cell keeps the image.
+        let point = |app: &App, sx: f64, sy: f64| app.camera.screen_to_world(sx, sy);
+        let w = f64::from(canvas.width);
+        let a = point(&app, 0.5, 0.5);
+        app.ruler = Some(Ruler {
+            right: false,
+            a: Some(a),
+            b: Some(point(&app, w - 0.5, 10.5)),
+        });
+        let ruled = frame(&mut app);
+        let marks = ruler_cells(&ruled, canvas);
+        assert!(marks.len() > 10, "{kind:?}");
+        assert!(!marks.contains(&origin) && image(&ruled), "{kind:?}");
+        assert!(marks.iter().all(|p| sent(&plain, &ruled).contains(p)));
+        let again = frame(&mut app);
+        assert_eq!(ruler_cells(&again, canvas), marks);
+        assert!(marks.iter().all(|p| sent(&ruled, &again).contains(p)));
+
+        // Moved, then cleared: nothing of the earlier marks stays.
+        app.ruler = Some(Ruler {
+            right: false,
+            a: Some(a),
+            b: Some(point(&app, w - 0.5, 20.5)),
+        });
+        let moved = frame(&mut app);
+        assert!(erased(&again, &moved, &marks), "{kind:?} moved");
+        let moved_marks = ruler_cells(&moved, canvas);
+        app.ruler = None;
+        let cleared = frame(&mut app);
+        assert!(ruler_cells(&cleared, canvas).is_empty());
+        assert!(erased(&moved, &cleared, &moved_marks), "{kind:?} cleared");
+        // Kitty sent its image once, in the first frame.
+        if kind == SurfaceKind::Kitty {
+            assert!(plain[origin].symbol().contains("\x1b_G"));
+            for buf in [&ruled, &again, &moved, &cleared] {
+                assert!(!buf[origin].symbol().contains("\x1b_G"));
+            }
+        }
+    }
 }
