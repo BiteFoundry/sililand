@@ -650,3 +650,111 @@ fn sparse_bit_ids_give_the_same_design() {
         assert_eq!(sparse, load(name), "{name}");
     }
 }
+
+#[test]
+fn partial_port_alias_assigns_only_the_borrowed_bits() {
+    let json = r#"{"modules": {"m": {"ports": {
+        "a": {"direction": "input", "bits": [2, 3]},
+        "y": {"direction": "output", "bits": [2, 9, "1", 3]}
+    }}}}"#;
+    let design = parse_text("partial-alias", json, None).unwrap();
+    let m = design.module(ModuleId(0));
+    let (a, y) = (m.find_net("a").unwrap(), m.find_net("y").unwrap());
+    let assigns: Vec<(&str, &str, &[NetId], &[NetId])> = m
+        .assigns
+        .iter()
+        .map(|e| {
+            (
+                e.lhs_expr.as_str(),
+                e.rhs_expr.as_str(),
+                e.lhs_nets.as_slice(),
+                e.rhs_nets.as_slice(),
+            )
+        })
+        .collect();
+    // y[1] is y's own bit and stays out of every assign.
+    assert_eq!(
+        assigns,
+        [
+            ("y[0]", "a[0]", &[y][..], &[a][..]),
+            ("y[3:2]", "{a[1], 1'b1}", &[y], &[a]),
+        ]
+    );
+}
+
+#[test]
+fn synthesized_net_names_skip_taken_names() {
+    let json = r#"{"modules": {"m": {
+        "ports": {"n2": {"direction": "input", "bits": [3]}},
+        "netnames": {"n2_1": {"hide_name": 0, "bits": [4]}},
+        "cells": {"$c": {"type": "$_NOT_", "port_directions": {"A": "input", "Y": "output"},
+                         "connections": {"A": [2], "Y": [4]}}}
+    }}}"#;
+    let design = parse_text("name-collision", json, None).unwrap();
+    let m = design.module(ModuleId(0));
+    let names: Vec<&str> = m.nets.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["n2", "n2_1", "n2_2"]);
+    let c = inst(m, "$c");
+    assert_eq!(conn(c, "A").expr, "n2_2");
+    assert_eq!(conn(c, "A").net_ids, [m.find_net("n2_2").unwrap()]);
+    assert_eq!(conn(c, "Y").expr, "n2_1");
+}
+
+/// Temp files this process's yosys runs left behind.
+fn yosys_leftovers() -> usize {
+    let prefix = format!("sililand-yosys-{}-", std::process::id());
+    fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter(|e| {
+            let name = e.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with(&prefix)
+        })
+        .count()
+}
+
+#[test]
+fn run_yosys_rejects_a_top_name_that_would_change_the_script() {
+    let counter = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/verilog/01_counter.v");
+    for top in [
+        "top; shell",
+        "a\\b",
+        "-x",
+        "",
+        "a b",
+        "a\tb",
+        "t\"",
+        "t'",
+        "a\nb",
+    ] {
+        let opts = ParseOptions {
+            paths: vec![counter.clone()],
+            top: Some(top.into()),
+            ..ParseOptions::default()
+        };
+        // Rejected before yosys is looked up, so the same with or without it.
+        let err = run_yosys_verilog(&opts).unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!("yosys cannot take top module {top:?}")),
+            "{top:?}: {err}"
+        );
+    }
+    assert_eq!(yosys_leftovers(), 0);
+}
+
+#[test]
+fn run_yosys_reports_a_directory_without_verilog_files() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("yosys_empty_dir");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("notes.txt"), "not verilog").unwrap();
+    let opts = ParseOptions {
+        paths: vec![dir.clone()],
+        ..ParseOptions::default()
+    };
+    let err = run_yosys_verilog(&opts).unwrap_err().to_string();
+    assert_eq!(
+        err,
+        format!("no Verilog files (.v, .sv) in {}", dir.display())
+    );
+    assert_eq!(yosys_leftovers(), 0);
+}
