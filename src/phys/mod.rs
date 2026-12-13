@@ -13,12 +13,15 @@ use smol_str::SmolStr;
 use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
 
 pub use cross_probe::CrossProbeMap;
-pub use def_lef::{LefLibrary, load_def, load_def_unindexed, load_lef};
+pub use def_lef::{
+    LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
+    load_lef,
+};
 pub use flow::{
     FlowConfig, FlowEvent, FlowHandle, FlowLog, FlowRun, FlowSnapshot, FlowStage, FlowTool,
     SharedLog,
 };
-pub use gds::{load_gds, load_gds_unindexed};
+pub use gds::{load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack};
 pub use pdk::{PdkPreset, PdkStack};
 
 /// Reference from a physical shape back to a DEF/GDS component or net.
@@ -392,6 +395,10 @@ pub struct PhysicalLayout {
     pub cells: Vec<PhysCellDef>,
     pub components: Vec<PhysComponentMeta>,
     pub nets: Vec<PhysNetMeta>,
+    /// Hierarchy separator of component and net names (DEF `DIVIDERCHAR`, `/`).
+    pub divider_char: char,
+    /// Bus bit brackets of net names (DEF `BUSBITCHARS`, `[]`).
+    pub bus_bit_chars: (char, char),
 }
 
 impl PhysicalLayout {

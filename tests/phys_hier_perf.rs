@@ -4,14 +4,15 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use gds21::{GdsElement, GdsLibrary, GdsPoint};
+use gds21::{GdsBoundary, GdsElement, GdsLibrary, GdsPoint, GdsStruct};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use sililand::ir::{DesignRef, InstanceId, ModuleId};
 use sililand::phys::{
     Affine2d, ArrayGrid, CellRef, CrossProbeMap, PdkPreset, PdkStack, PhysCellDef,
     PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout,
-    chip_aabb_to_world,
+    chip_aabb_to_world, load_def_unindexed_with_stack, load_def_with_stack,
+    load_gds_unindexed_with_stack, load_gds_with_stack,
 };
 use sililand::render::{HalfBlockSurface, RenderSurface};
 use sililand::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point, Primitive, Rgba, Scene};
@@ -36,33 +37,71 @@ fn shapes_and_references_stay_small() {
 
 // ---------------------------------------------------------------- PDK presets
 
+/// Drawing (20), pin (16) and label (5) pairs of a routing layer.
+const fn drawn(l: i16) -> [(i16, i16); 3] {
+    [(l, 20), (l, 16), (l, 5)]
+}
+
+/// Every pair of each preset layer resolves to that layer, by name too.
+fn assert_pairs(pdk: &mut PdkStack, expected: &[(&str, &[(i16, i16)])]) {
+    for &(name, pairs) in expected {
+        let id = pdk.resolve_def(&name.to_ascii_uppercase());
+        assert_eq!(name_of(pdk, id), name);
+        for &(layer, dt) in pairs {
+            assert_eq!(pdk.resolve_gds(layer, dt), id, "GDS {layer}/{dt} is {name}");
+        }
+    }
+    assert_eq!(pdk.layers.len(), expected.len(), "no pair added a layer");
+}
+
 #[test]
 fn sky130_preset_maps_gds_pairs_and_def_aliases() {
     let mut pdk = PdkStack::from_preset(PdkPreset::Sky130);
-    let expected = [
-        ("prBoundary", 235, 4),
-        ("nwell", 64, 20),
-        ("diff", 65, 20),
-        ("poly", 66, 20),
-        ("licon", 66, 44),
-        ("li1", 67, 20),
-        ("mcon", 67, 44),
-        ("met1", 68, 20),
-        ("via", 68, 44),
-        ("met2", 69, 20),
-        ("via2", 69, 44),
-        ("met3", 70, 20),
-        ("via3", 70, 44),
-        ("met4", 71, 20),
-        ("via4", 71, 44),
-        ("met5", 72, 20),
-    ];
-    assert_eq!(pdk.layers.len(), expected.len());
-    for (name, layer, dt) in expected {
-        let id = pdk.resolve_gds(layer, dt);
-        assert_eq!(name_of(&pdk, id), name, "GDS {layer}/{dt}");
-        assert_eq!(pdk.resolve_def(name), id);
+    assert_distinct_ids_and_z(&pdk.layers);
+    assert_pairs(
+        &mut pdk,
+        &[
+            ("prBoundary", &[(235, 4)]),
+            ("nwell", &[(64, 20)]),
+            // 65/16 is the diff pin; tap is 65/44 with its label 65/5.
+            ("diff", &[(65, 20), (65, 16), (65, 6)]),
+            ("poly", &drawn(66)),
+            ("licon", &[(66, 44)]),
+            ("li1", &drawn(67)),
+            ("mcon", &[(67, 44)]),
+            ("met1", &drawn(68)),
+            ("via", &[(68, 44)]),
+            ("met2", &drawn(69)),
+            ("via2", &[(69, 44)]),
+            ("met3", &drawn(70)),
+            ("via3", &[(70, 44)]),
+            ("met4", &drawn(71)),
+            ("via4", &[(71, 44)]),
+            ("met5", &drawn(72)),
+            ("tap", &[(65, 44), (65, 5)]),
+            ("nsdm", &[(93, 44)]),
+            ("psdm", &[(94, 20)]),
+            ("npc", &[(95, 20)]),
+        ],
+    );
+    // OpenROAD sky130hd via names route on the cut layers.
+    for (via, layer) in [
+        ("L1M1_PR", "mcon"),
+        ("M1M2_PR", "via"),
+        ("M2M3_PR", "via2"),
+        ("M3M4_PR", "via3"),
+        ("M4M5_PR", "via4"),
+    ] {
+        for variant in ["", "_R", "_M", "_MR", "_C"] {
+            let name = format!("{via}{variant}");
+            assert_eq!(
+                name_of(&pdk, pdk.clone().resolve_def(&name)),
+                layer,
+                "{name}"
+            );
+        }
     }
+    assert_eq!(pdk.layers.len(), 20);
     for alias in ["met1", "M1", "metal1", "MET1", "Metal1"] {
         assert_eq!(
             name_of(&pdk, pdk.clone().resolve_def(alias)),
@@ -79,36 +118,47 @@ fn sky130_preset_maps_gds_pairs_and_def_aliases() {
     }
     assert_eq!(name_of(&pdk, pdk.clone().resolve_def("M5")), "met5");
     assert_eq!(name_of(&pdk, pdk.clone().resolve_def("mcon")), "mcon");
-    assert_distinct_ids_and_z(&pdk.layers);
     assert_eq!(pdk.layers[0].id, LayerId::PHYS_BASE);
 }
 
 #[test]
 fn sg13g2_and_generic_presets_parse_and_resolve() {
     let mut sg = PdkStack::from_preset(PdkPreset::Sg13g2);
-    for (name, layer, dt) in [
-        ("prBoundary", 189, 0),
-        ("Activ", 1, 0),
-        ("GatPoly", 5, 0),
-        ("Cont", 6, 0),
-        ("Metal1", 8, 0),
-        ("Via1", 19, 0),
-        ("Metal2", 10, 0),
-        ("Via2", 29, 0),
-        ("Metal3", 30, 0),
-        ("Via3", 49, 0),
-        ("Metal4", 50, 0),
-        ("Metal5", 67, 0),
-        ("TopMetal1", 126, 0),
-        ("TopMetal2", 134, 0),
-    ] {
-        let id = sg.resolve_gds(layer, dt);
-        assert_eq!(name_of(&sg, id), name);
-        assert_eq!(sg.resolve_def(&name.to_ascii_uppercase()), id);
-    }
-    assert_eq!(sg.layers.len(), 14);
-    assert_eq!(name_of(&sg, sg.clone().resolve_def("M1")), "Metal1");
     assert_distinct_ids_and_z(&sg.layers);
+    assert_pairs(
+        &mut sg,
+        &[
+            ("prBoundary", &[(189, 0), (189, 4)]),
+            ("Activ", &[(1, 0)]),
+            ("GatPoly", &[(5, 0)]),
+            ("Cont", &[(6, 0)]),
+            ("Metal1", &[(8, 0)]),
+            ("Via1", &[(19, 0)]),
+            ("Metal2", &[(10, 0)]),
+            ("Via2", &[(29, 0)]),
+            ("Metal3", &[(30, 0)]),
+            ("Via3", &[(49, 0)]),
+            ("Metal4", &[(50, 0)]),
+            ("Metal5", &[(67, 0)]),
+            ("TopMetal1", &[(126, 0)]),
+            ("TopMetal2", &[(134, 0)]),
+            ("NWell", &[(31, 0), (31, 2)]),
+            ("nSD", &[(7, 0)]),
+            ("pSD", &[(14, 0)]),
+            ("Via4", &[(66, 0)]),
+            ("TopVia1", &[(125, 0)]),
+            ("TopVia2", &[(133, 0)]),
+        ],
+    );
+    assert_eq!(sg.layers.len(), 20);
+    assert_eq!(name_of(&sg, sg.clone().resolve_def("M1")), "Metal1");
+    // nSD.block (7/21) blocks the implant, and the table has no pin for the
+    // others: each stays a layer of its own.
+    for (layer, dt) in [(7, 21), (14, 2), (66, 2), (125, 2), (133, 2)] {
+        let id = sg.resolve_gds(layer, dt);
+        assert_eq!(name_of(&sg, id), format!("L{layer}/{dt}"));
+    }
+    assert_eq!(sg.layers.len(), 25);
 
     let mut generic = PdkStack::from_preset(PdkPreset::Generic);
     for name in [
@@ -125,6 +175,153 @@ fn sg13g2_and_generic_presets_parse_and_resolve() {
         "metal3"
     );
     assert_distinct_ids_and_z(&generic.layers);
+}
+
+// ------------------------------------------------------------- user layer maps
+
+fn temp_file(name: &str, text: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("sililand_{}_{name}", std::process::id()));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// `m1` sits just below `i32::MAX`, so the next layer's `z + 10` saturates;
+/// both layers share one colour, which stays as written.
+const USER_MAP: &str = r#"
+[[layers]]
+name = "m1"
+gds = [[8, 0], [8, 2]]
+z = 2147483640
+color = [1, 2, 3]
+aliases = ["Metal1", "M1"]
+
+[[layers]]
+name = "cut"
+gds = [19, 0]
+z = 5
+color = [1, 2, 3]
+"#;
+
+#[test]
+fn layer_map_file_loads_and_each_file_draws_on_a_copy() {
+    let stack = PdkStack::from_toml_file(&temp_file("map.toml", USER_MAP)).unwrap();
+    assert_eq!(stack.preset, PdkPreset::Generic);
+    let layers: Vec<_> = stack
+        .layers
+        .iter()
+        .map(|l| {
+            (
+                l.name.as_str(),
+                l.z_order,
+                (l.color.r, l.color.g, l.color.b),
+            )
+        })
+        .collect();
+    assert_eq!(
+        layers,
+        [("m1", 2_147_483_640, (1, 2, 3)), ("cut", 5, (1, 2, 3))]
+    );
+    let mut probe = stack.clone();
+    let m1 = probe.resolve_gds(8, 2);
+    assert_eq!(name_of(&probe, m1), "m1");
+    assert_eq!(probe.resolve_def("METAL1"), m1);
+    let extra = probe.resolve_gds(500, 0);
+    assert_eq!(
+        probe.layers.last().map(|l| (l.id, l.z_order)),
+        Some((extra, i32::MAX))
+    );
+
+    let def = temp_file(
+        "map.def",
+        "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nNETS 1 ;\n\
+         - n ( u a ) + ROUTED M1 ( 0 0 ) ( 1000 0 ) NEW odd ( 0 0 ) ( 0 1000 ) ;\n\
+         END NETS\nEND DESIGN\n",
+    );
+    let gds = std::env::temp_dir().join(format!("sililand_{}_map.gds", std::process::id()));
+    let mut top = GdsStruct::new("TOP");
+    for (layer, datatype) in [(8, 2), (77, 0)] {
+        let mut xy = GdsPoint::vec(&[(0, 0), (1000, 0), (1000, 1000), (0, 1000)]);
+        xy.push(xy[0].clone());
+        top.elems.push(GdsElement::GdsBoundary(GdsBoundary {
+            layer,
+            datatype,
+            xy,
+            ..Default::default()
+        }));
+    }
+    let mut lib = GdsLibrary::new("map");
+    lib.structs = vec![top];
+    lib.save(&gds).unwrap();
+
+    let names = |l: &PhysicalLayout| -> Vec<String> {
+        l.layers.iter().map(|l| l.name.to_string()).collect()
+    };
+    // Every loader keeps its indexing, and each file's unknown layer takes the
+    // first free id of its own copy.
+    for (layout, indexed) in [
+        (load_def_with_stack(&def, None, &stack).unwrap(), true),
+        (
+            load_def_unindexed_with_stack(&def, None, &stack).unwrap(),
+            false,
+        ),
+    ] {
+        assert_eq!(names(&layout), ["m1", "odd"]);
+        assert_eq!(layout.layers[1].id, LayerId(LayerId::PHYS_BASE.0 + 2));
+        let top = &layout.cells[layout.top_cell];
+        assert_eq!(top.shape_tree.size() == top.shapes.len(), indexed);
+    }
+    for (layout, indexed) in [
+        (load_gds_with_stack(&gds, None, &stack).unwrap(), true),
+        (
+            load_gds_unindexed_with_stack(&gds, Some("TOP"), &stack).unwrap(),
+            false,
+        ),
+    ] {
+        assert_eq!(names(&layout), ["m1", "L77/0"]);
+        assert_eq!(layout.layers[1].id, LayerId(LayerId::PHYS_BASE.0 + 2));
+        let top = &layout.cells[layout.top_cell];
+        assert_eq!(top.shape_tree.size() == top.shapes.len(), indexed);
+    }
+    assert!(load_gds_with_stack(&gds, Some("NOPE"), &stack).is_err());
+    assert_eq!(stack.layers.len(), 2);
+}
+
+#[test]
+fn layer_map_rejects_shared_pairs_and_names_and_empty_layers() {
+    let layer = |name: &str, gds: &str, extra: &str| {
+        format!("[[layers]]\nname = \"{name}\"\ngds = {gds}\nz = 0\ncolor = [0, 0, 0]\n{extra}\n")
+    };
+    let cases = [
+        (
+            "pair.toml",
+            layer("a", "[1, 0]", "") + &layer("b", "[[2, 0], [1, 0]]", ""),
+            &["GDS 1/0", "`a`", "`b`"][..],
+        ),
+        (
+            "alias.toml",
+            layer("a", "[1, 0]", "aliases = [\"X\"]") + &layer("x", "[2, 0]", ""),
+            &["`x`", "`a`"],
+        ),
+        ("nogds.toml", layer("a", "[]", ""), &["`a`", "no GDS pair"]),
+        ("nolayers.toml", "layers = []\n".to_string(), &["no layers"]),
+    ];
+    for (name, text, want) in cases {
+        let path = temp_file(name, &text);
+        let err = format!("{:#}", PdkStack::from_toml_file(&path).unwrap_err());
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        for w in want {
+            assert!(err.contains(w), "{name}: {err}");
+        }
+    }
+    // A name repeated on its own layer is a synonym, not a conflict.
+    let text = layer("m1", "[[1, 0], [1, 0]]", "aliases = [\"M1\", \"m1\"]");
+    assert_eq!(
+        PdkStack::from_toml(&text, PdkPreset::Sky130)
+            .unwrap()
+            .layers
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -294,6 +491,8 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         cells,
         components: Vec::new(),
         nets: Vec::new(),
+        divider_char: '/',
+        bus_bit_chars: ('[', ']'),
     }
 }
 
@@ -735,6 +934,8 @@ fn layout_from_gds(lib: &GdsLibrary) -> PhysicalLayout {
         cells,
         components: Vec::new(),
         nets: Vec::new(),
+        divider_char: '/',
+        bus_bit_chars: ('[', ']'),
     }
 }
 

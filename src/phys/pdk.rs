@@ -1,9 +1,13 @@
-//! Built-in PDK layer stacks: GDS (layer, datatype) and DEF/LEF layer names
-//! mapped to display layers. Unknown layers are registered on first use.
+//! Built-in PDK layer stacks and user layer maps: GDS (layer, datatype) pairs
+//! and DEF/LEF layer names mapped to display layers. Unknown layers are
+//! registered on first use.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use smol_str::SmolStr;
 
@@ -35,11 +39,29 @@ struct PresetFile {
 #[derive(Deserialize)]
 struct PresetLayer {
     name: String,
-    gds: [i16; 2],
+    gds: GdsSpec,
     z: i32,
     color: [u8; 3],
     #[serde(default)]
     aliases: Vec<String>,
+}
+
+/// `gds = [layer, datatype]` or `gds = [[layer, datatype], ...]` for a
+/// layer drawn under several pairs (drawing, pin, label).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GdsSpec {
+    One([i16; 2]),
+    Many(Vec<[i16; 2]>),
+}
+
+impl GdsSpec {
+    fn pairs(&self) -> &[[i16; 2]] {
+        match self {
+            GdsSpec::One(pair) => std::slice::from_ref(pair),
+            GdsSpec::Many(pairs) => pairs,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -60,12 +82,18 @@ impl PdkStack {
     pub fn from_preset(preset: PdkPreset) -> Self {
         static PRESETS: [OnceLock<PdkStack>; 3] = [const { OnceLock::new() }; 3];
         PRESETS[preset as usize]
-            .get_or_init(|| Self::parse(preset))
+            .get_or_init(|| Self::from_toml(preset.toml(), preset).expect("built-in PDK preset"))
             .clone()
     }
 
-    fn parse(preset: PdkPreset) -> Self {
-        let file: PresetFile = toml::from_str(preset.toml()).expect("built-in PDK preset parses");
+    /// A stack from a layer map in the presets' TOML format, labelled `preset`.
+    /// Every layer needs a GDS pair; a pair or a name (case-insensitive) that
+    /// two layers claim is an error naming both.
+    pub fn from_toml(text: &str, preset: PdkPreset) -> Result<Self> {
+        let file: PresetFile = toml::from_str(text)?;
+        if file.layers.is_empty() {
+            bail!("the layer map has no layers");
+        }
         let mut stack = Self {
             preset,
             layers: Vec::with_capacity(file.layers.len()),
@@ -76,14 +104,48 @@ impl PdkStack {
             next_z: 0,
         };
         for l in file.layers {
+            if l.gds.pairs().is_empty() {
+                bail!("layer `{}` has no GDS pair", l.name);
+            }
             let [r, g, b] = l.color;
             let id = stack.push_layer(SmolStr::new(&l.name), l.z, Rgba::rgb(r, g, b));
-            stack.gds_map.insert((l.gds[0], l.gds[1]), id);
+            for &[layer, datatype] in l.gds.pairs() {
+                if let Some(other) = stack.gds_map.insert((layer, datatype), id)
+                    && other != id
+                {
+                    let other = stack.name(other);
+                    bail!(
+                        "GDS {layer}/{datatype} is on both `{other}` and `{}`",
+                        l.name
+                    );
+                }
+            }
             for name in std::iter::once(&l.name).chain(&l.aliases) {
-                stack.def_map.insert(name.to_ascii_lowercase(), id);
+                if let Some(other) = stack.def_map.insert(name.to_ascii_lowercase(), id)
+                    && other != id
+                {
+                    let other = stack.name(other);
+                    bail!("name `{name}` is on both `{other}` and `{}`", l.name);
+                }
             }
         }
-        stack
+        Ok(stack)
+    }
+
+    /// `from_toml` on a `--layer-map` file, labelled `Generic`: a user map
+    /// stands for no built-in preset.
+    pub fn from_toml_file(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("cannot read layer map {}", path.display()))?;
+        Self::from_toml(&text, PdkPreset::Generic)
+            .with_context(|| format!("invalid layer map {}", path.display()))
+    }
+
+    fn name(&self, id: LayerId) -> &str {
+        self.layers
+            .iter()
+            .find(|l| l.id == id)
+            .map_or("", |l| l.name.as_str())
     }
 
     /// Preset layer for a GDS pair; an unmapped pair gets a new `L{layer}/{datatype}` layer.
@@ -132,7 +194,7 @@ impl PdkStack {
     fn push_layer(&mut self, name: SmolStr, z_order: i32, color: Rgba) -> LayerId {
         let id = LayerId(self.next_id);
         self.next_id += 1;
-        self.next_z = self.next_z.max(z_order + 10);
+        self.next_z = self.next_z.max(z_order.saturating_add(10));
         self.layers.push(Layer {
             id,
             name,
