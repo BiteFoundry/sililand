@@ -356,8 +356,14 @@ pub struct SceneItem {
 }
 
 impl SceneItem {
+    /// [`SceneItem::try_bounds`], with an empty path at the origin.
     pub fn bounds(&self) -> Aabb {
-        match &self.primitive {
+        self.try_bounds().unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// The item's extent; `None` for a polyline or polygon without points.
+    pub fn try_bounds(&self) -> Option<Aabb> {
+        Some(match &self.primitive {
             Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. } => Aabb::new(
                 min.x.min(max.x),
                 min.y.min(max.y),
@@ -365,9 +371,7 @@ impl SceneItem {
                 min.y.max(max.y),
             ),
             Primitive::Polyline { points, .. } | Primitive::Polygon { points, .. } => {
-                let Some(first) = points.first().copied() else {
-                    return Aabb::new(0.0, 0.0, 0.0, 0.0);
-                };
+                let first = points.first().copied()?;
                 points
                     .iter()
                     .copied()
@@ -387,7 +391,7 @@ impl SceneItem {
                 };
                 Aabb::new(min_x, pos.y, max_x, pos.y + 1.0)
             }
-        }
+        })
     }
 
     pub fn hits(&self, world: Point, tolerance: f64) -> bool {
@@ -481,12 +485,18 @@ impl Scene {
         }
     }
 
+    /// Appends `item`; `bounds` grows to cover it unless it is an empty path.
     pub fn push(&mut self, item: SceneItem) {
-        let b = item.bounds();
-        if self.items.is_empty() {
-            self.bounds = b;
-        } else {
-            self.bounds = self.bounds.union(b);
+        if let Some(b) = item.try_bounds() {
+            // Until an item with bounds arrives, `bounds` is the initial box.
+            let empty = |i: &SceneItem| match &i.primitive {
+                Primitive::Polyline { points, .. } | Primitive::Polygon { points, .. } => {
+                    points.is_empty()
+                }
+                _ => false,
+            };
+            let first = self.items.iter().all(empty);
+            self.bounds = if first { b } else { self.bounds.union(b) };
         }
         self.items.push(item);
     }
@@ -530,16 +540,27 @@ impl Scene {
     }
 
     pub fn visible_items_in(&self, view: Aabb) -> Vec<&SceneItem> {
+        let mut out = Vec::new();
+        self.visible_items_into(view, &mut out);
+        out.into_iter().map(|(_, idx)| &self.items[idx]).collect()
+    }
+
+    /// Replaces `out` with (z-order, index) of the items on visible layers
+    /// that touch `view`, in drawing order: by z-order, then by index. The
+    /// returned lookup serves the per-item layer opacity.
+    pub fn visible_items_into(&self, view: Aabb, out: &mut Vec<(i32, usize)>) -> LayerLookup {
         let layers = self.layer_lookup();
-        let mut out: Vec<(i32, usize, &SceneItem)> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.bounds().intersects(view) && layers.visible(item.layer))
-            .map(|(idx, item)| (layers.z_order(item.layer), idx, item))
-            .collect();
-        out.sort_unstable_by_key(|(z, idx, _)| (*z, *idx));
-        out.into_iter().map(|(_, _, item)| item).collect()
+        out.clear();
+        out.extend(
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| layers.visible(item.layer) && item.bounds().intersects(view))
+                .map(|(idx, item)| (layers.z_order(item.layer), idx)),
+        );
+        // Already in index order: a stable sort by z-order alone is enough.
+        out.sort_by_key(|&(z, _)| z);
+        layers
     }
 
     pub fn hit_test(&self, world: Point, tolerance: f64) -> Option<DesignRef> {

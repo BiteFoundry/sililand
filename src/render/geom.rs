@@ -25,7 +25,7 @@ pub fn gate_outline(kind: GateKind, min: Point, max: Point) -> Vec<Vec<Point>> {
         pts.push(pts[0]);
         pts
     };
-    let box_ = closed(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+    let box_ = || closed(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
     match kind {
         GateKind::And => {
             let mut body = vec![at(0.5, 1.0), at(0.0, 1.0), at(0.0, 0.0)];
@@ -52,9 +52,9 @@ pub fn gate_outline(kind: GateKind, min: Point, max: Point) -> Vec<Vec<Point>> {
             ]
         }
         GateKind::Mux => vec![closed(&[(0.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)])],
-        GateKind::Dff => vec![box_, vec![at(0.0, 0.6), at(0.15, 0.7), at(0.0, 0.8)]],
+        GateKind::Dff => vec![box_(), vec![at(0.0, 0.6), at(0.15, 0.7), at(0.0, 0.8)]],
         GateKind::Add | GateKind::Sub | GateKind::Eq | GateKind::Mem | GateKind::Other => {
-            vec![box_]
+            vec![box_()]
         }
     }
 }

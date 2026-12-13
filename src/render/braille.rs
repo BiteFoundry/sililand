@@ -14,7 +14,7 @@ use crate::scene::{Camera, Scene};
 const BITS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
 /// Dot bits and the last ink per cell; a cell shows one colour.
-#[derive(Clone)]
+#[derive(Debug, Default)]
 pub(super) struct Dots {
     width: i32,
     height: i32,
@@ -23,11 +23,27 @@ pub(super) struct Dots {
 
 impl Dots {
     pub(super) fn new(area: Rect) -> Self {
-        Self {
-            width: i32::from(area.width),
-            height: i32::from(area.height),
-            cells: vec![(0, None); usize::from(area.width) * usize::from(area.height)],
-        }
+        let mut dots = Self::default();
+        dots.reset(area);
+        dots
+    }
+
+    /// No dots on a grid of `area`'s size, reusing the allocation.
+    pub(super) fn reset(&mut self, area: Rect) {
+        self.width = i32::from(area.width);
+        self.height = i32::from(area.height);
+        self.cells.clear();
+        self.cells.resize(
+            usize::from(area.width) * usize::from(area.height),
+            (0, None),
+        );
+    }
+
+    /// Becomes a copy of `other`, reusing the allocation.
+    pub(super) fn copy_from(&mut self, other: &Dots) {
+        self.width = other.width;
+        self.height = other.height;
+        self.cells.clone_from(&other.cells);
     }
 
     pub(super) fn flush(&self, area: Rect, buf: &mut Buffer) {
@@ -69,8 +85,12 @@ impl Canvas for Dots {
     }
 }
 
+/// Keeps its dots and visible-item list from frame to frame.
 #[derive(Debug, Default)]
-pub struct BrailleSurface {}
+pub struct BrailleSurface {
+    dots: Dots,
+    visible: Vec<(i32, usize)>,
+}
 
 impl RenderSurface for BrailleSurface {
     fn kind(&self) -> SurfaceKind {
@@ -85,9 +105,17 @@ impl RenderSurface for BrailleSurface {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        let mut dots = Dots::new(area);
-        let texts = draw_scene(scene, camera, highlight, area, (2.0, 4.0), &mut dots);
-        dots.flush(area, buf);
+        self.dots.reset(area);
+        let texts = draw_scene(
+            scene,
+            camera,
+            highlight,
+            area,
+            (2.0, 4.0),
+            &mut self.dots,
+            &mut self.visible,
+        );
+        self.dots.flush(area, buf);
         draw_texts(camera, area, buf, &texts);
     }
 }

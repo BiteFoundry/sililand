@@ -1,5 +1,6 @@
 //! Half-block surface: every canvas cell is two stacked RGB pixels drawn
-//! as `▀` with the top pixel as foreground and the bottom as background.
+//! as `▀` with the top pixel as foreground and the bottom as background, or
+//! as a space on the background colour where both pixels are the same.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -11,10 +12,38 @@ use super::{RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Rgba, Scene};
 
+#[derive(Debug, Default)]
 struct Pixels {
     width: i32,
     height: i32,
     px: Vec<Rgba>,
+}
+
+impl Pixels {
+    /// Two background pixels per cell of `area`, reusing the allocation.
+    fn reset(&mut self, area: Rect) {
+        self.width = i32::from(area.width);
+        self.height = i32::from(area.height) * 2;
+        self.px.clear();
+        self.px.resize(
+            usize::from(area.width) * usize::from(area.height) * 2,
+            BACKGROUND,
+        );
+    }
+}
+
+/// `ink` alpha-blended over `dst`.
+fn blend(ink: Ink, dst: Rgba) -> Rgba {
+    if ink.color.a == 255 {
+        return ink.color;
+    }
+    let a = u16::from(ink.color.a);
+    let mix = |s: u8, d: u8| ((u16::from(s) * a + u16::from(d) * (255 - a)) / 255) as u8;
+    Rgba::rgb(
+        mix(ink.color.r, dst.r),
+        mix(ink.color.g, dst.g),
+        mix(ink.color.b, dst.b),
+    )
 }
 
 impl Canvas for Pixels {
@@ -30,18 +59,32 @@ impl Canvas for Pixels {
             return;
         }
         let dst = &mut self.px[(y * self.width + x) as usize];
-        let a = u16::from(ink.color.a);
-        let mix = |s: u8, d: u8| ((u16::from(s) * a + u16::from(d) * (255 - a)) / 255) as u8;
-        *dst = Rgba::rgb(
-            mix(ink.color.r, dst.r),
-            mix(ink.color.g, dst.g),
-            mix(ink.color.b, dst.b),
-        );
+        *dst = blend(ink, *dst);
+    }
+
+    fn fill_span(&mut self, y: i32, x0: i32, x1: i32, ink: Ink) {
+        let (x0, x1) = (x0.max(0), x1.min(self.width - 1));
+        if y < 0 || y >= self.height || x0 > x1 {
+            return;
+        }
+        let row = (y * self.width) as usize;
+        let span = &mut self.px[row + x0 as usize..=row + x1 as usize];
+        if ink.color.a == 255 {
+            span.fill(ink.color);
+        } else {
+            for dst in span {
+                *dst = blend(ink, *dst);
+            }
+        }
     }
 }
 
+/// Keeps its pixels and visible-item list from frame to frame.
 #[derive(Debug, Default)]
-pub struct HalfBlockSurface {}
+pub struct HalfBlockSurface {
+    pixels: Pixels,
+    visible: Vec<(i32, usize)>,
+}
 
 impl RenderSurface for HalfBlockSurface {
     fn kind(&self) -> SurfaceKind {
@@ -56,21 +99,31 @@ impl RenderSurface for HalfBlockSurface {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        let (w, h) = (usize::from(area.width), usize::from(area.height));
-        let mut pixels = Pixels {
-            width: i32::from(area.width),
-            height: i32::from(area.height) * 2,
-            px: vec![BACKGROUND; w * h * 2],
-        };
-        let texts = draw_scene(scene, camera, highlight, area, (1.0, 2.0), &mut pixels);
-        for row in 0..h {
-            for col in 0..w {
-                let top = pixels.px[2 * row * w + col];
-                let bottom = pixels.px[(2 * row + 1) * w + col];
+        let w = usize::from(area.width);
+        self.pixels.reset(area);
+        let texts = draw_scene(
+            scene,
+            camera,
+            highlight,
+            area,
+            (1.0, 2.0),
+            &mut self.pixels,
+            &mut self.visible,
+        );
+        for (row, pair) in self.pixels.px.chunks_exact(2 * w.max(1)).enumerate() {
+            let (tops, bottoms) = pair.split_at(w);
+            for (col, (&top, &bottom)) in tops.iter().zip(bottoms).enumerate() {
                 let pos = (area.x + col as u16, area.y + row as u16);
-                buf[pos]
-                    .set_symbol("▀")
-                    .set_style(Style::new().fg(rgb(top)).bg(rgb(bottom)));
+                // `Style::reset` drops whatever an earlier frame left in the cell.
+                if top == bottom {
+                    buf[pos]
+                        .set_symbol(" ")
+                        .set_style(Style::reset().bg(rgb(bottom)));
+                } else {
+                    buf[pos]
+                        .set_symbol("▀")
+                        .set_style(Style::reset().fg(rgb(top)).bg(rgb(bottom)));
+                }
             }
         }
         draw_texts(camera, area, buf, &texts);

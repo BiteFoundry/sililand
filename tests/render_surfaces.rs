@@ -356,15 +356,29 @@ fn halfblock_surface_encodes_pixel_pairs_and_blends_fills() {
         60,
         20,
     );
-    let half = buf.content().iter().filter(|c| c.symbol() == "▀").count();
-    assert!(half > 60 * 20 - 40, "{half} half-block cells");
+    let pairs = buf
+        .content()
+        .iter()
+        .filter(|c| c.symbol() == "▀" || c.symbol() == " ")
+        .count();
+    assert!(pairs > 60 * 20 - 40, "{pairs} pixel-pair cells");
     // Inside the filled double-bordered block both pixels are the fill.
-    assert_eq!((buf[(42, 4)].fg, buf[(42, 4)].bg), (rgb(FILL), rgb(FILL)));
+    assert_eq!(buf[(42, 4)].symbol(), " ");
+    assert_eq!(halfblock_pixels(&buf, (42, 4)), (rgb(FILL), rgb(FILL)));
     // Empty canvas is the dark background.
     assert_eq!(
-        (buf[(58, 19)].fg, buf[(58, 19)].bg),
+        halfblock_pixels(&buf, (58, 19)),
         (rgb(BACKGROUND), rgb(BACKGROUND))
     );
+    // The top edge of u_dec lights only the upper pixel of its cells.
+    assert_eq!(buf[(5, 1)].symbol(), "▀");
+    assert_eq!(
+        halfblock_pixels(&buf, (5, 1)),
+        (rgb(BLOCK), rgb(BACKGROUND))
+    );
+    // The bus is two dots thick, so both pixels of its row are the bus.
+    assert_eq!(buf[(20, 3)].symbol(), " ");
+    assert_eq!(halfblock_pixels(&buf, (20, 3)), (rgb(BUS), rgb(BUS)));
     // Labels overlay the cell layer.
     assert!(rows(&buf)[3].contains("u_alu"));
 }
@@ -380,10 +394,10 @@ fn halfblock_highlight_and_hidden_layers() {
         60,
         20,
     );
-    assert_eq!(buf[(40, 2)].fg, YELLOW);
+    assert_eq!(halfblock_pixels(&buf, (40, 2)), (YELLOW, YELLOW));
     // A highlighted block keeps its fill; other items are dimmed.
     assert_eq!(buf[(42, 4)].bg, rgb(FILL));
-    assert_eq!(buf[(2, 2)].fg, dim(BLOCK));
+    assert_eq!(halfblock_pixels(&buf, (2, 2)), (dim(BLOCK), dim(BLOCK)));
 
     scene.toggle_layer(LayerId::BLOCKS.index());
     let hidden = draw(
@@ -395,7 +409,29 @@ fn halfblock_highlight_and_hidden_layers() {
         20,
     );
     assert_eq!(hidden[(42, 4)].bg, rgb(BACKGROUND));
-    assert_eq!(hidden[(40, 2)].fg, rgb(BACKGROUND));
+    assert_eq!(
+        halfblock_pixels(&hidden, (40, 2)),
+        (rgb(BACKGROUND), rgb(BACKGROUND))
+    );
+}
+
+#[test]
+fn halfblock_leaves_nothing_of_the_last_frame_in_a_reused_buffer() {
+    let area = Rect::new(0, 0, 60, 20);
+    let empty = Scene::new(ModuleId(0), "empty");
+    let mut surface = HalfBlockSurface::default();
+    let mut reused = Buffer::empty(area);
+    surface.render(
+        &fixture(),
+        &Camera::default(),
+        Some(U_ALU),
+        area,
+        &mut reused,
+    );
+    surface.render(&empty, &Camera::default(), None, area, &mut reused);
+    let mut fresh = Buffer::empty(area);
+    HalfBlockSurface::default().render(&empty, &Camera::default(), None, area, &mut fresh);
+    assert_eq!(reused, fresh);
 }
 
 #[test]
@@ -427,17 +463,29 @@ fn every_text_surface_puts_an_item_in_the_same_cell() {
     }
 }
 
-/// Dots of a Half-block buffer in `color`: each cell is a top (fg) and a
-/// bottom (bg) dot.
+/// The (top, bottom) pixels of a Half-block cell: `▀` shows the top one
+/// as foreground over the bottom one, a space shows one colour as background.
+fn halfblock_pixels(buf: &Buffer, pos: (u16, u16)) -> (Color, Color) {
+    let cell = &buf[pos];
+    match cell.symbol() {
+        "▀" => (cell.fg, cell.bg),
+        " " => (cell.bg, cell.bg),
+        other => panic!("cell {pos:?} shows {other:?}, not a pixel pair"),
+    }
+}
+
+/// Dots of a Half-block buffer in `color`: each cell is a top and a bottom
+/// dot.
 fn halfblock_dots(buf: &Buffer, color: Color) -> Vec<(i32, i32)> {
     let mut dots: Vec<(i32, i32)> = buf
         .area
         .positions()
         .flat_map(|pos| {
             let (x, y) = (i32::from(pos.x), 2 * i32::from(pos.y));
+            let (top, bottom) = halfblock_pixels(buf, (pos.x, pos.y));
             [
-                (buf[pos].fg == color).then_some((x, y)),
-                (buf[pos].bg == color).then_some((x, y + 1)),
+                (top == color).then_some((x, y)),
+                (bottom == color).then_some((x, y + 1)),
             ]
         })
         .flatten()
@@ -627,6 +675,103 @@ fn minimap(camera: &Camera) -> Buffer {
 
 fn mean_x(cells: &[(u16, u16)]) -> f64 {
     cells.iter().map(|c| f64::from(c.0)).sum::<f64>() / cells.len() as f64
+}
+
+/// Pixels of one unfilled block on a 20 x 10 canvas at 8 x 16 px per cell.
+fn raster_rect(min: Point, max: Point) -> image::RgbaImage {
+    let mut scene = Scene::new(ModuleId(0), "rect");
+    scene.push(block(min, max, false, None, U_ALU));
+    rasterize_scene(
+        &scene,
+        &Camera::default(),
+        None,
+        Rect::new(0, 0, 20, 10),
+        (8, 16),
+    )
+    .to_rgba8()
+}
+
+#[test]
+fn raster_draws_only_the_on_screen_edges_of_a_rect() {
+    let bg = image::Rgba([BACKGROUND.r, BACKGROUND.g, BACKGROUND.b, 255]);
+    // Around the whole view: no edge is on screen.
+    let around = raster_rect(p(-5.0, -5.0), p(30.0, 20.0));
+    assert!(around.pixels().all(|&px| px == bg));
+    // Past the left side: the top, right and bottom edges remain.
+    let left = raster_rect(p(-5.0, 2.0), p(10.0, 6.0));
+    assert_eq!(*left.get_pixel(0, 64), bg);
+    assert_ne!(*left.get_pixel(40, 32), bg);
+    assert_ne!(*left.get_pixel(80, 64), bg);
+    assert_ne!(*left.get_pixel(40, 96), bg);
+}
+
+/// The direct pixel spans give what tiny-skia's anti-aliased rect fill and
+/// round-capped hairline outline give, sub-pixel metal widths included.
+#[test]
+fn raster_rects_match_tiny_skia_fill_and_hairline() {
+    use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+    let fill = Rgba {
+        a: 96,
+        ..Rgba::rgb(200, 80, 60)
+    };
+    let paint = |c: Rgba| {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(c.r, c.g, c.b, c.a);
+        paint
+    };
+    let stroke = Stroke {
+        width: 0.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    for (min, max) in [
+        (p(2.3, 1.2), p(9.7, 4.6)),
+        (p(4.0, 6.25), p(8.0, 8.75)),
+        // 0.1 px wide and 0.16 px tall.
+        (p(11.0, 2.0), p(11.0125, 8.0)),
+        (p(13.0, 3.0), p(17.5, 3.01)),
+    ] {
+        let mut scene = Scene::new(ModuleId(0), "rect");
+        scene.push(block(min, max, false, Some(fill), U_ALU));
+        let area = Rect::new(0, 0, 20, 10);
+        let got = rasterize_scene(&scene, &Camera::default(), None, area, (8, 16)).to_rgba8();
+
+        let (x0, y0) = ((min.x * 8.0) as f32, (min.y * 16.0) as f32);
+        let (x1, y1) = ((max.x * 8.0) as f32, (max.y * 16.0) as f32);
+        let mut want = Pixmap::new(160, 160).unwrap();
+        want.fill(tiny_skia::Color::from_rgba8(
+            BACKGROUND.r,
+            BACKGROUND.g,
+            BACKGROUND.b,
+            255,
+        ));
+        let rect = tiny_skia::Rect::from_ltrb(x0, y0, x1, y1).unwrap();
+        want.fill_rect(rect, &paint(fill), Transform::identity(), None);
+        let mut pb = PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.line_to(x1, y0);
+        pb.line_to(x1, y1);
+        pb.line_to(x0, y1);
+        pb.close();
+        let outline = pb.finish().unwrap();
+        want.stroke_path(
+            &outline,
+            &paint(BLOCK),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
+
+        let worst = got
+            .as_raw()
+            .iter()
+            .zip(want.data())
+            .map(|(g, w)| g.abs_diff(*w))
+            .max();
+        assert!(worst <= Some(4), "{min:?}..{max:?}: off by {worst:?}");
+        assert_ne!(got.as_raw(), raster_rect(p(0.0, 0.0), p(0.0, 0.0)).as_raw());
+    }
 }
 
 #[test]

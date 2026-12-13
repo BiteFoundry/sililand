@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 
 use super::pixel::BACKGROUND;
 use crate::ir::DesignRef;
-use crate::scene::{Anchor, Camera, MarkerKind, Point, Primitive, Rgba, Scene};
+use crate::scene::{Anchor, Camera, LayerLookup, MarkerKind, Point, Primitive, Rgba, Scene};
 
 pub(super) const HIGHLIGHT_RGBA: Rgba = Rgba::rgb(255, 214, 0);
 const HIGHLIGHT: Color = Color::Rgb(HIGHLIGHT_RGBA.r, HIGHLIGHT_RGBA.g, HIGHLIGHT_RGBA.b);
@@ -132,20 +132,58 @@ pub fn render_box(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
-    let mut painter = Painter {
-        camera,
-        area,
-        buf,
-        wires: vec![WireCell::default(); usize::from(area.width) * usize::from(area.height)],
-    };
-    let layers = scene.layer_lookup();
+    BoxScratch::default().render(scene, camera, highlight, area, buf);
+}
+
+/// What [`render_box`] needs besides the buffer, kept by the Box surface
+/// from frame to frame.
+#[derive(Debug, Default)]
+pub(super) struct BoxScratch {
+    wires: Vec<WireCell>,
+    visible: Vec<(i32, usize)>,
+}
+
+impl BoxScratch {
+    pub(super) fn render(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        highlight: Option<DesignRef>,
+        area: Rect,
+        buf: &mut Buffer,
+    ) {
+        let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
+        self.wires.clear();
+        self.wires.resize(
+            usize::from(area.width) * usize::from(area.height),
+            WireCell::default(),
+        );
+        let layers = scene.visible_items_into(view, &mut self.visible);
+        let mut painter = Painter {
+            camera,
+            area,
+            buf,
+            wires: &mut self.wires,
+            wires_dirty: false,
+        };
+        draw_items(scene, &self.visible, &layers, highlight, &mut painter);
+    }
+}
+
+fn draw_items(
+    scene: &Scene,
+    visible: &[(i32, usize)],
+    layers: &LayerLookup,
+    highlight: Option<DesignRef>,
+    painter: &mut Painter,
+) {
     let mut prev_layer = None;
-    for item in scene.visible_items_in(view) {
-        if item.layer.is_layout() && prev_layer != Some(item.layer) {
+    for item in visible.iter().map(|&(_, idx)| &scene.items[idx]) {
+        if item.layer.is_layout() && prev_layer != Some(item.layer) && painter.wires_dirty {
             // Keep metal layers independent so un-via'd M1/M2 crossings do not
             // fuse into a junction glyph.
             painter.wires.fill(WireCell::default());
+            painter.wires_dirty = false;
         }
         prev_layer = Some(item.layer);
         let layer_op = layers.opacity(item.layer);
@@ -181,12 +219,11 @@ pub fn render_box(
                 if let Some(fill) = fill {
                     style = style.bg(tone.fill(apply_op(*fill)));
                 }
-                if !points.is_empty() {
-                    let mut closed = points.clone();
-                    if closed.first() != closed.last() {
-                        closed.push(closed[0]);
-                    }
-                    painter.polyline(&closed, false, style);
+                painter.polyline(points, false, style);
+                if let (Some(&first), Some(&last)) = (points.first(), points.last())
+                    && first != last
+                {
+                    painter.polyline(&[last, first], false, style);
                 }
             }
             Primitive::Polyline {
@@ -252,7 +289,8 @@ pub(super) fn draw_label(
         camera,
         area,
         buf,
-        wires: Vec::new(),
+        wires: &mut [],
+        wires_dirty: false,
     }
     .label(pos, text, anchor, style);
 }
@@ -262,7 +300,9 @@ struct Painter<'a> {
     area: Rect,
     buf: &'a mut Buffer,
     /// One cell per area cell, row-major; empty when only labels are drawn.
-    wires: Vec<WireCell>,
+    wires: &'a mut [WireCell],
+    /// Whether a wire has been drawn into `wires` since they were cleared.
+    wires_dirty: bool,
 }
 
 impl Painter<'_> {
@@ -361,6 +401,7 @@ impl Painter<'_> {
             if !(ay..ay + h).contains(&y) || !(ax..ax + w).contains(&x) {
                 continue;
             }
+            self.wires_dirty = true;
             let cell = &mut self.wires[(y - ay) as usize * w as usize + (x - ax) as usize];
             if i > lo {
                 cell.dirs |= back;
