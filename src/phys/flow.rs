@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{LefLibrary, PdkPreset, PhysicalLayout, load_def, load_gds, load_lef};
+use super::{LefLibrary, PdkPreset, PdkStack, PhysicalLayout, load_def, load_gds, load_lef};
 use crate::verilog::{ParseOptions, parse_verilog};
 
 /// How often the run directory is scanned for new stage outputs.
@@ -91,6 +91,13 @@ pub struct FlowConfig {
     /// LEF libraries read once for every stage DEF.
     pub lef: Vec<PathBuf>,
     pub pdk: PdkPreset,
+    /// Optional explicit LibreLane `--pdk` name (e.g. `sky130A`, `ihp-sg13g2`).
+    pub librelane_pdk: Option<String>,
+    /// Extra CLI arguments forwarded to LibreLane (`-- ...`).
+    pub extra_args: Vec<String>,
+    /// Custom display layer stack (`--layer-map`), shared across initial &
+    /// evicted stage reloads when present.
+    pub layer_stack: Option<PdkStack>,
     /// `PATH` of the tool process; ours when `None`.
     pub path_env: Option<OsString>,
 }

@@ -93,7 +93,7 @@ pub fn parse_define(s: &str) -> Result<(String, Option<String>), String> {
 pub fn run(design: Design, config: &LoadConfig, surface: SurfaceArg, watch: bool) -> Result<()> {
     // Both happen before the alternate screen: the probe reads the terminal's
     // replies from stdin, and a surface error prints as a plain message.
-    let caps = TerminalCaps::probe();
+    let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_surface(surface, &caps)?;
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
     let app = App::with_surface(design, caps, surface);
@@ -104,7 +104,7 @@ pub fn run(design: Design, config: &LoadConfig, surface: SurfaceArg, watch: bool
 /// Opens the live P&R view of the top module with `seed`; `animate` plays
 /// it from the first frame.
 pub fn run_pnr(design: Design, surface: SurfaceArg, seed: u64, animate: bool) -> Result<()> {
-    let caps = TerminalCaps::probe();
+    let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     let mut app = App::with_surface(design, caps, surface);
     app.open_pnr(seed, animate);
@@ -118,7 +118,7 @@ pub fn run_layout(
     rtl: Option<(Design, CrossProbeMap)>,
     surface: SurfaceArg,
 ) -> Result<()> {
-    let caps = TerminalCaps::probe();
+    let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     run_app(App::layout_with_surface(phys, rtl, caps, surface), None)
 }
@@ -128,7 +128,7 @@ pub fn run_layout(
 /// Layout view, or the Split view beside `rtl`. Quitting stops the run.
 pub fn run_flow(config: FlowConfig, rtl: Option<Design>, surface: SurfaceArg) -> Result<()> {
     let run = FlowRun::start(config)?;
-    let caps = TerminalCaps::probe();
+    let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     run_app(App::flow_with_surface(run, rtl, caps, surface), None)
 }

@@ -141,6 +141,9 @@ fn config(tool: FlowTool, input: PathBuf, run_dir: Option<PathBuf>, bin: &Path) 
         run_dir,
         lef: vec![fixture("layout/alu_sky130.lef")],
         pdk: PdkPreset::Sky130,
+        librelane_pdk: None,
+        extra_args: Vec::new(),
+        layer_stack: None,
         path_env: Some(path_with(bin)),
     }
 }
@@ -966,6 +969,9 @@ fn real_librelane_run_reaches_routing() {
         run_dir: None,
         lef: Vec::new(),
         pdk: PdkPreset::Sky130,
+        librelane_pdk: None,
+        extra_args: Vec::new(),
+        layer_stack: None,
         path_env: None,
     };
     let mut h = Harness::new(App::new_flow(config, None).unwrap());

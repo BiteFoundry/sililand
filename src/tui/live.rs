@@ -238,7 +238,7 @@ impl App {
             KeyCode::Char(']') => s.speed = (s.speed + 1).min(SPEEDS_MS.len() - 1),
             KeyCode::Char('r') => {
                 s.cursor = 0;
-                s.playing = last > 0;
+                s.playing = last > 0 || s.streaming();
             }
             _ => return false,
         }

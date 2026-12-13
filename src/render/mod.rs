@@ -74,6 +74,10 @@ pub trait RenderSurface {
     /// Whether an overlay will be drawn over the canvas after the next
     /// `render`.
     fn set_overlay_obscured(&mut self, _obscured: bool) {}
+
+    /// Releases any terminal-side graphic image this surface owns (pane hide,
+    /// surface switch, or shutdown before terminal restore).
+    fn clear_graphics(&mut self) {}
 }
 
 /// Keeps its wire cells and visible-item list from frame to frame.
@@ -137,6 +141,15 @@ impl TerminalCaps {
         Self {
             in_tmux: std::env::var_os("TMUX").is_some(),
             ..Self::default()
+        }
+    }
+
+    /// Queries the terminal only when `arg` can select a graphics surface;
+    /// explicit text surfaces skip the stdio probe.
+    pub fn for_surface(arg: SurfaceArg) -> Self {
+        match arg {
+            SurfaceArg::Box | SurfaceArg::Braille | SurfaceArg::HalfBlock => Self::from_env(),
+            SurfaceArg::Auto | SurfaceArg::Kitty | SurfaceArg::Sixel => Self::probe(),
         }
     }
 }

@@ -363,6 +363,9 @@ fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
         run_dir: args.run_dir,
         lef: args.lef,
         pdk: args.pdk.preset(),
+        librelane_pdk: None,
+        extra_args: Vec::new(),
+        layer_stack: None,
         path_env: None,
     };
     Ok((config, design))
