@@ -6,9 +6,9 @@ use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Sparkline, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Sparkline};
 
-use super::app::{App, Focus, Modal, Search};
+use super::app::{App, Focus, Modal, Scroll, Search};
 use super::live::{FlowSession, PnrSession, SPEEDS_MS, ViewMode};
 use crate::ir::{
     BitRange, DesignRef, InstanceId, Module, ModuleKind, PortConn, PortDir, SourceSpan,
@@ -30,7 +30,7 @@ const HUD_HEIGHT: u16 = 12;
 /// Height of the minimap pane, and the right column height it needs.
 const MINIMAP_HEIGHT: u16 = 10;
 const MINIMAP_MIN_COLUMN: u16 = 14;
-const HELP: [(&str, &str); 29] = [
+const HELP: [(&str, &str); 32] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -60,65 +60,64 @@ const HELP: [(&str, &str); 29] = [
     ("e", "Save view as <module>.svg"),
     ("Esc", "Close modal / clear selection"),
     ("q, Ctrl+C", "Quit"),
+    ("z / Z", "Undo / redo a view change"),
+    ("j k PgUp PgDn", "Scroll Inspector focus and this help"),
+    ("/ on a layout", "Search its cells and nets"),
 ];
+
+/// Screen regions of one frame.
+struct Regions {
+    top: Rect,
+    side: Rect,
+    left: Rect,
+    right: Rect,
+    info: Rect,
+    bottom: Rect,
+}
 
 impl App {
     pub fn render(&mut self, frame: &mut Frame) {
-        let [top, body, bottom] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
-        .areas(frame.area());
-        let [side, main, info] = Layout::horizontal([
-            Constraint::Length(28),
-            Constraint::Min(10),
-            Constraint::Length(36),
-        ])
-        .areas(body);
-
+        // First frame and resizes: the canvases' first fit, or the same view
+        // centre and zoom on the new size.
+        self.area = frame.area();
+        self.layout_canvases();
+        self.refresh_search();
+        let Regions {
+            top,
+            side,
+            left,
+            right,
+            info,
+            bottom,
+        } = self.regions(frame.area());
         let split = self.view_mode == ViewMode::Split;
-        let [left, right] = if split {
-            Layout::horizontal([Constraint::Fill(1); 2]).areas(main)
-        } else {
-            [main, Rect::default()]
-        };
-        let left_block = self.canvas_block(false);
-        let canvas = left_block.inner(left);
-        frame.render_widget(left_block, left);
-        let mut right_canvas = Rect::default();
+        let (canvas, right_canvas) = (self.canvas, self.right_canvas);
+        frame.render_widget(self.canvas_block(false), left);
         if split {
-            let block = self.canvas_block(true);
-            right_canvas = block.inner(right);
-            frame.render_widget(block, right);
+            frame.render_widget(self.canvas_block(true), right);
         }
-        // First frame and terminal resizes: fit the views to the new canvases.
-        if canvas != self.canvas || right_canvas != self.right_canvas {
-            self.canvas = canvas;
-            self.right_canvas = right_canvas;
-            self.fit();
-        }
-        // The flow's layout pane before its first stage shows what it waits for.
+        // The flow's layout pane before its first stage shows what it waits
+        // for instead of a scene.
         let waiting = self
             .flow
             .as_ref()
             .filter(|_| self.phys.is_none() && self.pane_view(split) == ViewMode::Layout);
         let modal = self.modal.is_some();
-        self.surface.set_scene_generation(self.scene_gen);
-        self.surface
-            .set_overlay_obscured(modal || (waiting.is_some() && !split));
-        self.surface.render(
-            &self.scene,
-            &self.camera,
-            self.selected,
-            canvas,
-            frame.buffer_mut(),
-        );
-        if split {
+        if waiting.is_none() || split {
+            self.surface.set_scene_generation(self.scene_gen);
+            self.surface.set_overlay_obscured(modal);
+            self.surface.render(
+                &self.scene,
+                &self.camera,
+                self.selected,
+                canvas,
+                frame.buffer_mut(),
+            );
+        }
+        if split && waiting.is_none() {
             self.right_surface
                 .set_scene_generation(self.right_scene_gen);
-            self.right_surface
-                .set_overlay_obscured(modal || waiting.is_some());
+            self.right_surface.set_overlay_obscured(modal);
             self.right_surface.render(
                 &self.right_scene,
                 &self.right_camera,
@@ -144,15 +143,81 @@ impl App {
         }
 
         frame.render_widget(Paragraph::new(self.top_line()), top);
-        self.render_sidebar(frame, side);
-        let mut info = info;
-        if let Some(s) = self.pnr.as_ref().filter(|_| self.pnr_shown()) {
+        if !side.is_empty() {
+            self.render_sidebar(frame, side);
+        }
+        if !info.is_empty() {
+            self.render_info(frame, info);
+        }
+        frame.render_widget(Paragraph::new(self.status_line()), bottom);
+        match &self.modal {
+            Some(Modal::Help) => render_help(frame, &mut self.help_scroll),
+            Some(Modal::Search(search)) => self.render_search(frame, search),
+            None => {}
+        }
+    }
+
+    /// Lays a frame out. Below 110 columns the side columns narrow; below 80
+    /// they fold away, each back while one of its panels has focus.
+    fn regions(&self, area: Rect) -> Regions {
+        let [top, body, bottom] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let (mut side_w, mut info_w) = match area.width {
+            110.. => (28, 36),
+            80.. => (22, 28),
+            _ => (0, 0),
+        };
+        if side_w == 0 {
+            if matches!(self.focus, Focus::Hierarchy | Focus::Layers) {
+                side_w = 28;
+            }
+            if self.focus == Focus::Inspector {
+                info_w = 36;
+            }
+        }
+        let [side, main, info] = Layout::horizontal([
+            Constraint::Length(side_w),
+            Constraint::Min(10),
+            Constraint::Length(info_w),
+        ])
+        .areas(body);
+        let [left, right] = if self.view_mode == ViewMode::Split {
+            Layout::horizontal([Constraint::Fill(1); 2]).areas(main)
+        } else {
+            [main, Rect::default()]
+        };
+        Regions {
+            top,
+            side,
+            left,
+            right,
+            info,
+            bottom,
+        }
+    }
+
+    /// Sets the canvases for the last frame's area in the current view.
+    pub(super) fn layout_canvases(&mut self) {
+        let r = self.regions(self.area);
+        let inner = |rect: Rect| Block::bordered().inner(rect);
+        self.set_canvases(inner(r.left), inner(r.right));
+    }
+
+    /// P&R HUD, minimap and Inspector; the HUD and minimap make room while
+    /// the Inspector has focus.
+    fn render_info(&mut self, frame: &mut Frame, mut info: Rect) {
+        let reading = self.focus == Focus::Inspector;
+        if !reading && let Some(s) = self.pnr.as_ref().filter(|_| self.pnr_shown()) {
             let [hud, rest] =
                 Layout::vertical([Constraint::Length(HUD_HEIGHT), Constraint::Min(0)]).areas(info);
             render_hud(frame, hud, s);
             info = rest;
         }
-        if self.minimap && info.height >= MINIMAP_MIN_COLUMN {
+        if !reading && self.minimap && info.height >= MINIMAP_MIN_COLUMN {
             let [rest, map] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(MINIMAP_HEIGHT)])
                     .areas(info);
@@ -177,18 +242,16 @@ impl App {
             self.minimap_cache
                 .render(generation, scene, camera, canvas, inner, frame.buffer_mut());
         }
+        let block = self.pane(Focus::Inspector, " Inspector ");
+        let rows = block.inner(info);
+        let lines = wrap(self.inspector_lines(), rows.width);
+        self.inspector_scroll.fit(lines.len(), rows.height);
         frame.render_widget(
-            Paragraph::new(self.inspector_lines())
-                .wrap(Wrap { trim: false })
-                .block(self.pane(Focus::Inspector, " Inspector ")),
+            Paragraph::new(lines)
+                .scroll((self.inspector_scroll.at, 0))
+                .block(block),
             info,
         );
-        frame.render_widget(Paragraph::new(self.status_line()), bottom);
-        match &self.modal {
-            Some(Modal::Help) => render_help(frame),
-            Some(Modal::Search(search)) => self.render_search(frame, search),
-            None => {}
-        }
     }
 
     fn pane<'a>(&self, focus: Focus, title: impl Into<Line<'a>>) -> Block<'a> {
@@ -283,7 +346,11 @@ impl App {
 
     fn render_sidebar(&self, frame: &mut Frame, area: Rect) {
         let layer_list = self.layer_list();
-        let layers_height = layer_list.len() as u16 + 2;
+        let mut layers_height = layer_list.len() as u16 + 2;
+        // Below a hierarchy the layers take at most half the column.
+        if self.design.is_some() {
+            layers_height = layers_height.min(area.height / 2);
+        }
         let [tree_area, layer_area] =
             Layout::vertical([Constraint::Min(3), Constraint::Length(layers_height)]).areas(area);
 
@@ -393,8 +460,19 @@ impl App {
         format!("{}{marker} {name}{current}", "  ".repeat(path.len()))
     }
 
-    fn inspector_lines(&self) -> Vec<Line<'static>> {
-        let mut out = self.item_lines();
+    /// The item lines, made again only for a new selection, level or layout,
+    /// then the flow's stages and latest log.
+    fn inspector_lines(&mut self) -> Vec<Line<'static>> {
+        let key = (self.selected, self.path.clone(), self.overview_gen);
+        if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            // A new item shows from its top.
+            self.inspector_scroll.at = 0;
+            self.inspector_cache = Some((key, self.item_lines()));
+        }
+        let mut out = self
+            .inspector_cache
+            .as_ref()
+            .map_or_else(Vec::new, |(_, lines)| lines.clone());
         if let Some(flow) = &self.flow {
             out.extend(flow_lines(flow, self.phys.is_some()));
         }
@@ -550,7 +628,11 @@ impl App {
                     Span::styled(format!("{:<7}", hit.kind), Style::new().fg(MUTED)),
                     Span::raw(hit.label.clone()),
                     Span::styled(
-                        format!("  {}", self.path_label(&hit.path.0)),
+                        if hit.physical() {
+                            String::new()
+                        } else {
+                            format!("  {}", self.path_label(&hit.path.0))
+                        },
                         Style::new().fg(MUTED),
                     ),
                 ]))
@@ -826,8 +908,9 @@ fn phys_net_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
     ]
 }
 
-fn render_help(frame: &mut Frame) {
+fn render_help(frame: &mut Frame, scroll: &mut Scroll) {
     let area = centered(frame.area(), 60, HELP.len() as u16 + 2);
+    scroll.fit(HELP.len(), area.height.saturating_sub(2));
     let lines: Vec<Line> = HELP
         .iter()
         .map(|(keys, what)| {
@@ -837,15 +920,60 @@ fn render_help(frame: &mut Frame) {
             ])
         })
         .collect();
+    let mut block = Block::bordered()
+        .title(" Keys ")
+        .border_style(Style::new().fg(ACCENT));
+    if scroll.max > 0 {
+        block = block.title_bottom(" j/k: Scroll ");
+    }
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(lines).block(
-            Block::bordered()
-                .title(" Keys ")
-                .border_style(Style::new().fg(ACCENT)),
-        ),
+        Paragraph::new(lines).scroll((scroll.at, 0)).block(block),
         area,
     );
+}
+
+/// `lines` broken into rows of `width` columns, after a space where one
+/// fits, so a scrolled panel knows its height.
+fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    let width = usize::from(width.max(1));
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.width() <= width {
+            out.push(line);
+            continue;
+        }
+        let cells: Vec<(char, Style, usize)> = line
+            .spans
+            .iter()
+            .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
+            .map(|(c, style)| (c, style, Span::raw(c.to_string()).width()))
+            .collect();
+        let mut start = 0;
+        while start < cells.len() {
+            let (mut end, mut used) = (start, 0);
+            while end < cells.len() && (end == start || used + cells[end].2 <= width) {
+                used += cells[end].2;
+                end += 1;
+            }
+            if end < cells.len()
+                && cells[end].0 != ' '
+                && let Some(space) = (start + 1..end).rev().find(|&i| cells[i].0 == ' ')
+            {
+                end = space + 1;
+            }
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for &(c, style, _) in &cells[start..end] {
+                match spans.last_mut() {
+                    Some(span) if span.style == style => span.content.to_mut().push(c),
+                    _ => spans.push(Span::styled(c.to_string(), style)),
+                }
+            }
+            out.push(Line::from(spans).style(line.style));
+            start = end;
+        }
+    }
+    out
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {

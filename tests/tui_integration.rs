@@ -601,3 +601,87 @@ fn reloading_an_empty_design_keeps_the_view() {
     assert_eq!(h.app.camera, camera);
     assert_eq!(h.canvas_text(), canvas);
 }
+
+fn view_centre(camera: &Camera, canvas: Rect) -> (f64, f64) {
+    let c = camera
+        .viewport_aabb(f64::from(canvas.width), f64::from(canvas.height))
+        .center();
+    (c.x, c.y)
+}
+
+#[test]
+fn narrow_terminals_fold_the_side_columns_until_tab_reaches_them() {
+    let mut h = Harness::new(parse("04_rv32i_mini", None));
+    h.draw();
+    let (zoom, centre) = (
+        h.app.camera.zoom,
+        view_centre(&h.app.camera, h.app.canvas()),
+    );
+    let same_view = |h: &Harness| {
+        let (x, y) = view_centre(&h.app.camera, h.app.canvas());
+        h.app.camera.zoom == zoom && (x - centre.0).abs() < 1e-6 && (y - centre.1).abs() < 1e-6
+    };
+    // Below 110 columns the side columns narrow; below 80 they fold away.
+    h.term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    h.draw();
+    assert_eq!(h.app.canvas(), Rect::new(23, 2, 48, 26));
+    assert!(same_view(&h), "a resize keeps the view");
+    h.term = Terminal::new(TestBackend::new(70, 30)).unwrap();
+    let screen = h.draw();
+    assert_eq!(h.app.canvas(), Rect::new(1, 2, 68, 26));
+    assert!(!screen.contains("Hierarchy") && !screen.contains("Inspector"));
+    // Tab still reaches each folded panel, which opens while it has focus.
+    let screen = h.key(KeyCode::Tab);
+    assert_eq!(h.app.focus, Focus::Hierarchy);
+    assert!(
+        screen.contains("Hierarchy") && screen.contains("u_core"),
+        "{screen}"
+    );
+    assert_eq!(h.app.canvas(), Rect::new(29, 2, 40, 26));
+    let screen = h.key(KeyCode::Tab);
+    assert_eq!(h.app.focus, Focus::Inspector);
+    assert!(screen.contains("Inspector") && !screen.contains("Hierarchy"));
+    assert_eq!(h.app.canvas(), Rect::new(1, 2, 32, 26));
+    h.key(KeyCode::Tab);
+    assert_eq!(h.app.canvas(), Rect::new(1, 2, 68, 26));
+    assert!(same_view(&h), "folding panels keeps the view");
+}
+
+#[test]
+fn inspector_and_help_scroll_to_their_last_wrapped_line() {
+    let mut h = Harness::new(parse("04_rv32i_mini", None));
+    h.term = Terminal::new(TestBackend::new(120, 16)).unwrap();
+    h.draw();
+    h.click_instance("u_core");
+    // The Inspector column, inside its border.
+    let rows = Rect::new(85, 2, 34, 12);
+    let inspector = |h: &Harness| text(h.term.backend().buffer(), rows);
+    h.key(KeyCode::Tab);
+    h.key(KeyCode::Tab);
+    assert_eq!(h.app.focus, Focus::Inspector);
+    let first = inspector(&h);
+    assert!(first.contains("Instance u_core"), "{first}");
+    h.key(KeyCode::End);
+    let last = inspector(&h);
+    assert_ne!(last, first);
+    assert!(
+        !last.lines().last().unwrap().trim().is_empty(),
+        "the last wrapped line ends the panel\n{last}"
+    );
+    h.key(KeyCode::Char('j'));
+    assert_eq!(inspector(&h), last, "no scrolling past the end");
+    h.key(KeyCode::Home);
+    assert_eq!(inspector(&h), first);
+
+    // 24 rows show the first help page as before, and scroll to the rest.
+    h.term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    h.key(KeyCode::Esc);
+    let screen = h.key(KeyCode::Char('?'));
+    assert!(screen.contains("Pan (k pans up)") && screen.contains("j/k: Scroll"));
+    assert!(!screen.contains("Search its cells and nets"), "{screen}");
+    let screen = h.key(KeyCode::End);
+    assert!(screen.contains("Search its cells and nets"), "{screen}");
+    assert!(!screen.contains("Pan (k pans up)"));
+    h.key(KeyCode::Esc);
+    assert!(h.app.modal.is_none());
+}
