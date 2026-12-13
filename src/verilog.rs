@@ -828,15 +828,18 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
     }
 }
 
-/// The kinds of the built-in gates. Those without a symbol of their own keep
-/// their name on a generic cell rather than lose the inversion.
+/// The kinds of the built-in gates. `buf` has no symbol of its own and keeps
+/// its name on a generic cell.
 fn gate_kind(name: &str) -> Option<GateKind> {
     Some(match name {
         "and" => GateKind::And,
         "or" => GateKind::Or,
         "xor" => GateKind::Xor,
         "not" => GateKind::Not,
-        "nand" | "nor" | "xnor" | "buf" => GateKind::Other,
+        "nand" => GateKind::Nand,
+        "nor" => GateKind::Nor,
+        "xnor" => GateKind::Xnor,
+        "buf" => GateKind::Other,
         _ => return None,
     })
 }

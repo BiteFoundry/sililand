@@ -92,10 +92,12 @@ pub fn run_routing(
     let never = AtomicBool::new(false);
     run_routing_cancelable(netlist, fp, placement, start_step, &never, emit)
         .expect("never cancelled")
+        .0
 }
 
-/// [`run_routing`] that returns `None` once `cancel` is set, checked before
-/// each net and every [`CANCEL_EVERY`] A* pops.
+/// [`run_routing`] that also returns the step after its last `Routing` frame,
+/// or `None` once `cancel` is set, checked before each net and every
+/// [`CANCEL_EVERY`] A* pops.
 pub(crate) fn run_routing_cancelable(
     netlist: &PnrNetlist,
     fp: &Floorplan,
@@ -103,7 +105,7 @@ pub(crate) fn run_routing_cancelable(
     start_step: u32,
     cancel: &AtomicBool,
     emit: &mut impl FnMut(PnrFrame),
-) -> Option<RoutingResult> {
+) -> Option<(RoutingResult, u32)> {
     let nets = &netlist.nets;
     let (w, h) = (fp.die_w + 1, fp.die_h + 1);
     let plane = usize::try_from(w)
@@ -230,10 +232,10 @@ pub(crate) fn run_routing_cancelable(
         order.retain(|n| !failed.contains(n));
         order.splice(0..0, failed);
     }
-    Some(
-        best.filter(|_| best_failed < last_failed)
-            .unwrap_or_else(|| router.result(cong_rows)),
-    )
+    let result = best
+        .filter(|_| best_failed < last_failed)
+        .unwrap_or_else(|| router.result(cong_rows));
+    Some((result, start_step + frames))
 }
 
 /// The order in which a net joins its terminal sites: the first seeds the
@@ -571,6 +573,9 @@ impl Router<'_> {
             cong_cols: self.cong_cols,
             cong_rows,
             cong_tile: CONG_TILE,
+            unrouted_nets: (0..self.routes.len())
+                .filter(|&n| self.routes[n].is_none())
+                .collect(),
         }
     }
 }

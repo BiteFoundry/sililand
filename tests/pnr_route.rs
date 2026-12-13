@@ -1,13 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::{DesignRef, InstanceId, ModuleId, NetId, PortDir, PortId};
+use sililand::pnr::floorplan::build_floorplan;
+use sililand::pnr::netlist::from_module;
 use sililand::pnr::route::run_routing;
 use sililand::pnr::{
-    CellKind, Floorplan, Placement, PnrCell, PnrFrame, PnrNet, PnrNetlist, PnrPin, PnrStage,
-    RoutingResult, Terminal, frame_to_scene, terminal_pos,
+    CellKind, Floorplan, Placement, PnrCell, PnrConfig, PnrFrame, PnrNet, PnrNetlist, PnrPin,
+    PnrStage, RoutingResult, Terminal, frame_to_scene, run_steps, run_steps_cancelable,
+    terminal_pos,
 };
-use sililand::scene::{LayerId, MarkerKind, Primitive, Rgba, Scene};
+use sililand::scene::{Aabb, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene};
+use sililand::yosys::parse_yosys_json;
 
 const M: ModuleId = ModuleId(0);
 type Node = (i32, i32, u8);
@@ -194,6 +200,16 @@ fn assert_valid_partial_routing(
     let routed: HashSet<usize> = r.segments.iter().map(|s| s.net).collect();
     assert_eq!(routed.len(), r.routed_nets);
     check_routing(nl, fp, placement, r, &|n| routed.contains(&n));
+}
+
+/// The snapshot lists as unrouted exactly the nets it has no metal for.
+fn assert_unrouted_nets_lack_metal(r: &RoutingResult) {
+    let metal: HashSet<usize> = (r.segments.iter().map(|s| s.net))
+        .chain(r.vias.iter().map(|v| v.net))
+        .collect();
+    let unrouted: Vec<usize> = (0..r.total_nets).filter(|n| !metal.contains(n)).collect();
+    assert_eq!(r.unrouted_nets, unrouted);
+    assert_eq!(r.routed_nets + r.unrouted_nets.len(), r.total_nets);
 }
 
 fn check_routing(
@@ -386,8 +402,11 @@ fn reused_search_buffers_and_bfs_fail_fast_route_exactly_as_before() {
         let (nl, fp, placement) = random_pins(seed * 7919 + w as u64, w, h, nets);
         let (r, _) = route(&nl, &fp, &placement);
         assert_eq!(r.routed_nets, nets);
+        assert!(r.unrouted_nets.is_empty());
         assert_valid_routing(&nl, &fp, &placement, &r);
-        assert_eq!(fnv(&format!("{r:?}")), digest, "{w} x {h}, seed {seed}");
+        // The digests predate `unrouted_nets`; the routing they pin is unchanged.
+        let text = format!("{r:?}").replace(", unrouted_nets: []", "");
+        assert_eq!(fnv(&text), digest, "{w} x {h}, seed {seed}");
     }
 }
 
@@ -400,6 +419,10 @@ fn congested_routing_keeps_its_best_pass() {
         assert_valid_partial_routing(&nl, &fp, &placement, &r);
         for f in &frames {
             assert!(f.routing.as_ref().unwrap().routed_nets <= r.routed_nets);
+        }
+        // Each frame and the kept best pass list the nets of their own snapshot.
+        for routing in frames.iter().filter_map(|f| f.routing.as_ref()).chain([&r]) {
+            assert_unrouted_nets_lack_metal(routing);
         }
         counts.push(r.routed_nets);
     }
@@ -466,8 +489,179 @@ fn empty_netlist_routes_nothing() {
     };
     let (r, frames) = route(&nl, &fp, &placement);
     assert_eq!((r.routed_nets, r.total_nets), (0, 0));
-    assert!(r.segments.is_empty() && r.vias.is_empty());
+    assert!(r.segments.is_empty() && r.vias.is_empty() && r.unrouted_nets.is_empty());
     assert!(frames.is_empty());
+}
+
+/// Placement, routing and `Done` number their frames without a gap, also
+/// when there is nothing to route.
+#[test]
+fn done_follows_the_last_frame_step() {
+    for with_nets in [true, false] {
+        let (mut nl, ..) = crossing_design();
+        if !with_nets {
+            nl.nets.clear();
+        }
+        let fp = build_floorplan(&nl, 0.6);
+        let mut frames = Vec::new();
+        let done = run_steps(&nl, &fp, PnrConfig::default(), |f| frames.push(f));
+        assert_eq!(frames.last(), Some(&done));
+        assert_eq!(done.stage, PnrStage::Done);
+        let routing = frames
+            .iter()
+            .filter(|f| f.stage == PnrStage::Routing)
+            .count();
+        assert_eq!(routing > 0, with_nets);
+        let placed = frames.len() - routing - 1;
+        let steps: Vec<u32> = frames[placed - 1..].iter().map(|f| f.step).collect();
+        let first = steps[0];
+        assert_eq!(
+            steps,
+            (first..first + steps.len() as u32).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn cancelling_during_routing_returns_none_without_done() {
+    let (nl, ..) = crossing_design();
+    let fp = build_floorplan(&nl, 0.6);
+    let cancel = AtomicBool::new(false);
+    let mut stages = Vec::new();
+    let done = run_steps_cancelable(&nl, &fp, PnrConfig::default(), &cancel, |f| {
+        stages.push(f.stage);
+        cancel.store(f.stage == PnrStage::Routing, Ordering::Relaxed);
+    });
+    assert_eq!(done, None);
+    assert_eq!(stages.last(), Some(&PnrStage::Routing));
+    assert_eq!(
+        stages.iter().filter(|&&s| s == PnrStage::Routing).count(),
+        1
+    );
+}
+
+/// Nets routing has not connected keep their flylines next to the metal, in
+/// every `Routing` frame and in the kept best pass.
+#[test]
+fn unrouted_nets_draw_flylines_next_to_the_metal() {
+    let (nl, fp, placement) = random_pins(16, 16, 10, 30);
+    let (r, frames) = route(&nl, &fp, &placement);
+    assert!(!r.unrouted_nets.is_empty());
+    for routing in frames.into_iter().filter_map(|f| f.routing).chain([r]) {
+        let scene = frame_to_scene(&nl, &fp, &frame(&placement, Some(routing.clone())));
+        let m1 = items(&scene, LayerId::METAL1);
+        let flylines: usize = (routing.unrouted_nets.iter())
+            .map(|&n| nl.nets[n].terminals.len() - 1)
+            .sum();
+        let metal = routing.segments.iter().filter(|s| s.layer == 0).count();
+        assert_eq!(m1.len(), metal + flylines);
+        for &n in &routing.unrouted_nets {
+            assert!(
+                m1.iter()
+                    .any(|i| i.design_ref == Some(nl.nets[n].design_ref))
+            );
+        }
+    }
+}
+
+/// A tile's heat is its share of the nodes it holds on the three layers; the
+/// tiles on the far edges hold only the grid nodes inside the die.
+#[test]
+fn congestion_heat_is_the_share_of_tile_capacity() {
+    // 13 x 9 grid nodes: 4 x 3 tiles, the last column and row one node wide.
+    let fp = floorplan(12, 8, Vec::new());
+    let mut congestion = vec![0; 12];
+    (congestion[0], congestion[1], congestion[11]) = (1, 24, 3);
+    let routing = RoutingResult {
+        segments: Vec::new(),
+        vias: Vec::new(),
+        routed_nets: 0,
+        total_nets: 0,
+        wirelength: 0,
+        congestion,
+        cong_cols: 4,
+        cong_rows: 3,
+        cong_tile: 4,
+        unrouted_nets: Vec::new(),
+    };
+    let placement = Placement {
+        cell_pos: Vec::new(),
+        hpwl: 0.0,
+    };
+    let nl = netlist(Vec::new(), Vec::new(), Vec::new());
+    let scene = frame_to_scene(&nl, &fp, &frame(&placement, Some(routing)));
+    let tiles: Vec<_> = items(&scene, LayerId::CONGESTION)
+        .iter()
+        .map(|i| match i.primitive {
+            Primitive::Rect {
+                min, max, stroke, ..
+            } => ((min.x, min.y, max.x, max.y), (stroke.r, stroke.g, stroke.b)),
+            _ => panic!("congestion tile is not a Rect"),
+        })
+        .collect();
+    assert_eq!(
+        tiles,
+        [
+            ((-0.5, -0.5, 3.5, 3.5), (10, 255, 0)),
+            ((3.5, -0.5, 7.5, 3.5), (255, 255, 0)),
+            ((11.5, 7.5, 12.5, 8.5), (255, 0, 0)),
+        ]
+    );
+}
+
+/// A black box's inout pins: one per net, on the output (bottom) and input
+/// (top) edges in turn.
+#[test]
+fn black_box_inouts_get_one_pin_per_net_on_alternating_edges() {
+    let json = r#"{"modules": {"top": {
+        "ports": {
+            "a": {"direction": "input", "bits": [2]},
+            "b": {"direction": "input", "bits": [3]},
+            "y": {"direction": "output", "bits": [4]}
+        },
+        "cells": {"u": {"type": "ext", "connections": {"A": [2], "B": [3], "C": [2], "D": [4]}}}
+    }}}"#;
+    let path = std::env::temp_dir().join(format!("sililand-pnr-bb-{}.json", std::process::id()));
+    fs::write(&path, json).unwrap();
+    let design = parse_yosys_json(&path, None).unwrap();
+    fs::remove_file(&path).unwrap();
+    let nl = from_module(&design, ModuleId(0));
+    let names: Vec<&str> = nl.nets.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["a", "b", "y"]);
+    let pins: Vec<Vec<(i32, i32)>> = (nl.nets.iter())
+        .map(|n| {
+            (n.terminals.iter())
+                .filter_map(|t| match *t {
+                    Terminal::CellPin {
+                        offset_x, offset_y, ..
+                    } => Some((offset_x, offset_y)),
+                    Terminal::IoPin { .. } => None,
+                })
+                .collect()
+        })
+        .collect();
+    let w = nl.cells[0].width;
+    assert_eq!(pins, [vec![(w - 1, 4)], vec![(1, 0)], vec![(w - 3, 4)]]);
+}
+
+/// 5% padding on each side of a 0.5 µm cell; only an empty axis falls back
+/// to 4 units; fit and zoom stop at the same limit.
+#[test]
+fn fit_to_pads_sub_micron_bounds_in_proportion() {
+    let mut camera = Camera::default();
+    camera.fit_to(Aabb::new(0.0, 0.0, 0.5, 0.5), 100.0, 40.0);
+    assert!((camera.zoom - 40.0 / 0.55).abs() < 1e-9, "{}", camera.zoom);
+    let (sx, sy) = camera.world_to_screen(Point::new(0.25, 0.25));
+    assert!((sx - 50.0).abs() < 1e-9 && (sy - 20.0).abs() < 1e-9);
+
+    camera.fit_to(Aabb::new(0.0, 3.0, 10.0, 3.0), 100.0, 40.0);
+    assert!((camera.zoom - 100.0 / 11.0).abs() < 1e-9, "{}", camera.zoom);
+
+    camera.fit_to(Aabb::new(0.0, 0.0, 1e-6, 1e-6), 100.0, 40.0);
+    let limit = camera.zoom;
+    assert!(limit.is_finite() && limit > 40.0 / 0.55);
+    camera.zoom_at(10.0, 50.0, 20.0);
+    assert_eq!(camera.zoom, limit);
 }
 
 fn frame(placement: &Placement, routing: Option<RoutingResult>) -> PnrFrame {

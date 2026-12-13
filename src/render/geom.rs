@@ -53,9 +53,15 @@ pub fn gate_outline(kind: GateKind, min: Point, max: Point) -> Vec<Vec<Point>> {
         }
         GateKind::Mux => vec![closed(&[(0.0, 0.0), (1.0, 0.2), (1.0, 0.8), (0.0, 1.0)])],
         GateKind::Dff => vec![box_(), vec![at(0.0, 0.6), at(0.15, 0.7), at(0.0, 0.8)]],
-        GateKind::Add | GateKind::Sub | GateKind::Eq | GateKind::Mem | GateKind::Other => {
-            vec![box_()]
-        }
+        GateKind::Add
+        | GateKind::Sub
+        | GateKind::Eq
+        | GateKind::Mem
+        | GateKind::Other
+        | GateKind::Nand
+        | GateKind::Nor
+        | GateKind::Xnor
+        | GateKind::Cmp => vec![box_()],
     }
 }
 
@@ -164,7 +170,7 @@ pub fn marker_outline(pos: Point, kind: MarkerKind) -> (Vec<Point>, bool) {
 mod tests {
     use super::*;
 
-    const KINDS: [GateKind; 11] = [
+    const KINDS: [GateKind; 15] = [
         GateKind::And,
         GateKind::Or,
         GateKind::Xor,
@@ -176,6 +182,10 @@ mod tests {
         GateKind::Eq,
         GateKind::Mem,
         GateKind::Other,
+        GateKind::Nand,
+        GateKind::Nor,
+        GateKind::Xnor,
+        GateKind::Cmp,
     ];
 
     #[test]
