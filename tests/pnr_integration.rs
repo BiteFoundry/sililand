@@ -395,7 +395,7 @@ fn v_switches_views_keeping_selection_and_per_view_layers() {
     assert_eq!(h.app.view_mode(), ViewMode::Schematic);
     h.key('n');
     let sel = h.app.selected.unwrap();
-    assert!(matches!(sel, DesignRef::Instance(_)));
+    assert!(matches!(sel, DesignRef::Instance(..)));
     h.key('3');
     assert!(!h.app.scene.layer_visible(LayerId::WIRES));
 
@@ -480,7 +480,7 @@ fn drilling_into_u_core_drops_the_parent_run() {
         .find(|i| i.name == "u_core")
         .unwrap()
         .id;
-    h.app.selected = Some(DesignRef::Instance(u_core));
+    h.app.selected = Some(DesignRef::Instance(top, u_core));
     h.press(KeyCode::Enter);
     assert_eq!(h.app.module_id(), core);
     assert_eq!(h.app.pnr().unwrap().netlist.module_id, core);
@@ -504,7 +504,7 @@ fn drilling_into_u_core_drops_the_parent_run() {
     assert_eq!(h.app.module_id(), top);
     assert_eq!(h.app.pnr().unwrap().netlist.module_id, top);
     assert_eq!(h.app.scene.module_id, top);
-    assert_eq!(h.app.selected, Some(DesignRef::Instance(u_core)));
+    assert_eq!(h.app.selected, Some(DesignRef::Instance(top, u_core)));
 }
 
 #[test]

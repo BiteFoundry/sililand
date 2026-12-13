@@ -114,7 +114,7 @@ impl Harness {
             .iter()
             .find(|i| i.name == name)
             .unwrap();
-        let r = DesignRef::Instance(inst.id);
+        let r = DesignRef::Instance(self.app.module_id(), inst.id);
         let item = self
             .app
             .scene
@@ -425,7 +425,7 @@ fn rv32i_mini_phase1_dod() {
 
     // n / N step through the selectable items, instances first.
     h.key(KeyCode::Char('n'));
-    assert!(matches!(h.app.selected, Some(DesignRef::Instance(_))));
+    assert!(matches!(h.app.selected, Some(DesignRef::Instance(..))));
     let first = h.app.selected;
     h.key(KeyCode::Char('n'));
     h.key(KeyCode::Char('N'));

@@ -61,15 +61,15 @@ impl BitRange {
 
     pub fn width(&self) -> Option<u32> {
         match (self.msb, self.lsb) {
-            (Some(m), Some(l)) => Some((m - l).unsigned_abs() + 1),
+            (Some(m), Some(l)) => m.abs_diff(l).checked_add(1),
             _ => None,
         }
     }
 
     pub fn is_bus(&self) -> bool {
-        match self.width() {
-            Some(w) => w > 1,
-            None => self.expr.is_some(),
+        match (self.msb, self.lsb) {
+            (Some(m), Some(l)) => m != l,
+            _ => self.expr.is_some(),
         }
     }
 
@@ -248,7 +248,7 @@ impl HierarchyPath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DesignRef {
     Module(ModuleId),
-    Instance(InstanceId),
+    Instance(ModuleId, InstanceId),
     Port(ModuleId, PortId),
     Net(ModuleId, NetId),
     PhysicalCell(u32),
@@ -276,5 +276,24 @@ impl Design {
             .first()
             .copied()
             .or_else(|| self.modules.first().map(|m| m.id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bit_range_width_handles_signed_and_u32_overflow() {
+        assert_eq!(BitRange::numeric(7, 0).width(), Some(8));
+        assert_eq!(BitRange::numeric(0, 7).width(), Some(8));
+        assert_eq!(BitRange::numeric(5, 5).width(), Some(1));
+        assert!(!BitRange::numeric(5, 5).is_bus());
+        assert_eq!(BitRange::numeric(i32::MAX, -1).width(), Some(2_147_483_649));
+        assert!(BitRange::numeric(i32::MAX, -1).is_bus());
+        assert_eq!(BitRange::numeric(i32::MAX, i32::MIN).width(), None);
+        assert_eq!(BitRange::numeric(i32::MIN, i32::MAX).width(), None);
+        assert!(BitRange::numeric(i32::MAX, i32::MIN).is_bus());
+        assert!(BitRange::from_expr("W-1:0").is_bus());
     }
 }

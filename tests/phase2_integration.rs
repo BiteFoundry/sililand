@@ -88,7 +88,7 @@ impl Harness {
         let selected = self.app.module().instances.iter().find(|i| i.name == name);
         assert_eq!(
             self.app.selected,
-            selected.map(|i| DesignRef::Instance(i.id)),
+            selected.map(|i| DesignRef::Instance(self.app.module_id(), i.id)),
             "{name}"
         );
     }
@@ -173,7 +173,7 @@ fn primitive_gates_are_leaves() {
     }
     h.key(KeyCode::Enter);
     assert_eq!(h.app.breadcrumb(), "alu_gates");
-    assert!(matches!(h.app.selected, Some(DesignRef::Instance(_))));
+    assert!(matches!(h.app.selected, Some(DesignRef::Instance(..))));
 }
 
 #[test]

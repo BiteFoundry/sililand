@@ -7,7 +7,7 @@ use std::time::Instant;
 use gds21::{GdsElement, GdsLibrary, GdsPoint};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use sililand::ir::{DesignRef, InstanceId};
+use sililand::ir::{DesignRef, InstanceId, ModuleId};
 use sililand::phys::{
     Affine2d, CellRef, CrossProbeMap, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta,
     PhysGeom, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
@@ -429,10 +429,16 @@ fn rotated_sref_and_placement_refs_resolve_without_touching_cells() {
     assert_eq!(count(&scene, DesignRef::PhysicalNet(5)), 2, "own ref wins");
 
     let mut xprobe = CrossProbeMap::default();
-    xprobe.insert_phys(PhysRef::Component(8), DesignRef::Instance(InstanceId(3)));
+    xprobe.insert_phys(
+        PhysRef::Component(8),
+        DesignRef::Instance(ModuleId(0), InstanceId(3)),
+    );
     let scene = chip.query_viewport(chip.bounds, 4.0, None, Some(&xprobe));
     assert_eq!(count(&scene, DesignRef::PhysicalCell(7)), 1);
-    assert_eq!(count(&scene, DesignRef::Instance(InstanceId(3))), 1);
+    assert_eq!(
+        count(&scene, DesignRef::Instance(ModuleId(0), InstanceId(3))),
+        1
+    );
     assert_eq!(count(&scene, DesignRef::PhysicalNet(5)), 2);
     for (a, b) in before.iter().zip(&chip.cells) {
         assert_eq!(a.shapes, b.shapes);
@@ -602,7 +608,7 @@ fn bounds_of_finds_off_screen_components_and_nets() {
     assert_eq!(chip.bounds_of(DesignRef::PhysicalNet(9), None), None);
     assert_eq!(chip.bounds_of(DesignRef::PhysicalCell(2), None), None);
 
-    let rtl = DesignRef::Instance(InstanceId(2));
+    let rtl = DesignRef::Instance(ModuleId(0), InstanceId(2));
     assert_eq!(chip.bounds_of(rtl, None), None);
     let mut xprobe = CrossProbeMap::default();
     xprobe

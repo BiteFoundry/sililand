@@ -38,7 +38,10 @@ impl CrossProbeMap {
         for comp in &layout.components {
             let name = plain(&comp.inst_name);
             if let Some(&id) = insts.get(&name) {
-                map.link(PhysRef::Component(comp.id), DesignRef::Instance(id));
+                map.link(
+                    PhysRef::Component(comp.id),
+                    DesignRef::Instance(module_id, id),
+                );
                 continue;
             }
             let mut hits = name
@@ -49,7 +52,7 @@ impl CrossProbeMap {
             }
         }
         for (id, comps) in by_suffix {
-            let rtl = DesignRef::Instance(id);
+            let rtl = DesignRef::Instance(module_id, id);
             if let [comp] = comps[..]
                 && !map.rtl_to_phys.contains_key(&rtl)
             {

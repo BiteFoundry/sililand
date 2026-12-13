@@ -512,6 +512,7 @@ echo "[librelane] Flow complete."
     let top = h.app.top;
     let module = h.app.module();
     let u_alu = DesignRef::Instance(
+        top,
         module
             .instances
             .iter()

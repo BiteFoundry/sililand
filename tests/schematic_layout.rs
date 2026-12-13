@@ -441,7 +441,7 @@ fn alu_hierarchy_columns_buses_and_feedback() {
     let design = alu_design(false);
     let scene = layout_module(&design, ModuleId(0));
     let top = design.module(ModuleId(0));
-    let inst = |i: u32| rect_of(&scene, DesignRef::Instance(InstanceId(i)));
+    let inst = |i: u32| rect_of(&scene, DesignRef::Instance(ModuleId(0), InstanceId(i)));
     let (dec, rf, alu) = (inst(0), inst(1), inst(2));
 
     // Signal flow left to right: decoder -> regfile -> alu; drillable boxes.
@@ -498,7 +498,7 @@ fn blackbox_instance_pins_take_sides_from_connectivity() {
     let design = alu_design(true);
     let scene = layout_module(&design, ModuleId(0));
     let top = design.module(ModuleId(0));
-    let (dec, double) = rect_of(&scene, DesignRef::Instance(InstanceId(0)));
+    let (dec, double) = rect_of(&scene, DesignRef::Instance(ModuleId(0), InstanceId(0)));
     assert!(!double, "BlackBox is not drillable");
     // instr is driven by a module input -> load on the left; alu_op has no
     // known driver -> the decoder drives it from the right.
@@ -509,7 +509,7 @@ fn blackbox_instance_pins_take_sides_from_connectivity() {
     };
     assert!(touches("instr", dec.min_x));
     assert!(touches("alu_op", dec.max_x));
-    let rf = rect_of(&scene, DesignRef::Instance(InstanceId(1))).0;
+    let rf = rect_of(&scene, DesignRef::Instance(ModuleId(0), InstanceId(1))).0;
     assert!(dec.max_x < rf.min_x);
     assert!(labels(&scene).contains(&"#0".to_string()));
 }
@@ -551,10 +551,10 @@ fn hit_test_finds_instances_and_nets() {
     let scene = layout_module(&design, ModuleId(0));
     let top = design.module(ModuleId(0));
 
-    let (alu, _) = rect_of(&scene, DesignRef::Instance(InstanceId(2)));
+    let (alu, _) = rect_of(&scene, DesignRef::Instance(ModuleId(0), InstanceId(2)));
     assert_eq!(
         scene.hit_test(alu.center(), 0.5),
-        Some(DesignRef::Instance(InstanceId(2)))
+        Some(DesignRef::Instance(ModuleId(0), InstanceId(2)))
     );
 
     let zero = net(top, "zero_flag");
@@ -584,8 +584,8 @@ fn scene_digest(design: &Design) -> u64 {
         })
 }
 
-/// Pins every scene, item order included, to the output of the layout before
-/// its hot spots were made linear.
+/// Pins every scene, item order included, to the output of the layout
+/// (updated for `DesignRef::Instance(ModuleId, InstanceId)`).
 #[test]
 fn fixture_scenes_match_pinned_digests() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
@@ -618,13 +618,13 @@ fn fixture_scenes_match_pinned_digests() {
         digests,
         [
             "677fb80415bfb5c7",
-            "4ecf2a68e2cc43dd",
-            "41ff20a90dd25a2d",
-            "9d30b1133773a824",
-            "e4a9aba25fd5074f",
-            "97cd0772812106a4",
-            "c12d04480f32258b",
-            "98a6c4b4c8cb180e",
+            "330b2f79ab25ea58",
+            "29f501a7139c528a",
+            "656e132bd7635008",
+            "bdf3c42be19e09e3",
+            "7485b03d754e9d10",
+            "672d73f61ad192b9",
+            "ba879f34d28f484c",
             "e96b8542c1476c18",
             "c80cd08e0c523db3",
         ]
@@ -676,7 +676,7 @@ fn fifty_thousand_column_chain_lays_out() {
     let scene = layout_module(&design, ModuleId(0));
     let boxes: Vec<Aabb> = rects(&scene)
         .into_iter()
-        .filter(|r| matches!(r.0, Some(DesignRef::Instance(_))))
+        .filter(|r| matches!(r.0, Some(DesignRef::Instance(..))))
         .map(|r| r.1)
         .collect();
     assert_eq!(boxes.len(), N);

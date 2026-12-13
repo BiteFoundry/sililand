@@ -162,7 +162,10 @@ fn alu_hier_maps_positional_named_and_assign_pins() {
         DesignRef::Net(nl.module_id, result_out)
     );
     for (i, inst) in m.instances.iter().enumerate() {
-        assert_eq!(nl.cells[i].design_ref, DesignRef::Instance(inst.id));
+        assert_eq!(
+            nl.cells[i].design_ref,
+            DesignRef::Instance(nl.module_id, inst.id)
+        );
         assert!(nl.cells[i].color.a < 255);
     }
 

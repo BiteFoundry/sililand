@@ -987,7 +987,7 @@ impl App {
     }
 
     fn drill_down(&mut self) {
-        let Some(DesignRef::Instance(id)) = self.selected else {
+        let Some(DesignRef::Instance(_, id)) = self.selected else {
             return;
         };
         let inst = self.module().instance(id);
@@ -1011,7 +1011,7 @@ impl App {
         let mut path = self.path.clone();
         if let Some(id) = path.pop() {
             self.goto(path, None);
-            self.selected = Some(DesignRef::Instance(id));
+            self.selected = Some(DesignRef::Instance(self.module_id(), id));
         }
     }
 
@@ -1021,7 +1021,7 @@ impl App {
             Some((last, parent)) if self.rtl().module(self.module_at(&path)).kind.is_leaf() => {
                 self.goto(
                     HierarchyPath(parent.to_vec()),
-                    Some(DesignRef::Instance(*last)),
+                    Some(DesignRef::Instance(self.module_at(parent), *last)),
                 );
             }
             _ => self.goto(HierarchyPath(path), None),
@@ -1054,7 +1054,7 @@ impl App {
             .filter(|r| seen.insert(*r))
             .collect();
         refs.sort_by_key(|r| match r {
-            DesignRef::Instance(_) => 0,
+            DesignRef::Instance(..) => 0,
             DesignRef::Port(..) => 1,
             _ => 2,
         });
@@ -1085,11 +1085,12 @@ impl App {
         }];
         for path in self.hierarchy() {
             if let Some(inst) = self.instance_at(&path) {
+                let parent = &path[..path.len() - 1];
                 out.push(SearchHit {
                     kind: "inst",
                     label: format!("{} : {}", inst.name, inst.module_name),
-                    path: HierarchyPath(path[..path.len() - 1].to_vec()),
-                    target: Some(DesignRef::Instance(inst.id)),
+                    path: HierarchyPath(parent.to_vec()),
+                    target: Some(DesignRef::Instance(self.module_at(parent), inst.id)),
                 });
             }
             let id = self.module_at(&path);

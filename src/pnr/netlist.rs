@@ -47,7 +47,7 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
         ends.sort_by_key(|&(port, _, _)| port);
         let ends = ends.into_iter().map(|(_, is_output, net)| (is_output, net));
         let template = template_for(child.kind, child.ports.len());
-        let design_ref = DesignRef::Instance(inst.id);
+        let design_ref = DesignRef::Instance(module_id, inst.id);
         let cell = add_cell(
             &mut terminals,
             cells.len(),

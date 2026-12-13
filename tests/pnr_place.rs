@@ -15,7 +15,7 @@ fn cell(i: usize, width: i32) -> PnrCell {
         width,
         height: 4,
         color: Rgba::rgb(110, 220, 210),
-        design_ref: DesignRef::Instance(InstanceId(i as u32)),
+        design_ref: DesignRef::Instance(ModuleId(0), InstanceId(i as u32)),
     }
 }
 

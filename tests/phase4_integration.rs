@@ -385,8 +385,8 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
     let module = h.app.module();
     let id = |name: &str| module.instances.iter().find(|i| i.name == name).unwrap().id;
     let (u_alu, u_dec) = (
-        DesignRef::Instance(id("u_alu")),
-        DesignRef::Instance(id("u_dec")),
+        DesignRef::Instance(top, id("u_alu")),
+        DesignRef::Instance(top, id("u_dec")),
     );
     let alu_result = DesignRef::Net(top, module.find_net("alu_result").unwrap());
     let has = |scene: &sililand::scene::Scene, r: DesignRef| {

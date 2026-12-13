@@ -16,8 +16,8 @@ const WIRE: Rgba = Rgba::rgb(140, 220, 160);
 const PORT: Rgba = Rgba::rgb(240, 140, 210);
 const TEXT: Rgba = Rgba::rgb(230, 235, 245);
 
-const U_DEC: DesignRef = DesignRef::Instance(InstanceId(0));
-const U_ALU: DesignRef = DesignRef::Instance(InstanceId(1));
+const U_DEC: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(0));
+const U_ALU: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(1));
 const DATA: DesignRef = DesignRef::Net(ModuleId(0), NetId(0));
 const CTRL: DesignRef = DesignRef::Net(ModuleId(0), NetId(1));
 

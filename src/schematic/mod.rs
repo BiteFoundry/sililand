@@ -481,7 +481,7 @@ fn emit_nodes(module_id: ModuleId, nodes: &[Node], scene: &mut Scene) {
             NodeKind::Instance(id, ModuleKind::PrimitiveGate(gate)) => {
                 scene.push(SceneItem {
                     layer: LayerId::BLOCKS,
-                    design_ref: Some(DesignRef::Instance(id)),
+                    design_ref: Some(DesignRef::Instance(module_id, id)),
                     primitive: Primitive::Symbol {
                         min: pt(x0, y0),
                         max: pt(x1, y0 + node.h),
@@ -496,7 +496,7 @@ fn emit_nodes(module_id: ModuleId, nodes: &[Node], scene: &mut Scene) {
             _ => {
                 let (design_ref, stroke, double) = match node.kind {
                     NodeKind::Instance(id, kind) => (
-                        Some(DesignRef::Instance(id)),
+                        Some(DesignRef::Instance(module_id, id)),
                         if kind == ModuleKind::UserModule {
                             BLOCK_COLOR
                         } else {

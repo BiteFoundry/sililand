@@ -24,9 +24,9 @@ const FILL: Rgba = Rgba::rgb(20, 30, 45);
 const YELLOW: Color = Color::Rgb(255, 214, 0);
 const BACKGROUND: Rgba = Rgba::rgb(14, 16, 22);
 
-const U_DEC: DesignRef = DesignRef::Instance(InstanceId(0));
-const U_ALU: DesignRef = DesignRef::Instance(InstanceId(1));
-const G_MUX: DesignRef = DesignRef::Instance(InstanceId(2));
+const U_DEC: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(0));
+const U_ALU: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(1));
+const G_MUX: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(2));
 const DATA: DesignRef = DesignRef::Net(ModuleId(0), NetId(0));
 const CTRL: DesignRef = DesignRef::Net(ModuleId(0), NetId(1));
 
@@ -101,7 +101,7 @@ fn gate(kind: GateKind, min: Point, max: Point, left: &[f64], right: &[f64], id:
     };
     item(
         LayerId::BLOCKS,
-        Some(DesignRef::Instance(InstanceId(id))),
+        Some(DesignRef::Instance(ModuleId(0), InstanceId(id))),
         primitive,
     )
 }

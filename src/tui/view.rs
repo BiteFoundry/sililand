@@ -415,7 +415,7 @@ impl App {
         let module = self.module();
         let mut out = Vec::new();
         match self.selected {
-            Some(DesignRef::Instance(id)) => {
+            Some(DesignRef::Instance(_, id)) => {
                 let inst = module.instance(id);
                 let child = self.rtl().module(inst.module_id);
                 out.push(heading("Instance", &inst.name));

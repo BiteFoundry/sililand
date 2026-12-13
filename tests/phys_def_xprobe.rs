@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sililand::ir::{DesignRef, InstanceId};
+use sililand::ir::{DesignRef, InstanceId, ModuleId};
 use sililand::phys::{
     CrossProbeMap, LefLibrary, PdkPreset, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef,
     PhysicalLayout, load_def, load_lef, world_aabb_to_chip,
@@ -421,8 +421,12 @@ fn cross_probe_maps_alu_top_both_ways() {
 
     let comp = |name: &str| PhysRef::Component(component(&layout, name).id);
     let pnet = |name: &str| PhysRef::Net(net(&layout, name).id);
-    let inst =
-        |name: &str| DesignRef::Instance(top.instances.iter().find(|i| i.name == name).unwrap().id);
+    let inst = |name: &str| {
+        DesignRef::Instance(
+            top_id,
+            top.instances.iter().find(|i| i.name == name).unwrap().id,
+        )
+    };
     let rnet = |name: &str| DesignRef::Net(top_id, top.find_net(name).unwrap());
 
     for name in ["u_dec", "u_rf", "u_alu"] {
@@ -462,8 +466,8 @@ fn cross_probe_maps_alu_top_both_ways() {
 #[test]
 fn cross_probe_map_insert_overwrites_and_resolves_sparse_ids() {
     let (a, b) = (
-        DesignRef::Instance(InstanceId(1)),
-        DesignRef::Instance(InstanceId(2)),
+        DesignRef::Instance(ModuleId(0), InstanceId(1)),
+        DesignRef::Instance(ModuleId(0), InstanceId(2)),
     );
     let mut map = CrossProbeMap::default();
     map.insert_phys(PhysRef::Component(5), a);
@@ -514,8 +518,12 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
     }
     let map = CrossProbeMap::build(&design, top_id, &layout);
 
-    let inst =
-        |name: &str| DesignRef::Instance(top.instances.iter().find(|i| i.name == name).unwrap().id);
+    let inst = |name: &str| {
+        DesignRef::Instance(
+            top_id,
+            top.instances.iter().find(|i| i.name == name).unwrap().id,
+        )
+    };
     // Unique hierarchical suffix and escaped exact name.
     assert_eq!(map.resolve(PhysRef::Component(0)), inst("u_dec"));
     assert_eq!(map.resolve(PhysRef::Component(1)), inst("u_rf"));

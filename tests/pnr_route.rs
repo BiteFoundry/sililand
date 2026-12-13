@@ -39,7 +39,7 @@ fn cell(i: u32, name: &str, template: CellKind, width: i32) -> PnrCell {
             b: 254,
             a: 90,
         },
-        design_ref: DesignRef::Instance(InstanceId(i)),
+        design_ref: DesignRef::Instance(M, InstanceId(i)),
     }
 }
 

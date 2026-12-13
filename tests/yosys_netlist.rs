@@ -86,7 +86,7 @@ fn symbol_of(scene: &Scene, m: &Module, name: &str) -> Symbol {
     let id = inst(m, name).id;
     symbols(scene)
         .into_iter()
-        .find(|s| s.inst == DesignRef::Instance(id))
+        .find(|s| s.inst == DesignRef::Instance(m.id, id))
         .unwrap()
 }
 
@@ -189,9 +189,10 @@ fn assert_gate_pins(design: &Design, module_id: ModuleId, scene: &Scene) {
         .flat_map(|(_, a, b)| [a, b])
         .collect();
     for s in symbols(scene) {
-        let DesignRef::Instance(id) = s.inst else {
+        let DesignRef::Instance(owner, id) = s.inst else {
             panic!("symbol without instance ref")
         };
+        assert_eq!(owner, module_id);
         let i = m.instance(id);
         let child = design.module(i.module_id);
         let wired = |dir: PortDir| {
