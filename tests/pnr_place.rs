@@ -94,15 +94,27 @@ fn run(nl: &PnrNetlist, fp: &Floorplan, seed: u64) -> (Placement, u32, Vec<PnrFr
 
 /// Every cell on a row, inside the Core, no overlap, and unified HPWL.
 fn assert_legal(nl: &PnrNetlist, fp: &Floorplan, p: &Placement) {
-    assert_eq!(p.cell_pos.len(), nl.cells.len());
+    assert_packed(nl, fp, p);
     let right_edge = fp.core_x + fp.core_w;
-    for (i, &(x, y)) in p.cell_pos.iter().enumerate() {
-        assert!(fp.row_ys.contains(&y), "cell {i} off-row at y={y}");
+    for (i, &(x, _)) in p.cell_pos.iter().enumerate() {
         let w = nl.cells[i].width;
         assert!(
-            x >= fp.core_x && x + w <= right_edge,
-            "cell {i} [{x}, {}] outside Core [{}, {right_edge}]",
-            x + w,
+            x + w <= right_edge,
+            "cell {i} [{x}, {}] past the Core's right edge {right_edge}",
+            x + w
+        );
+    }
+}
+
+/// Every cell on a row, right of the Core's left edge, no overlap, and
+/// unified HPWL.
+fn assert_packed(nl: &PnrNetlist, fp: &Floorplan, p: &Placement) {
+    assert_eq!(p.cell_pos.len(), nl.cells.len());
+    for (i, &(x, y)) in p.cell_pos.iter().enumerate() {
+        assert!(fp.row_ys.contains(&y), "cell {i} off-row at y={y}");
+        assert!(
+            x >= fp.core_x,
+            "cell {i} at x={x} left of the Core at {}",
             fp.core_x
         );
     }
@@ -277,6 +289,36 @@ fn row_overflow_falls_back_to_first_fit_decreasing() {
 
     assert_legal(&nl, &fp, &frames[0].placement);
     assert_legal(&nl, &fp, &best);
+}
+
+#[test]
+fn overfilled_rows_stay_right_of_the_core_without_overlap() {
+    // 6 x 10 = 60 units of cells for two rows of 20: rows run past the right
+    // edge, but never past the left one.
+    let (nl, fp) = pulled_to_row0(&[10; 6], 20, 2);
+    let (best, _, frames) = run(&nl, &fp, 42);
+
+    for f in &frames {
+        assert_packed(&nl, &fp, &f.placement);
+    }
+    assert_packed(&nl, &fp, &best);
+}
+
+#[test]
+fn no_rows_lines_cells_up_from_the_core_corner_in_one_frame() {
+    let (nl, fp) = pulled_to_row0(&[4, 6, 8], 48, 0);
+    assert!(fp.row_ys.is_empty());
+    let (placement, next, frames) = run(&nl, &fp, 42);
+
+    assert_eq!(placement.cell_pos, [(6, 6), (10, 6), (16, 6)]);
+    // Pins sit at y = 8; a cell's two nets span 60 - width between them.
+    assert_eq!(placement.hpwl, 162.0);
+    assert_eq!(placement.hpwl, total_hpwl(&nl, &fp, &placement));
+    assert_eq!(next, 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].stage, PnrStage::Floorplan);
+    assert_eq!(frames[0].step, 0);
+    assert_eq!(frames[0].placement, placement);
 }
 
 #[test]

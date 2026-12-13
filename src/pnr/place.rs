@@ -66,8 +66,23 @@ pub(crate) fn run_placement_cancelable(
     emit: &mut impl FnMut(PnrFrame),
 ) -> Option<(Placement, u32)> {
     let n = netlist.cells.len();
-    if n == 0 {
-        let placement = to_placement(netlist, fp, &[]);
+    if n == 0 || fp.row_ys.is_empty() {
+        // Nothing to anneal: the cells sit side by side from the Core corner.
+        let mut x = fp.core_x;
+        let cell_pos = netlist
+            .cells
+            .iter()
+            .map(|c| {
+                let at = (x, fp.core_y);
+                x += c.width;
+                at
+            })
+            .collect();
+        let mut placement = Placement {
+            cell_pos,
+            hpwl: 0.0,
+        };
+        placement.hpwl = total_hpwl(netlist, fp, &placement);
         emit(frame(PnrStage::Floorplan, 0, 0.0, placement.clone()));
         return Some((placement, 1));
     }
@@ -231,6 +246,10 @@ fn legalize(cells: &[PnrCell], fp: &Floorplan, desired: &[Slot]) -> Vec<Slot> {
         for (k, &c) in row.iter().enumerate().rev() {
             xs[k] = xs[k].min(limit - cells[c].width);
             limit = xs[k];
+        }
+        // A row wider than the Core keeps its left edge and runs past the right.
+        if let Some(&first) = xs.first().filter(|&&x| x < fp.core_x) {
+            xs.iter_mut().for_each(|x| *x += fp.core_x - first);
         }
         for (k, &c) in row.iter().enumerate() {
             out[c] = (xs[k], r);

@@ -10,7 +10,11 @@ const MARGIN: i32 = 6;
 const ASPECT: f64 = 1.4;
 
 pub fn build_floorplan(netlist: &PnrNetlist, utilization: f64) -> Floorplan {
-    let utilization = utilization.clamp(0.2, 0.85);
+    let utilization = if utilization.is_finite() {
+        utilization.clamp(0.2, 0.85)
+    } else {
+        0.6
+    };
     let mut widths: Vec<i32> = netlist.cells.iter().map(|c| c.width).collect();
     widths.sort_unstable_by(|a, b| b.cmp(a));
     let max_w = widths.first().copied().unwrap_or(0);
@@ -82,5 +86,5 @@ fn place_io(pins: &[usize], edge: (i32, i32), die_w: i32, die_h: i32, io_pos: &m
 
 /// Position of the `k`-th of `n` points spread evenly inside `0..len`.
 fn spread(k: usize, n: usize, len: i32) -> i32 {
-    (k as i32 + 1) * len / (n as i32 + 1)
+    ((k as i64 + 1) * i64::from(len) / (n as i64 + 1)) as i32
 }
