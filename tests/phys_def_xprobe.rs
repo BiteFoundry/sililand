@@ -3,10 +3,10 @@ use std::path::{Path, PathBuf};
 
 use sililand::ir::{DesignRef, InstanceId, ModuleId};
 use sililand::phys::{
-    CrossProbeMap, LefLibrary, PdkPreset, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef,
-    PhysicalLayout, load_def, load_lef, world_aabb_to_chip,
+    Affine2d, CrossProbeMap, LefLibrary, PdkPreset, PhysComponentMeta, PhysGeom, PhysNetMeta,
+    PhysRef, PhysicalLayout, load_def, load_def_unindexed, load_lef, world_aabb_to_chip,
 };
-use sililand::scene::{Aabb, Anchor, Point};
+use sililand::scene::{Aabb, Anchor, LayerId, Point, SceneItem};
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 fn fixture(rel: &str) -> PathBuf {
@@ -54,20 +54,42 @@ fn net<'l>(layout: &'l PhysicalLayout, name: &str) -> &'l PhysNetMeta {
         .unwrap_or_else(|| panic!("net {name} missing"))
 }
 
-/// Top-cell shapes tagged with `r`, as (layer name, geometry).
-fn tagged(layout: &PhysicalLayout, r: Option<PhysRef>) -> Vec<(&str, &PhysGeom)> {
-    layout.cells[layout.top_cell]
+/// Shapes tagged with `r` in top-cell coordinates, as (layer name, geometry):
+/// the top cell's own, then those of the macro cells it places, which take
+/// the id of the component placing them.
+fn tagged(layout: &PhysicalLayout, r: Option<PhysRef>) -> Vec<(&str, PhysGeom)> {
+    let name = |id: LayerId| {
+        let layer = layout.layers.iter().find(|l| l.id == id).unwrap();
+        layer.name.as_str()
+    };
+    let top = &layout.cells[layout.top_cell];
+    let own = top
         .shapes
         .iter()
         .filter(|s| s.ref_id == r)
-        .map(|s| {
-            let layer = layout.layers.iter().find(|l| l.id == s.layer).unwrap();
-            (layer.name.as_str(), &s.geom)
-        })
-        .collect()
+        .map(|s| (name(s.layer), s.geom.clone()));
+    let placed = top.refs.iter().flat_map(|c| {
+        let xf = Affine2d::from_gds(c.origin, c.angle_deg, c.reflect_x, c.mag);
+        let comp = c.comp_id.map(PhysRef::Component);
+        layout.cells[c.cell_idx]
+            .shapes
+            .iter()
+            .filter(move |s| s.ref_id.or(comp) == r)
+            .map(move |s| (name(s.layer), place(&s.geom, xf)))
+    });
+    own.chain(placed).collect()
 }
 
-fn rects(shapes: &[(&str, &PhysGeom)], layer: &str) -> Vec<Aabb> {
+fn place(g: &PhysGeom, xf: Affine2d) -> PhysGeom {
+    match g {
+        PhysGeom::Rect(b) => PhysGeom::Rect(xf.apply_aabb(*b)),
+        PhysGeom::Polygon(pts) => PhysGeom::polygon(pts.iter().map(|&p| xf.apply(p)).collect()),
+        PhysGeom::Via(p) => PhysGeom::Via(xf.apply(*p)),
+        PhysGeom::Label(l) => PhysGeom::label(xf.apply(l.pos), l.text.clone(), l.anchor),
+    }
+}
+
+fn rects(shapes: &[(&str, PhysGeom)], layer: &str) -> Vec<Aabb> {
     shapes
         .iter()
         .filter_map(|(l, g)| match g {
@@ -77,7 +99,7 @@ fn rects(shapes: &[(&str, &PhysGeom)], layer: &str) -> Vec<Aabb> {
         .collect()
 }
 
-fn vias(shapes: &[(&str, &PhysGeom)]) -> Vec<(String, Point)> {
+fn vias(shapes: &[(&str, PhysGeom)]) -> Vec<(String, Point)> {
     shapes
         .iter()
         .filter_map(|(l, g)| match g {
@@ -87,11 +109,11 @@ fn vias(shapes: &[(&str, &PhysGeom)]) -> Vec<(String, Point)> {
         .collect()
 }
 
-fn labels(shapes: &[(&str, &PhysGeom)]) -> Vec<(String, Point, Anchor)> {
+fn labels(shapes: &[(&str, PhysGeom)]) -> Vec<(String, Point, Anchor)> {
     shapes
         .iter()
         .filter_map(|(_, g)| match g {
-            PhysGeom::Label { pos, text, anchor } => Some((text.to_string(), *pos, *anchor)),
+            PhysGeom::Label(l) => Some((l.text.to_string(), l.pos, l.anchor)),
             _ => None,
         })
         .collect()
@@ -129,7 +151,9 @@ fn lef_reads_macro_sizes_pins_and_obstructions() {
 fn def_with_lef_draws_components_pins_and_routing() {
     let layout = alu_def(Some(&alu_lef()));
     assert_eq!(layout.title, "alu_top");
-    assert_eq!(layout.cells.len(), 1);
+    // One shared cell per placed macro, then the top cell placing each once.
+    assert_eq!(layout.cells.len(), 4);
+    assert_eq!(layout.cells[layout.top_cell].refs.len(), 3);
     // Die (0..80, 0..50) widened by the I/O pins that straddle its left and right edges.
     assert_aabb(layout.bounds, [-0.5, -50.0, 80.5, 0.0]);
     assert_eq!(
@@ -256,7 +280,7 @@ fn def_with_lef_draws_components_pins_and_routing() {
         net_vias("alu_result[0]"),
         &[("via2", 72.0, 36.0), ("via2", 36.0, 36.0)],
     );
-    let all_vias = layout.cells[0]
+    let all_vias = layout.cells[layout.top_cell]
         .shapes
         .iter()
         .filter(|s| matches!(s.geom, PhysGeom::Via(_)))
@@ -367,14 +391,72 @@ fn def_applies_all_eight_orientations_in_chip_coordinates() {
     assert_eq!(ghost.orient, "FS");
 
     // A multi-point DIEAREA is kept as a polygon.
-    let die: Vec<&PhysGeom> = tagged(&layout, None).into_iter().map(|(_, g)| g).collect();
-    let PhysGeom::Polygon(pts) = die[0] else {
+    let die: Vec<PhysGeom> = tagged(&layout, None).into_iter().map(|(_, g)| g).collect();
+    let PhysGeom::Polygon(pts) = &die[0] else {
         panic!("die {die:?}")
     };
     let want = [(0, 0), (40, 0), (40, 20), (20, 20), (20, 40), (0, 40)];
     assert_eq!(pts.len(), want.len());
     for (p, (x, y)) in pts.iter().zip(want) {
         assert_point(*p, x as f64, y as f64);
+    }
+}
+
+#[test]
+fn def_index_draws_what_the_unindexed_export_does_with_and_without_lef() {
+    // 70 placements: past the 64 references a cell scans before it indexes them.
+    let mut def = String::from(
+        "DESIGN many ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 400000 400000 ) ;\nCOMPONENTS 70 ;\n",
+    );
+    let (macros, orients) = (
+        ["decoder", "regfile", "alu_core"],
+        ["N", "W", "S", "E", "FN", "FS", "FW", "FE"],
+    );
+    for i in 0..70 {
+        def.push_str(&format!(
+            "  - u{i} {} + PLACED ( {} {} ) {} ;\n",
+            macros[i % 3],
+            i % 10 * 30_000,
+            i / 10 * 30_000,
+            orients[i % 8]
+        ));
+    }
+    def.push_str("END COMPONENTS\nEND DESIGN\n");
+    let path = tmp_dir().join("many.def");
+    fs::write(&path, def).unwrap();
+    let lef = alu_lef();
+    let sorted = |items: &[SceneItem]| {
+        let mut v: Vec<String> = items.iter().map(|i| format!("{i:?}")).collect();
+        v.sort();
+        v
+    };
+    for lef in [None, Some(&lef)] {
+        let indexed = load_def(&path, lef, PdkPreset::Sky130).unwrap();
+        let unindexed = load_def_unindexed(&path, lef, PdkPreset::Sky130).unwrap();
+        assert_eq!(indexed.cells.len(), if lef.is_some() { 4 } else { 1 });
+        assert!(
+            indexed
+                .cells
+                .iter()
+                .all(|c| c.shape_tree.size() == c.shapes.len())
+        );
+        assert!(unindexed.cells.iter().all(|c| c.shape_tree.size() == 0));
+        let export = unindexed.export_scene(None).unwrap().items;
+        assert_eq!(export, indexed.export_scene(None).unwrap().items);
+        // Placements export in DEF order.
+        let mut order: Vec<u32> = export
+            .iter()
+            .filter_map(|i| match i.design_ref {
+                Some(DesignRef::PhysicalCell(id)) => Some(id),
+                _ => None,
+            })
+            .collect();
+        order.dedup();
+        let want: Vec<u32> = (0..70).collect();
+        assert!(order.chunks(70).all(|c| c == want), "{order:?}");
+        // The whole chip at full detail draws the same items.
+        let view = indexed.query_viewport(indexed.bounds, 100.0, None, None);
+        assert_eq!(sorted(&view.items), sorted(&export));
     }
 }
 
@@ -707,7 +789,7 @@ fn def_pin_ports_collect_shapes_until_their_placement_ends() {
     let poly: Vec<&PhysGeom> = b
         .iter()
         .filter(|(l, _)| *l == "met3")
-        .map(|(_, g)| *g)
+        .map(|(_, g)| g)
         .filter(|g| matches!(g, PhysGeom::Polygon(_)))
         .collect();
     let [PhysGeom::Polygon(pts)] = poly[..] else {

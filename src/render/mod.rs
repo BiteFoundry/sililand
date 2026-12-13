@@ -76,8 +76,11 @@ pub trait RenderSurface {
     fn set_overlay_obscured(&mut self, _obscured: bool) {}
 }
 
+/// Keeps its wire cells and visible-item list from frame to frame.
 #[derive(Debug, Default)]
-pub struct BoxSurface {}
+pub struct BoxSurface {
+    scratch: box_tui::BoxScratch,
+}
 
 impl RenderSurface for BoxSurface {
     fn kind(&self) -> SurfaceKind {
@@ -92,7 +95,7 @@ impl RenderSurface for BoxSurface {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        box_tui::render_box(scene, camera, highlight, area, buf);
+        self.scratch.render(scene, camera, highlight, area, buf);
     }
 }
 

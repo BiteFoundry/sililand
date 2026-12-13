@@ -45,6 +45,20 @@ pub(super) trait Canvas {
 
     fn bounds(&self) -> (i32, i32);
     fn plot(&mut self, x: i32, y: i32, ink: Ink);
+
+    /// Plots the dots `x0..=x1` of row `y`.
+    fn fill_span(&mut self, y: i32, x0: i32, x1: i32, ink: Ink) {
+        for x in x0..=x1 {
+            self.plot(x, y, ink);
+        }
+    }
+}
+
+/// Buffers [`Pen::fill`] reuses from one polygon and scanline to the next.
+#[derive(Default)]
+pub(super) struct PenScratch {
+    dots: Vec<(f64, f64)>,
+    crossings: Vec<f64>,
 }
 
 pub(super) struct Pen<'a, C> {
@@ -52,6 +66,7 @@ pub(super) struct Pen<'a, C> {
     pub camera: &'a Camera,
     pub sx: f64,
     pub sy: f64,
+    pub scratch: PenScratch,
 }
 
 impl<C: Canvas> Pen<'_, C> {
@@ -123,6 +138,17 @@ impl<C: Canvas> Pen<'_, C> {
         }
     }
 
+    /// Outline of the polygon `points`, closed by one edge back to the first
+    /// point unless the last point already repeats it.
+    pub(super) fn polygon_outline(&mut self, points: &[Point], ink: Ink) {
+        self.polyline(points, false, ink);
+        if let (Some(&first), Some(&last)) = (points.first(), points.last())
+            && first != last
+        {
+            self.line(last, first, ink);
+        }
+    }
+
     /// Rectangle outline; a double border adds a second outline inset by
     /// half a cell.
     pub(super) fn rect(&mut self, min: Point, max: Point, double: bool, ink: Ink) {
@@ -132,15 +158,44 @@ impl<C: Canvas> Pen<'_, C> {
             (self.sx / 2.0).trunc().max(1.0),
             (self.sy / 2.0).trunc().max(1.0),
         );
-        let mut frame = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        self.frame(x0, y0, x1, y1, ink);
+        if double && x1 - x0 > 2.0 * ix && y1 - y0 > 2.0 * iy {
+            self.frame(x0 + ix, y0 + iy, x1 - ix, y1 - iy, ink);
+        }
+    }
+
+    /// The edges `(x0, y0)` → `(x1, y0)` → `(x1, y1)` → `(x0, y1)` → back,
+    /// each drawn as [`Pen::segment`] draws it. A frame inside the canvas
+    /// needs no clipping, so its edges are plotted as dot runs directly.
+    fn frame(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, ink: Ink) {
+        let (bw, bh) = self.canvas.bounds();
+        let inside =
+            |x: f64, y: f64| (0.0..f64::from(bw)).contains(&x) && (0.0..f64::from(bh)).contains(&y);
+        if !(inside(x0, y0) && inside(x1, y1)) {
             self.segment((x0, y0), (x1, y0), ink);
             self.segment((x1, y0), (x1, y1), ink);
             self.segment((x1, y1), (x0, y1), ink);
             self.segment((x0, y1), (x0, y0), ink);
+            return;
+        }
+        let dot = |v: f64, n: i32| (v.floor() as i32).clamp(0, n - 1);
+        // An unclipped `segment` from `a` ends at `a + (b - a)`, which can
+        // round a hair off `b`.
+        let run = |a: f64, b: f64, n: i32| {
+            let (p, q) = (dot(a, n), dot(a + (b - a), n));
+            p.min(q)..=p.max(q)
         };
-        frame(x0, y0, x1, y1);
-        if double && x1 - x0 > 2.0 * ix && y1 - y0 > 2.0 * iy {
-            frame(x0 + ix, y0 + iy, x1 - ix, y1 - iy);
+        let (c0, c1, r0, r1) = (dot(x0, bw), dot(x1, bw), dot(y0, bh), dot(y1, bh));
+        let top = run(x0, x1, bw);
+        self.canvas.fill_span(r0, *top.start(), *top.end(), ink);
+        for y in run(y0, y1, bh) {
+            self.canvas.plot(c1, y, ink);
+        }
+        let bottom = run(x1, x0, bw);
+        self.canvas
+            .fill_span(r1, *bottom.start(), *bottom.end(), ink);
+        for y in run(y1, y0, bh) {
+            self.canvas.plot(c0, y, ink);
         }
     }
 
@@ -157,9 +212,7 @@ impl<C: Canvas> Pen<'_, C> {
         for row in row_min..=row_max {
             let yc = f64::from(row) + 0.5;
             if (ay <= yc) != (by <= yc) {
-                for x in c0..=c1 {
-                    self.canvas.plot(x, row, ink);
-                }
+                self.canvas.fill_span(row, c0, c1, ink);
             }
         }
     }
@@ -171,29 +224,33 @@ impl<C: Canvas> Pen<'_, C> {
         if bw <= 0 || bh <= 0 || poly.len() < 3 {
             return;
         }
-        let mut pts: Vec<(f64, f64)> = poly.iter().map(|&p| self.dot(p)).collect();
-        if pts.first() != pts.last() {
-            pts.push(pts[0]);
+        let PenScratch { dots, crossings } = &mut self.scratch;
+        dots.clear();
+        dots.extend(poly.iter().map(|&p| {
+            let (x, y) = self.camera.world_to_screen(p);
+            (x * self.sx, y * self.sy)
+        }));
+        if dots.first() != dots.last() {
+            dots.push(dots[0]);
         }
-        let (lo, hi) = pts.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+        let (lo, hi) = dots.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
             (lo.min(p.1), hi.max(p.1))
         });
         let row_min = (lo.floor() as i32).max(0);
         let row_max = (hi.ceil() as i32).min(bh - 1);
         for row in row_min..=row_max {
             let yc = f64::from(row) + 0.5;
-            let mut xs: Vec<f64> = pts
-                .windows(2)
-                .filter(|s| (s[0].1 <= yc) != (s[1].1 <= yc))
-                .map(|s| s[0].0 + (yc - s[0].1) / (s[1].1 - s[0].1) * (s[1].0 - s[0].0))
-                .collect();
-            xs.sort_by(f64::total_cmp);
-            for [x0, x1] in xs.as_chunks::<2>().0 {
+            crossings.clear();
+            crossings.extend(
+                dots.windows(2)
+                    .filter(|s| (s[0].1 <= yc) != (s[1].1 <= yc))
+                    .map(|s| s[0].0 + (yc - s[0].1) / (s[1].1 - s[0].1) * (s[1].0 - s[0].0)),
+            );
+            crossings.sort_by(f64::total_cmp);
+            for [x0, x1] in crossings.as_chunks::<2>().0 {
                 let c0 = ((x0 - 0.5).ceil() as i32).max(0);
                 let c1 = ((x1 - 0.5).floor() as i32).min(bw - 1);
-                for x in c0..=c1 {
-                    self.canvas.plot(x, row, ink);
-                }
+                self.canvas.fill_span(row, c0, c1, ink);
             }
         }
     }
@@ -251,7 +308,8 @@ pub(super) struct Text<'a> {
 }
 
 /// Draws the visible items of `scene` as dots into `canvas` and returns the
-/// labels and gate texts to overlay with [`draw_texts`].
+/// labels and gate texts to overlay with [`draw_texts`]. `visible` is
+/// scratch space for the visible item list.
 pub(super) fn draw_scene<'s, C: Canvas>(
     scene: &'s Scene,
     camera: &Camera,
@@ -259,6 +317,7 @@ pub(super) fn draw_scene<'s, C: Canvas>(
     area: Rect,
     (sx, sy): (f64, f64),
     canvas: &mut C,
+    visible: &mut Vec<(i32, usize)>,
 ) -> Vec<Text<'s>> {
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     let mut pen = Pen {
@@ -266,10 +325,12 @@ pub(super) fn draw_scene<'s, C: Canvas>(
         camera,
         sx,
         sy,
+        scratch: PenScratch::default(),
     };
     let mut texts = Vec::new();
-    let layers = scene.layer_lookup();
-    for item in scene.visible_items_in(view) {
+    let layers = scene.visible_items_into(view, visible);
+    for &(_, idx) in visible.iter() {
+        let item = &scene.items[idx];
         let layer_op = layers.opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
         let ink = |c: Rgba| Ink::new(tone, c.with_opacity(layer_op));
@@ -292,14 +353,10 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 stroke,
             } => {
                 if points.len() >= 2 {
-                    let mut closed = points.clone();
-                    if closed.first() != closed.last() {
-                        closed.push(closed[0]);
-                    }
                     if let Some(fill) = fill.filter(|_| C::FILLS) {
-                        pen.fill(&closed, Ink::fill(tone, fill.with_opacity(layer_op)));
+                        pen.fill(points, Ink::fill(tone, fill.with_opacity(layer_op)));
                     }
-                    pen.polyline(&closed, false, ink(*stroke));
+                    pen.polygon_outline(points, ink(*stroke));
                 }
             }
             Primitive::Polyline {
@@ -401,6 +458,7 @@ mod tests {
             camera,
             sx: 2.0,
             sy: 4.0,
+            scratch: PenScratch::default(),
         });
         grid.0
     }

@@ -10,10 +10,10 @@ use smol_str::SmolStr;
 
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
-    Affine2d, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef,
-    PhysShape, PhysicalLayout, chip_aabb_to_world,
+    Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta,
+    PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
-use crate::scene::{Aabb, Anchor, Point};
+use crate::scene::{Aabb, Anchor, LayerId, Point};
 
 /// Width of regular `NETS` wiring, which DEF leaves to the LEF routing rule.
 const DEFAULT_WIRE_WIDTH_UM: f64 = 0.2;
@@ -170,13 +170,14 @@ fn lef_geometry(t: &mut Lexer) -> Result<Vec<(SmolStr, Aabb)>> {
     }
 }
 
-/// Reads a DEF file. With a LEF macro, components get their real outline, pins and
-/// obstructions; without one, only the placement origin and instance name are drawn.
+/// Reads a DEF file. With a LEF macro, components place one shared cell of its
+/// real outline, pins and obstructions; without one, only the placement
+/// origin and instance name are drawn.
 pub fn load_def(path: &Path, lef: Option<&LefLibrary>, pdk: PdkPreset) -> Result<PhysicalLayout> {
     read_def(path, lef, pdk, true)
 }
 
-/// `load_def` without the R-tree, for whole-layout export.
+/// `load_def` without the cell indexes, for whole-layout export.
 pub fn load_def_unindexed(
     path: &Path,
     lef: Option<&LefLibrary>,
@@ -198,7 +199,9 @@ fn read_def(
         .with_context(|| format!("invalid DEF file {}", path.display()))?;
     drop(text);
     if index {
-        layout.cells[0].build_index();
+        for c in &mut layout.cells {
+            c.build_index();
+        }
     }
     Ok(layout)
 }
@@ -215,6 +218,9 @@ fn parse_def(
         pdk: PdkStack::from_preset(pdk),
         used: UsedLayers::default(),
         shapes: Vec::new(),
+        cells: Vec::new(),
+        macro_cells: HashMap::new(),
+        refs: Vec::new(),
         components: Vec::new(),
         nets: Vec::new(),
         net_ids: HashMap::new(),
@@ -251,13 +257,15 @@ fn parse_def(
             }
         }
     }
-    let top = PhysCellDef::new_unindexed(title.clone(), b.shapes, Vec::new());
+    let mut cells = b.cells;
+    cells.push(PhysCellDef::new_unindexed(title.clone(), b.shapes, b.refs));
+    let top_cell = cells.len() - 1;
     Ok(PhysicalLayout {
         title,
-        top_cell: 0,
-        bounds: chip_aabb_to_world(top.local_bbox),
+        top_cell,
+        bounds: chip_aabb_to_world(cells[top_cell].local_bbox),
         layers: b.pdk.used_layers(&b.used.to_set()),
-        cells: vec![top],
+        cells,
         components: b.components,
         nets: b.nets,
     })
@@ -286,28 +294,65 @@ struct DefBuilder<'l> {
     dbu: f64,
     pdk: PdkStack,
     used: UsedLayers,
+    /// Shapes of the top cell.
     shapes: Vec<PhysShape>,
+    /// One shared cell per placed LEF macro, before the top cell.
+    cells: Vec<PhysCellDef>,
+    macro_cells: HashMap<&'l str, usize>,
+    /// The top cell's placements of `cells`, one per component.
+    refs: Vec<CellRef>,
     components: Vec<PhysComponentMeta>,
     nets: Vec<PhysNetMeta>,
     net_ids: HashMap<SmolStr, u32>,
 }
 
-impl DefBuilder<'_> {
+impl<'l> DefBuilder<'l> {
+    fn layer(&mut self, name: &str) -> LayerId {
+        let layer = self.pdk.resolve_def(name);
+        self.used.insert(layer);
+        layer
+    }
+
     fn push(&mut self, layer: &str, ref_id: Option<PhysRef>, geom: PhysGeom) {
-        let bbox = geom.bbox();
         if let Some(PhysRef::Net(id)) = ref_id {
-            let world = chip_aabb_to_world(bbox);
+            let world = chip_aabb_to_world(geom.bbox());
             let meta = &mut self.nets[id as usize];
             meta.bbox = Some(meta.bbox.map_or(world, |b| b.union(world)));
         }
-        let layer = self.pdk.resolve_def(layer);
-        self.used.insert(layer);
+        let layer = self.layer(layer);
         self.shapes.push(PhysShape {
             layer,
             ref_id,
             geom,
-            bbox,
         });
+    }
+
+    /// The cell of macro `m`, built at its first placement: outline, pins and
+    /// obstructions in macro coordinates, without a reference of their own so
+    /// they take the id of the component placing them.
+    fn macro_cell(&mut self, m: &'l LefMacro) -> usize {
+        if let Some(&idx) = self.macro_cells.get(m.name.as_str()) {
+            return idx;
+        }
+        let outline = (BOUNDARY_LAYER, Aabb::new(0.0, 0.0, m.width, m.height));
+        let pins = m.pins.iter().map(|(_, l, r)| (l.as_str(), *r));
+        let obs = m.obs.iter().map(|(l, r)| (l.as_str(), *r));
+        let shapes = std::iter::once(outline)
+            .chain(pins)
+            .chain(obs)
+            .map(|(layer, rect)| PhysShape {
+                layer: self.layer(layer),
+                ref_id: None,
+                geom: PhysGeom::Rect(rect),
+            })
+            .collect();
+        self.cells.push(PhysCellDef::new_unindexed(
+            m.name.clone(),
+            shapes,
+            Vec::new(),
+        ));
+        self.macro_cells.insert(&m.name, self.cells.len() - 1);
+        self.cells.len() - 1
     }
 
     /// The net named `name`, shared by every pin and entry that names it.
@@ -386,12 +431,13 @@ impl DefBuilder<'_> {
             return Ok(());
         }
         let (origin, orient) = self.placement(&mut s)?;
-        let rot = orientation(orient)?;
+        let (rot, angle_deg, reflect_x) = orientation(orient)?;
         let id = self.components.len() as u32;
         let r = Some(PhysRef::Component(id));
         let lef_macro = self.lef.and_then(|l| l.macros.get(macro_name));
         let bbox = match lef_macro {
             Some(m) => {
+                let cell_idx = self.macro_cell(m);
                 let size = Aabb::new(0.0, 0.0, m.width, m.height);
                 // DEF puts the lower-left corner of the oriented macro on the placement point.
                 let body = rot.apply_aabb(size);
@@ -400,14 +446,17 @@ impl DefBuilder<'_> {
                     ty: origin.y - body.min_y,
                     ..rot
                 };
+                self.refs.push(CellRef {
+                    cell_idx,
+                    comp_id: Some(id),
+                    origin: Point::new(xf.tx, xf.ty),
+                    angle_deg,
+                    reflect_x,
+                    mag: 1.0,
+                    array: None,
+                    parent_bbox: xf.apply_aabb(self.cells[cell_idx].local_bbox),
+                });
                 let outline = xf.apply_aabb(size);
-                self.push(BOUNDARY_LAYER, r, PhysGeom::Rect(outline));
-                for (_, layer, rect) in &m.pins {
-                    self.push(layer, r, PhysGeom::Rect(xf.apply_aabb(*rect)));
-                }
-                for (layer, rect) in &m.obs {
-                    self.push(layer, r, PhysGeom::Rect(xf.apply_aabb(*rect)));
-                }
                 self.push(
                     BOUNDARY_LAYER,
                     r,
@@ -471,13 +520,13 @@ impl DefBuilder<'_> {
         let xf = Affine2d {
             tx: at.x,
             ty: at.y,
-            ..orientation(orient)?
+            ..orientation(orient)?.0
         };
         let r = Some(PhysRef::Net(self.net_id(net)));
         for (layer, geom) in shapes.drain(..) {
             let geom = match geom {
                 PhysGeom::Polygon(pts) => {
-                    PhysGeom::Polygon(pts.into_iter().map(|p| xf.apply(p)).collect())
+                    PhysGeom::Polygon(pts.iter().map(|&p| xf.apply(p)).collect())
                 }
                 PhysGeom::Rect(b) => PhysGeom::Rect(xf.apply_aabb(b)),
                 g => g,
@@ -611,28 +660,31 @@ impl DefBuilder<'_> {
     }
 }
 
-/// DEF orientation as a rotation/mirror about the origin in chip coordinates
-/// (`FW` = mirror X then rotate 90°, `FE` = mirror Y then rotate 90°).
-fn orientation(o: &str) -> Result<Affine2d> {
-    let (a, b, c, d) = match o {
-        "N" => (1.0, 0.0, 0.0, 1.0),
-        "W" => (0.0, -1.0, 1.0, 0.0),
-        "S" => (-1.0, 0.0, 0.0, -1.0),
-        "E" => (0.0, 1.0, -1.0, 0.0),
-        "FN" => (-1.0, 0.0, 0.0, 1.0),
-        "FS" => (1.0, 0.0, 0.0, -1.0),
-        "FW" => (0.0, 1.0, 1.0, 0.0),
-        "FE" => (0.0, -1.0, -1.0, 0.0),
+/// DEF orientation as an exact rotation/mirror about the origin in chip
+/// coordinates (`FW` = mirror X then rotate 90°, `FE` = mirror Y then rotate
+/// 90°), with the same transform in GDS order for a `CellRef`: the CCW angle
+/// applied after an optional mirror across the X axis.
+fn orientation(o: &str) -> Result<(Affine2d, f64, bool)> {
+    let ((a, b, c, d), angle, reflect) = match o {
+        "N" => ((1.0, 0.0, 0.0, 1.0), 0.0, false),
+        "W" => ((0.0, -1.0, 1.0, 0.0), 90.0, false),
+        "S" => ((-1.0, 0.0, 0.0, -1.0), 180.0, false),
+        "E" => ((0.0, 1.0, -1.0, 0.0), 270.0, false),
+        "FN" => ((-1.0, 0.0, 0.0, 1.0), 180.0, true),
+        "FS" => ((1.0, 0.0, 0.0, -1.0), 0.0, true),
+        "FW" => ((0.0, 1.0, 1.0, 0.0), 90.0, true),
+        "FE" => ((0.0, -1.0, -1.0, 0.0), 270.0, true),
         _ => bail!("unknown DEF orientation `{o}`"),
     };
-    Ok(Affine2d {
+    let matrix = Affine2d {
         a,
         b,
         c,
         d,
         tx: 0.0,
         ty: 0.0,
-    })
+    };
+    Ok((matrix, angle, reflect))
 }
 
 fn corners(a: Point, b: Point) -> Aabb {
@@ -647,7 +699,7 @@ fn moved(b: Aabb, dx: f64, dy: f64) -> Aabb {
 fn outline(pts: Vec<Point>) -> Result<PhysGeom> {
     Ok(match pts.len() {
         2 => PhysGeom::Rect(corners(pts[0], pts[1])),
-        3.. => PhysGeom::Polygon(pts),
+        3.. => PhysGeom::polygon(pts),
         n => bail!("a shape needs two or more points, found {n}"),
     })
 }
@@ -658,11 +710,7 @@ fn offsets((nx, ny): (u32, u32), (sx, sy): (f64, f64)) -> impl Iterator<Item = (
 }
 
 fn label(text: &str, pos: Point, anchor: Anchor) -> PhysGeom {
-    PhysGeom::Label {
-        pos,
-        text: text.into(),
-        anchor,
-    }
+    PhysGeom::label(pos, text, anchor)
 }
 
 fn num(w: &str) -> Result<f64> {

@@ -8,10 +8,10 @@
 //! packed so different nets never overlap.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::BinaryHeap;
 
 use crate::ir::{DesignRef, Module, ModuleId, NetId};
-use crate::scene::{Anchor, LayerId, MarkerKind, Primitive, Rgba, Scene, SceneItem};
+use crate::scene::{Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
 use super::{Node, pt};
 
@@ -22,10 +22,12 @@ const TRACK_PITCH: i64 = 2;
 /// Free cells before the first track and after the last one in a channel.
 const CHANNEL_PAD: i64 = 3;
 
+#[cfg(test)]
 type Seg = ((i64, i64), (i64, i64));
 
 /// A pin touching a net.
 struct End {
+    net: NetId,
     node: usize,
     right: bool,
     y: i64,
@@ -34,15 +36,17 @@ struct End {
 
 /// The vertical extent a net needs in one channel and the track it got.
 struct Span {
+    channel: usize,
     lo: i64,
     hi: i64,
     track: usize,
 }
 
-struct NetPlan {
+struct NetPlan<'a> {
     net: NetId,
-    ends: Vec<End>,
-    spans: BTreeMap<usize, Span>,
+    ends: &'a [End],
+    /// One per channel the net touches, in channel order.
+    spans: Vec<Span>,
     row_y: Option<i64>,
 }
 
@@ -54,39 +58,43 @@ pub(super) fn route(
     columns: &[Vec<usize>],
     scene: &mut Scene,
 ) {
-    let mut ends: BTreeMap<NetId, Vec<End>> = BTreeMap::new();
+    // Every pin of every net, each net's in node order.
+    let mut ends = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
         for (pins, right) in [(&node.left, false), (&node.right, true)] {
             for pin in pins {
                 // Input ports (column 0) have no left pins.
                 let channel = if right { node.col } else { node.col - 1 };
-                for &net in &pin.nets {
-                    ends.entry(net).or_default().push(End {
-                        node: i,
-                        right,
-                        y: pin.y,
-                        channel,
-                    });
-                }
+                ends.extend(pin.nets.iter().map(|&net| End {
+                    net,
+                    node: i,
+                    right,
+                    y: pin.y,
+                    channel,
+                }));
             }
         }
     }
+    ends.sort_by_key(|e| e.net);
+    let mut pin_rows: Vec<(usize, i64)> = Vec::new();
     let mut plans: Vec<NetPlan> = ends
-        .into_iter()
-        .filter(|(_, ends)| ends.len() >= 2)
-        .map(|(net, ends)| {
-            let mut spans: BTreeMap<usize, Span> = BTreeMap::new();
-            for e in &ends {
-                let s = spans.entry(e.channel).or_insert(Span {
-                    lo: e.y,
-                    hi: e.y,
+        .chunk_by(|a, b| a.net == b.net)
+        .filter(|ends| ends.len() >= 2)
+        .map(|ends| {
+            pin_rows.clear();
+            pin_rows.extend(ends.iter().map(|e| (e.channel, e.y)));
+            pin_rows.sort_unstable();
+            let spans = pin_rows
+                .chunk_by(|a, b| a.0 == b.0)
+                .map(|run| Span {
+                    channel: run[0].0,
+                    lo: run[0].1,
+                    hi: run[run.len() - 1].1,
                     track: 0,
-                });
-                s.lo = s.lo.min(e.y);
-                s.hi = s.hi.max(e.y);
-            }
+                })
+                .collect();
             NetPlan {
-                net,
+                net: ends[0].net,
                 ends,
                 spans,
                 row_y: None,
@@ -106,21 +114,20 @@ pub(super) fn route(
                 p.spans.len() > 1 && (mean < middle) == upper
             })
             .collect();
-        let ranges: Vec<(i64, i64)> = users
+        let ranges: Vec<(usize, i64, i64)> = users
             .iter()
             .map(|&i| {
-                let chans = &plans[i].spans;
-                let first = chans.keys().next().copied().unwrap_or(0) as i64;
-                let last = chans.keys().next_back().copied().unwrap_or(0) as i64;
-                (first, last)
+                let spans = &plans[i].spans;
+                let (first, last) = (&spans[0], &spans[spans.len() - 1]);
+                (0, first.channel as i64, last.channel as i64)
             })
             .collect();
-        let (rows, _) = pack(&ranges, 1);
+        let (rows, _) = pack(&ranges, 1, 1);
         for (&i, row) in users.iter().zip(rows) {
             let offset = 2 * (row as i64 + 1);
             let y = if upper { top - offset } else { bottom + offset };
             plans[i].row_y = Some(y);
-            for s in plans[i].spans.values_mut() {
+            for s in &mut plans[i].spans {
                 s.lo = s.lo.min(y);
                 s.hi = s.hi.max(y);
             }
@@ -129,20 +136,14 @@ pub(super) fn route(
 
     // Vertical tracks per channel; nets sharing a track stay two rows apart.
     let channels = columns.len() - 1;
-    let mut by_channel: Vec<Vec<&mut Span>> = (0..channels).map(|_| Vec::new()).collect();
-    for p in &mut plans {
-        for (&ch, s) in &mut p.spans {
-            by_channel[ch].push(s);
-        }
-    }
-    let mut track_count = vec![0usize; channels];
-    for (spans, count) in by_channel.iter_mut().zip(&mut track_count) {
-        let ranges: Vec<(i64, i64)> = spans.iter().map(|s| (s.lo, s.hi)).collect();
-        let (tracks, used) = pack(&ranges, 2);
-        for (s, t) in spans.iter_mut().zip(tracks) {
-            s.track = t;
-        }
-        *count = used;
+    let ranges: Vec<(usize, i64, i64)> = plans
+        .iter()
+        .flat_map(|p| &p.spans)
+        .map(|s| (s.channel, s.lo, s.hi))
+        .collect();
+    let (tracks, track_count) = pack(&ranges, channels, 2);
+    for (s, t) in plans.iter_mut().flat_map(|p| &mut p.spans).zip(tracks) {
+        s.track = t;
     }
 
     // Bus width labels sit above driver stubs, left of the channel's tracks.
@@ -195,36 +196,89 @@ fn emit_net(
     } else {
         (LayerId::WIRES, WIRE_COLOR)
     };
-    let track_x = |ch: usize| track_x0[ch] + TRACK_PITCH * p.spans[&ch].track as i64;
-    let pin_x = |e: &End| {
+    let x_of = |s: &Span| track_x0[s.channel] + TRACK_PITCH * s.track as i64;
+    let span_of = |e: &End| p.spans.partition_point(|s| s.channel < e.channel);
+    let pin_at = |e: &End| {
         let node = &nodes[e.node];
-        if e.right { node.x + node.w } else { node.x }
+        (if e.right { node.x + node.w } else { node.x }, e.y)
     };
+    let point = |(x, y): (i64, i64)| pt(x, y);
 
-    let mut segs: Vec<Seg> = p
-        .ends
-        .iter()
-        .map(|e| ((pin_x(e), e.y), (track_x(e.channel), e.y)))
-        .collect();
-    for (&ch, s) in &p.spans {
-        segs.push(((track_x(ch), s.lo), (track_x(ch), s.hi)));
+    // A track runs between its outermost rows: the pins it turns into at
+    // either end, or the row. The pins between them meet it at T-junctions,
+    // and so do the tracks between the first and the last on the row.
+    let mut corners: Vec<[Option<usize>; 2]> = vec![[None, None]; p.spans.len()];
+    let mut junctions = Vec::new();
+    for (i, e) in p.ends.iter().enumerate() {
+        let k = span_of(e);
+        let s = &p.spans[k];
+        if e.y == s.lo {
+            corners[k][0] = Some(i);
+        } else if e.y == s.hi {
+            corners[k][1] = Some(i);
+        } else {
+            junctions.push((x_of(s), e.y));
+        }
     }
-    if let Some(y) = p.row_y {
-        let xs: Vec<i64> = p.spans.keys().map(|&ch| track_x(ch)).collect();
-        segs.push(((xs[0], y), (xs[xs.len() - 1], y)));
+    // A track from its low end to its high end, through its corner pins.
+    let track = |k: usize| {
+        let (s, [lo, hi]) = (&p.spans[k], corners[k]);
+        let pin = |end: Option<usize>| end.map(|i| point(pin_at(&p.ends[i])));
+        let mut line = Vec::with_capacity(4);
+        line.extend(pin(lo));
+        line.extend([pt(x_of(s), s.lo), pt(x_of(s), s.hi)]);
+        line.extend(pin(hi));
+        line
+    };
+    // The line of each track; on a row, the first track's line runs on
+    // through the row and the last track.
+    let last = p.spans.len() - 1;
+    let mut lines: Vec<Option<Vec<Point>>> = Vec::with_capacity(p.spans.len());
+    match p.row_y {
+        None => lines.extend((0..=last).map(|k| Some(track(k)))),
+        Some(y) => {
+            junctions.extend(p.spans[1..last].iter().map(|s| (x_of(s), y)));
+            let y = y as f64;
+            let (mut line, mut tail) = (track(0), track(last));
+            if line[0].y == y {
+                line.reverse();
+            }
+            if tail[tail.len() - 1].y == y {
+                tail.reverse();
+            }
+            line.extend(tail);
+            lines.push(Some(line));
+            lines.extend((1..last).map(|k| Some(track(k))));
+            lines.push(None);
+        }
     }
+    let line_of = |k: usize| if p.row_y.is_some() && k == last { 0 } else { k };
+    junctions.sort_unstable();
 
     let net_ref = Some(DesignRef::Net(module_id, p.net));
-    for &(a, b) in &segs {
+    let mut draw = |points: Vec<Point>| {
         scene.push(SceneItem {
             layer,
             design_ref: net_ref,
             primitive: Primitive::Polyline {
-                points: vec![pt(a.0, a.1), pt(b.0, b.1)],
+                points,
                 is_bus,
                 stroke: color,
             },
         });
+    };
+    // In pin order: a stub alone, or the first pin's line drawn from it.
+    for (i, e) in p.ends.iter().enumerate() {
+        let k = span_of(e);
+        let start = point(pin_at(e));
+        if !corners[k].contains(&Some(i)) {
+            draw(vec![start, pt(x_of(&p.spans[k]), e.y)]);
+        } else if let Some(mut line) = lines[line_of(k)].take() {
+            if line[0] != start {
+                line.reverse();
+            }
+            draw(line);
+        }
     }
     let marker = |x: i64, y: i64, kind: MarkerKind| SceneItem {
         layer,
@@ -235,19 +289,19 @@ fn emit_net(
             color,
         },
     };
-    for (x, y) in junctions(&segs) {
+    for (x, y) in junctions {
         scene.push(marker(x, y, MarkerKind::Junction));
     }
-    for e in &p.ends {
-        let x = pin_x(e);
+    for e in p.ends {
+        let (x, y) = pin_at(e);
         if !e.right {
-            scene.push(marker(x - 1, e.y, MarkerKind::ArrowRight));
+            scene.push(marker(x - 1, y, MarkerKind::ArrowRight));
         } else if let Some(range) = net.range.as_ref().filter(|_| is_bus) {
             scene.push(SceneItem {
                 layer: LayerId::LABELS,
                 design_ref: None,
                 primitive: Primitive::Label {
-                    pos: pt(x + 1, e.y - 1),
+                    pos: pt(x + 1, y - 1),
                     text: range.label(),
                     anchor: Anchor::Left,
                     color: LABEL_COLOR,
@@ -257,7 +311,9 @@ fn emit_net(
     }
 }
 
-/// Points where three or more wire directions of one net meet.
+/// Points where three or more wire directions of one net meet: the
+/// reference [`emit_net`] places its junction markers by.
+#[cfg(test)]
 fn junctions(segs: &[Seg]) -> Vec<(i64, i64)> {
     if segs.len() <= 32 {
         junction_scan(segs)
@@ -266,6 +322,7 @@ fn junctions(segs: &[Seg]) -> Vec<(i64, i64)> {
     }
 }
 
+#[cfg(test)]
 fn junction_scan(segs: &[Seg]) -> Vec<(i64, i64)> {
     let mut points: Vec<(i64, i64)> = segs.iter().flat_map(|&(a, b)| [a, b]).collect();
     points.sort_unstable();
@@ -292,6 +349,7 @@ fn junction_scan(segs: &[Seg]) -> Vec<(i64, i64)> {
 
 /// Same points as [`junction_scan`] for axis-aligned segments, found by binary
 /// search over the endpoints sorted by (x, y) and by (y, x).
+#[cfg(test)]
 fn junction_sweep(segs: &[Seg]) -> Vec<(i64, i64)> {
     // A zero-length segment touches its point once.
     let mut ends: Vec<(i64, i64)> = segs
@@ -335,36 +393,42 @@ fn junction_sweep(segs: &[Seg]) -> Vec<(i64, i64)> {
         .collect()
 }
 
-/// Left-edge interval packing. Returns a track per interval and the track
-/// count; intervals on one track keep at least `gap` between them.
-fn pack(intervals: &[(i64, i64)], gap: i64) -> (Vec<usize>, usize) {
+/// Left-edge interval packing of `(group, lo, hi)` intervals, each group on
+/// its own tracks. Returns a track per interval and the track count of each
+/// of `groups` groups; intervals on one track keep at least `gap` between them.
+fn pack(intervals: &[(usize, i64, i64)], groups: usize, gap: i64) -> (Vec<usize>, Vec<usize>) {
     let mut order: Vec<usize> = (0..intervals.len()).collect();
-    order.sort_by_key(|&i| (intervals[i], i));
+    order.sort_unstable_by_key(|&i| (intervals[i], i));
+    let mut counts = vec![0; groups];
+    let mut tracks = vec![0; intervals.len()];
     // Intervals come in by start, so a track that is free stays free: the
     // lowest free track is the first fit.
     let mut busy: BinaryHeap<Reverse<(i64, usize)>> = BinaryHeap::new();
     let mut free: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
-    let mut count = 0;
-    let mut tracks = vec![0; intervals.len()];
-    for i in order {
-        let (lo, hi) = intervals[i];
-        while let Some(&Reverse((end, t))) = busy.peek()
-            && end + gap <= lo
-        {
-            busy.pop();
-            free.push(Reverse(t));
-        }
-        let t = match free.pop() {
-            Some(Reverse(t)) => t,
-            None => {
-                count += 1;
-                count - 1
+    for group in order.chunk_by(|&a, &b| intervals[a].0 == intervals[b].0) {
+        busy.clear();
+        free.clear();
+        let count = &mut counts[intervals[group[0]].0];
+        for &i in group {
+            let (_, lo, hi) = intervals[i];
+            while let Some(&Reverse((end, t))) = busy.peek()
+                && end + gap <= lo
+            {
+                busy.pop();
+                free.push(Reverse(t));
             }
-        };
-        tracks[i] = t;
-        busy.push(Reverse((hi, t)));
+            let t = match free.pop() {
+                Some(Reverse(t)) => t,
+                None => {
+                    *count += 1;
+                    *count - 1
+                }
+            };
+            tracks[i] = t;
+            busy.push(Reverse((hi, t)));
+        }
     }
-    (tracks, count)
+    (tracks, counts)
 }
 
 #[cfg(test)]
@@ -403,18 +467,30 @@ mod tests {
         (tracks, track_ends.len())
     }
 
+    /// Each group packs on its own, as `first_fit` over just its intervals.
     #[test]
     fn pack_matches_first_fit() {
         let mut next = rng(7);
         for _ in 0..500 {
-            let gap = next(3);
-            let intervals: Vec<(i64, i64)> = (0..next(60))
+            let (gap, groups) = (next(3), 1 + next(3) as usize);
+            let intervals: Vec<(usize, i64, i64)> = (0..next(60))
                 .map(|_| {
                     let lo = next(40);
-                    (lo, lo + next(8))
+                    (next(groups as i64) as usize, lo, lo + next(8))
                 })
                 .collect();
-            assert_eq!(pack(&intervals, gap), first_fit(&intervals, gap));
+            let (tracks, counts) = pack(&intervals, groups, gap);
+            for (g, &count) in counts.iter().enumerate() {
+                let members: Vec<usize> = (0..intervals.len())
+                    .filter(|&i| intervals[i].0 == g)
+                    .collect();
+                let own: Vec<(i64, i64)> = members
+                    .iter()
+                    .map(|&i| (intervals[i].1, intervals[i].2))
+                    .collect();
+                let got: Vec<usize> = members.iter().map(|&i| tracks[i]).collect();
+                assert_eq!((got, count), first_fit(&own, gap));
+            }
         }
     }
 

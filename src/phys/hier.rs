@@ -1,19 +1,19 @@
 //! Hierarchical viewport, overview and export queries over a `PhysicalLayout`.
 //!
 //! Cells are walked from the top with composed chip-space transforms; each
-//! cell's R-tree returns only the shapes under the viewport, `AREF` arrays
-//! visit only the rows and columns that intersect it, and instances that are
-//! too small on screen collapse to a single bounding box.
+//! cell's per-layer BVH returns only the shapes under the viewport that are
+//! big enough to see, `AREF` arrays visit only the rows and columns that
+//! intersect it, and instances that are too small on screen collapse to a
+//! single bounding box.
 
 use std::ops::RangeInclusive;
 
 use anyhow::{Result, bail};
-use rstar::AABB;
 
 use crate::ir::{DesignRef, ModuleId};
 use crate::phys::{
-    Affine2d, CellRef, CrossProbeMap, PhysGeom, PhysRef, PhysShape, PhysicalLayout,
-    chip_aabb_to_world, chip_to_world, world_aabb_to_chip,
+    Affine2d, CellRef, CrossProbeMap, PhysCellDef, PhysGeom, PhysRef, PhysShape, PhysicalLayout,
+    REF_TREE_MIN, ShapeKind, chip_aabb_to_world, chip_to_world, world_aabb_to_chip,
 };
 use crate::scene::{Aabb, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
@@ -171,46 +171,105 @@ impl<'a> Walk<'a> {
     fn cell(&mut self, idx: usize, xform: Affine2d, depth: usize, comp: Option<u32>) {
         let layout = self.layout;
         let cell = &layout.cells[idx];
-        let local_view = self
-            .view
-            .map(|v| invert(xform).map_or(cell.local_bbox, |inv| inv.apply_aabb(v)));
-        match local_view {
-            Some(v) => {
-                let env = AABB::from_corners([v.min_x, v.min_y], [v.max_x, v.max_y]);
-                for e in cell.shape_tree.locate_in_envelope_intersecting(env) {
-                    self.shape(&cell.shapes[e.index], xform, comp);
-                }
+        let identity = xform == Affine2d::IDENTITY;
+        let local_view = self.view.map(|v| {
+            if identity {
+                v
+            } else {
+                invert(xform).map_or(cell.local_bbox, |inv| inv.apply_aabb(v))
             }
+        });
+        match local_view {
+            Some(v) => self.indexed_shapes(cell, v, xform, identity, comp),
             None => {
                 for s in &cell.shapes {
-                    self.shape(s, xform, comp);
+                    self.shape(s, xform, identity, comp);
                 }
             }
         }
-        for r in &cell.refs {
-            self.cell_ref(r, xform, local_view, depth, comp);
+        match local_view {
+            Some(v) if cell.refs.len() > REF_TREE_MIN && !cell.ref_tree.is_empty() => {
+                // Visited in `refs` order, as a scan would.
+                let mut hits = Vec::new();
+                cell.ref_tree.query(0, v, &|_| true, &mut |i| hits.push(i));
+                hits.sort_unstable();
+                for i in hits {
+                    let r = &cell.refs[i as usize];
+                    self.cell_ref(r, xform, identity, local_view, depth, comp);
+                }
+            }
+            _ => {
+                for r in &cell.refs {
+                    self.cell_ref(r, xform, identity, local_view, depth, comp);
+                }
+            }
         }
     }
 
-    fn shape(&mut self, s: &PhysShape, xform: Affine2d, comp: Option<u32>) {
+    /// The shapes of `cell` under `view` (cell-local), layer by layer: a
+    /// hidden layer is skipped whole, and so is a subtree whose largest shape
+    /// would be dropped by `shape`'s LOD test however it is placed.
+    fn indexed_shapes(
+        &mut self,
+        cell: &PhysCellDef,
+        view: Aabb,
+        xform: Affine2d,
+        identity: bool,
+        comp: Option<u32>,
+    ) {
+        // No placed width or height exceeds the local one times the larger row sum.
+        let scale = (xform.a.abs() + xform.b.abs()).max(xform.c.abs() + xform.d.abs());
+        let zoom = self.zoom;
+        let sized = |extent: f64| zoom.is_none_or(|z| extent * scale * z >= SHAPE_LOD_CELLS);
+        let any = |_: f64| true;
+        let index = &cell.shape_tree;
+        for &(layer, kind, root) in &index.roots {
+            if self.colors.get(layer.index()).copied().flatten().is_none() {
+                continue;
+            }
+            let mut emit = |i: u32| {
+                let s = &cell.shapes[i as usize];
+                if s.bbox().intersects(view) {
+                    self.shape(s, xform, identity, comp);
+                }
+            };
+            match kind {
+                ShapeKind::Sized => index.tree.query(root, view, &sized, &mut emit),
+                // Via markers have one size at every placement.
+                ShapeKind::Via if zoom.is_some_and(|z| VIA_MARKER * z < SHAPE_LOD_CELLS) => {}
+                ShapeKind::Via | ShapeKind::Label => index.tree.query(root, view, &any, &mut emit),
+            }
+        }
+    }
+
+    fn shape(&mut self, s: &PhysShape, xform: Affine2d, identity: bool, comp: Option<u32>) {
         let Some(color) = self.colors.get(s.layer.index()).copied().flatten() else {
             return;
         };
-        let world = chip_aabb_to_world(xform.apply_aabb(s.bbox));
+        let bbox = s.bbox();
+        let world = chip_aabb_to_world(if identity {
+            bbox
+        } else {
+            xform.apply_aabb(bbox)
+        });
         if let Some(zoom) = self.zoom {
-            let (w, h) = match s.geom {
-                PhysGeom::Via(_) => (VIA_MARKER, VIA_MARKER),
-                _ => (world.width(), world.height()),
+            let small = |w: f64, h: f64, min: f64| w * zoom < min && h * zoom < min;
+            let hidden = match &s.geom {
+                PhysGeom::Via(_) => small(VIA_MARKER, VIA_MARKER, SHAPE_LOD_CELLS),
+                // A component's name shows while its known outline would be expanded.
+                PhysGeom::Label(_) => self
+                    .sized_component(s.ref_id)
+                    .is_some_and(|b| small(b.width(), b.height(), CELL_LOD_CELLS)),
+                _ => small(world.width(), world.height(), SHAPE_LOD_CELLS),
             };
-            let label = matches!(s.geom, PhysGeom::Label { .. });
-            if !label && w * zoom < SHAPE_LOD_CELLS && h * zoom < SHAPE_LOD_CELLS {
+            if hidden {
                 return;
             }
         }
-        let to_world = |p: Point| chip_to_world(xform.apply(p));
+        let to_world = |p: Point| chip_to_world(if identity { p } else { xform.apply(p) });
         let fill = Some(color.with_opacity(FILL_ALPHA));
         let primitive = match &s.geom {
-            PhysGeom::Rect(_) if axis_aligned(xform) => Primitive::Rect {
+            PhysGeom::Rect(_) if identity || axis_aligned(xform) => Primitive::Rect {
                 min: Point::new(world.min_x, world.min_y),
                 max: Point::new(world.max_x, world.max_y),
                 fill,
@@ -239,10 +298,10 @@ impl<'a> Walk<'a> {
                 kind: MarkerKind::Via,
                 color,
             },
-            PhysGeom::Label { pos, text, anchor } => Primitive::Label {
-                pos: to_world(*pos),
-                text: text.clone(),
-                anchor: *anchor,
+            PhysGeom::Label(l) => Primitive::Label {
+                pos: to_world(l.pos),
+                text: l.text.clone(),
+                anchor: l.anchor,
                 color,
             },
         };
@@ -257,10 +316,23 @@ impl<'a> Walk<'a> {
         });
     }
 
+    /// World outline of component `r` when its size is known.
+    fn sized_component(&self, r: Option<PhysRef>) -> Option<Aabb> {
+        match r? {
+            PhysRef::Component(id) => self
+                .layout
+                .component(id)
+                .filter(|c| c.has_lef_size)
+                .map(|c| c.bbox),
+            PhysRef::Net(_) => None,
+        }
+    }
+
     fn cell_ref(
         &mut self,
         r: &CellRef,
         xform: Affine2d,
+        identity: bool,
         local_view: Option<Aabb>,
         depth: usize,
         comp: Option<u32>,
@@ -274,7 +346,26 @@ impl<'a> Walk<'a> {
         let child = &layout.cells[r.cell_idx];
         let comp = r.comp_id.or(comp);
         let base = Affine2d::from_gds(r.origin, r.angle_deg, r.reflect_x, r.mag);
-        let (cols, rows) = (r.cols.max(1), r.rows.max(1));
+        let zoom = self.zoom;
+        let tiny = |b: Aabb| {
+            zoom.is_some_and(|z| b.width() * z < CELL_LOD_CELLS && b.height() * z < CELL_LOD_CELLS)
+        };
+        let deep = self.max_depth.is_some_and(|m| depth >= m);
+        if !r.is_array() {
+            // One placement: no lattice to search.
+            let inst = if identity { base } else { base.then(xform) };
+            let bbox = inst.apply_aabb(child.local_bbox);
+            if self.view.is_none_or(|v| bbox.intersects(v)) {
+                if tiny(bbox) || deep {
+                    self.summary_box(bbox, comp);
+                } else {
+                    self.cell(r.cell_idx, inst, depth + 1, comp);
+                }
+            }
+            return;
+        }
+        let (cols, rows) = (r.cols().max(1), r.rows().max(1));
+        let (col_step, row_step) = (r.col_step(), r.row_step());
         let (col_range, row_range) = match local_view {
             Some(v) => match array_range(r, base.apply_aabb(child.local_bbox), v) {
                 Some(ranges) => ranges,
@@ -284,17 +375,14 @@ impl<'a> Walk<'a> {
         };
         let place = |c: u32, row: u32| {
             let (c, row) = (f64::from(c), f64::from(row));
-            Affine2d {
-                tx: base.tx + c * r.col_step.x + row * r.row_step.x,
-                ty: base.ty + c * r.col_step.y + row * r.row_step.y,
+            let inst = Affine2d {
+                tx: base.tx + c * col_step.x + row * row_step.x,
+                ty: base.ty + c * col_step.y + row * row_step.y,
                 ..base
-            }
-            .then(xform)
+            };
+            if identity { inst } else { inst.then(xform) }
         };
-        let size = place(0, 0).apply_aabb(child.local_bbox);
-        let tiny = self.zoom.is_some_and(|z| {
-            size.width() * z < CELL_LOD_CELLS && size.height() * z < CELL_LOD_CELLS
-        });
+        let tiny = tiny(place(0, 0).apply_aabb(child.local_bbox));
         let (c0, c1, r0, r1) = (
             *col_range.start(),
             *col_range.end(),
@@ -313,7 +401,7 @@ impl<'a> Walk<'a> {
             }
             return;
         }
-        let collapse = tiny || self.max_depth.is_some_and(|m| depth >= m);
+        let collapse = tiny || deep;
         for row in row_range {
             for c in col_range.clone() {
                 let inst = place(c, row);
@@ -364,42 +452,68 @@ fn array_range(
         Point::new(view.min_x - b0.max_x, view.min_y - b0.max_y),
         Point::new(view.max_x - b0.min_x, view.max_y - b0.min_y),
     );
-    let (cs, rs) = (r.col_step, r.row_step);
+    let (cs, rs) = (r.col_step(), r.row_step());
+    let (cols, rows) = (r.cols().max(1), r.rows().max(1));
     let det = cs.x * rs.y - cs.y * rs.x;
-    let project = |p: Point, s: Point| {
-        let n = s.x * s.x + s.y * s.y;
-        if n > 0.0 {
-            (p.x * s.x + p.y * s.y) / n
-        } else {
-            0.0
-        }
-    };
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for (x, y) in [
+    let corners = [
         (min_o.x, min_o.y),
         (max_o.x, min_o.y),
         (min_o.x, max_o.y),
         (max_o.x, max_o.y),
-    ] {
-        let uv = if det != 0.0 {
-            [(x * rs.y - y * rs.x) / det, (cs.x * y - cs.y * x) / det]
-        } else {
-            let p = Point::new(x, y);
-            [project(p, cs), project(p, rs)]
-        };
-        for i in 0..2 {
-            lo[i] = lo[i].min(uv[i]);
-            hi[i] = hi[i].max(uv[i]);
+    ];
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    if det != 0.0 {
+        for (x, y) in corners {
+            let uv = [(x * rs.y - y * rs.x) / det, (cs.x * y - cs.y * x) / det];
+            for i in 0..2 {
+                lo[i] = lo[i].min(uv[i]);
+                hi[i] = hi[i].max(uv[i]);
+            }
         }
+    } else {
+        // Collinear steps: every offset lies on the line along the longer
+        // step, where column c and row j sit at `c * a + j * b`. Each axis
+        // keeps the indices that some index of the other axis brings into
+        // the window's span [t0, t1] on that line.
+        let dir = if cs.x * cs.x + cs.y * cs.y >= rs.x * rs.x + rs.y * rs.y {
+            cs
+        } else {
+            rs
+        };
+        let n = dir.x * dir.x + dir.y * dir.y;
+        let t = |x: f64, y: f64| {
+            if n > 0.0 {
+                (x * dir.x + y * dir.y) / n
+            } else {
+                0.0
+            }
+        };
+        let (mut t0, mut t1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (x, y) in corners {
+            t0 = t0.min(t(x, y));
+            t1 = t1.max(t(x, y));
+        }
+        let (a, b) = (t(cs.x, cs.y), t(rs.x, rs.y));
+        // Indices k with `own * k` in [t0 - other * j, t1 - other * j] for some j < other_n;
+        // a zero step keeps index 0 only, its copies all coincide.
+        let span = |own: f64, other: f64, other_n: u32| {
+            let reach = other * f64::from(other_n - 1);
+            let (lo, hi) = (t0 - reach.max(0.0), t1 - reach.min(0.0));
+            if own > 0.0 {
+                (lo / own, hi / own)
+            } else if own < 0.0 {
+                (hi / own, lo / own)
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        ((lo[0], hi[0]), (lo[1], hi[1])) = (span(a, b, rows), span(b, a, cols));
     }
     let clamp = |lo: f64, hi: f64, n: u32| {
         let (lo, hi) = (lo.floor().max(0.0), hi.ceil().min(f64::from(n - 1)));
         (lo <= hi).then_some(lo as u32..=hi as u32)
     };
-    Some((
-        clamp(lo[0], hi[0], r.cols.max(1))?,
-        clamp(lo[1], hi[1], r.rows.max(1))?,
-    ))
+    Some((clamp(lo[0], hi[0], cols)?, clamp(lo[1], hi[1], rows)?))
 }
 
 /// Whether cell `idx` holds a shape, itself or through the cells it places.

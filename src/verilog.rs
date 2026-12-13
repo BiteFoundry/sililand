@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use smol_str::{SmolStr, format_smolstr};
+use smol_str::{SmolStr, SmolStrBuilder, format_smolstr};
 use sv_parser::{
-    AnsiPortDeclaration, Define, DefineText, Defines, Expression, GateInstantiation,
-    ListOfPortConnections, ListOfPorts, Locate, NamedPortConnection,
+    AnsiPortDeclaration, Define, DefineText, Defines, Description, Expression, GateInstantiation,
+    ListOfPortConnections, ListOfPorts, Locate, ModuleDeclaration, NamedPortConnection,
     NetPortHeaderOrInterfacePortHeader, NodeEvent, PortDeclaration, PortDirection, RefNode,
     RefNodes, SyntaxTree, parse_sv, unwrap_locate, unwrap_node,
 };
@@ -119,26 +119,26 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Line start offsets and byte length per file, for turning byte offsets
-/// into line/column.
+/// Per file: the path every span shares, line start offsets and byte length,
+/// for turning byte offsets into line/column.
 #[derive(Default)]
-struct Sources(HashMap<PathBuf, (Vec<usize>, usize)>);
+struct Sources(HashMap<PathBuf, (Arc<Path>, Vec<usize>, usize)>);
 
 impl Sources {
+    fn file(&mut self, path: &Path) -> &(Arc<Path>, Vec<usize>, usize) {
+        if !self.0.contains_key(path) {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            let starts = std::iter::once(0)
+                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                .collect();
+            let index = (Arc::from(path), starts, text.len());
+            self.0.insert(path.to_path_buf(), index);
+        }
+        &self.0[path]
+    }
+
     fn line_col(&mut self, path: &Path, offset: usize) -> (usize, usize) {
-        let (starts, len) = match self.0.get(path) {
-            Some(index) => index,
-            None => {
-                let text = fs::read_to_string(path).unwrap_or_default();
-                let starts = std::iter::once(0)
-                    .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-                    .collect();
-                &*self
-                    .0
-                    .entry(path.to_path_buf())
-                    .or_insert((starts, text.len()))
-            }
-        };
+        let (_, starts, len) = self.file(path);
         let offset = offset.min(*len);
         let line = starts.partition_point(|&start| start <= offset);
         (line, offset - starts[line - 1] + 1)
@@ -148,7 +148,7 @@ impl Sources {
         let (file, offset) = tree.get_origin(locate?)?;
         let (line, col) = self.line_col(file, offset);
         Some(SourceSpan {
-            file: Arc::from(file.as_path()),
+            file: self.file(file).0.clone(),
             line,
             col,
         })
@@ -195,12 +195,23 @@ fn describe(d: &Diagnostic) -> String {
 /// Source text of a node with whitespace runs collapsed to single spaces.
 fn text<'a>(tree: &SyntaxTree, nodes: impl Into<RefNodes<'a>>) -> SmolStr {
     let raw = tree.get_str_trim(nodes).unwrap_or_default();
-    raw.split_whitespace().collect::<Vec<_>>().join(" ").into()
+    let mut words = raw.split_whitespace();
+    let mut out = SmolStrBuilder::new();
+    out.push_str(words.next().unwrap_or_default());
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    out.finish()
 }
 
 /// Evaluates decimal integers joined by `+`, `-`, unary signs and
 /// parentheses, such as `8-1` or `-(2+1)`; anything else is symbolic.
 fn eval(expr: &str) -> Option<i32> {
+    // A plain (signed) number, the usual case.
+    if let Ok(value) = expr.parse() {
+        return Some(value);
+    }
     let mut rest = expr.as_bytes();
     let value = eval_sum(&mut rest)?;
     if !rest.trim_ascii_start().is_empty() {
@@ -285,29 +296,28 @@ fn extract_modules(
 ) {
     // Only top-level declarations are modules of the design; a nested one
     // is local to its parent.
-    let mut depth = 0;
-    for event in tree.into_iter().event() {
-        let (node, enter) = match event {
-            NodeEvent::Enter(node) => (node, true),
-            NodeEvent::Leave(node) => (node, false),
+    let Some(RefNode::SourceText(source)) = tree.into_iter().next() else {
+        return;
+    };
+    for description in &source.nodes.2 {
+        let Description::ModuleDeclaration(declaration) = description else {
+            continue;
         };
-        let (keyword, name, port_list) = match node {
-            RefNode::ModuleDeclarationAnsi(m) => (&m.nodes.0.nodes.1, &m.nodes.0.nodes.3, None),
-            RefNode::ModuleDeclarationNonansi(m) => (
+        let (node, keyword, name, port_list) = match &**declaration {
+            ModuleDeclaration::Ansi(m) => (
+                RefNode::ModuleDeclarationAnsi(m),
+                &m.nodes.0.nodes.1,
+                &m.nodes.0.nodes.3,
+                None,
+            ),
+            ModuleDeclaration::Nonansi(m) => (
+                RefNode::ModuleDeclarationNonansi(m),
                 &m.nodes.0.nodes.1,
                 &m.nodes.0.nodes.3,
                 Some(&m.nodes.0.nodes.6),
             ),
             _ => continue,
         };
-        if !enter {
-            depth -= 1;
-            continue;
-        }
-        depth += 1;
-        if depth > 1 {
-            continue;
-        }
         let mut builder = ModuleBuilder {
             tree,
             module: Module {
@@ -324,11 +334,11 @@ fn extract_modules(
             net_ids: HashMap::new(),
             consts: HashSet::new(),
         };
-        builder.declarations(node.clone());
+        let later = builder.declarations(node);
         if let Some(list) = port_list {
             builder.order_ports(list);
         }
-        builder.connections(node, sources, wildcards);
+        builder.connections(later, sources, wildcards);
         modules.push(builder.module);
     }
 }
@@ -376,14 +386,20 @@ struct ModuleBuilder<'t> {
 }
 
 impl ModuleBuilder<'_> {
-    /// Ports, nets and parameters.
-    fn declarations(&mut self, node: RefNode) {
+    /// Ports, nets and parameters. Returns the instances and assignments, in
+    /// source order, for [`Self::connections`] once every net is declared.
+    fn declarations<'a>(&mut self, node: RefNode<'a>) -> Vec<RefNode<'a>> {
         let tree = self.tree;
         // ANSI ports without their own header inherit direction and range.
         let mut ansi_dir = PortDir::InOut;
         let mut ansi_range = None;
+        let mut later = Vec::new();
         for n in module_scope(node) {
             match n {
+                RefNode::ModuleInstantiation(_)
+                | RefNode::GateInstantiation(_)
+                | RefNode::NetAssignment(_)
+                | RefNode::NetDeclAssignment(_) => later.push(n),
                 RefNode::AnsiPortDeclaration(p) => {
                     let (has_header, interface) = match p {
                         AnsiPortDeclaration::Net(x) => (
@@ -459,6 +475,7 @@ impl ModuleBuilder<'_> {
                 _ => {}
             }
         }
+        later
     }
 
     fn add_params<'a>(&mut self, node: impl IntoIterator<Item = RefNode<'a>>) {
@@ -529,12 +546,12 @@ impl ModuleBuilder<'_> {
     /// Instances and continuous assignments.
     fn connections(
         &mut self,
-        node: RefNode,
+        nodes: Vec<RefNode>,
         sources: &mut Sources,
         wildcards: &mut Vec<(ModuleId, InstanceId)>,
     ) {
         let tree = self.tree;
-        for n in module_scope(node) {
+        for n in nodes {
             match n {
                 RefNode::ModuleInstantiation(inst) => {
                     let module_name = text(tree, &inst.nodes.0);
@@ -729,14 +746,15 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
         .iter()
         .map(|m| ((m.name.clone(), None), m.id))
         .collect();
-    let mut leaves: Vec<Module> = Vec::new();
+    // Each leaf with the port names a black box already has.
+    let mut leaves: Vec<(Module, HashSet<SmolStr>)> = Vec::new();
     for inst in design.modules.iter_mut().flat_map(|m| &mut m.instances) {
         let gate = gate_kind(&inst.module_name);
         let terminals = inst.connections.len();
         let key = (inst.module_name.clone(), gate.map(|_| terminals));
         let id = *ids.entry(key).or_insert_with(|| {
             let id = ModuleId((user_count + leaves.len()) as u32);
-            leaves.push(Module {
+            let leaf = Module {
                 id,
                 name: inst.module_name.clone(),
                 kind: gate.map_or(ModuleKind::BlackBox, ModuleKind::PrimitiveGate),
@@ -749,20 +767,21 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
                 nets: Vec::new(),
                 assigns: Vec::new(),
                 source_span: None,
-            });
+            };
+            leaves.push((leaf, HashSet::new()));
             id
         });
         inst.module_id = id;
         if id.index() < user_count || gate.is_some() {
             continue;
         }
-        let black_box = &mut leaves[id.index() - user_count];
+        let (black_box, names) = &mut leaves[id.index() - user_count];
         for conn in &inst.connections {
             let name = conn
                 .port_name
                 .clone()
                 .unwrap_or_else(|| format_smolstr!("p{}", conn.port_index));
-            if black_box.find_port(&name).is_none() {
+            if names.insert(name.clone()) {
                 black_box.ports.push(Port {
                     id: PortId(black_box.ports.len() as u32),
                     name,
@@ -773,7 +792,9 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
             }
         }
     }
-    design.modules.extend(leaves);
+    design
+        .modules
+        .extend(leaves.into_iter().map(|(leaf, _)| leaf));
 
     for &(parent, id) in wildcards {
         let module = design.module(parent);

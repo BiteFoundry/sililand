@@ -37,8 +37,10 @@ pub fn rasterize_scene(
         line: (fh / 14.0).max(1.0) as f32,
     };
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
-    let layers = scene.layer_lookup();
-    for item in scene.visible_items_in(view) {
+    let mut visible = Vec::new();
+    let layers = scene.visible_items_into(view, &mut visible);
+    for &(_, idx) in &visible {
+        let item = &scene.items[idx];
         let layer_op = layers.opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
         match &item.primitive {
@@ -51,35 +53,15 @@ pub fn rasterize_scene(
             } => {
                 let (p, q) = (r.px(*min), r.px(*max));
                 let (a, b) = ((p.0.min(q.0), p.1.min(q.1)), (p.0.max(q.0), p.1.max(q.1)));
-                let corners = |d: f32| {
-                    [
-                        (a.0 + d, a.1 + d),
-                        (b.0 - d, a.1 + d),
-                        (b.0 - d, b.1 - d),
-                        (a.0 + d, b.1 - d),
-                    ]
-                };
                 if let Some(fill) = fill {
-                    let rect = tiny_skia::Rect::from_ltrb(
-                        a.0.min(b.0),
-                        a.1.min(b.1),
-                        a.0.max(b.0),
-                        a.1.max(b.1),
-                    );
-                    if let Some(rect) = rect {
-                        let ink = paint(tone.fill_rgba(fill.with_opacity(layer_op)));
-                        r.pixmap.fill_rect(rect, &ink, Transform::identity(), None);
-                    }
+                    let c = tone.fill_rgba(fill.with_opacity(layer_op));
+                    r.blend_box(a.0, a.1, b.0, b.1, c);
                 }
-                let outer = path(corners(0.0), true);
-                r.stroke(&outer, HAIRLINE, tone.rgba(stroke.with_opacity(layer_op)));
+                let c = tone.rgba(stroke.with_opacity(layer_op));
+                r.outline(a, b, c);
                 let inset = r.line * 3.0;
                 if *double_border && b.0 - a.0 > 2.0 * inset && b.1 - a.1 > 2.0 * inset {
-                    r.stroke(
-                        &path(corners(inset), true),
-                        HAIRLINE,
-                        tone.rgba(stroke.with_opacity(layer_op)),
-                    );
+                    r.outline((a.0 + inset, a.1 + inset), (b.0 - inset, b.1 - inset), c);
                 }
             }
             Primitive::Polygon {
@@ -173,6 +155,10 @@ struct Raster<'a> {
 /// tiny-skia's one-pixel hairline stroke width.
 const HAIRLINE: f32 = 0.0;
 
+/// How far tiny-skia's round cap moves the open end of a hairline: the area
+/// of a half circle of diameter 1.
+const CAP: f32 = std::f32::consts::FRAC_PI_8;
+
 impl Raster<'_> {
     fn px(&self, p: Point) -> (f32, f32) {
         let (x, y) = self.camera.world_to_screen(p);
@@ -192,6 +178,66 @@ impl Raster<'_> {
         }
     }
 
+    /// The anti-aliased hairline tiny-skia strokes along the rect path
+    /// `a` → `(b.0, a.1)` → `b` → `(a.0, b.1)` → close: each edge is a box
+    /// one pixel across. The round cap moves the path's start [`CAP`] back
+    /// along the top edge (to the right when that edge has no length), and
+    /// the end of the bottom edge [`CAP`] on to the left; the closing edge
+    /// runs from `(a.0, b.1)` to the moved start, so it leans. Each edge is
+    /// clipped on its own: an edge off the pixmap draws nothing.
+    fn outline(&mut self, a: (f32, f32), b: (f32, f32), c: Rgba) {
+        let start = if b.0 > a.0 { a.0 - CAP } else { a.0 + CAP };
+        self.blend_box(start.min(a.0), a.1 - 0.5, start.max(b.0), a.1 + 0.5, c);
+        self.blend_box(b.0 - 0.5, a.1, b.0 + 0.5, b.1, c);
+        self.blend_box(a.0 - CAP, b.1 - 0.5, b.0, b.1 + 0.5, c);
+        let (dx, dy) = (start - a.0, b.1 - a.1);
+        if dy > CAP {
+            // Mostly vertical: x is taken at each pixel row's centre.
+            let rows = a.1.max(0.0) as usize..b.1.min(self.pixmap.height() as f32).ceil() as usize;
+            for row in rows {
+                let y = row as f32;
+                let x = a.0 + dx * (b.1 - y - 0.5) / dy;
+                self.blend_box(x - 0.5, y.max(a.1), x + 0.5, (y + 1.0).min(b.1), c);
+            }
+        } else {
+            // Mostly horizontal: y is taken at each pixel column's centre.
+            let (lo, hi) = (start.min(a.0), start.max(a.0));
+            let cols = lo.max(0.0) as usize..hi.min(self.pixmap.width() as f32).ceil() as usize;
+            for col in cols {
+                let x = col as f32;
+                let y = b.1 - dy * (x + 0.5 - a.0) / dx;
+                self.blend_box(x.max(lo), y - 0.5, (x + 1.0).min(hi), y + 0.5, c);
+            }
+        }
+    }
+
+    /// Blends `c` over the pixels under the box `x0..x1` × `y0..y1`, each in
+    /// proportion to its area inside, as tiny-skia's anti-aliased rect fill
+    /// does. The part off the pixmap is dropped.
+    fn blend_box(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba) {
+        let (w, h) = (self.pixmap.width() as usize, self.pixmap.height() as usize);
+        let (wf, hf) = (w as f32, h as f32);
+        let (x0, y0, x1, y1) = (
+            x0.clamp(0.0, wf),
+            y0.clamp(0.0, hf),
+            x1.clamp(0.0, wf),
+            y1.clamp(0.0, hf),
+        );
+        if !(x0 < x1 && y0 < y1) {
+            return;
+        }
+        let (col0, col1) = (x0 as usize, (x1.ceil() as usize).min(w));
+        let data = self.pixmap.data_mut();
+        for row in y0 as usize..(y1.ceil() as usize).min(h) {
+            let cover_y = y1.min(row as f32 + 1.0) - y0.max(row as f32);
+            let line = &mut data[(row * w + col0) * 4..(row * w + col1) * 4];
+            for (col, px) in (col0..).zip(line.as_chunks_mut::<4>().0) {
+                let cover = cover_y * (x1.min(col as f32 + 1.0) - x0.max(col as f32));
+                blend(px, c, (cover * f32::from(c.a) + 0.5) as u32);
+            }
+        }
+    }
+
     fn fill(&mut self, path: &Option<Path>, c: Rgba) {
         if let Some(path) = path {
             self.pixmap.fill_path(
@@ -205,7 +251,8 @@ impl Raster<'_> {
     }
 
     /// One character per cell from the cell holding `pos`; characters
-    /// outside printable ASCII render as `?`.
+    /// outside printable ASCII render as `?`. Each glyph dot covers the whole
+    /// pixels tiny-skia's non-anti-aliased rect fill would.
     fn text(&mut self, pos: Point, text: &str, anchor: Anchor, c: Rgba) {
         let (sx, sy) = self.camera.world_to_screen(pos);
         let (x, y) = (sx.floor() as i32, sy.floor() as i32);
@@ -221,26 +268,37 @@ impl Raster<'_> {
             (self.fh / 9.0).floor().max(1.0),
         );
         let (ox, oy) = ((self.fw - 5.0 * dx) / 2.0, (self.fh - 7.0 * dy) / 2.0);
-        let mut ink = paint(c);
-        ink.anti_alias = false;
+        // tiny-skia rounds a rect edge to `floor(v) + 0.5` cast toward zero,
+        // and keeps at least one pixel.
+        let span = |v: f64, len: f64| {
+            let (v, len) = (v as f32, len as f32);
+            let lo = (v.floor() + 0.5) as i32;
+            (lo, ((v + len).floor() + 0.5) as i32 - lo)
+        };
+        let top = f64::from(y) * self.fh + oy;
         for (i, ch) in text.chars().enumerate() {
             let left = f64::from(start + i as i32) * self.fw + ox;
-            let top = f64::from(y) * self.fh + oy;
             for (col, bits) in glyph(ch).iter().enumerate() {
+                let (x, w) = span(left + col as f64 * dx, dx);
                 for row in (0..7).filter(|row| bits >> row & 1 == 1) {
-                    let rect = tiny_skia::Rect::from_xywh(
-                        (left + col as f64 * dx) as f32,
-                        (top + f64::from(row) * dy) as f32,
-                        dx as f32,
-                        dy as f32,
-                    );
-                    if let Some(rect) = rect {
-                        self.pixmap
-                            .fill_rect(rect, &ink, Transform::identity(), None);
-                    }
+                    let (y, h) = span(top + f64::from(row) * dy, dy);
+                    let (x1, y1) = (x.saturating_add(w.max(1)), y.saturating_add(h.max(1)));
+                    self.blend_box(x as f32, y as f32, x1 as f32, y1 as f32, c);
                 }
             }
         }
+    }
+}
+
+/// Moves the RGB of `px` `k / 255` of the way to `c`. Every pixel is
+/// opaque, so premultiplied is plain RGB.
+fn blend(px: &mut [u8; 4], c: Rgba, k: u32) {
+    if k >= 255 {
+        px[..3].copy_from_slice(&[c.r, c.g, c.b]);
+        return;
+    }
+    for (d, s) in px.iter_mut().zip([c.r, c.g, c.b]) {
+        *d = ((u32::from(s) * k + u32::from(*d) * (255 - k) + 127) / 255) as u8;
     }
 }
 

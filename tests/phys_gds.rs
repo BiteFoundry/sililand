@@ -249,17 +249,17 @@ fn sample_chip_selects_top_and_keeps_refs_lazy() {
     assert_eq!(top.refs.len(), 2);
 
     let s = &top.refs[0];
-    assert_eq!((s.cell_idx, s.cols, s.rows), (inv, 1, 1));
+    assert_eq!((s.cell_idx, s.cols(), s.rows()), (inv, 1, 1));
     assert_eq!((s.angle_deg, s.reflect_x, s.mag), (90.0, true, 1.0));
     assert_point(s.origin, Point::new(0.0, 6.0));
     // inv bbox (0,-0.24)-(1.38,2.96), mirrored then rotated 90°, moved to (0, 6).
     assert_close(s.parent_bbox, Aabb::new(-0.24, 6.0, 2.96, 7.38));
 
     let a = &top.refs[1];
-    assert_eq!((a.cell_idx, a.cols, a.rows), (inv, 3, 2));
+    assert_eq!((a.cell_idx, a.cols(), a.rows()), (inv, 3, 2));
     assert_point(a.origin, Point::new(5.0, 0.0));
-    assert_point(a.col_step, Point::new(1.5, 0.0));
-    assert_point(a.row_step, Point::new(0.0, 3.2));
+    assert_point(a.col_step(), Point::new(1.5, 0.0));
+    assert_point(a.row_step(), Point::new(0.0, 3.2));
     assert_close(a.parent_bbox, Aabb::new(5.0, -0.24, 9.38, 6.16));
 
     assert_eq!(layout.components.len(), 2);
@@ -300,7 +300,6 @@ fn sample_chip_resolves_sky130_layers() {
     for c in &layout.cells {
         for s in &c.shapes {
             assert!(layout.layers.iter().any(|l| l.id == s.layer));
-            assert_eq!(s.bbox, s.geom.bbox());
         }
         assert_eq!(c.shape_tree.size(), c.shapes.len());
     }
@@ -358,14 +357,14 @@ fn sample_chip_converts_boundary_path_and_text() {
     };
     assert_eq!(pts.len(), 6);
     assert_point(pts[4], Point::new(0.65, 0.45));
-    assert_close(l_shape.bbox, Aabb::new(0.2, 0.25, 0.8, 2.45));
+    assert_close(l_shape.bbox(), Aabb::new(0.2, 0.25, 0.8, 2.45));
     let via = inv
         .shapes
         .iter()
         .find(|s| layer_name(&layout, s.layer) == pdk_layer_name(68, 44))
         .unwrap();
-    assert_eq!(via.geom, PhysGeom::Rect(via.bbox));
-    assert_close(via.bbox, Aabb::new(1.01, 1.3, 1.16, 1.45));
+    assert_eq!(via.geom, PhysGeom::Rect(via.bbox()));
+    assert_close(via.bbox(), Aabb::new(1.01, 1.3, 1.16, 1.45));
 
     // PATH -> closed 0.3 μm ribbon: 4 left + 4 right vertices.
     let wire = top
@@ -388,14 +387,14 @@ fn sample_chip_converts_boundary_path_and_text() {
     let h = 0.15 / 2f64.sqrt();
     assert_point(ribbon[3], Point::new(6.0 - h, 5.0 + h));
     assert_point(ribbon[4], Point::new(6.0 + h, 5.0 - h));
-    assert_close(wire.bbox, Aabb::new(0.0, 0.85, 6.0 + h, 5.0 + h));
+    assert_close(wire.bbox(), Aabb::new(0.0, 0.85, 6.0 + h, 5.0 + h));
 
     let labels: Vec<(String, Point, Anchor)> = layout
         .cells
         .iter()
         .flat_map(|c| &c.shapes)
         .filter_map(|s| match &s.geom {
-            PhysGeom::Label { pos, text, anchor } => Some((text.to_string(), *pos, *anchor)),
+            PhysGeom::Label(l) => Some((l.text.to_string(), l.pos, l.anchor)),
             _ => None,
         })
         .collect();
@@ -482,15 +481,15 @@ fn aref_steps_come_from_the_three_reference_points() {
     let refs = refs_of(&layout);
 
     let a = &refs[0];
-    assert_eq!((a.cols, a.rows), (3, 2));
-    assert_point(a.col_step, Point::new(3.0, 0.0));
-    assert_point(a.row_step, Point::new(0.0, 2.0));
+    assert_eq!((a.cols(), a.rows()), (3, 2));
+    assert_point(a.col_step(), Point::new(3.0, 0.0));
+    assert_point(a.row_step(), Point::new(0.0, 2.0));
     assert_close(a.parent_bbox, Aabb::new(0.0, 0.0, 8.0, 3.0));
 
     let b = &refs[1];
-    assert_eq!((b.cols, b.rows), (3, 1));
-    assert_point(b.col_step, Point::new(2.0, 1.0));
-    assert_point(b.row_step, Point::new(-1.0, 2.0));
+    assert_eq!((b.cols(), b.rows()), (3, 1));
+    assert_point(b.col_step(), Point::new(2.0, 1.0));
+    assert_point(b.row_step(), Point::new(-1.0, 2.0));
     assert_close(b.parent_bbox, Aabb::new(20.0, 0.0, 26.0, 3.0));
     assert_eq!(layout.components.len(), 2);
 }
@@ -523,10 +522,10 @@ fn path_end_types_default_width_and_box() {
     let layout = load_temp("paths", &lib, None).unwrap();
     let shapes = &layout.cells[0].shapes;
     // PATHTYPE 2 extends both ends by half the width.
-    assert_close(shapes[0].bbox, Aabb::new(-0.1, -0.1, 1.1, 0.1));
+    assert_close(shapes[0].bbox(), Aabb::new(-0.1, -0.1, 1.1, 0.1));
     // Width-less path gets 0.1 μm; duplicate vertices are ignored.
     assert!(matches!(&shapes[1].geom, PhysGeom::Polygon(p) if p.len() == 4));
-    assert_close(shapes[1].bbox, Aabb::new(-0.05, 5.0, 0.05, 6.0));
+    assert_close(shapes[1].bbox(), Aabb::new(-0.05, 5.0, 0.05, 6.0));
     assert_eq!(
         shapes[2].geom,
         PhysGeom::Rect(Aabb::new(0.0, 0.0, 0.5, 0.3))
@@ -759,9 +758,9 @@ fn real_world_records_load_where_gds21_refused_them() {
     };
     assert_eq!(pts.len(), 6, "both XY records, closing point dropped");
     assert_point(pts[3], Point::new(2.0, 1.0));
-    assert_close(shapes[0].bbox, Aabb::new(0.0, 0.0, 4.0, 3.0));
+    assert_close(shapes[0].bbox(), Aabb::new(0.0, 0.0, 4.0, 3.0));
     let label = |i: usize| match &shapes[i].geom {
-        PhysGeom::Label { pos, text, .. } => (text.to_string(), *pos),
+        PhysGeom::Label(l) => (l.text.to_string(), l.pos),
         g => panic!("{g:?}"),
     };
     let (text, pos) = label(1);
@@ -898,7 +897,7 @@ fn negative_path_extension_keeps_the_ribbon_direction() {
     assert_point(ring[1], Point::new(1.0, 0.1));
     assert_point(ring[3], Point::new(1.5, -0.1));
     assert_close(
-        layout.cells[0].shapes[0].bbox,
+        layout.cells[0].shapes[0].bbox(),
         Aabb::new(1.0, -0.1, 1.5, 0.1),
     );
 }
@@ -944,7 +943,7 @@ fn bends_sharper_than_the_miter_limit_are_bevelled_on_both_sides() {
             .map(|p| (p.x - 10.0).hypot(p.y))
             .fold(0.0, f64::max);
         assert!((far - hw).abs() < 1e-6, "bend {i}: {ring:?}");
-        let b = layout.cells[0].shapes[i].bbox;
+        let b = layout.cells[0].shapes[i].bbox();
         assert!(b.max_x <= 10.0 + hw + 1e-9, "no outer spike: {b:?}");
         assert!(b.min_y >= -hw - 1e-9, "no inner spike: {b:?}");
     }
@@ -968,7 +967,7 @@ fn rotated_box_is_a_polygon() {
         matches!(&shape.geom, PhysGeom::Polygon(p) if p.len() == 4),
         "{shape:?}"
     );
-    assert_close(shape.bbox, Aabb::new(0.0, 0.0, 1.0, 1.0));
+    assert_close(shape.bbox(), Aabb::new(0.0, 0.0, 1.0, 1.0));
 }
 
 #[test]

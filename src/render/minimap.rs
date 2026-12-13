@@ -7,7 +7,7 @@ use ratatui::widgets::{Clear, Widget};
 
 use super::box_tui::{HIGHLIGHT_RGBA, Tone, rgb};
 use super::braille::Dots;
-use super::pixel::{BACKGROUND, Ink, Pen};
+use super::pixel::{BACKGROUND, Ink, Pen, PenScratch};
 use crate::scene::{Camera, Point, Primitive, Scene};
 
 /// Fits `scene.bounds` into `area` (2×4 dots per cell) and outlines what
@@ -19,7 +19,8 @@ pub fn render_minimap(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    let (fit, mut dots) = draw_base(scene, area);
+    let mut dots = Dots::new(area);
+    let fit = draw_base(scene, area, &mut dots, &mut Vec::new());
     draw_viewport(&mut dots, &fit, camera, canvas_area, area, buf);
 }
 
@@ -30,6 +31,9 @@ pub fn render_minimap(
 #[derive(Default)]
 pub struct MinimapCache {
     base: Option<(u64, Rect, Camera, Dots)>,
+    /// The base plus this frame's outline.
+    scratch: Dots,
+    visible: Vec<(i32, usize)>,
 }
 
 impl MinimapCache {
@@ -42,22 +46,29 @@ impl MinimapCache {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        let (fit, mut dots) = match &self.base {
-            Some((g, a, fit, dots)) if source_gen != 0 && *g == source_gen && *a == area => {
-                (*fit, dots.clone())
-            }
-            _ => {
-                let (fit, dots) = draw_base(scene, area);
-                self.base = Some((source_gen, area, fit, dots.clone()));
-                (fit, dots)
+        let base = match self.base.take() {
+            Some(base) if source_gen != 0 && base.0 == source_gen && base.1 == area => base,
+            stale => {
+                let mut dots = stale.map(|(.., dots)| dots).unwrap_or_default();
+                dots.reset(area);
+                let fit = draw_base(scene, area, &mut dots, &mut self.visible);
+                (source_gen, area, fit, dots)
             }
         };
-        draw_viewport(&mut dots, &fit, camera, canvas_area, area, buf);
+        let (_, _, fit, dots) = self.base.insert(base);
+        self.scratch.copy_from(dots);
+        draw_viewport(&mut self.scratch, fit, camera, canvas_area, area, buf);
     }
 }
 
-/// The scene fitted into `area`, without the viewport outline.
-fn draw_base(scene: &Scene, area: Rect) -> (Camera, Dots) {
+/// Draws the scene fitted into `area` into the empty `dots`, without the
+/// viewport outline, and returns the fitting camera. `visible` is scratch.
+fn draw_base(
+    scene: &Scene,
+    area: Rect,
+    dots: &mut Dots,
+    visible: &mut Vec<(i32, usize)>,
+) -> Camera {
     let bounds = scene.bounds;
     let (w, h) = (f64::from(area.width), f64::from(area.height));
     let zoom = (w / bounds.width().max(1.0)).min(h / bounds.height().max(1.0));
@@ -68,14 +79,15 @@ fn draw_base(scene: &Scene, area: Rect) -> (Camera, Dots) {
         zoom,
     };
 
-    let mut dots = Dots::new(area);
     let mut pen = Pen {
-        canvas: &mut dots,
+        canvas: dots,
         camera: &fit,
         sx: 2.0,
         sy: 4.0,
+        scratch: PenScratch::default(),
     };
-    for item in scene.visible_items_in(bounds) {
+    scene.visible_items_into(bounds, visible);
+    for item in visible.iter().map(|&(_, idx)| &scene.items[idx]) {
         let ink = |c| Ink::new(Tone::Dim, c);
         match &item.primitive {
             Primitive::Rect {
@@ -89,17 +101,13 @@ fn draw_base(scene: &Scene, area: Rect) -> (Camera, Dots) {
             }
             Primitive::Polygon { points, stroke, .. } => {
                 if points.len() >= 2 {
-                    let mut closed = points.clone();
-                    if closed.first() != closed.last() {
-                        closed.push(closed[0]);
-                    }
-                    pen.polyline(&closed, false, ink(*stroke));
+                    pen.polygon_outline(points, ink(*stroke));
                 }
             }
             Primitive::Marker { .. } | Primitive::Label { .. } => {}
         }
     }
-    (fit, dots)
+    fit
 }
 
 /// Outlines what `camera` shows over `dots` and writes them to `area`.
@@ -123,6 +131,7 @@ fn draw_viewport(
         camera: fit,
         sx: 2.0,
         sy: 4.0,
+        scratch: PenScratch::default(),
     }
     .rect(
         Point::new(view.min_x, view.min_y),

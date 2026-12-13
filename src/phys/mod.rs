@@ -1,5 +1,5 @@
 //! Physical IC layout model (GDSII / DEF / LEF), PDK layer presets,
-//! hierarchical R-tree/LOD viewport queries, and RTL cross-probing.
+//! hierarchical BVH/LOD viewport queries, and RTL cross-probing.
 
 pub mod cross_probe;
 pub mod def_lef;
@@ -8,7 +8,6 @@ pub mod gds;
 pub mod hier;
 pub mod pdk;
 
-use rstar::{AABB, RTree, RTreeObject};
 use smol_str::SmolStr;
 
 use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
@@ -30,19 +29,35 @@ pub enum PhysRef {
 }
 
 /// Physical geometry in authentic chip coordinates (`+Y` up, micrometers).
+/// Polygons and labels are boxed so the common rectangle keeps shapes small.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PhysGeom {
     Rect(Aabb),
-    Polygon(Vec<Point>),
+    Polygon(Box<[Point]>),
     Via(Point),
-    Label {
-        pos: Point,
-        text: SmolStr,
-        anchor: Anchor,
-    },
+    Label(Box<PhysLabel>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysLabel {
+    pub pos: Point,
+    pub text: SmolStr,
+    pub anchor: Anchor,
 }
 
 impl PhysGeom {
+    pub fn polygon(points: Vec<Point>) -> Self {
+        PhysGeom::Polygon(points.into_boxed_slice())
+    }
+
+    pub fn label(pos: Point, text: impl Into<SmolStr>, anchor: Anchor) -> Self {
+        PhysGeom::Label(Box::new(PhysLabel {
+            pos,
+            text: text.into(),
+            anchor,
+        }))
+    }
+
     pub fn bbox(&self) -> Aabb {
         match self {
             PhysGeom::Rect(b) => *b,
@@ -55,7 +70,7 @@ impl PhysGeom {
                 })
             }
             PhysGeom::Via(p) => Aabb::from_point(*p),
-            PhysGeom::Label { pos, .. } => Aabb::from_point(*pos),
+            PhysGeom::Label(l) => Aabb::from_point(l.pos),
         }
     }
 }
@@ -65,24 +80,11 @@ pub struct PhysShape {
     pub layer: LayerId,
     pub ref_id: Option<PhysRef>,
     pub geom: PhysGeom,
-    pub bbox: Aabb,
 }
 
-/// R*-tree entry referencing a shape inside a `PhysCellDef::shapes` slice.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct IndexedShape {
-    pub index: usize,
-    pub bbox: Aabb,
-}
-
-impl RTreeObject for IndexedShape {
-    type Envelope = AABB<[f64; 2]>;
-
-    fn envelope(&self) -> Self::Envelope {
-        AABB::from_corners(
-            [self.bbox.min_x, self.bbox.min_y],
-            [self.bbox.max_x, self.bbox.max_y],
-        )
+impl PhysShape {
+    pub fn bbox(&self) -> Aabb {
+        self.geom.bbox()
     }
 }
 
@@ -91,27 +93,63 @@ impl RTreeObject for IndexedShape {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellRef {
     pub cell_idx: usize,
-    pub inst_name: Option<SmolStr>,
     pub comp_id: Option<u32>,
     pub origin: Point,
     pub angle_deg: f64,
     pub reflect_x: bool,
     pub mag: f64,
+    /// The `AREF` lattice; `None` for a single placement.
+    pub array: Option<Box<ArrayGrid>>,
+    /// Bounding box in the parent cell's local chip coordinate frame.
+    pub parent_bbox: Aabb,
+}
+
+/// `cols x rows` placements, instance `(c, r)` offset by `c * col_step + r * row_step`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArrayGrid {
     pub cols: u32,
     pub rows: u32,
     pub col_step: Point,
     pub row_step: Point,
-    /// Bounding box in the parent cell's local chip coordinate frame.
-    pub parent_bbox: Aabb,
 }
+
+impl CellRef {
+    pub fn is_array(&self) -> bool {
+        self.array.is_some()
+    }
+
+    pub fn cols(&self) -> u32 {
+        self.array.as_ref().map_or(1, |a| a.cols)
+    }
+
+    pub fn rows(&self) -> u32 {
+        self.array.as_ref().map_or(1, |a| a.rows)
+    }
+
+    pub fn col_step(&self) -> Point {
+        self.array.as_ref().map_or(ORIGIN, |a| a.col_step)
+    }
+
+    pub fn row_step(&self) -> Point {
+        self.array.as_ref().map_or(ORIGIN, |a| a.row_step)
+    }
+}
+
+const ORIGIN: Point = Point::new(0.0, 0.0);
+/// Most items a BVH leaf holds; smaller sets are scanned in order.
+const LEAF_MAX: usize = 16;
+/// Cells with more references than this find them through `ref_tree`.
+pub(crate) const REF_TREE_MIN: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct PhysCellDef {
     pub name: SmolStr,
     pub local_bbox: Aabb,
     pub shapes: Vec<PhysShape>,
-    pub shape_tree: RTree<IndexedShape>,
+    pub shape_tree: ShapeIndex,
     pub refs: Vec<CellRef>,
+    /// `refs` by `parent_bbox`, built only past `REF_TREE_MIN` references.
+    pub(crate) ref_tree: FlatBvh,
 }
 
 impl PhysCellDef {
@@ -142,30 +180,184 @@ impl PhysCellDef {
     ) -> Self {
         let local_bbox = shapes
             .iter()
-            .map(|s| s.bbox)
+            .map(PhysShape::bbox)
             .chain(refs.iter().filter(|r| bounded(r)).map(|r| r.parent_bbox))
             .reduce(Aabb::union);
         Self {
             name: name.into(),
             local_bbox: local_bbox.unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0)),
             shapes,
-            shape_tree: RTree::new(),
+            shape_tree: ShapeIndex::default(),
             refs,
+            ref_tree: FlatBvh::default(),
         }
     }
 
-    /// Bulk-loads `shape_tree` from `shapes`.
+    /// Builds `shape_tree` from `shapes`, and `ref_tree` for a cell with many references.
     pub fn build_index(&mut self) {
-        let indexed = self
-            .shapes
-            .iter()
-            .enumerate()
-            .map(|(index, s)| IndexedShape {
-                index,
-                bbox: s.bbox,
-            })
+        self.shape_tree = ShapeIndex::build(&self.shapes);
+        self.ref_tree = FlatBvh::default();
+        if self.refs.len() > REF_TREE_MIN {
+            let boxes: Vec<Aabb> = self.refs.iter().map(|r| r.parent_bbox).collect();
+            self.ref_tree.add_tree(0..boxes.len() as u32, &boxes);
+        }
+    }
+}
+
+/// How the viewport LOD treats a shape: by its size, as a via marker of
+/// fixed size, or never (labels).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShapeKind {
+    Sized,
+    Via,
+    Label,
+}
+
+impl ShapeKind {
+    fn of(geom: &PhysGeom) -> Self {
+        match geom {
+            PhysGeom::Via(_) => ShapeKind::Via,
+            PhysGeom::Label(_) => ShapeKind::Label,
+            _ => ShapeKind::Sized,
+        }
+    }
+}
+
+/// One BVH per layer and `ShapeKind` over a cell's shapes, so hidden layers
+/// and layers too small to see are skipped at their root. `shapes` keeps its order.
+#[derive(Debug, Clone, Default)]
+pub struct ShapeIndex {
+    pub(crate) tree: FlatBvh,
+    /// `(layer, kind, root node)` in order of first appearance.
+    pub(crate) roots: Vec<(LayerId, ShapeKind, u32)>,
+}
+
+impl ShapeIndex {
+    /// Number of indexed shapes.
+    pub fn size(&self) -> usize {
+        self.tree.indices.len()
+    }
+
+    fn build(shapes: &[PhysShape]) -> Self {
+        let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
+        let mut groups: Vec<(LayerId, ShapeKind, Vec<u32>)> = Vec::new();
+        for (i, s) in shapes.iter().enumerate() {
+            let key = (s.layer, ShapeKind::of(&s.geom));
+            let g = match groups.iter().rposition(|g| (g.0, g.1) == key) {
+                Some(g) => g,
+                None => {
+                    groups.push((key.0, key.1, Vec::new()));
+                    groups.len() - 1
+                }
+            };
+            groups[g].2.push(i as u32);
+        }
+        let mut tree = FlatBvh::default();
+        tree.indices.reserve_exact(shapes.len());
+        let roots = groups
+            .into_iter()
+            .map(|(layer, kind, items)| (layer, kind, tree.add_tree(items, &boxes)))
             .collect();
-        self.shape_tree = RTree::bulk_load(indexed);
+        Self { tree, roots }
+    }
+}
+
+/// Bounding volume hierarchy stored flat: nodes in depth-first order and
+/// the indexed items' positions, each leaf owning a contiguous run.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlatBvh {
+    nodes: Vec<BvhNode>,
+    indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BvhNode {
+    bbox: Aabb,
+    /// Largest width or height of an item below, in `f64` as the
+    /// per-shape LOD test computes it.
+    max_extent: f64,
+    /// Leaf: first position in `indices`; inner node: its second child
+    /// (the first one follows the node).
+    start: u32,
+    /// Items in a leaf; 0 for an inner node.
+    count: u32,
+}
+
+impl FlatBvh {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Adds a tree over `items` (positions in `boxes`) and returns its root node.
+    pub(crate) fn add_tree(&mut self, items: impl IntoIterator<Item = u32>, boxes: &[Aabb]) -> u32 {
+        let lo = self.indices.len();
+        self.indices.extend(items);
+        self.node(lo, self.indices.len(), boxes)
+    }
+
+    /// Splits at the median centre along the longer side; equal centres keep
+    /// their original order, and so does each leaf.
+    fn node(&mut self, lo: usize, hi: usize, boxes: &[Aabb]) -> u32 {
+        let items = &mut self.indices[lo..hi];
+        let mut bbox = boxes[items[0] as usize];
+        let mut max_extent = 0.0_f64;
+        for &i in items.iter() {
+            let b = boxes[i as usize];
+            bbox = bbox.union(b);
+            max_extent = max_extent.max(b.width().max(b.height()));
+        }
+        let at = self.nodes.len();
+        self.nodes.push(BvhNode {
+            bbox,
+            max_extent,
+            start: lo as u32,
+            count: items.len() as u32,
+        });
+        if items.len() <= LEAF_MAX {
+            items.sort_unstable();
+            return at as u32;
+        }
+        let along_x = bbox.width() >= bbox.height();
+        let centre = |i: &u32| {
+            let b = boxes[*i as usize];
+            if along_x {
+                b.min_x + b.max_x
+            } else {
+                b.min_y + b.max_y
+            }
+        };
+        let mid = items.len() / 2;
+        items.select_nth_unstable_by(mid, |a, b| centre(a).total_cmp(&centre(b)).then(a.cmp(b)));
+        self.node(lo, lo + mid, boxes);
+        let second = self.node(lo + mid, hi, boxes);
+        self.nodes[at].start = second;
+        self.nodes[at].count = 0;
+        at as u32
+    }
+
+    /// Calls `item` with every item in leaves under `root` whose node boxes
+    /// meet `view`, skipping subtrees whose largest item fails `big`; the
+    /// caller tests each item's own box.
+    pub(crate) fn query(
+        &self,
+        root: u32,
+        view: Aabb,
+        big: &impl Fn(f64) -> bool,
+        item: &mut impl FnMut(u32),
+    ) {
+        let n = self.nodes[root as usize];
+        if !n.bbox.intersects(view) || !big(n.max_extent) {
+            return;
+        }
+        if n.count == 0 {
+            self.query(root + 1, view, big, item);
+            self.query(n.start, view, big, item);
+        } else {
+            let run = &self.indices[n.start as usize..][..n.count as usize];
+            for &i in run {
+                item(i);
+            }
+        }
     }
 }
 

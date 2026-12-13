@@ -1,9 +1,10 @@
-use std::fs;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use sililand::export::svg::{SvgTheme, export_svg};
+use sililand::export::svg::{SvgTheme, write_svg};
 use sililand::ir::Design;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PhysicalLayout, load_def, load_def_unindexed,
@@ -261,8 +262,10 @@ fn main() -> Result<()> {
                 ThemeArg::Light => SvgTheme::Light,
                 ThemeArg::Plotter => SvgTheme::Plotter,
             };
-            fs::write(&output, export_svg(&scene, theme))
-                .with_context(|| format!("writing {}", output.display()))?;
+            let writing = || format!("writing {}", output.display());
+            let mut out = BufWriter::new(File::create(&output).with_context(writing)?);
+            write_svg(&scene, theme, &mut out).with_context(writing)?;
+            out.flush().with_context(writing)?;
             println!(
                 "Exported {} to {} ({} items{routed})",
                 scene.title,
