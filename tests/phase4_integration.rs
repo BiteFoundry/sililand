@@ -62,7 +62,7 @@ fn tmp(name: &str) -> PathBuf {
 }
 
 fn layer_id(app: &App, name: &str) -> LayerId {
-    let phys = app.phys.as_ref().unwrap();
+    let phys = app.layout.phys.as_ref().unwrap();
     phys.layers.iter().find(|l| l.name == name).unwrap().id
 }
 
@@ -135,9 +135,9 @@ impl Harness {
     /// Clicks the screen cell over world point `p` of one pane.
     fn click_world(&mut self, right: bool, p: Point) -> String {
         let (camera, canvas) = if right {
-            (self.app.right_camera, self.app.right_canvas())
+            (self.app.right.camera, self.app.right_canvas())
         } else {
-            (self.app.camera, self.app.canvas())
+            (self.app.left.camera, self.app.canvas())
         };
         let (sx, sy) = camera.world_to_screen(p);
         assert!(sx >= 0.0 && sy >= 0.0, "{p:?} is on screen");
@@ -189,17 +189,17 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
     );
     assert!(screen.contains(" Minimap "));
     assert!(screen.contains("[4]■ via"), "{screen}");
-    assert!(!h.app.scene.items.is_empty());
+    assert!(!h.app.left.scene.items.is_empty());
 
     // f fits the whole chip, not the cropped viewport.
     let canvas = h.app.canvas();
     let mut fitted = Camera::default();
     fitted.fit_to(bounds, f64::from(canvas.width), f64::from(canvas.height));
-    assert_eq!(h.app.camera, fitted);
+    assert_eq!(h.app.left.camera, fitted);
     h.keys("++l");
-    assert_ne!(h.app.camera, fitted);
+    assert_ne!(h.app.left.camera, fitted);
     h.key('f');
-    assert_eq!(h.app.camera, fitted);
+    assert_eq!(h.app.left.camera, fitted);
 
     // Inspector of a physical cell.
     let screen = h.key('n');
@@ -213,16 +213,23 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
 
     // < collapses the inv_cell instances to boxes, > expands them again.
     let poly = layer_id(&h.app, "poly");
-    let on_poly = |app: &App| app.scene.items.iter().filter(|i| i.layer == poly).count();
+    let on_poly = |app: &App| {
+        app.left
+            .scene
+            .items
+            .iter()
+            .filter(|i| i.layer == poly)
+            .count()
+    };
     assert!(on_poly(&h.app) > 0);
     let screen = h.key('<');
-    assert_eq!(h.app.max_depth, Some(0));
+    assert_eq!(h.app.layout.max_depth, Some(0));
     assert!(screen.contains("Depth: 0"));
     assert_eq!(on_poly(&h.app), 0);
     h.key('<');
-    assert_eq!(h.app.max_depth, Some(0));
+    assert_eq!(h.app.layout.max_depth, Some(0));
     let screen = h.key('>');
-    assert_eq!(h.app.max_depth, None);
+    assert_eq!(h.app.layout.max_depth, None);
     assert!(screen.contains("Depth: All"));
     assert!(on_poly(&h.app) > 0);
 
@@ -232,6 +239,7 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
     let met1 = layer_id(&h.app, "met1");
     let row = h
         .app
+        .layout
         .phys
         .as_ref()
         .unwrap()
@@ -244,13 +252,13 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
         h.key('j');
     }
     h.key('k');
-    assert_eq!(h.app.layer_cursor, row);
+    assert_eq!(h.app.layout.layer_cursor, row);
     h.key('o');
-    let opacity = |app: &App| app.scene.layer(met1).unwrap().opacity;
+    let opacity = |app: &App| app.left.scene.layer(met1).unwrap().opacity;
     assert_eq!(opacity(&h.app), 191);
-    let camera = h.app.camera;
+    let camera = h.app.left.camera;
     h.key('l');
-    assert_ne!(h.app.camera, camera, "l still pans in Layers focus");
+    assert_ne!(h.app.left.camera, camera, "l still pans in Layers focus");
     assert_eq!(opacity(&h.app), 191, "opacity survives the re-query");
     let mut seen = Vec::new();
     for c in "oooOO".chars() {
@@ -258,15 +266,15 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
         seen.push(opacity(&h.app));
     }
     assert_eq!(seen, [128, 64, 255, 64, 128]);
-    assert_eq!(h.app.phys.as_ref().unwrap().layers[row].opacity, 128);
+    assert_eq!(h.app.layout.phys.as_ref().unwrap().layers[row].opacity, 128);
     let screen = h.draw();
     assert!(screen.contains("met1 50%"), "{screen}");
     h.key(' ');
     h.key('h');
-    assert!(!h.app.scene.layer_visible(met1));
-    assert!(!h.app.scene.items.iter().any(|i| i.layer == met1));
+    assert!(!h.app.left.scene.layer_visible(met1));
+    assert!(!h.app.left.scene.items.iter().any(|i| i.layer == met1));
     h.press(KeyCode::Enter);
-    assert!(h.app.scene.items.iter().any(|i| i.layer == met1));
+    assert!(h.app.left.scene.items.iter().any(|i| i.layer == met1));
 
     // d: two points at the pane centre, panned right and up in between.
     h.press(KeyCode::BackTab);
@@ -277,7 +285,7 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
     h.press(KeyCode::Enter);
     h.keys("llk");
     let screen = h.press(KeyCode::Enter);
-    let z = h.app.camera.zoom;
+    let z = h.app.left.camera.zoom;
     let d = h.app.ruler.unwrap().delta().unwrap();
     assert!((d.x - 8.0 / z).abs() < 1e-9, "{d:?}");
     assert!(
@@ -318,6 +326,7 @@ fn def_without_lef_opens_cleanly_without_lef_sizes() {
     assert!(screen.contains("[Layout] alu_top"), "{screen}");
     assert!(
         h.app
+            .left
             .scene
             .items
             .iter()
@@ -342,7 +351,7 @@ fn def_without_lef_opens_cleanly_without_lef_sizes() {
     assert!(h.app.modal.is_none());
     h.keys("++HHK");
     h.key('c');
-    assert_centered(&h.app.camera, h.app.canvas(), alu_bounds);
+    assert_centered(&h.app.left.camera, h.app.canvas(), alu_bounds);
 
     // `/` lists the layout's own cells and nets, without an RTL path.
     h.app.selected = None;
@@ -358,14 +367,14 @@ fn def_without_lef_opens_cleanly_without_lef_sizes() {
     assert_eq!(search.matches()[0].target, Some(target));
     let screen = h.press(KeyCode::Enter);
     assert_eq!(h.app.selected, Some(target));
-    assert_centered(&h.app.camera, h.app.canvas(), alu_bounds);
+    assert_centered(&h.app.left.camera, h.app.canvas(), alu_bounds);
     assert!(screen.contains("Cell u_alu"), "{screen}");
     // An unrouted net has no extent: it is selected and the view stays.
-    let camera = h.app.camera;
+    let camera = h.app.left.camera;
     h.keys("/floating");
     let screen = h.press(KeyCode::Enter);
     assert_eq!(h.app.selected, Some(DesignRef::PhysicalNet(900)));
-    assert_eq!(h.app.camera, camera);
+    assert_eq!(h.app.left.camera, camera);
     assert!(screen.contains("Size      unrouted"), "{screen}");
 }
 
@@ -382,12 +391,12 @@ fn layer_panel_reaches_layers_past_nine() {
     for _ in 0..n + 3 {
         h.key('j');
     }
-    assert_eq!(h.app.layer_cursor, n - 1);
+    assert_eq!(h.app.layout.layer_cursor, n - 1);
     let screen = h.key(' ');
-    assert!(!h.app.phys.as_ref().unwrap().layers[n - 1].visible);
+    assert!(!h.app.layout.phys.as_ref().unwrap().layers[n - 1].visible);
     assert!(screen.contains(&format!("   □ {last}")), "{screen}");
     h.key('9');
-    assert!(!h.app.phys.as_ref().unwrap().layers[8].visible);
+    assert!(!h.app.layout.phys.as_ref().unwrap().layers[8].visible);
 }
 
 fn alu_split() -> (Harness, PhysicalLayout, CrossProbeMap) {
@@ -424,8 +433,8 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
     };
 
     // Schematic left, physical layout right, both drawn.
-    assert!(has(&h.app.scene, u_alu));
-    assert!(has(&h.app.right_scene, u_alu));
+    assert!(has(&h.app.left.scene, u_alu));
+    assert!(has(&h.app.right.scene, u_alu));
     let right_text = h.area_text(h.app.right_canvas());
     assert!(
         right_text.chars().any(|c| !c.is_whitespace()),
@@ -437,7 +446,7 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
         h.press(KeyCode::Tab);
         assert_eq!(h.app.focus, Focus::RightCanvas);
         h.keys(&"L".repeat(25));
-        assert!(!has(&h.app.right_scene, target), "{query} is off screen");
+        assert!(!has(&h.app.right.scene, target), "{query} is off screen");
 
         // Select it on the schematic and centre the layout on it with c.
         h.press(KeyCode::BackTab);
@@ -448,8 +457,8 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
         assert_eq!(h.app.selected, Some(target));
         h.key('c');
         let bounds = phys.bounds_of(target, Some(&xprobe)).unwrap();
-        assert_centered(&h.app.right_camera, h.app.right_canvas(), bounds);
-        assert!(has(&h.app.right_scene, target));
+        assert_centered(&h.app.right.camera, h.app.right_canvas(), bounds);
+        assert!(has(&h.app.right.scene, target));
         assert!(
             h.highlighted(h.app.right_canvas()) > 0,
             "{query} drawn highlighted on the layout"
@@ -471,6 +480,7 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
     h.key('c');
     let schematic = h
         .app
+        .left
         .scene
         .items
         .iter()
@@ -478,7 +488,7 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
         .map(|i| i.bounds())
         .reduce(Aabb::union)
         .unwrap();
-    assert_centered(&h.app.camera, h.app.canvas(), schematic);
+    assert_centered(&h.app.left.camera, h.app.canvas(), schematic);
     h.draw();
     assert!(
         h.highlighted(h.app.canvas()) > 0,
@@ -492,7 +502,7 @@ fn split_view_cross_probes_both_ways_and_centres_off_screen_targets() {
     let rc = h.app.right_canvas();
     h.click(rc.x + 10, rc.y + 20);
     let screen = h.click(rc.x + 30, rc.y + 12);
-    let z = h.app.right_camera.zoom;
+    let z = h.app.right.camera.zoom;
     let d = h.app.ruler.unwrap().delta().unwrap();
     assert!((d.x - 20.0 / z).abs() < 1e-9, "{d:?}");
     assert!(
@@ -544,10 +554,18 @@ fn rtl_split_shows_schematic_beside_live_pnr() {
         screen.contains("[Split] alu_top") && screen.contains(" P&R HUD "),
         "{screen}"
     );
-    assert!(h.app.scene.items.iter().any(|i| i.layer == LayerId::BLOCKS));
     assert!(
         h.app
-            .right_scene
+            .left
+            .scene
+            .items
+            .iter()
+            .any(|i| i.layer == LayerId::BLOCKS)
+    );
+    assert!(
+        h.app
+            .right
+            .scene
             .items
             .iter()
             .any(|i| i.layer == LayerId::STD_CELLS)
@@ -560,10 +578,10 @@ fn rtl_split_shows_schematic_beside_live_pnr() {
     h.app.wait_pnr();
     h.key('r');
     assert!(h.app.needs_tick());
-    let first = h.app.right_scene.clone();
+    let first = h.app.right.scene.clone();
     h.app.tick();
     assert_eq!(h.app.pnr_cursor(), Some(1));
-    assert_ne!(h.app.right_scene, first);
+    assert_ne!(h.app.right.scene, first);
     h.key(' ');
     assert!(!h.app.pnr().unwrap().playing);
 
@@ -584,14 +602,14 @@ fn rtl_split_shows_schematic_beside_live_pnr() {
     h.press(KeyCode::BackTab);
     h.key('c');
     assert_centered(
-        &h.app.right_camera,
+        &h.app.right.camera,
         h.app.right_canvas(),
-        cell(&h.app.right_scene),
+        cell(&h.app.right.scene),
     );
     h.keys(&"H".repeat(15));
     h.press(KeyCode::Tab);
     h.key('c');
-    assert_centered(&h.app.camera, h.app.canvas(), cell(&h.app.scene));
+    assert_centered(&h.app.left.camera, h.app.canvas(), cell(&h.app.left.scene));
 
     // The ruler works on the P&R pane too, in grid units.
     let screen = h.key('d');
@@ -722,9 +740,10 @@ fn cli_layout_help_and_physical_export() {
 
 /// A point of the layout pane whose screen cell a click resolves to `target`.
 fn layout_point(app: &App, target: DesignRef) -> Point {
-    let (camera, canvas) = (app.right_camera, app.right_canvas());
+    let (camera, canvas) = (app.right.camera, app.right_canvas());
     let (w, h) = (f64::from(canvas.width), f64::from(canvas.height));
-    app.right_scene
+    app.right
+        .scene
         .items
         .iter()
         .filter(|i| i.design_ref == Some(target))
@@ -740,7 +759,7 @@ fn layout_point(app: &App, target: DesignRef) -> Point {
             let cell = camera.screen_to_world(sx.floor() + 0.5, sy.floor() + 0.5);
             (0.0..w).contains(&sx)
                 && (0.0..h).contains(&sy)
-                && app.right_scene.hit_test(cell, 0.75 / camera.zoom) == Some(target)
+                && app.right.scene.hit_test(cell, 0.75 / camera.zoom) == Some(target)
         })
         .unwrap_or_else(|| panic!("{target:?} can be clicked on the layout"))
 }
@@ -851,11 +870,11 @@ fn reload_in_split_resolves_layout_clicks_to_the_new_ids() {
     let new_dec = id_in(&design, "u_dec");
     assert_ne!(new_dec, old_dec);
 
-    let camera = h.app.right_camera;
+    let camera = h.app.right.camera;
     h.app.reload(Ok(design));
     let screen = h.draw();
     assert!(screen.contains("Reloaded"), "{screen}");
-    assert_eq!(h.app.right_camera, camera);
+    assert_eq!(h.app.right.camera, camera);
     let screen = h.click_world(true, dec.center());
     assert_eq!(
         h.app.selected,
@@ -889,10 +908,10 @@ fn ruler_steps_only_through_the_screen_at_high_zoom() {
         h.app
             .handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
     }
-    assert_eq!(h.app.camera.zoom, 1e3);
+    assert_eq!(h.app.left.camera.zoom, 1e3);
     for (zoom, a) in [(1e3, None), (1e8, Some(corners.0))] {
         let c = bounds.center();
-        h.app.camera = Camera {
+        h.app.left.camera = Camera {
             offset_x: c.x - w / 2.0 / zoom,
             offset_y: c.y - h_ / 2.0 / zoom,
             zoom,
@@ -971,7 +990,7 @@ fn ruler_on_graphics_panes_reaches_the_terminal_and_leaves_no_marks() {
 
         // From the pane's first cell across it: every mark is sent, also
         // again in the next, unchanged frame; the first cell keeps the image.
-        let point = |app: &App, sx: f64, sy: f64| app.camera.screen_to_world(sx, sy);
+        let point = |app: &App, sx: f64, sy: f64| app.left.camera.screen_to_world(sx, sy);
         let w = f64::from(canvas.width);
         let a = point(&app, 0.5, 0.5);
         app.ruler = Some(Ruler {
@@ -1057,5 +1076,5 @@ fn split_search_lists_rtl_first_then_layout_items_without_rtl() {
     assert!(hit.physical() && hit.target == Some(DesignRef::PhysicalNet(vdd.id)));
     h.press(KeyCode::Enter);
     assert_eq!(h.app.selected, Some(DesignRef::PhysicalNet(vdd.id)));
-    assert_centered(&h.app.right_camera, h.app.right_canvas(), vdd.bbox.unwrap());
+    assert_centered(&h.app.right.camera, h.app.right_canvas(), vdd.bbox.unwrap());
 }

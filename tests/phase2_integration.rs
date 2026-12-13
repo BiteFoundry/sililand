@@ -183,7 +183,7 @@ fn counter_u_inc_drills_into_inc_unit() {
     h.search_select("u_inc");
     h.key(KeyCode::Enter);
     assert_eq!(h.app.breadcrumb(), "counter_top > u_inc");
-    assert_eq!(h.app.scene.title, "inc_unit");
+    assert_eq!(h.app.left.scene.title, "inc_unit");
 }
 
 #[test]
@@ -311,10 +311,10 @@ fn watch_reload_keeps_place_and_camera() {
     assert_eq!(h.app.breadcrumb(), "top > u_sub");
     let old_path = h.app.path.clone();
     h.keys("LLJ3n");
-    let panned = h.app.camera;
+    let panned = h.app.left.camera;
     let selected = h.app.selected;
     assert!(selected.is_some());
-    assert!(!h.app.scene.layers[2].visible);
+    assert!(!h.app.left.scene.layers[2].visible);
 
     // 2. A broken file keeps everything, whether the parse fails or is partial.
     fs::write(
@@ -337,7 +337,7 @@ fn watch_reload_keeps_place_and_camera() {
         "Reload failed: no modules top.v:1: syntax error"
     );
     assert_eq!(h.app.breadcrumb(), "top > u_sub");
-    assert_eq!(h.app.camera, panned);
+    assert_eq!(h.app.left.camera, panned);
     assert_eq!(h.app.selected, selected);
 
     // 3. Fixed, reordered and wider: same instance by name, same camera.
@@ -349,10 +349,10 @@ fn watch_reload_keeps_place_and_camera() {
     assert_eq!(h.app.status, "Reloaded");
     assert_eq!(h.app.breadcrumb(), "top > u_sub");
     assert_ne!(h.app.path, old_path, "u_sub moved to a new instance id");
-    assert_eq!(h.app.camera, panned);
+    assert_eq!(h.app.left.camera, panned);
     assert_eq!(h.app.selected, None);
     assert!(!matches!(h.app.modal, Some(Modal::Search(_))));
-    assert!(!h.app.scene.layers[2].visible);
+    assert!(!h.app.left.scene.layers[2].visible);
     assert!(screen.contains("1 in / 2 out"), "{screen}");
 
     // 4. u_sub removed: back to the new top, fitted.
@@ -361,10 +361,10 @@ fn watch_reload_keeps_place_and_camera() {
     h.draw();
     assert_eq!(h.app.status, "Reloaded (path removed, returned to top)");
     assert_eq!(h.app.breadcrumb(), "top");
-    let fitted = h.app.camera;
+    let fitted = h.app.left.camera;
     assert_ne!(fitted, panned);
     h.key(KeyCode::Char('f'));
-    assert_eq!(h.app.camera, fitted);
+    assert_eq!(h.app.left.camera, fitted);
 }
 
 #[test]
@@ -413,7 +413,7 @@ fn watcher_sees_saves_and_skips_svg() {
     h.search_select("u_sub");
     h.key(KeyCode::Enter);
     h.keys("LL");
-    let panned = h.app.camera;
+    let panned = h.app.left.camera;
     let (_watcher, rx) = watch_inputs(&config).unwrap();
 
     // In-place write.
@@ -422,7 +422,7 @@ fn watcher_sees_saves_and_skips_svg() {
     h.app.reload(config.load());
     assert_eq!(h.app.status, "Reloaded");
     assert_eq!(h.app.breadcrumb(), "top > u_sub");
-    assert_eq!(h.app.camera, panned);
+    assert_eq!(h.app.left.camera, panned);
     assert!(
         !next_reload(&rx, 1),
         "reading the inputs triggered another reload"

@@ -2,7 +2,13 @@
 //! handling so it can be driven headlessly; [`run`] owns the terminal.
 
 mod app;
-mod live;
+mod flow_session;
+mod input;
+mod inspector;
+mod modals;
+mod pnr_session;
+mod ruler;
+mod search;
 mod view;
 
 use std::collections::BTreeMap;
@@ -18,8 +24,12 @@ use crossterm::execute;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 
-pub use app::{App, Focus, Modal, Ruler, Search, SearchHit};
-pub use live::{FlowSession, FlowStageEntry, PnrSession, SPEEDS_MS, ViewMode};
+pub use app::{App, Focus, LayoutState, PaneState, ViewMode};
+pub use flow_session::{FlowSession, FlowStageEntry};
+pub use modals::Modal;
+pub use pnr_session::{PnrSession, SPEEDS_MS};
+pub use ruler::Ruler;
+pub use search::{Search, SearchHit};
 
 use crate::ir::{Design, Diagnostic};
 use crate::phys::{CrossProbeMap, FlowConfig, FlowRun, PhysicalLayout};
@@ -162,8 +172,8 @@ fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<(
         .map_err(Into::into)
         .and_then(|()| event_loop(&mut terminal, &mut app, reloads));
     let _ = execute!(io::stdout(), DisableMouseCapture);
-    app.surface.clear_graphics();
-    app.right_surface.clear_graphics();
+    app.left.surface.clear_graphics();
+    app.right.surface.clear_graphics();
     ratatui::restore();
     result
 }
@@ -424,7 +434,7 @@ mod tests {
         let (x, y) = (c.x + c.width / 2, c.y + c.height / 2);
         assert!(!feed(&mut app, &[mouse(MouseEventKind::Moved, x, y)]));
 
-        let fitted = app.camera;
+        let fitted = app.left.camera;
         let left = MouseButton::Left;
         let events = [
             mouse(MouseEventKind::Down(left), x, y),
@@ -442,7 +452,7 @@ mod tests {
             }
         }
         assert!(feed(&mut app, &events));
-        let (a, b) = (app.camera, one_by_one.camera);
+        let (a, b) = (app.left.camera, one_by_one.left.camera);
         assert!((a.offset_x - b.offset_x).abs() < 1e-9 && (a.offset_y - b.offset_y).abs() < 1e-9);
         assert!((a.offset_x - fitted.offset_x) * a.zoom > 8.9);
     }
@@ -468,10 +478,10 @@ mod tests {
             }
         }
         let mut app = counter();
-        let fitted = app.camera;
+        let fitted = app.left.camera;
         assert!(feed(&mut app, &events));
-        assert_eq!(app.camera, one_by_one.camera);
-        assert_ne!(app.camera, fitted);
+        assert_eq!(app.left.camera, one_by_one.left.camera);
+        assert_ne!(app.left.camera, fitted);
         assert_eq!(
             app.view_mode(),
             ViewMode::Schematic,

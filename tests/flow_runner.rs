@@ -193,7 +193,7 @@ fn fake_tool(bin: &Path, name: &str, steps: &[String]) {
 fn resident(app: &App) -> usize {
     let flow = app.flow().unwrap();
     let kept = flow.stages.iter().filter(|e| e.layout.is_some()).count();
-    kept + usize::from(app.phys.is_some())
+    kept + usize::from(app.layout.phys.is_some())
 }
 
 /// Why `FlowRun::start` refused `config`.
@@ -294,7 +294,7 @@ impl Harness {
     /// Visibility and opacity of layer `name` on screen.
     #[cfg(unix)]
     fn layer(&self, name: &str) -> (bool, u8) {
-        let phys = self.app.phys.as_ref().unwrap();
+        let phys = self.app.layout.phys.as_ref().unwrap();
         let l = phys.layers.iter().find(|l| l.name == name).unwrap();
         (l.visible, l.opacity)
     }
@@ -497,7 +497,7 @@ wait
     // The first frame draws while the tool has written nothing.
     let screen = h.draw();
     assert_eq!(h.app.view_mode(), ViewMode::Layout);
-    assert!(h.app.phys.is_none());
+    assert!(h.app.layout.phys.is_none());
     assert!(
         screen.contains("[Flow: Running]")
             && screen.contains("Waiting for the first stage from openroad")
@@ -514,7 +514,7 @@ wait
 
     // Each stage shows once renamed into place; the half-written
     // place.def.tmp is never read.
-    h.tick_until("the floorplan", |app| app.phys.is_some());
+    h.tick_until("the floorplan", |app| app.layout.phys.is_some());
     assert_eq!(h.stages(), [FlowStage::Floorplan]);
     let screen = h.draw();
     assert!(
@@ -525,7 +525,7 @@ wait
         screen.contains("Instance") || screen.contains("Chip"),
         "{screen}"
     );
-    let fitted = h.app.camera;
+    let fitted = h.app.left.camera;
     h.tick_until("the routed DEF", |app| {
         app.flow().unwrap().stages.len() == 3
     });
@@ -544,7 +544,7 @@ wait
     assert!(flow.running);
     let place = flow.stages[1].layout.as_ref().unwrap();
     assert_eq!(place.components.len(), 3, "the complete place.def");
-    assert_eq!(h.app.camera, fitted, "later stages keep the camera");
+    assert_eq!(h.app.left.camera, fitted, "later stages keep the camera");
     let screen = h.draw();
     assert!(screen.contains("[Flow: Running | Route 3/3]"), "{screen}");
     assert!(
@@ -566,7 +566,7 @@ wait
 
     // A physical selection moves to the cell of the same name on [.
     let id = |app: &App| {
-        let phys = app.phys.as_ref().unwrap();
+        let phys = app.layout.phys.as_ref().unwrap();
         phys.components
             .iter()
             .find(|c| c.inst_name == "u_alu")
@@ -638,7 +638,7 @@ echo "[librelane] Flow complete."
         "{screen}"
     );
     assert!(h.app.pnr().is_none());
-    assert!(!h.app.scene.items.is_empty());
+    assert!(!h.app.left.scene.items.is_empty());
 
     // The generated config is the RTL the Split view parsed.
     let cfg: serde_json::Value =
@@ -672,7 +672,7 @@ echo "[librelane] Flow complete."
             .id,
     );
     let alu_result = DesignRef::Net(top, module.find_net("alu_result").unwrap());
-    let xprobe = h.app.xprobe.as_ref().unwrap();
+    let xprobe = h.app.layout.xprobe.as_ref().unwrap();
     assert!(xprobe.rtl_to_phys.contains_key(&u_alu));
     assert!(xprobe.rtl_to_phys.contains_key(&alu_result));
     h.key('/');
@@ -680,9 +680,9 @@ echo "[librelane] Flow complete."
     h.press(KeyCode::Enter);
     assert_eq!(h.app.selected, Some(u_alu));
     h.key('c');
-    let phys = h.app.phys.as_ref().unwrap();
-    let bounds = phys.bounds_of(u_alu, h.app.xprobe.as_ref()).unwrap();
-    assert_centered(&h.app.right_camera, h.app.right_canvas(), bounds);
+    let phys = h.app.layout.phys.as_ref().unwrap();
+    let bounds = phys.bounds_of(u_alu, h.app.layout.xprobe.as_ref()).unwrap();
+    assert_centered(&h.app.right.camera, h.app.right_canvas(), bounds);
 
     // Zoom the layout, hide met1 and dim met2 in Layers focus.
     h.press(KeyCode::Tab);
@@ -692,18 +692,18 @@ echo "[librelane] Flow complete."
     h.press(KeyCode::Tab);
     assert_eq!(h.app.focus, Focus::Layers);
     let index = |h: &Harness, name: &str| {
-        let phys = h.app.phys.as_ref().unwrap();
+        let phys = h.app.layout.phys.as_ref().unwrap();
         phys.layers.iter().position(|l| l.name == name).unwrap()
     };
-    h.app.layer_cursor = index(&h, "met1");
+    h.app.layout.layer_cursor = index(&h, "met1");
     h.key(' ');
-    h.app.layer_cursor = index(&h, "met2");
+    h.app.layout.layer_cursor = index(&h, "met2");
     h.key('o');
     assert_eq!(
         (h.layer("met1"), h.layer("met2")),
         ((false, 255), (true, 191))
     );
-    let camera = h.app.right_camera;
+    let camera = h.app.right.camera;
 
     // [ steps back to the floorplan with the same camera, layers, selection
     // and cross-probe map, and stops following the run.
@@ -714,15 +714,16 @@ echo "[librelane] Flow complete."
         screen.contains("[Flow: Running | Floorplan 1/2]"),
         "{screen}"
     );
-    assert_eq!(h.app.right_camera, camera);
+    assert_eq!(h.app.right.camera, camera);
     assert_eq!(
         (h.layer("met1"), h.layer("met2")),
         ((false, 255), (true, 191))
     );
-    assert_eq!(h.app.layer_cursor, index(&h, "met2"));
+    assert_eq!(h.app.layout.layer_cursor, index(&h, "met2"));
     assert_eq!(h.app.selected, Some(u_alu));
     assert!(
         h.app
+            .layout
             .xprobe
             .as_ref()
             .unwrap()
@@ -754,7 +755,7 @@ echo "[librelane] Flow complete."
         flow.stages[0].layout.is_none(),
         "the floorplan is on screen"
     );
-    assert_eq!(h.app.right_camera, camera);
+    assert_eq!(h.app.right.camera, camera);
     let screen = h.draw();
     assert!(screen.contains("[Flow: Done | Floorplan 1/4]"), "{screen}");
 
@@ -765,7 +766,7 @@ echo "[librelane] Flow complete."
     assert_eq!(h.app.flow().unwrap().cursor, 0, "on screen once read");
     h.tick_until("the route DEF", |app| app.flow().unwrap().cursor == 2);
     let vdd = |h: &Harness| {
-        let phys = h.app.phys.as_ref().unwrap();
+        let phys = h.app.layout.phys.as_ref().unwrap();
         phys.nets.iter().find(|n| n.net_name == "VDD").map(|n| n.id)
     };
     h.app.selected = Some(DesignRef::PhysicalNet(vdd(&h).unwrap()));
@@ -781,7 +782,7 @@ echo "[librelane] Flow complete."
     assert_eq!((flow.cursor, flow.follow), (3, true));
     assert_eq!(h.app.selected, None);
     assert!(screen.contains("[Flow: Done | GDS 4/4]"), "{screen}");
-    assert_eq!(h.app.right_camera, camera);
+    assert_eq!(h.app.right.camera, camera);
     assert_eq!(h.layer("met1"), (false, 255));
 
     // RTL selections survive the GDS, and the DEF maps again on the way back.
@@ -792,6 +793,7 @@ echo "[librelane] Flow complete."
     assert_eq!(h.app.selected, Some(u_alu));
     assert!(
         h.app
+            .layout
             .xprobe
             .as_ref()
             .unwrap()
@@ -1131,7 +1133,7 @@ fn a_run_folder_made_under_a_missing_runs_folder_is_seen_at_once() {
         sleep(Duration::from_millis(2));
     }
     let published = Instant::now();
-    h.tick_until("the floorplan", |app| app.phys.is_some());
+    h.tick_until("the floorplan", |app| app.layout.phys.is_some());
     let seen = published.elapsed();
     // The scan without a watch comes every 2 s.
     assert!(
@@ -1207,12 +1209,12 @@ fn a_run_keeps_two_layouts_and_reads_the_others_back_in_the_background() {
     // A stage whose output is gone: the screen, cursor and following stay,
     // and the status line says which file and why.
     fs::remove_file(run.join("place.def")).unwrap();
-    let camera = h.app.camera;
+    let camera = h.app.left.camera;
     h.key('[');
     h.tick_until("the failed read", |app| app.status.contains("did not load"));
     let flow = h.app.flow().unwrap();
     assert_eq!((flow.cursor, flow.follow), (2, false));
-    assert_eq!(h.app.camera, camera);
+    assert_eq!(h.app.left.camera, camera);
     let screen = h.draw();
     assert!(
         screen.contains("place.def") && screen.contains("[Flow: Running | CTS 3/5]"),

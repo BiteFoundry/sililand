@@ -284,7 +284,7 @@ impl Harness {
     }
 
     fn congestion(&self) -> bool {
-        self.app.scene.layer_visible(LayerId::CONGESTION)
+        self.app.left.scene.layer_visible(LayerId::CONGESTION)
     }
 }
 
@@ -313,10 +313,10 @@ fn playback_keys_step_play_pause_speed_and_replay() {
     assert!(h.app.needs_tick());
 
     // Playing advances one frame per tick and keeps the camera.
-    let camera = h.app.camera;
+    let camera = h.app.left.camera;
     h.app.tick();
     assert_eq!(h.app.pnr_cursor(), Some(1));
-    assert_eq!(h.app.camera, camera);
+    assert_eq!(h.app.left.camera, camera);
 
     h.key(' ');
     assert!(!h.playing());
@@ -371,6 +371,7 @@ fn heatmap_key_matches_layer_three_and_h_still_pans() {
     assert!(!h.app.needs_tick());
     assert!(
         h.app
+            .left
             .scene
             .items
             .iter()
@@ -389,9 +390,9 @@ fn heatmap_key_matches_layer_three_and_h_still_pans() {
     h.key('t');
     assert!(h.congestion());
 
-    let camera = h.app.camera;
+    let camera = h.app.left.camera;
     h.key('h');
-    assert!(h.app.camera.offset_x < camera.offset_x);
+    assert!(h.app.left.camera.offset_x < camera.offset_x);
     assert!(h.congestion(), "h pans and leaves the heatmap alone");
 }
 
@@ -404,7 +405,7 @@ fn v_switches_views_keeping_selection_and_per_view_layers() {
     let sel = h.app.selected.unwrap();
     assert!(matches!(sel, DesignRef::Instance(..)));
     h.key('3');
-    assert!(!h.app.scene.layer_visible(LayerId::WIRES));
+    assert!(!h.app.left.scene.layer_visible(LayerId::WIRES));
 
     let screen = h.key('v');
     assert_eq!(h.app.view_mode(), ViewMode::Pnr);
@@ -413,13 +414,14 @@ fn v_switches_views_keeping_selection_and_per_view_layers() {
     assert_eq!(h.app.selected, Some(sel));
     assert!(
         h.app
+            .left
             .scene
             .items
             .iter()
             .any(|i| i.layer == LayerId::STD_CELLS && i.design_ref == Some(sel))
     );
     assert!(!h.congestion(), "schematic key 3 did not reach P&R");
-    assert!(h.app.scene.layer_visible(LayerId::METAL1));
+    assert!(h.app.left.scene.layer_visible(LayerId::METAL1));
     h.key('3');
     assert!(h.congestion());
 
@@ -427,21 +429,21 @@ fn v_switches_views_keeping_selection_and_per_view_layers() {
     assert_eq!(h.app.view_mode(), ViewMode::Split);
     assert!(screen.contains("[Split] alu_top"));
     assert_eq!(h.app.selected, Some(sel));
-    assert!(!h.app.scene.layer_visible(LayerId::WIRES));
-    assert!(h.app.scene.layer_visible(LayerId::BUSES));
+    assert!(!h.app.left.scene.layer_visible(LayerId::WIRES));
+    assert!(h.app.left.scene.layer_visible(LayerId::BUSES));
 
     let screen = h.key('v');
     assert_eq!(h.app.view_mode(), ViewMode::Schematic);
     assert!(screen.contains("[Schematic] alu_top"));
     assert!(!screen.contains(" P&R HUD "));
     assert_eq!(h.app.selected, Some(sel));
-    assert!(!h.app.scene.layer_visible(LayerId::WIRES));
-    assert!(h.app.scene.layer_visible(LayerId::BUSES));
+    assert!(!h.app.left.scene.layer_visible(LayerId::WIRES));
+    assert!(h.app.left.scene.layer_visible(LayerId::BUSES));
 
     h.key('v');
     assert!(h.congestion());
     h.key('v');
-    assert!(!h.app.scene.layer_visible(LayerId::WIRES));
+    assert!(!h.app.left.scene.layer_visible(LayerId::WIRES));
 }
 
 #[test]
@@ -495,7 +497,7 @@ fn drilling_into_u_core_drops_the_parent_run() {
 
     while h.app.needs_tick() {
         h.app.tick();
-        assert_eq!(h.app.scene.module_id, core);
+        assert_eq!(h.app.left.scene.module_id, core);
     }
     let s = h.app.pnr().unwrap();
     assert!(
@@ -510,7 +512,7 @@ fn drilling_into_u_core_drops_the_parent_run() {
     h.key('u');
     assert_eq!(h.app.module_id(), top);
     assert_eq!(h.app.pnr().unwrap().netlist.module_id, top);
-    assert_eq!(h.app.scene.module_id, top);
+    assert_eq!(h.app.left.scene.module_id, top);
     assert_eq!(h.app.selected, Some(DesignRef::Instance(top, u_core)));
 }
 
