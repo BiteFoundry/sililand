@@ -2,6 +2,7 @@
 //! mapped to display layers. Unknown layers are registered on first use.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use serde::Deserialize;
 use smol_str::SmolStr;
@@ -54,7 +55,16 @@ pub struct PdkStack {
 }
 
 impl PdkStack {
+    /// The built-in stack, parsed once per process; each caller gets its own
+    /// copy to register a file's unknown layers in.
     pub fn from_preset(preset: PdkPreset) -> Self {
+        static PRESETS: [OnceLock<PdkStack>; 3] = [const { OnceLock::new() }; 3];
+        PRESETS[preset as usize]
+            .get_or_init(|| Self::parse(preset))
+            .clone()
+    }
+
+    fn parse(preset: PdkPreset) -> Self {
         let file: PresetFile = toml::from_str(preset.toml()).expect("built-in PDK preset parses");
         let mut stack = Self {
             preset,

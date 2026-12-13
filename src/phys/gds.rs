@@ -11,8 +11,8 @@ use smol_str::SmolStr;
 
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
-    Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysShape,
-    PhysicalLayout, chip_aabb_to_world,
+    Affine2d, ArrayGrid, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom,
+    PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
 use crate::scene::{Aabb, Anchor, Point};
 
@@ -55,7 +55,7 @@ pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<Physic
     read_gds(path, top, pdk, true)
 }
 
-/// `load_gds` without the per-cell R-trees, for whole-layout export.
+/// `load_gds` without the per-cell indexes, for whole-layout export.
 pub fn load_gds_unindexed(
     path: &Path,
     top: Option<&str>,
@@ -79,8 +79,7 @@ struct RawRef {
     name: SmolStr,
     origin: Point,
     strans: (f64, bool, f64),
-    grid: (u32, u32),
-    steps: (Point, Point),
+    array: Option<Box<ArrayGrid>>,
 }
 
 /// The records of the element being read, cleared at its `ENDEL`.
@@ -155,7 +154,7 @@ fn read_gds(path: &Path, top: Option<&str>, pdk: PdkPreset, index: bool) -> Resu
         bounded.push(draws);
         cell_of[s] = cells.len() - 1;
     }
-    // The R-trees are built only once the unreachable cells are freed.
+    // The indexes are built only once the unreachable cells are freed.
     drop(raw);
     if index {
         for c in &mut cells {
@@ -328,11 +327,7 @@ fn finish(el: Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Resul
             let Some(&p) = el.xy.first() else {
                 bail!("cell `{}` has a TEXT without a position", cell.name);
             };
-            PhysGeom::Label {
-                pos: um(p, dbu),
-                text: el.text,
-                anchor: Anchor::Left,
-            }
+            PhysGeom::label(um(p, dbu), el.text, Anchor::Left)
         }
         SREF | AREF => {
             let r = raw_ref(el, dbu).with_context(|| format!("in cell `{}`", cell.name))?;
@@ -346,7 +341,6 @@ fn finish(el: Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Resul
     cell.shapes.push(PhysShape {
         layer,
         ref_id: None,
-        bbox: geom.bbox(),
         geom,
     });
     Ok(())
@@ -368,7 +362,7 @@ fn raw_ref(el: Elem, dbu: f64) -> Result<RawRef> {
         bail!("the reference to `{}` has MAG {mag}", el.name);
     }
     let p0 = um(el.xy[0], dbu);
-    let (grid, steps) = if array {
+    let grid = array.then(|| {
         let cols = u32::from(el.colrow.0.unsigned_abs()).max(1);
         let rows = u32::from(el.colrow.1.unsigned_abs()).max(1);
         // The second and third points end the whole column and row vectors.
@@ -376,16 +370,18 @@ fn raw_ref(el: Elem, dbu: f64) -> Result<RawRef> {
             let p = um(p, dbu);
             Point::new((p.x - p0.x) / f64::from(n), (p.y - p0.y) / f64::from(n))
         };
-        ((cols, rows), (step(el.xy[1], cols), step(el.xy[2], rows)))
-    } else {
-        ((1, 1), (Point::new(0.0, 0.0), Point::new(0.0, 0.0)))
-    };
+        Box::new(ArrayGrid {
+            cols,
+            rows,
+            col_step: step(el.xy[1], cols),
+            row_step: step(el.xy[2], rows),
+        })
+    });
     Ok(RawRef {
         name: el.name,
         origin: p0,
         strans: (el.angle.unwrap_or(0.0), el.reflect, mag),
-        grid,
-        steps,
+        array: grid,
     })
 }
 
@@ -474,40 +470,38 @@ fn cell_ref(child: &PhysCellDef, cell_idx: usize, r: RawRef) -> CellRef {
     let RawRef {
         origin,
         strans: (angle_deg, reflect_x, mag),
-        grid: (cols, rows),
-        steps: (col_step, row_step),
+        array,
         ..
     } = r;
     let base = Affine2d::from_gds(origin, angle_deg, reflect_x, mag).apply_aabb(child.local_bbox);
-    let (cn, rn) = ((cols - 1) as f64, (rows - 1) as f64);
     let mut parent_bbox = base;
-    for (dx, dy) in [
-        (cn * col_step.x, cn * col_step.y),
-        (rn * row_step.x, rn * row_step.y),
-        (
-            cn * col_step.x + rn * row_step.x,
-            cn * col_step.y + rn * row_step.y,
-        ),
-    ] {
-        parent_bbox = parent_bbox.union(Aabb::new(
-            base.min_x + dx,
-            base.min_y + dy,
-            base.max_x + dx,
-            base.max_y + dy,
-        ));
+    if let Some(a) = &array {
+        let (cn, rn) = ((a.cols - 1) as f64, (a.rows - 1) as f64);
+        let (col_step, row_step) = (a.col_step, a.row_step);
+        for (dx, dy) in [
+            (cn * col_step.x, cn * col_step.y),
+            (rn * row_step.x, rn * row_step.y),
+            (
+                cn * col_step.x + rn * row_step.x,
+                cn * col_step.y + rn * row_step.y,
+            ),
+        ] {
+            parent_bbox = parent_bbox.union(Aabb::new(
+                base.min_x + dx,
+                base.min_y + dy,
+                base.max_x + dx,
+                base.max_y + dy,
+            ));
+        }
     }
     CellRef {
         cell_idx,
-        inst_name: None,
         comp_id: None,
         origin,
         angle_deg,
         reflect_x,
         mag,
-        cols,
-        rows,
-        col_step,
-        row_step,
+        array,
         parent_bbox,
     }
 }
@@ -536,7 +530,7 @@ fn boundary_geom(xy: &[(i32, i32)], dbu: f64) -> PhysGeom {
     if axis_rect {
         PhysGeom::Rect(points_bbox(pts, dbu))
     } else {
-        PhysGeom::Polygon(pts.iter().map(|&p| um(p, dbu)).collect())
+        PhysGeom::polygon(pts.iter().map(|&p| um(p, dbu)).collect())
     }
 }
 
@@ -601,5 +595,5 @@ fn path_geom(p: &Elem, dbu: f64) -> Option<PhysGeom> {
         }
     }
     left.extend(right.into_iter().rev());
-    Some(PhysGeom::Polygon(left))
+    Some(PhysGeom::polygon(left))
 }

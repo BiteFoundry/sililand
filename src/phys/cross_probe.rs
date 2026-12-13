@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::ir::{Design, DesignRef, InstanceId, ModuleId};
+use crate::ir::{Design, DesignRef, InstanceId, ModuleId, PortId};
 use crate::phys::{PhysRef, PhysicalLayout};
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +26,9 @@ impl CrossProbeMap {
         let module = design.module(module_id);
         let mut map = Self {
             module_id: Some(module_id),
+            comp_to_rtl: Vec::with_capacity(layout.components.len()),
+            net_to_rtl: Vec::with_capacity(layout.nets.len()),
+            rtl_to_phys: HashMap::with_capacity(layout.components.len() + layout.nets.len()),
             ..Self::default()
         };
 
@@ -60,34 +63,35 @@ impl CrossProbeMap {
             }
         }
 
-        // Ports go in first so a net of the same name replaces them.
-        let nets: HashMap<Cow<'_, str>, DesignRef> = module
-            .ports
-            .iter()
-            .map(|p| (plain(&p.name), DesignRef::Port(module_id, p.id)))
-            .chain(
-                module
-                    .nets
-                    .iter()
-                    .map(|n| (plain(&n.name), DesignRef::Net(module_id, n.id))),
-            )
-            .collect();
+        // Ports go in first so a net of the same name replaces them; a port's
+        // net keeps the port it replaced.
+        let mut nets: HashMap<Cow<'_, str>, (DesignRef, Option<PortId>)> =
+            HashMap::with_capacity(module.ports.len() + module.nets.len());
+        for p in &module.ports {
+            nets.insert(plain(&p.name), (DesignRef::Port(module_id, p.id), None));
+        }
+        for n in &module.nets {
+            let name = plain(&n.name);
+            let port = match nets.get(&name) {
+                Some(&(DesignRef::Port(_, p), _)) if n.is_port => Some(p),
+                _ => None,
+            };
+            nets.insert(name, (DesignRef::Net(module_id, n.id), port));
+        }
         for net in &layout.nets {
             let name = plain(&net.net_name);
             let bus = name
                 .strip_suffix(']')
                 .and_then(|n| n.rsplit_once('['))
                 .map(|(base, _)| base);
-            let Some(&rtl) = nets.get(&name).or_else(|| bus.and_then(|b| nets.get(b))) else {
+            let Some(&(rtl, port)) = nets.get(&name).or_else(|| bus.and_then(|b| nets.get(b)))
+            else {
                 continue;
             };
             let phys = PhysRef::Net(net.id);
             map.link(phys, rtl);
             // Schematic port pins select the port, so it finds the routed net too.
-            if let DesignRef::Net(_, id) = rtl
-                && module.net(id).is_port
-                && let Some(port) = module.find_port(&module.net(id).name)
-            {
+            if let Some(port) = port {
                 map.rtl_to_phys
                     .entry(DesignRef::Port(module_id, port))
                     .or_default()

@@ -9,8 +9,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use sililand::ir::{DesignRef, InstanceId, ModuleId};
 use sililand::phys::{
-    Affine2d, CellRef, CrossProbeMap, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta,
-    PhysGeom, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
+    Affine2d, ArrayGrid, CellRef, CrossProbeMap, PdkPreset, PdkStack, PhysCellDef,
+    PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout,
+    chip_aabb_to_world,
 };
 use sililand::render::{HalfBlockSurface, RenderSurface};
 use sililand::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point, Primitive, Rgba, Scene};
@@ -18,6 +19,20 @@ use sililand::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point, Primitive, Rg
 #[path = "common/gds_gen.rs"]
 mod gds_gen;
 use gds_gen::{write_array_gds, write_flat_gds};
+
+// ------------------------------------------------------------- shape sizes
+
+#[test]
+fn shapes_and_references_stay_small() {
+    let sizes = [
+        ("PhysShape", size_of::<PhysShape>(), 56),
+        ("CellRef", size_of::<CellRef>(), 96),
+    ];
+    println!("size_of: {sizes:?}");
+    for (name, size, most) in sizes {
+        assert!(size <= most, "{name} is {size} bytes, over {most}");
+    }
+}
 
 // ---------------------------------------------------------------- PDK presets
 
@@ -192,26 +207,18 @@ fn layers() -> Vec<Layer> {
 }
 
 fn rect(layer: LayerId, x0: f64, y0: f64, x1: f64, y1: f64) -> PhysShape {
-    let b = Aabb::new(x0, y0, x1, y1);
     PhysShape {
         layer,
         ref_id: None,
-        geom: PhysGeom::Rect(b),
-        bbox: b,
+        geom: PhysGeom::Rect(Aabb::new(x0, y0, x1, y1)),
     }
 }
 
 fn label(layer: LayerId, x: f64, y: f64, text: &str) -> PhysShape {
-    let pos = Point::new(x, y);
     PhysShape {
         layer,
         ref_id: None,
-        geom: PhysGeom::Label {
-            pos,
-            text: text.into(),
-            anchor: Anchor::Left,
-        },
-        bbox: Aabb::from_point(pos),
+        geom: PhysGeom::label(Point::new(x, y), text, Anchor::Left),
     }
 }
 
@@ -247,16 +254,19 @@ fn aref(
         .unwrap();
     CellRef {
         cell_idx,
-        inst_name: None,
         comp_id: None,
         origin,
         angle_deg,
         reflect_x: false,
         mag: 1.0,
-        cols,
-        rows,
-        col_step,
-        row_step,
+        array: ((cols, rows) != (1, 1)).then(|| {
+            Box::new(ArrayGrid {
+                cols,
+                rows,
+                col_step,
+                row_step,
+            })
+        }),
         parent_bbox,
     }
 }
@@ -679,7 +689,7 @@ fn layout_from_gds(lib: &GdsLibrary) -> PhysicalLayout {
                     let layer = pdk.resolve_gds(b.layer, b.datatype);
                     used.insert(layer);
                     let pts: Vec<Point> = b.xy[..b.xy.len() - 1].iter().map(pt).collect();
-                    let poly = PhysGeom::Polygon(pts);
+                    let poly = PhysGeom::polygon(pts);
                     let bbox = poly.bbox();
                     let geom = if b.xy.len() == 5 {
                         PhysGeom::Rect(bbox)
@@ -690,7 +700,6 @@ fn layout_from_gds(lib: &GdsLibrary) -> PhysicalLayout {
                         layer,
                         ref_id: None,
                         geom,
-                        bbox,
                     });
                 }
                 GdsElement::GdsArrayRef(a) => {
@@ -735,7 +744,7 @@ fn flat_polygons(chip: &PhysicalLayout, idx: usize) -> usize {
         + cell
             .refs
             .iter()
-            .map(|r| (r.cols * r.rows) as usize * flat_polygons(chip, r.cell_idx))
+            .map(|r| (r.cols() * r.rows()) as usize * flat_polygons(chip, r.cell_idx))
             .sum::<usize>()
 }
 
