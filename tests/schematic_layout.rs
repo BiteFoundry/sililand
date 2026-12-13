@@ -41,14 +41,15 @@ fn add_net(m: &mut Module, name: &str, width: i32, is_port: bool) -> NetId {
 }
 
 fn add_port(m: &mut Module, name: &str, dir: PortDir, width: i32) -> PortId {
+    let net_id = Some(add_net(m, name, width, true));
     let id = PortId(m.ports.len() as u32);
     m.ports.push(Port {
         id,
         name: name.into(),
         dir,
         range: range(width),
+        net_id,
     });
-    add_net(m, name, width, true);
     id
 }
 

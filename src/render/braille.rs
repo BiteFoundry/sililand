@@ -70,7 +70,7 @@ impl Canvas for Dots {
 }
 
 #[derive(Debug, Default)]
-pub struct BrailleSurface;
+pub struct BrailleSurface {}
 
 impl RenderSurface for BrailleSurface {
     fn kind(&self) -> SurfaceKind {

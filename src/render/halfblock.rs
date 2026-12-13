@@ -41,7 +41,7 @@ impl Canvas for Pixels {
 }
 
 #[derive(Debug, Default)]
-pub struct HalfBlockSurface;
+pub struct HalfBlockSurface {}
 
 impl RenderSurface for HalfBlockSurface {
     fn kind(&self) -> SurfaceKind {

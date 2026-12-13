@@ -217,7 +217,14 @@ fn cells_with_fg(buf: &Buffer, color: Color) -> Vec<(u16, u16)> {
 
 #[test]
 fn box_surface_shows_gate_symbol_text() {
-    let buf = draw(&mut BoxSurface, &fixture(), Camera::default(), None, 60, 20);
+    let buf = draw(
+        &mut BoxSurface::default(),
+        &fixture(),
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
     let text = rows(&buf).join("\n");
     for symbol in ["MUX", "&", "≥1", "~", "DFF"] {
         assert!(text.contains(symbol), "{symbol} missing:\n{text}");
@@ -231,7 +238,7 @@ fn box_gate_text_is_cut_to_fit_inside_narrow_symbols() {
     let mut scene = Scene::new(ModuleId(0), "narrow");
     scene.push(gate(GateKind::Mux, p(2.0, 1.0), p(5.0, 4.0), &[], &[], 2));
     let buf = draw(
-        &mut BoxSurface,
+        &mut BoxSurface::default(),
         &scene,
         Camera::default(),
         Some(G_MUX),
@@ -246,7 +253,7 @@ fn box_gate_text_is_cut_to_fit_inside_narrow_symbols() {
 #[test]
 fn braille_surface_draws_dots_labels_and_gate_text() {
     let buf = draw(
-        &mut BrailleSurface,
+        &mut BrailleSurface::default(),
         &fixture(),
         Camera::default(),
         None,
@@ -272,7 +279,7 @@ fn braille_surface_draws_dots_labels_and_gate_text() {
 #[test]
 fn braille_lead_ins_join_pins_to_the_curved_or_outline() {
     let with_pins = draw(
-        &mut BrailleSurface,
+        &mut BrailleSurface::default(),
         &fixture(),
         Camera::default(),
         None,
@@ -286,14 +293,21 @@ fn braille_lead_ins_join_pins_to_the_curved_or_outline() {
 
     let mut scene = Scene::new(ModuleId(0), "no pins");
     scene.push(gate(GateKind::Or, p(30.0, 7.0), p(36.0, 11.0), &[], &[], 4));
-    let without = draw(&mut BrailleSurface, &scene, Camera::default(), None, 60, 20);
+    let without = draw(
+        &mut BrailleSurface::default(),
+        &scene,
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
     assert_eq!(without[(30, 8)].symbol(), " ");
 }
 
 #[test]
 fn braille_highlight_brightens_the_target_and_dims_the_rest() {
     let buf = draw(
-        &mut BrailleSurface,
+        &mut BrailleSurface::default(),
         &fixture(),
         Camera::default(),
         Some(G_MUX),
@@ -311,17 +325,31 @@ fn braille_highlight_brightens_the_target_and_dims_the_rest() {
 #[test]
 fn braille_hidden_layers_are_not_drawn() {
     let mut scene = fixture();
-    let before = draw(&mut BrailleSurface, &scene, Camera::default(), None, 60, 20);
+    let before = draw(
+        &mut BrailleSurface::default(),
+        &scene,
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
     assert!(!cells_with_fg(&before, rgb(BUS)).is_empty());
     scene.toggle_layer(LayerId::BUSES.index());
-    let after = draw(&mut BrailleSurface, &scene, Camera::default(), None, 60, 20);
+    let after = draw(
+        &mut BrailleSurface::default(),
+        &scene,
+        Camera::default(),
+        None,
+        60,
+        20,
+    );
     assert!(cells_with_fg(&after, rgb(BUS)).is_empty());
 }
 
 #[test]
 fn halfblock_surface_encodes_pixel_pairs_and_blends_fills() {
     let buf = draw(
-        &mut HalfBlockSurface,
+        &mut HalfBlockSurface::default(),
         &fixture(),
         Camera::default(),
         None,
@@ -345,7 +373,7 @@ fn halfblock_surface_encodes_pixel_pairs_and_blends_fills() {
 fn halfblock_highlight_and_hidden_layers() {
     let mut scene = fixture();
     let buf = draw(
-        &mut HalfBlockSurface,
+        &mut HalfBlockSurface::default(),
         &scene,
         Camera::default(),
         Some(U_ALU),
@@ -359,7 +387,7 @@ fn halfblock_highlight_and_hidden_layers() {
 
     scene.toggle_layer(LayerId::BLOCKS.index());
     let hidden = draw(
-        &mut HalfBlockSurface,
+        &mut HalfBlockSurface::default(),
         &scene,
         Camera::default(),
         None,
@@ -383,8 +411,11 @@ fn every_text_surface_puts_an_item_in_the_same_cell() {
     // The cell the camera maps the click to resolves to the block.
     let click = camera.screen_to_world(sx.floor() + 0.75, sy.floor() + 0.75);
     assert_eq!(scene.hit_test(click, 0.5), Some(U_ALU));
-    let surfaces: [&mut dyn RenderSurface; 3] =
-        [&mut BoxSurface, &mut BrailleSurface, &mut HalfBlockSurface];
+    let surfaces: [&mut dyn RenderSurface; 3] = [
+        &mut BoxSurface::default(),
+        &mut BrailleSurface::default(),
+        &mut HalfBlockSurface::default(),
+    ];
     for surface in surfaces {
         let buf = draw(surface, &scene, camera, Some(U_ALU), 80, 30);
         let cell = &buf[corner];
@@ -428,7 +459,14 @@ fn zoomed_in_diagonal_keeps_its_slope_through_the_screen() {
     let dots = |is_bus: bool| {
         let mut scene = Scene::new(ModuleId(0), "zoomed");
         scene.push(wire(&ends, is_bus, DATA));
-        let buf = draw(&mut HalfBlockSurface, &scene, camera, None, 40, 20);
+        let buf = draw(
+            &mut HalfBlockSurface::default(),
+            &scene,
+            camera,
+            None,
+            40,
+            20,
+        );
         halfblock_dots(&buf, rgb(if is_bus { BUS } else { WIRE }))
     };
 
@@ -462,7 +500,10 @@ fn inverted_rects_draw_like_their_normal_form() {
     let normal = scene_of(p(2.0, 1.0), p(12.0, 6.0), true);
     let inverted = scene_of(p(12.0, 6.0), p(2.0, 1.0), true);
     let single = scene_of(p(2.0, 1.0), p(12.0, 6.0), false);
-    let surfaces: [&mut dyn RenderSurface; 2] = [&mut BrailleSurface, &mut HalfBlockSurface];
+    let surfaces: [&mut dyn RenderSurface; 2] = [
+        &mut BrailleSurface::default(),
+        &mut HalfBlockSurface::default(),
+    ];
     for surface in surfaces {
         let mut frame = |scene: &Scene| draw(surface, scene, Camera::default(), None, 20, 10);
         let (a, b, c) = (frame(&normal), frame(&inverted), frame(&single));

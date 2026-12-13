@@ -370,7 +370,7 @@ fn alu_split() -> (Harness, PhysicalLayout, CrossProbeMap) {
         phys.clone(),
         Some((design, xprobe.clone())),
         TerminalCaps::from_env(),
-        Box::new(BoxSurface),
+        Box::<BoxSurface>::default(),
     );
     (Harness::new(app), phys, xprobe)
 }

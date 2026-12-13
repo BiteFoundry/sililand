@@ -248,7 +248,7 @@ fn emit_net(
                 design_ref: None,
                 primitive: Primitive::Label {
                     pos: pt(x + 1, e.y - 1),
-                    text: range.label().into(),
+                    text: range.label(),
                     anchor: Anchor::Left,
                     color: LABEL_COLOR,
                 },

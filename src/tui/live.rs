@@ -308,7 +308,7 @@ impl App {
             run,
             rtl,
             TerminalCaps::from_env(),
-            Box::new(HalfBlockSurface),
+            Box::<HalfBlockSurface>::default(),
         ))
     }
 

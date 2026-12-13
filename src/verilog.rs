@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use smol_str::{SmolStr, format_smolstr};
@@ -147,7 +148,7 @@ impl Sources {
         let (file, offset) = tree.get_origin(locate?)?;
         let (line, col) = self.line_col(file, offset);
         Some(SourceSpan {
-            file: file.clone(),
+            file: Arc::from(file.as_path()),
             line,
             col,
         })
@@ -481,6 +482,7 @@ impl ModuleBuilder<'_> {
             name,
             dir,
             range,
+            net_id: Some(net),
         });
     }
 
@@ -766,6 +768,7 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
                     name,
                     dir: PortDir::InOut,
                     range: None,
+                    net_id: None,
                 });
             }
         }
@@ -837,6 +840,7 @@ fn gate_ports(gate: &str, terminals: usize) -> Vec<Port> {
             name,
             dir,
             range: None,
+            net_id: None,
         })
         .collect()
 }

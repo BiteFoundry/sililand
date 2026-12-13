@@ -167,8 +167,8 @@ fn edge_modules_complete_and_render_everywhere() {
         assert_eq!(scene.module_id, top);
         assert!(!scene.items.is_empty());
         for buf in [
-            render_on(&mut HalfBlockSurface, &scene),
-            render_on(&mut BoxSurface, &scene),
+            render_on(&mut HalfBlockSurface::default(), &scene),
+            render_on(&mut BoxSurface::default(), &scene),
         ] {
             assert!(
                 buf.content.iter().any(|c| c.symbol() != " "),

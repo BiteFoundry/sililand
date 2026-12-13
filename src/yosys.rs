@@ -174,13 +174,14 @@ fn build_module(
             "output" => PortDir::Output,
             _ => PortDir::InOut,
         };
+        let net = nets.add(port_name, &p.bits, true);
         module.ports.push(Port {
             id: PortId(module.ports.len() as u32),
             name: port_name.into(),
             dir,
             range: bus_range(p.bits.len()),
+            net_id: Some(net),
         });
-        let net = nets.add(port_name, &p.bits, true);
         // Each run of constant bits or bits another port already owns gets an
         // assign to that slice, `y[3:2] = {a[1], 1'b1}`.
         if dir != PortDir::Input {
@@ -433,6 +434,7 @@ impl Leaves {
                 name: pin.into(),
                 dir: dir(pin),
                 range: None,
+                net_id: None,
             })
             .collect();
         let name = module.name.clone();

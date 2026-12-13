@@ -77,7 +77,7 @@ pub trait RenderSurface {
 }
 
 #[derive(Debug, Default)]
-pub struct BoxSurface;
+pub struct BoxSurface {}
 
 impl RenderSurface for BoxSurface {
     fn kind(&self) -> SurfaceKind {
@@ -175,9 +175,9 @@ pub fn resolve_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<dyn R
 /// protocol.
 pub fn create_surface(kind: SurfaceKind, caps: &TerminalCaps) -> Result<Box<dyn RenderSurface>> {
     Ok(match kind {
-        SurfaceKind::Box => Box::new(BoxSurface),
-        SurfaceKind::Braille => Box::new(BrailleSurface),
-        SurfaceKind::HalfBlock => Box::new(HalfBlockSurface),
+        SurfaceKind::Box => Box::<BoxSurface>::default(),
+        SurfaceKind::Braille => Box::<BrailleSurface>::default(),
+        SurfaceKind::HalfBlock => Box::<HalfBlockSurface>::default(),
         SurfaceKind::Kitty | SurfaceKind::Sixel => {
             let reported = if kind == SurfaceKind::Kitty {
                 caps.kitty

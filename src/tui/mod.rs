@@ -140,7 +140,7 @@ pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<d
     let surface = resolve_surface(arg, caps)?;
     Ok(
         if arg == SurfaceArg::Auto && surface.kind() == SurfaceKind::Box {
-            Box::new(HalfBlockSurface)
+            Box::<HalfBlockSurface>::default()
         } else {
             surface
         },

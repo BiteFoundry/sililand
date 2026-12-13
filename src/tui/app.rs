@@ -203,7 +203,11 @@ pub struct App {
 
 impl App {
     pub fn new(design: Design) -> Self {
-        Self::with_surface(design, TerminalCaps::from_env(), Box::new(BoxSurface))
+        Self::with_surface(
+            design,
+            TerminalCaps::from_env(),
+            Box::<BoxSurface>::default(),
+        )
     }
 
     pub fn with_surface(
@@ -233,7 +237,7 @@ impl App {
             phys,
             rtl,
             TerminalCaps::from_env(),
-            Box::new(HalfBlockSurface),
+            Box::<HalfBlockSurface>::default(),
         )
     }
 
@@ -1414,8 +1418,12 @@ mod tests {
 
     #[test]
     fn opacity_edits_find_the_scene_copy_of_the_layer_by_id() {
-        let mut app =
-            App::layout_with_surface(chip(), None, TerminalCaps::from_env(), Box::new(BoxSurface));
+        let mut app = App::layout_with_surface(
+            chip(),
+            None,
+            TerminalCaps::from_env(),
+            Box::<BoxSurface>::default(),
+        );
         let phys_layers = |app: &App| app.phys.as_ref().unwrap().layers.clone();
         let id = phys_layers(&app)[0].id;
         assert!(app.scene.layers.len() > 1);

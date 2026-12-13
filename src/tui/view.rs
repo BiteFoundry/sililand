@@ -876,14 +876,14 @@ fn source(span: Option<&SourceSpan>) -> String {
     span.map_or_else(
         || "-".to_string(),
         |s| {
-            let file = s.file.file_name().map_or(s.file.as_path(), Path::new);
+            let file = s.file.file_name().map_or(s.file.as_ref(), Path::new);
             format!("{}:{}", file.display(), s.line)
         },
     )
 }
 
 fn range(r: Option<&BitRange>) -> String {
-    r.map_or_else(|| "1 bit".to_string(), BitRange::label)
+    r.map_or_else(|| "1 bit".to_string(), |r| r.label().to_string())
 }
 
 fn conn_port<'m>(child: &'m Module, conn: &PortConn) -> Option<&'m crate::ir::Port> {

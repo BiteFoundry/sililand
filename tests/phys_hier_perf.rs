@@ -748,12 +748,17 @@ fn vm_hwm_mb() -> Option<f64> {
 }
 
 /// Query + HalfBlock render of one 120 x 40 frame; returns milliseconds and item count.
-fn frame(chip: &PhysicalLayout, camera: &Camera, area: Rect) -> (f64, usize) {
+fn frame(
+    chip: &PhysicalLayout,
+    surface: &mut HalfBlockSurface,
+    camera: &Camera,
+    area: Rect,
+) -> (f64, usize) {
     let start = Instant::now();
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     let scene = chip.query_viewport(view, camera.zoom, None, None);
     let mut buf = Buffer::empty(area);
-    HalfBlockSurface.render(&scene, camera, None, area, &mut buf);
+    surface.render(&scene, camera, None, area, &mut buf);
     (start.elapsed().as_secs_f64() * 1e3, scene.items.len())
 }
 
@@ -784,20 +789,21 @@ fn browse(name: &str, write_gds: fn(&std::path::Path)) -> (f64, f64) {
 
     // Fit, then zoom in 1.5x per step to ~2 cells/um around a dense spot,
     // then pan across tiles at that zoom.
+    let mut surface = HalfBlockSurface::default();
     let mut camera = Camera::default();
     camera.fit_to(chip.bounds, w, h);
-    let mut frames = vec![frame(&chip, &camera, area)];
+    let mut frames = vec![frame(&chip, &mut surface, &camera, area)];
     let target = chip_aabb_to_world(Aabb::from_point(Point::new(1105.0, 1105.0))).center();
     while camera.zoom < 2.0 {
         let (sx, sy) = camera.world_to_screen(target);
         camera.zoom_at(1.5, sx, sy);
         let (cx, cy) = camera.world_to_screen(target);
         camera.pan((cx - w * 0.5) / camera.zoom, (cy - h * 0.5) / camera.zoom);
-        frames.push(frame(&chip, &camera, area));
+        frames.push(frame(&chip, &mut surface, &camera, area));
     }
     for _ in 0..10 {
         camera.pan(37.0, 0.0);
-        frames.push(frame(&chip, &camera, area));
+        frames.push(frame(&chip, &mut surface, &camera, area));
     }
     let worst = frames.iter().map(|f| f.0).fold(0.0, f64::max);
     let busiest = frames.iter().map(|f| f.1).max().unwrap();

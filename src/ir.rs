@@ -1,6 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -22,7 +23,7 @@ id_type!(NetId);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceSpan {
-    pub file: PathBuf,
+    pub file: Arc<Path>,
     pub line: usize,
     pub col: usize,
 }
@@ -73,13 +74,13 @@ impl BitRange {
         }
     }
 
-    pub fn label(&self) -> String {
+    pub fn label(&self) -> SmolStr {
         if let Some(expr) = &self.expr {
-            format!("[{expr}]")
+            format_smolstr!("[{expr}]")
         } else if let (Some(m), Some(l)) = (self.msb, self.lsb) {
-            format!("[{m}:{l}]")
+            format_smolstr!("[{m}:{l}]")
         } else {
-            String::new()
+            SmolStr::default()
         }
     }
 }
@@ -97,6 +98,7 @@ pub struct Port {
     pub name: SmolStr,
     pub dir: PortDir,
     pub range: Option<BitRange>,
+    pub net_id: Option<NetId>,
 }
 
 impl Port {

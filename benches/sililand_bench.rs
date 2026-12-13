@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use criterion::{Criterion, criterion_group, criterion_main};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::{
     Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, Port,
     PortConn, PortDir, PortId,
 };
-use sililand::phys::{PdkPreset, PhysicalLayout, chip_to_world, load_gds};
+use sililand::phys::{PdkPreset, PhysicalLayout, chip_to_world, load_def, load_gds, load_lef};
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::{HalfBlockSurface, RenderSurface, rasterize_scene};
 use sililand::scene::{Camera, Point};
@@ -44,11 +45,12 @@ fn yosys(rel: &str) -> Design {
 }
 
 fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
-    let mk_port = |id: u32, name: &str, dir: PortDir| Port {
+    let mk_port = |id: u32, name: &str, dir: PortDir, net_id: Option<NetId>| Port {
         id: PortId(id),
         name: SmolStr::new(name),
         dir,
         range: None,
+        net_id,
     };
     let dff_mod = Module {
         id: ModuleId(0),
@@ -56,9 +58,9 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
         kind: ModuleKind::PrimitiveGate(GateKind::Dff),
         params: Vec::new(),
         ports: vec![
-            mk_port(0, "C", PortDir::Input),
-            mk_port(1, "D", PortDir::Input),
-            mk_port(2, "Q", PortDir::Output),
+            mk_port(0, "C", PortDir::Input, None),
+            mk_port(1, "D", PortDir::Input, None),
+            mk_port(2, "Q", PortDir::Output, None),
         ],
         instances: Vec::new(),
         nets: Vec::new(),
@@ -71,9 +73,9 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
         kind: ModuleKind::PrimitiveGate(GateKind::And),
         params: Vec::new(),
         ports: vec![
-            mk_port(0, "A", PortDir::Input),
-            mk_port(1, "B", PortDir::Input),
-            mk_port(2, "Y", PortDir::Output),
+            mk_port(0, "A", PortDir::Input, None),
+            mk_port(1, "B", PortDir::Input, None),
+            mk_port(2, "Y", PortDir::Output, None),
         ],
         instances: Vec::new(),
         nets: Vec::new(),
@@ -159,10 +161,15 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
         kind: ModuleKind::UserModule,
         params: Vec::new(),
         ports: vec![
-            mk_port(0, "clk", PortDir::Input),
-            mk_port(1, "in0", PortDir::Input),
-            mk_port(2, "in1", PortDir::Input),
-            mk_port(3, &format!("w{}", cells - 1), PortDir::Output),
+            mk_port(0, "clk", PortDir::Input, Some(NetId(0))),
+            mk_port(1, "in0", PortDir::Input, Some(NetId(1))),
+            mk_port(2, "in1", PortDir::Input, Some(NetId(2))),
+            mk_port(
+                3,
+                &format!("w{}", cells - 1),
+                PortDir::Output,
+                Some(NetId((cells + 2) as u32)),
+            ),
         ],
         instances,
         nets,
@@ -252,6 +259,21 @@ fn pnr_pipeline(c: &mut Criterion) {
         b.iter(|| pnr::run_pnr(&synth_design, synth_top, PnrConfig::default()))
     });
     g.finish();
+
+    let cfg = PnrConfig::default();
+    let (synth_nl, synth_fp) = pnr::prepare(&synth_design, synth_top, cfg);
+    let (synth_placed, next_step) =
+        pnr::place::run_placement(&synth_nl, &synth_fp, cfg.seed, &mut |_| {});
+    let mut split = c.benchmark_group("pnr_synth_200_place_vs_route");
+    split.bench_function("place", |b| {
+        b.iter(|| pnr::place::run_placement(&synth_nl, &synth_fp, cfg.seed, &mut |_| {}))
+    });
+    split.bench_function("route", |b| {
+        b.iter(|| {
+            pnr::route::run_routing(&synth_nl, &synth_fp, &synth_placed, next_step, &mut |_| {})
+        })
+    });
+    split.finish();
 }
 
 /// Writes one generated file, loads it through the product loader and deletes it.
@@ -315,7 +337,8 @@ fn phys_100k(c: &mut Criterion) {
     g.bench_function("flat_overview", |b| b.iter(|| flat.overview_scene()));
     g.bench_function("flat_halfblock_120x40", |b| {
         let mut buf = Buffer::empty(area);
-        b.iter(|| HalfBlockSurface.render(&full_scene, &full, None, area, &mut buf))
+        let mut surface = HalfBlockSurface::default();
+        b.iter(|| surface.render(&full_scene, &full, None, area, &mut buf))
     });
     // 120 x 40 cells at 4 x 8 px per cell = 480 x 320 px.
     g.bench_function("flat_raster_480x320", |b| {
@@ -327,7 +350,47 @@ fn phys_100k(c: &mut Criterion) {
     });
     g.finish();
     let _ = std::fs::remove_file(&flat_path);
+
+    let export_scene = flat.export_scene(None).unwrap();
+    let mut svg_g = c.benchmark_group("svg_export_100k");
+    svg_g.bench_function("dark", |b| {
+        b.iter(|| export_svg(&export_scene, SvgTheme::Dark))
+    });
+    svg_g.finish();
 }
 
-criterion_group!(benches, parsing, schematic_layout, pnr_pipeline, phys_100k);
+fn def_lef_load(c: &mut Criterion) {
+    let lef = load_lef(&[fixture("layout/alu_sky130.lef")]).unwrap();
+    let def_path =
+        std::env::temp_dir().join(format!("sililand_bench_def_{}.def", std::process::id()));
+    let macros = ["decoder", "regfile", "alu_core"];
+    let count = 3_000usize;
+    let mut def = String::with_capacity(count * 48 + 256);
+    def.push_str("VERSION 5.8 ;\nDIVIDERCHAR \"/\" ;\nBUSBITCHARS \"[]\" ;\nDESIGN bench_top ;\n");
+    def.push_str("UNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 2000000 2000000 ) ;\n");
+    let _ = writeln!(def, "COMPONENTS {count} ;");
+    for i in 0..count {
+        let m = macros[i % macros.len()];
+        let x = (i % 60) * 30_000;
+        let y = (i / 60) * 30_000;
+        let _ = writeln!(def, "  - u{i} {m} + PLACED ( {x} {y} ) N ;");
+    }
+    def.push_str("END COMPONENTS\nEND DESIGN\n");
+    std::fs::write(&def_path, def).unwrap();
+    let mut g = c.benchmark_group("def_lef_load");
+    g.bench_function("repeated_3k_macros", |b| {
+        b.iter(|| load_def(&def_path, Some(&lef), PdkPreset::Sky130).unwrap())
+    });
+    g.finish();
+    let _ = std::fs::remove_file(&def_path);
+}
+
+criterion_group!(
+    benches,
+    parsing,
+    schematic_layout,
+    pnr_pipeline,
+    phys_100k,
+    def_lef_load
+);
 criterion_main!(benches);
