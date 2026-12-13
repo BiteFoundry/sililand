@@ -45,7 +45,7 @@ struct JsonModule {
 
 #[derive(Deserialize)]
 struct JsonPort {
-    direction: String,
+    direction: JsonPortDir,
     bits: Vec<Bit>,
 }
 
@@ -54,7 +54,7 @@ struct JsonCell {
     #[serde(rename = "type")]
     cell_type: String,
     #[serde(default)]
-    port_directions: BTreeMap<String, String>,
+    port_directions: BTreeMap<String, JsonPortDir>,
     #[serde(default)]
     connections: BTreeMap<String, Vec<Bit>>,
 }
@@ -66,11 +66,35 @@ struct JsonNet {
     bits: Vec<Bit>,
 }
 
-/// A signal bit ID, or a constant `"0"`, `"1"`, `"x"`, `"z"`. Vectors are LSB first.
-#[derive(Clone)]
+/// `"input"`, `"output"`, and any other direction as inout.
+#[derive(Clone, Copy)]
+struct JsonPortDir(PortDir);
+
+impl<'de> Deserialize<'de> for JsonPortDir {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct DirVisitor;
+        impl serde::de::Visitor<'_> for DirVisitor {
+            type Value = JsonPortDir;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a port direction")
+            }
+            fn visit_str<E: serde::de::Error>(self, dir: &str) -> Result<JsonPortDir, E> {
+                Ok(JsonPortDir(match dir {
+                    "input" => PortDir::Input,
+                    "output" => PortDir::Output,
+                    _ => PortDir::InOut,
+                }))
+            }
+        }
+        de.deserialize_str(DirVisitor)
+    }
+}
+
+/// A signal bit ID, or a constant `b'0'`, `b'1'`, `b'x'`, `b'z'`. Vectors are LSB first.
+#[derive(Clone, Copy)]
 enum Bit {
     Id(u64),
-    Const(String),
+    Const(u8),
 }
 
 // Written out because `#[serde(untagged)]` buffers every bit and builds an
@@ -87,7 +111,10 @@ impl<'de> Deserialize<'de> for Bit {
                 Ok(Bit::Id(id))
             }
             fn visit_str<E: serde::de::Error>(self, c: &str) -> Result<Bit, E> {
-                Ok(Bit::Const(c.to_string()))
+                match c {
+                    "0" | "1" | "x" | "z" => Ok(Bit::Const(c.as_bytes()[0])),
+                    _ => Err(E::invalid_value(serde::de::Unexpected::Str(c), &self)),
+                }
             }
         }
         de.deserialize_any(BitVisitor)
@@ -150,30 +177,32 @@ fn build_module(
 ) -> Module {
     let mut module = empty_module(id, name, ModuleKind::UserModule);
     // Yosys numbers a module's bits from 2 up, so its IDs stay below the bit
-    // count + 2 and all land in the dense table; other IDs go to `sparse`.
-    let bit_count: usize = (m.ports.values().map(|p| p.bits.len()))
-        .chain(m.netnames.values().map(|n| n.bits.len()))
-        .chain(
-            m.cells
-                .values()
-                .flat_map(|c| c.connections.values().map(Vec::len)),
-        )
-        .sum();
+    // count + 2 and all land in the dense table, as long as the largest of
+    // them; other IDs go to `sparse`.
+    let vectors = || {
+        (m.ports.values().map(|p| &p.bits))
+            .chain(m.netnames.values().map(|n| &n.bits))
+            .chain(m.cells.values().flat_map(|c| c.connections.values()))
+    };
+    let bit_count: usize = vectors().map(Vec::len).sum();
+    let dense_len = (vectors().flatten())
+        .filter_map(|b| match *b {
+            Bit::Id(id) => usize::try_from(id).ok().filter(|&id| id < bit_count + 2),
+            Bit::Const(_) => None,
+        })
+        .max()
+        .map_or(0, |id| id + 1);
     let mut nets = Nets {
-        dense: vec![None; bit_count + 2],
+        dense: vec![None; dense_len],
         ..Nets::default()
     };
 
     // Inputs claim their bits first, so an output repeating an input's bits
     // (`assign out = in`) is driven from it through an assign.
     let mut ports: Vec<_> = m.ports.iter().collect();
-    ports.sort_by_key(|(_, p)| p.direction != "input");
+    ports.sort_by_key(|(_, p)| p.direction.0 != PortDir::Input);
     for (port_name, p) in ports {
-        let dir = match p.direction.as_str() {
-            "input" => PortDir::Input,
-            "output" => PortDir::Output,
-            _ => PortDir::InOut,
-        };
+        let dir = p.direction.0;
         let net = nets.add(port_name, &p.bits, true);
         module.ports.push(Port {
             id: PortId(module.ports.len() as u32),
@@ -212,7 +241,7 @@ fn build_module(
 
     for (cell_name, cell) in &m.cells {
         for bits in cell.connections.values() {
-            let free: Vec<Bit> = bits.iter().filter(|b| nets.is_free(b)).cloned().collect();
+            let free: Vec<Bit> = bits.iter().filter(|b| nets.is_free(b)).copied().collect();
             if let Some(Bit::Id(first)) = free.first() {
                 nets.add(&format!("n{first}"), &free, false);
             }
@@ -326,7 +355,7 @@ impl Nets {
     fn expr(&self, bits: &[Bit]) -> SmolStr {
         // A single run, the common case: `a`, `a[3]`, `a[3:1]` or one constant bit.
         match bits {
-            [Bit::Const(c)] => return format_smolstr!("{}'b{c}", c.len()),
+            [Bit::Const(c)] => return format_smolstr!("1'b{}", char::from(*c)),
             [Bit::Id(first), rest @ ..] => {
                 if let Some((net, lo)) = self.bit(*first)
                     && rest
@@ -341,7 +370,8 @@ impl Nets {
         }
         enum Run {
             Net(NetId, u32, u32),
-            Const(String),
+            /// LSB first.
+            Const(Vec<u8>),
         }
         let mut runs: Vec<Run> = Vec::new();
         for bit in bits {
@@ -355,15 +385,18 @@ impl Nets {
                     let (net, i) = self.bit(*b).expect("port and cell bits have nets");
                     runs.push(Run::Net(net, i, i));
                 }
-                (Bit::Const(c), Some(Run::Const(text))) => text.insert_str(0, c),
-                (Bit::Const(c), _) => runs.push(Run::Const(c.clone())),
+                (Bit::Const(c), Some(Run::Const(text))) => text.push(*c),
+                (Bit::Const(c), _) => runs.push(Run::Const(vec![*c])),
             }
         }
         let parts: Vec<SmolStr> = runs
             .iter()
             .rev()
             .map(|run| match run {
-                Run::Const(text) => format_smolstr!("{}'b{text}", text.len()),
+                Run::Const(bits) => {
+                    let text: SmolStr = bits.iter().rev().map(|&b| char::from(b)).collect();
+                    format_smolstr!("{}'b{text}", bits.len())
+                }
                 Run::Net(net, lo, hi) => self.slice(*net, *lo, *hi),
             })
             .collect();
@@ -407,10 +440,10 @@ struct Leaves {
 impl Leaves {
     /// The definition for `cell`'s type and pins, and its name.
     fn get(&mut self, cell: &JsonCell) -> (ModuleId, SmolStr) {
-        let dir = |pin: &str| match cell.port_directions.get(pin).map(String::as_str) {
-            Some("input") => PortDir::Input,
-            Some("output") => PortDir::Output,
-            _ => PortDir::InOut,
+        let dir = |pin: &str| {
+            cell.port_directions
+                .get(pin)
+                .map_or(PortDir::InOut, |d| d.0)
         };
         for &id in self.ids.get(&cell.cell_type).into_iter().flatten() {
             let m = &self.modules[id.index() - self.first_id];
@@ -648,7 +681,7 @@ mod tests {
             .iter()
             .map(|b| match b {
                 Bit::Id(id) => id.to_string(),
-                Bit::Const(c) => format!("'{c}'"),
+                Bit::Const(c) => format!("'{}'", char::from(*c)),
             })
             .collect();
         assert_eq!(

@@ -1,7 +1,8 @@
-use std::fmt::Write;
+use std::fmt::{self, Display};
+use std::io;
 
 use crate::ir::GateKind;
-use crate::scene::{Anchor, Layer, MarkerKind, Point, Primitive, Rgba, Scene};
+use crate::scene::{Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SvgTheme {
@@ -37,40 +38,37 @@ const HATCH_INSET: f64 = 4.0;
 /// Renders every visible layer of `scene` as a standalone SVG document with
 /// one `<g id="layer-...">` per layer in `z_order`.
 pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
+    let mut out = Vec::new();
+    write_svg(scene, theme, &mut out).expect("writing to memory cannot fail");
+    String::from_utf8(out).expect("the SVG writer emits UTF-8")
+}
+
+/// Streams the document [`export_svg`] returns into `w`.
+pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::Result<()> {
     if scene.isotropic_svg {
-        return export_physical_svg(scene, theme);
+        return write_physical_svg(scene, theme, &mut w);
     }
     let b = scene.bounds.expand(PAD);
-    let (x, y) = (num(b.min_x * CELL_W), num(b.min_y * CELL_H));
-    let (w, h) = (num(b.width() * CELL_W), num(b.height() * CELL_H));
-    let background = match theme {
-        SvgTheme::Dark => "#11151c",
-        SvgTheme::Light | SvgTheme::Plotter => "#ffffff",
-    };
+    let (x, y) = (Num1(b.min_x * CELL_W), Num1(b.min_y * CELL_H));
+    let (width, height) = (Num1(b.width() * CELL_W), Num1(b.height() * CELL_H));
+    writeln!(
+        w,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{width}" height="{height}" font-family="monospace" font-size="16">"#
+    )?;
+    writeln!(
+        w,
+        r#"  <rect x="{x}" y="{y}" width="{width}" height="{height}" fill="{}"/>"#,
+        background(theme)
+    )?;
 
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {w} {h}" width="{w}" height="{h}" font-family="monospace" font-size="16">"#
-    );
-    let _ = writeln!(
-        out,
-        r#"  <rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{background}"/>"#
-    );
-
-    let mut layers: Vec<&Layer> = scene.layers.iter().filter(|l| l.visible).collect();
-    layers.sort_by_key(|l| l.z_order);
+    let groups = Groups::new(scene);
     // Blocks sit below buses and wires, so paint order cannot hide the lines
     // that cross them; the plotter cuts those lines out of every visible block.
     let mut masks: Vec<[f64; 4]> = Vec::new();
     // Hatching stops at text so names stay readable.
     let mut text: Vec<[f64; 4]> = Vec::new();
     if theme == SvgTheme::Plotter {
-        for item in scene
-            .items
-            .iter()
-            .filter(|i| layers.iter().any(|l| l.id == i.layer))
-        {
+        for item in scene.items.iter().filter(|i| groups.shows(i.layer)) {
             match &item.primitive {
                 Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. }
                     if !item.layer.is_layout() =>
@@ -90,35 +88,86 @@ pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
             }
         }
     }
-    for layer in layers {
-        if layer.opacity < 255 && theme != SvgTheme::Plotter {
-            let _ = writeln!(
-                out,
-                r#"  <g id="layer-{}" opacity="{:.2}">"#,
-                escape(&layer.name.to_lowercase()),
-                f64::from(layer.opacity) / 255.0
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                r#"  <g id="layer-{}">"#,
-                escape(&layer.name.to_lowercase())
-            );
-        }
+    for (layer, items) in groups.iter() {
+        open_group(&mut w, layer, theme)?;
         let layer_masks: &[[f64; 4]] = if layer.id.is_layout() { &[] } else { &masks };
-        for item in scene.items.iter().filter(|i| i.layer == layer.id) {
-            let s = primitive(&item.primitive, theme, layer_masks, &text);
-            if !s.is_empty() {
-                let _ = writeln!(out, "    {s}");
-            }
+        for item in items {
+            primitive(&mut w, &item.primitive, theme, layer_masks, &text)?;
         }
-        out.push_str("  </g>\n");
+        w.write_all(b"  </g>\n")?;
     }
-    out.push_str("</svg>\n");
-    out
+    w.write_all(b"</svg>\n")
 }
 
-fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4]]) -> String {
+fn background(theme: SvgTheme) -> &'static str {
+    match theme {
+        SvgTheme::Dark => "#11151c",
+        SvgTheme::Light | SvgTheme::Plotter => "#ffffff",
+    }
+}
+
+/// Visible layers in paint order, each with its items in scene order, sorted
+/// out in one pass over the items.
+struct Groups<'s> {
+    layers: Vec<&'s Layer>,
+    ids: Vec<LayerId>,
+    items: Vec<Vec<&'s SceneItem>>,
+}
+
+impl<'s> Groups<'s> {
+    fn new(scene: &'s Scene) -> Self {
+        let mut layers: Vec<&Layer> = scene.layers.iter().filter(|l| l.visible).collect();
+        layers.sort_by_key(|l| l.z_order);
+        let mut ids: Vec<LayerId> = layers.iter().map(|l| l.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut items = vec![Vec::new(); ids.len()];
+        for item in &scene.items {
+            if let Ok(i) = ids.binary_search(&item.layer) {
+                items[i].push(item);
+            }
+        }
+        Self { layers, ids, items }
+    }
+
+    fn shows(&self, id: LayerId) -> bool {
+        self.ids.binary_search(&id).is_ok()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&'s Layer, &[&'s SceneItem])> {
+        self.layers.iter().map(|&l| {
+            let items = self
+                .ids
+                .binary_search(&l.id)
+                .map_or(&[][..], |i| &self.items[i]);
+            (l, items)
+        })
+    }
+}
+
+fn open_group(w: &mut impl io::Write, layer: &Layer, theme: SvgTheme) -> io::Result<()> {
+    let name = layer.name.to_lowercase();
+    if layer.opacity < 255 && theme != SvgTheme::Plotter {
+        writeln!(
+            w,
+            r#"  <g id="layer-{}" opacity="{:.2}">"#,
+            Escaped(&name),
+            f64::from(layer.opacity) / 255.0
+        )
+    } else {
+        writeln!(w, r#"  <g id="layer-{}">"#, Escaped(&name))
+    }
+}
+
+/// Writes one item as an indented line; items with nothing to draw write
+/// nothing.
+fn primitive(
+    w: &mut impl io::Write,
+    p: &Primitive,
+    theme: SvgTheme,
+    masks: &[[f64; 4]],
+    text: &[[f64; 4]],
+) -> io::Result<()> {
     match p {
         Primitive::Rect {
             min,
@@ -128,17 +177,20 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
             double_border,
         } => {
             let b @ [x0, y0, x1, y1] = bbox(*min, *max);
-            let stroke = ink(*stroke, theme);
-            let mut s = rect(x0, y0, x1, y1, &paint(*fill, theme), &stroke);
-            if *double_border {
-                s.push_str(&rect(
+            let stroke = Hex(ink(*stroke, theme));
+            w.write_all(b"    ")?;
+            rect(w, x0, y0, x1, y1, Fill(*fill, theme), stroke)?;
+            // The inner border would turn inside out on a box under 6px.
+            if *double_border && x1 - x0 >= 6.0 && y1 - y0 >= 6.0 {
+                rect(
+                    w,
                     x0 + 3.0,
                     y0 + 3.0,
                     x1 - 3.0,
                     y1 - 3.0,
                     r#"fill="none""#,
-                    &stroke,
-                ));
+                    stroke,
+                )?;
             }
             if theme == SvgTheme::Plotter {
                 let (gap, dirs): (f64, &[f64]) = if *double_border {
@@ -146,9 +198,8 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
                 } else {
                     (HATCH_WIDE, &[-1.0])
                 };
-                hatch(&mut s, b, |_| (x0, x1), gap, dirs, &stroke, text);
+                hatch(w, b, None, gap, dirs, stroke, &near(text, b))?;
             }
-            s
         }
         Primitive::Symbol {
             min,
@@ -162,13 +213,15 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
             let g = Gate::new(*kind, bbox(*min, *max));
             let [x0, y0, x1, y1] = g.b;
             let (bx0, cy, hh) = (g.bx0, g.cy, g.hh);
-            let stroke = ink(*stroke, theme);
-            let line_paint = format!(r#"fill="none" stroke="{stroke}" stroke-width="1.5""#);
-            let mut s = format!(
+            let stroke = Hex(ink(*stroke, theme));
+            let line_paint = LinePaint(stroke);
+            w.write_all(b"    ")?;
+            write!(
+                w,
                 r#"<path d="{}" {} stroke="{stroke}" stroke-width="1.5"/>"#,
                 g.outline(),
-                paint(*fill, theme)
-            );
+                Fill(*fill, theme)
+            )?;
             // Wires end on the bounding box; lead each pin in to the outline.
             for (ys, right) in [(pin_ys_left, false), (pin_ys_right, true)] {
                 for &y in ys {
@@ -176,39 +229,42 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
                     let edge = if right { x1 } else { x0 };
                     let to = g.pin_x(y, right);
                     if (edge - to).abs() > 0.05 {
-                        line(&mut s, (edge, y), (to, y), &stroke, "1.5");
+                        line(w, (edge, y), (to, y), stroke, "1.5")?;
                     }
                 }
             }
             match kind {
-                GateKind::Xor => {
-                    let back = format!(
-                        "M{} A{} 0 0 1 {}",
-                        pt(bx0, y0),
-                        pt(g.depth(), hh),
-                        pt(bx0, y1)
-                    );
-                    let _ = write!(s, r#"<path d="{back}" {line_paint}/>"#);
-                }
+                GateKind::Xor => write!(
+                    w,
+                    r#"<path d="M{} A{} 0 0 1 {}" {line_paint}/>"#,
+                    Pt(bx0, y0),
+                    Pt(g.depth(), hh),
+                    Pt(bx0, y1)
+                )?,
                 GateKind::Not => {
                     let r = g.bubble();
                     let cx = g.bx1 - r;
-                    let _ = write!(
-                        s,
+                    write!(
+                        w,
                         r#"<circle cx="{}" cy="{}" r="{}" {line_paint}/>"#,
-                        num(cx),
-                        num(cy),
-                        num(r)
-                    );
+                        Num1(cx),
+                        Num1(cy),
+                        Num1(r)
+                    )?;
                 }
                 GateKind::Dff => {
                     let (yc, k) = (cy + hh * 0.5, hh * 0.3);
-                    let clock = [pt(x0, yc - k), pt(x0 + k, yc), pt(x0, yc + k)].join(" ");
-                    let _ = write!(s, r#"<polyline points="{clock}" {line_paint}/>"#);
+                    write!(
+                        w,
+                        r#"<polyline points="{} {} {}" {line_paint}/>"#,
+                        Pt(x0, yc - k),
+                        Pt(x0 + k, yc),
+                        Pt(x0, yc + k)
+                    )?;
                 }
                 _ => {}
             }
-            let mut holes = text.to_vec();
+            let mut holes = Vec::new();
             if !matches!(
                 kind,
                 GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not
@@ -221,27 +277,19 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
                     tx + half + HATCH_INSET,
                     cy + CELL_H * 0.5,
                 ]);
-                let _ = write!(
-                    s,
+                write!(
+                    w,
                     r#"<text x="{}" y="{}" {} text-anchor="middle" dominant-baseline="middle">{}</text>"#,
-                    num(tx),
-                    num(cy),
-                    text_paint(&stroke, theme),
-                    escape(kind.symbol_text())
-                );
+                    Num1(tx),
+                    Num1(cy),
+                    TextPaint(stroke, theme),
+                    Escaped(kind.symbol_text())
+                )?;
             }
             if theme == SvgTheme::Plotter {
-                hatch(
-                    &mut s,
-                    [x0, y0, x1, y1],
-                    |y| g.span(y),
-                    HATCH_WIDE,
-                    &[-1.0],
-                    &stroke,
-                    &holes,
-                );
+                holes.extend(near(text, g.b));
+                hatch(w, g.b, Some(&g), HATCH_WIDE, &[-1.0], stroke, &holes)?;
             }
-            s
         }
         Primitive::Polygon {
             points,
@@ -249,48 +297,44 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
             stroke,
         } => {
             if points.len() < 2 {
-                return String::new();
+                return Ok(());
             }
-            let pts: Vec<String> = points
-                .iter()
-                .map(|p| {
-                    let (x, y) = px(*p);
-                    format!("{},{}", num(x), num(y))
-                })
-                .collect();
-            format!(
-                r#"<polygon points="{}" {} stroke="{}" stroke-width="1.5" stroke-linejoin="round"/>"#,
-                pts.join(" "),
-                paint(*fill, theme),
-                ink(*stroke, theme),
-            )
+            w.write_all(b"    <polygon points=\"")?;
+            write_points(w, points.iter().map(|p| px(*p)), Num1)?;
+            write!(
+                w,
+                r#"" {} stroke="{}" stroke-width="1.5" stroke-linejoin="round"/>"#,
+                Fill(*fill, theme),
+                Hex(ink(*stroke, theme)),
+            )?;
         }
         Primitive::Polyline {
             points,
             is_bus,
             stroke,
         } => {
-            let points: Vec<(f64, f64)> = points.iter().map(|p| px(*p)).collect();
-            let runs = if masks.is_empty() {
-                vec![points]
+            let (stroke, width) = (
+                Hex(ink(*stroke, theme)),
+                if *is_bus { "2.5" } else { "1.2" },
+            );
+            if masks.is_empty() {
+                w.write_all(b"    ")?;
+                polyline(w, points.iter().map(|p| px(*p)), stroke, width)?;
             } else {
-                cut(&points, masks)
-            };
-            runs.iter()
-                .map(|run| {
-                    let points: Vec<String> = run.iter().map(|&(x, y)| pt(x, y)).collect();
-                    format!(
-                        r#"<polyline points="{}" fill="none" stroke="{}" stroke-width="{}" stroke-linejoin="round" stroke-linecap="round"/>"#,
-                        points.join(" "),
-                        ink(*stroke, theme),
-                        if *is_bus { "2.5" } else { "1.2" },
-                    )
-                })
-                .collect()
+                let points: Vec<(f64, f64)> = points.iter().map(|p| px(*p)).collect();
+                let runs = cut(&points, masks);
+                if runs.is_empty() {
+                    return Ok(());
+                }
+                w.write_all(b"    ")?;
+                for run in runs {
+                    polyline(w, run.into_iter(), stroke, width)?;
+                }
+            }
         }
         Primitive::Marker { pos, kind, color } => {
             let (x, y) = px(*pos);
-            let c = ink(*color, theme);
+            let c = Hex(ink(*color, theme));
             let (shape, filled): (&[(f64, f64)], bool) = match kind {
                 MarkerKind::Junction => (&[], true),
                 MarkerKind::ArrowRight | MarkerKind::PortOut => (&RIGHT_TRIANGLE, true),
@@ -299,23 +343,19 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
                 MarkerKind::PortInOut => (&DIAMOND, true),
                 MarkerKind::Via => (&SQUARE, true),
             };
-            let points: Vec<String> = shape
-                .iter()
-                .map(|(dx, dy)| format!("{},{}", num(x + dx), num(y + dy)))
-                .collect();
-            let paint = if filled && theme != SvgTheme::Plotter {
-                format!(r#"fill="{c}""#)
-            } else {
-                format!(r#"fill="none" stroke="{c}" stroke-width="1.2""#)
-            };
+            let paint = MarkerPaint(c, filled && theme != SvgTheme::Plotter);
             if *kind == MarkerKind::Junction {
-                return format!(
-                    r#"<circle cx="{}" cy="{}" r="3.5" {paint}/>"#,
-                    num(x),
-                    num(y)
-                );
+                write!(
+                    w,
+                    r#"    <circle cx="{}" cy="{}" r="3.5" {paint}/>"#,
+                    Num1(x),
+                    Num1(y)
+                )?;
+            } else {
+                w.write_all(b"    <polygon points=\"")?;
+                write_points(w, shape.iter().map(|(dx, dy)| (x + dx, y + dy)), Num1)?;
+                write!(w, r#"" {paint}/>"#)?;
             }
-            format!(r#"<polygon points="{}" {paint}/>"#, points.join(" "))
         }
         Primitive::Label {
             pos,
@@ -324,30 +364,72 @@ fn primitive(p: &Primitive, theme: SvgTheme, masks: &[[f64; 4]], text: &[[f64; 4
             color,
         } => {
             // Text occupies the cell row [y, y + 1); the baseline sits low in it.
-            let anchor = match anchor {
-                Anchor::Left => "start",
-                Anchor::Center => "middle",
-                Anchor::Right => "end",
-            };
-            format!(
-                r#"<text x="{}" y="{}" text-anchor="{anchor}" {}>{}</text>"#,
-                num(pos.x * CELL_W),
-                num((pos.y + 0.75) * CELL_H),
-                text_paint(&ink(*color, theme), theme),
-                escape(text),
-            )
+            write!(
+                w,
+                r#"    <text x="{}" y="{}" text-anchor="{}" {}>{}</text>"#,
+                Num1(pos.x * CELL_W),
+                Num1((pos.y + 0.75) * CELL_H),
+                text_anchor(*anchor),
+                TextPaint(Hex(ink(*color, theme)), theme),
+                Escaped(text),
+            )?;
         }
+    }
+    w.write_all(b"\n")
+}
+
+fn text_anchor(anchor: Anchor) -> &'static str {
+    match anchor {
+        Anchor::Left => "start",
+        Anchor::Center => "middle",
+        Anchor::Right => "end",
     }
 }
 
-fn rect(x0: f64, y0: f64, x1: f64, y1: f64, fill: &str, stroke: &str) -> String {
-    format!(
+fn rect(
+    w: &mut impl io::Write,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    fill: impl Display,
+    stroke: Hex,
+) -> io::Result<()> {
+    write!(
+        w,
         r#"<rect x="{}" y="{}" width="{}" height="{}" {fill} stroke="{stroke}" stroke-width="1.5"/>"#,
-        num(x0),
-        num(y0),
-        num(x1 - x0),
-        num(y1 - y0),
+        Num1(x0),
+        Num1(y0),
+        Num1(x1 - x0),
+        Num1(y1 - y0),
     )
+}
+
+fn polyline(
+    w: &mut impl io::Write,
+    points: impl Iterator<Item = (f64, f64)>,
+    stroke: Hex,
+    width: &str,
+) -> io::Result<()> {
+    w.write_all(b"<polyline points=\"")?;
+    write_points(w, points, Num1)?;
+    write!(
+        w,
+        r#"" fill="none" stroke="{stroke}" stroke-width="{width}" stroke-linejoin="round" stroke-linecap="round"/>"#
+    )
+}
+
+/// Space-separated `x,y` pairs, each coordinate shown through `num`.
+fn write_points<N: Display>(
+    w: &mut impl io::Write,
+    points: impl Iterator<Item = (f64, f64)>,
+    num: impl Fn(f64) -> N,
+) -> io::Result<()> {
+    for (i, (x, y)) in points.enumerate() {
+        let sep = if i == 0 { "" } else { " " };
+        write!(w, "{sep}{},{}", num(x), num(y))?;
+    }
+    Ok(())
 }
 
 /// Centre of the cell containing a world point, in SVG pixels.
@@ -357,44 +439,11 @@ fn px(p: Point) -> (f64, f64) {
 
 /// Scene colours are chosen for dark backgrounds; the light theme halves
 /// them so strokes and text stay readable on white.
-fn ink(c: Rgba, theme: SvgTheme) -> String {
+fn ink(c: Rgba, theme: SvgTheme) -> Rgba {
     match theme {
-        SvgTheme::Dark => c.to_hex(),
-        SvgTheme::Light => Rgba::rgb(c.r / 2, c.g / 2, c.b / 2).to_hex(),
-        SvgTheme::Plotter => "#111111".to_string(),
-    }
-}
-
-fn paint(fill: Option<Rgba>, theme: SvgTheme) -> String {
-    match (fill, theme) {
-        (None, _) | (_, SvgTheme::Plotter) => r#"fill="none""#.to_string(),
-        (Some(c), SvgTheme::Dark) if c.a == 255 => format!(r#"fill="{}""#, c.to_hex()),
-        (Some(c), SvgTheme::Dark) => {
-            format!(
-                r#"fill="{}" fill-opacity="{:.2}""#,
-                c.to_hex(),
-                f64::from(c.a) / 255.0
-            )
-        }
-        (Some(c), SvgTheme::Light) if c.a == 255 => {
-            format!(r#"fill="{}" fill-opacity="0.2""#, c.to_hex())
-        }
-        (Some(c), SvgTheme::Light) => {
-            format!(
-                r#"fill="{}" fill-opacity="{:.2}""#,
-                c.to_hex(),
-                0.2 * (f64::from(c.a) / 255.0)
-            )
-        }
-    }
-}
-
-/// A pen cannot fill glyphs, so plotter text is drawn as thin outlines.
-fn text_paint(color: &str, theme: SvgTheme) -> String {
-    if theme == SvgTheme::Plotter {
-        format!(r#"fill="none" stroke="{color}" stroke-width="0.6""#)
-    } else {
-        format!(r#"fill="{color}""#)
+        SvgTheme::Dark => c,
+        SvgTheme::Light => Rgba::rgb(c.r / 2, c.g / 2, c.b / 2),
+        SvgTheme::Plotter => Rgba::rgb(0x11, 0x11, 0x11),
     }
 }
 
@@ -405,19 +454,35 @@ fn bbox(min: Point, max: Point) -> [f64; 4] {
     [x0, y0, x1, y1]
 }
 
-fn pt(x: f64, y: f64) -> String {
-    format!("{},{}", num(x), num(y))
+/// Whether two closed boxes share any point.
+fn touches(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
-fn line(s: &mut String, (ax, ay): (f64, f64), (bx, by): (f64, f64), stroke: &str, width: &str) {
-    let _ = write!(
-        s,
+/// The `boxes` that reach into `area`; the others cannot cut anything inside it.
+fn near(boxes: &[[f64; 4]], area: [f64; 4]) -> Vec<[f64; 4]> {
+    boxes
+        .iter()
+        .filter(|b| touches(b, &area))
+        .copied()
+        .collect()
+}
+
+fn line(
+    w: &mut impl io::Write,
+    (ax, ay): (f64, f64),
+    (bx, by): (f64, f64),
+    stroke: Hex,
+    width: &str,
+) -> io::Result<()> {
+    write!(
+        w,
         r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{stroke}" stroke-width="{width}"/>"#,
-        num(ax),
-        num(ay),
-        num(bx),
-        num(by)
-    );
+        Num1(ax),
+        Num1(ay),
+        Num1(bx),
+        Num1(by)
+    )
 }
 
 /// Pixel geometry of a gate symbol inside its bounding box `b`.
@@ -480,54 +545,18 @@ impl Gate {
         self.hh * 0.4
     }
 
-    fn outline(&self) -> String {
-        let [x0, y0, x1, y1] = self.b;
-        let (bx0, bx1, ox, cy, hh) = (self.bx0, self.bx1, self.ox, self.cy, self.hh);
-        match self.kind {
-            GateKind::And => {
-                let rx = (bx1 - bx0) * 0.5;
-                format!(
-                    "M{} H{} A{} 0 0 1 {} H{} Z",
-                    pt(bx0, y0),
-                    num(bx1 - rx),
-                    pt(rx, hh),
-                    pt(bx1 - rx, y1),
-                    num(bx0)
-                )
-            }
-            GateKind::Or | GateKind::Xor => {
-                let r = pt(self.or_rx(), 2.0 * hh);
-                format!(
-                    "M{} A{r} 0 0 1 {} A{r} 0 0 1 {} A{} 0 0 0 {} Z",
-                    pt(ox, y0),
-                    pt(bx1, cy),
-                    pt(ox, y1),
-                    pt(self.depth(), hh),
-                    pt(ox, y0)
-                )
-            }
-            GateKind::Not => {
-                let tip = bx1 - 2.0 * self.bubble();
-                format!("M{} L{} L{} Z", pt(bx0, y0), pt(tip, cy), pt(bx0, y1))
-            }
-            GateKind::Mux => {
-                let q = self.taper();
-                format!(
-                    "M{} L{} L{} L{} Z",
-                    pt(bx0, y0),
-                    pt(bx1, y0 + q),
-                    pt(bx1, y1 - q),
-                    pt(bx0, y1)
-                )
-            }
-            _ => format!("M{} H{} V{} H{} Z", pt(x0, y0), num(x1), num(y1), num(x0)),
-        }
+    fn outline(&self) -> Outline<'_> {
+        Outline(self)
     }
 
     /// Horizontal extent `(left, right)` of the gate body at pixel row `y`.
     fn span(&self, y: f64) -> (f64, f64) {
         let [x0, y0, x1, y1] = self.b;
         let (bx0, bx1, hh) = (self.bx0, self.bx1, self.hh);
+        if hh <= 0.0 {
+            // A flat gate has no curve to follow.
+            return (bx0, bx1);
+        }
         let dy = y - self.cy;
         let round = (1.0 - (dy / hh).powi(2)).max(0.0).sqrt();
         match self.kind {
@@ -569,69 +598,179 @@ impl Gate {
     }
 }
 
-/// 45° hatch lines `gap` pixels apart inside the shape whose extent at pixel
-/// row `y` is `span(y)`, cut around the `holes`. Each `dir` is +1 for `\` or
+/// SVG path data of a gate's body outline.
+struct Outline<'a>(&'a Gate);
+
+impl Display for Outline<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let g = self.0;
+        let [x0, y0, x1, y1] = g.b;
+        let (bx0, bx1, ox, cy, hh) = (g.bx0, g.bx1, g.ox, g.cy, g.hh);
+        match g.kind {
+            GateKind::And => {
+                let rx = (bx1 - bx0) * 0.5;
+                write!(
+                    f,
+                    "M{} H{} A{} 0 0 1 {} H{} Z",
+                    Pt(bx0, y0),
+                    Num1(bx1 - rx),
+                    Pt(rx, hh),
+                    Pt(bx1 - rx, y1),
+                    Num1(bx0)
+                )
+            }
+            GateKind::Or | GateKind::Xor => {
+                let r = Pt(g.or_rx(), 2.0 * hh);
+                write!(
+                    f,
+                    "M{} A{r} 0 0 1 {} A{r} 0 0 1 {} A{} 0 0 0 {} Z",
+                    Pt(ox, y0),
+                    Pt(bx1, cy),
+                    Pt(ox, y1),
+                    Pt(g.depth(), hh),
+                    Pt(ox, y0)
+                )
+            }
+            GateKind::Not => {
+                let tip = bx1 - 2.0 * g.bubble();
+                write!(f, "M{} L{} L{} Z", Pt(bx0, y0), Pt(tip, cy), Pt(bx0, y1))
+            }
+            GateKind::Mux => {
+                let q = g.taper();
+                write!(
+                    f,
+                    "M{} L{} L{} L{} Z",
+                    Pt(bx0, y0),
+                    Pt(bx1, y0 + q),
+                    Pt(bx1, y1 - q),
+                    Pt(bx0, y1)
+                )
+            }
+            _ => write!(
+                f,
+                "M{} H{} V{} H{} Z",
+                Pt(x0, y0),
+                Num1(x1),
+                Num1(y1),
+                Num1(x0)
+            ),
+        }
+    }
+}
+
+/// 45° hatch lines `gap` pixels apart inside box `b`, or inside the outline of
+/// `gate` when there is one, cut around the `holes`. Each `dir` is +1 for `\` or
 /// -1 for `/`. Lines sit on multiples of `gap`, so neighbouring shapes share
-/// one pattern.
+/// one pattern, and their ends sit on 0.5px rows from the top inset.
 fn hatch(
-    s: &mut String,
+    w: &mut impl io::Write,
     [x0, y0, x1, y1]: [f64; 4],
-    span: impl Fn(f64) -> (f64, f64),
+    gate: Option<&Gate>,
     gap: f64,
     dirs: &[f64],
-    stroke: &str,
+    stroke: Hex,
     holes: &[[f64; 4]],
-) {
+) -> io::Result<()> {
     const STEP: f64 = 0.5;
     let (ya, yb) = (y0 + HATCH_INSET, y1 - HATCH_INSET);
     if yb <= ya {
-        return;
+        return Ok(());
     }
     let rows = ((yb - ya) / STEP) as usize;
+    let row = |i: usize| ya + i as f64 * STEP;
+    let span = |y| gate.map_or((x0, x1), |g| g.span(y));
+    let mut runs = Vec::new();
     for &dir in dirs {
         // A line is x = dir * y + k.
         let lo = x0 - (dir * ya).max(dir * yb);
         let hi = x1 - (dir * ya).min(dir * yb);
         for j in (lo / gap).ceil() as i64..=(hi / gap).floor() as i64 {
             let k = j as f64 * gap;
-            let mut start = None;
-            let mut runs = Vec::new();
-            for i in 0..=rows {
-                let y = ya + i as f64 * STEP;
+            let inside = |i: usize| {
+                let y = row(i);
                 let (l, r) = span(y);
                 let x = dir * y + k;
-                let inside = x >= l + HATCH_INSET && x <= r - HATCH_INSET;
-                match (inside, start) {
-                    (true, None) => start = Some(y),
-                    (false, Some(a)) => {
-                        runs.push((a, y - STEP));
-                        start = None;
-                    }
-                    _ => {}
+                x >= l + HATCH_INSET && x <= r - HATCH_INSET
+            };
+            // A run ends one row before the first row outside it.
+            let end = |i: usize| {
+                if i == rows {
+                    row(rows)
+                } else {
+                    row(i + 1) - STEP
                 }
+            };
+            runs.clear();
+            if gate.is_none() {
+                // A line crosses a box in one run: start from the rows where it
+                // meets the inset sides and settle each end on the rows above.
+                let (ea, eb) = ((x0 + HATCH_INSET - k) * dir, (x1 - HATCH_INSET - k) * dir);
+                let guess = |y: f64| ((y - ya) / STEP).clamp(0.0, rows as f64);
+                let mut first = guess(ea.min(eb)).ceil() as usize;
+                while first > 0 && inside(first - 1) {
+                    first -= 1;
+                }
+                while first <= rows && !inside(first) {
+                    first += 1;
+                }
+                if first <= rows {
+                    let mut last = (guess(ea.max(eb)).floor() as usize).max(first);
+                    while last < rows && inside(last + 1) {
+                        last += 1;
+                    }
+                    while !inside(last) {
+                        last -= 1;
+                    }
+                    runs.push((row(first), end(last)));
+                }
+            } else {
+                let mut start = None;
+                for i in 0..=rows {
+                    match (inside(i), start) {
+                        (true, None) => start = Some(i),
+                        (false, Some(a)) => {
+                            runs.push((row(a), end(i - 1)));
+                            start = None;
+                        }
+                        _ => {}
+                    }
+                }
+                runs.extend(start.map(|a| (row(a), end(rows))));
             }
-            runs.extend(start.map(|a| (a, ya + rows as f64 * STEP)));
-            for (a, b) in runs.into_iter().filter(|(a, b)| b > a) {
+            for &(a, b) in runs.iter().filter(|(a, b)| b > a) {
                 for piece in cut(&[(dir * a + k, a), (dir * b + k, b)], holes) {
-                    line(s, piece[0], piece[1], stroke, "0.6");
+                    line(w, piece[0], piece[1], stroke, "0.6")?;
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Splits a polyline into the runs outside every mask's interior. Points on
 /// a mask's edge, such as pin ends, are kept.
 fn cut(points: &[(f64, f64)], masks: &[[f64; 4]]) -> Vec<Vec<(f64, f64)>> {
+    let Some(&(x, y)) = points.first() else {
+        return Vec::new();
+    };
+    let reach = points
+        .iter()
+        .fold([x, y, x, y], |[x0, y0, x1, y1], &(x, y)| {
+            [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
+        });
+    let masks = near(masks, reach);
     let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut joined = false;
+    let mut holes: Vec<(f64, f64)> = Vec::new();
+    let mut keep = Vec::new();
     for seg in points.windows(2) {
         let (a, b) = (seg[0], seg[1]);
-        let mut holes: Vec<(f64, f64)> = masks.iter().filter_map(|m| interior(a, b, *m)).collect();
+        holes.clear();
+        holes.extend(masks.iter().filter_map(|m| interior(a, b, *m)));
         holes.sort_by(|p, q| p.0.total_cmp(&q.0));
         let mut t = 0.0;
-        let mut keep = Vec::new();
-        for (t0, t1) in holes {
+        keep.clear();
+        for &(t0, t1) in &holes {
             if t0 > t {
                 keep.push((t, t0));
             }
@@ -681,75 +820,49 @@ fn lerp(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
     (a.0 * (1.0 - t) + b.0 * t, a.1 * (1.0 - t) + b.1 * t)
 }
 
-fn num(v: f64) -> String {
-    format!("{v:.1}")
-}
-
-fn num3(v: f64) -> String {
-    format!("{v:.3}")
-}
-
 /// Isotropic 1:1 μm SVG export for GDSII / DEF physical layouts: no 10×20
 /// terminal aspect scaling, no half-cell shift, DBU-level precision.
-fn export_physical_svg(scene: &Scene, theme: SvgTheme) -> String {
+fn write_physical_svg(scene: &Scene, theme: SvgTheme, w: &mut impl io::Write) -> io::Result<()> {
     let scale = 10.0;
     let margin = (scene.bounds.width().max(scene.bounds.height()) * 0.04).max(1.0);
     let b = scene.bounds.expand(margin);
-    let (x, y) = (num3(b.min_x * scale), num3(b.min_y * scale));
-    let (w, h) = (
-        num3((b.width() * scale).max(1.0)),
-        num3((b.height() * scale).max(1.0)),
+    let (x, y) = (Num3(b.min_x * scale), Num3(b.min_y * scale));
+    let (width, height) = (
+        Num3((b.width() * scale).max(1.0)),
+        Num3((b.height() * scale).max(1.0)),
     );
     let stroke_w = ((b.width().max(b.height()) * scale) / 1000.0).clamp(0.4, 2.0);
     let font_sz = ((b.width().max(b.height()) * scale) / 65.0).clamp(4.0, 24.0);
     let via_r = (stroke_w * 2.5).max(1.5);
-    let background = match theme {
-        SvgTheme::Dark => "#11151c",
-        SvgTheme::Light | SvgTheme::Plotter => "#ffffff",
-    };
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {w} {h}" width="{w}" height="{h}" font-family="monospace" font-size="{:.2}">"#,
-        font_sz
-    );
-    let _ = writeln!(
-        out,
-        r#"  <rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{background}"/>"#
-    );
-
-    let mut layers: Vec<&Layer> = scene.layers.iter().filter(|l| l.visible).collect();
-    layers.sort_by_key(|l| l.z_order);
-    for layer in layers {
-        if layer.opacity < 255 && theme != SvgTheme::Plotter {
-            let _ = writeln!(
-                out,
-                r#"  <g id="layer-{}" opacity="{:.2}">"#,
-                escape(&layer.name.to_lowercase()),
-                f64::from(layer.opacity) / 255.0
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                r#"  <g id="layer-{}">"#,
-                escape(&layer.name.to_lowercase())
-            );
+    writeln!(
+        w,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{width}" height="{height}" font-family="monospace" font-size="{font_sz:.2}">"#
+    )?;
+    writeln!(
+        w,
+        r#"  <rect x="{x}" y="{y}" width="{width}" height="{height}" fill="{}"/>"#,
+        background(theme)
+    )?;
+    for (layer, items) in Groups::new(scene).iter() {
+        open_group(w, layer, theme)?;
+        for item in items {
+            phys_primitive(w, &item.primitive, theme, scale, stroke_w, via_r)?;
         }
-        for item in scene.items.iter().filter(|i| i.layer == layer.id) {
-            let s = phys_primitive(&item.primitive, theme, scale, stroke_w, via_r);
-            if !s.is_empty() {
-                let _ = writeln!(out, "    {s}");
-            }
-        }
-        out.push_str("  </g>\n");
+        w.write_all(b"  </g>\n")?;
     }
-    out.push_str("</svg>\n");
-    out
+    w.write_all(b"</svg>\n")
 }
 
-fn phys_primitive(p: &Primitive, theme: SvgTheme, scale: f64, sw: f64, via_r: f64) -> String {
-    let sw_s = num3(sw);
+fn phys_primitive(
+    w: &mut impl io::Write,
+    p: &Primitive,
+    theme: SvgTheme,
+    scale: f64,
+    sw: f64,
+    via_r: f64,
+) -> io::Result<()> {
+    let sw = Num3(sw);
+    let at = |p: &Point| (p.x * scale, p.y * scale);
     match p {
         Primitive::Rect {
             min,
@@ -769,15 +882,16 @@ fn phys_primitive(p: &Primitive, theme: SvgTheme, scale: f64, sw: f64, via_r: f6
             let y0 = min.y.min(max.y) * scale;
             let rw = (max.x - min.x).abs() * scale;
             let rh = (max.y - min.y).abs() * scale;
-            format!(
-                r#"<rect x="{}" y="{}" width="{}" height="{}" {} stroke="{}" stroke-width="{sw_s}"/>"#,
-                num3(x0),
-                num3(y0),
-                num3(rw),
-                num3(rh),
-                paint(*fill, theme),
-                ink(*stroke, theme),
-            )
+            write!(
+                w,
+                r#"    <rect x="{}" y="{}" width="{}" height="{}" {} stroke="{}" stroke-width="{sw}"/>"#,
+                Num3(x0),
+                Num3(y0),
+                Num3(rw),
+                Num3(rh),
+                Fill(*fill, theme),
+                Hex(ink(*stroke, theme)),
+            )?;
         }
         Primitive::Polygon {
             points,
@@ -785,48 +899,45 @@ fn phys_primitive(p: &Primitive, theme: SvgTheme, scale: f64, sw: f64, via_r: f6
             stroke,
         } => {
             if points.len() < 2 {
-                return String::new();
+                return Ok(());
             }
-            let pts: Vec<String> = points
-                .iter()
-                .map(|pt| format!("{},{}", num3(pt.x * scale), num3(pt.y * scale)))
-                .collect();
-            format!(
-                r#"<polygon points="{}" {} stroke="{}" stroke-width="{sw_s}" stroke-linejoin="round"/>"#,
-                pts.join(" "),
-                paint(*fill, theme),
-                ink(*stroke, theme),
-            )
+            w.write_all(b"    <polygon points=\"")?;
+            write_points(w, points.iter().map(at), Num3)?;
+            write!(
+                w,
+                r#"" {} stroke="{}" stroke-width="{sw}" stroke-linejoin="round"/>"#,
+                Fill(*fill, theme),
+                Hex(ink(*stroke, theme)),
+            )?;
         }
         Primitive::Polyline { points, stroke, .. } => {
             if points.len() < 2 {
-                return String::new();
+                return Ok(());
             }
-            let pts: Vec<String> = points
-                .iter()
-                .map(|pt| format!("{},{}", num3(pt.x * scale), num3(pt.y * scale)))
-                .collect();
-            format!(
-                r#"<polyline points="{}" fill="none" stroke="{}" stroke-width="{sw_s}" stroke-linejoin="round" stroke-linecap="round"/>"#,
-                pts.join(" "),
-                ink(*stroke, theme),
-            )
+            w.write_all(b"    <polyline points=\"")?;
+            write_points(w, points.iter().map(at), Num3)?;
+            write!(
+                w,
+                r#"" fill="none" stroke="{}" stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round"/>"#,
+                Hex(ink(*stroke, theme)),
+            )?;
         }
         Primitive::Marker { pos, color, .. } => {
-            let (cx, cy) = (pos.x * scale, pos.y * scale);
-            let c = ink(*color, theme);
-            let f = if theme == SvgTheme::Plotter {
-                format!(r#"fill="none" stroke="{c}" stroke-width="{sw_s}""#)
+            let (cx, cy) = at(pos);
+            let c = Hex(ink(*color, theme));
+            write!(
+                w,
+                r#"    <rect x="{}" y="{}" width="{}" height="{}" "#,
+                Num3(cx - via_r),
+                Num3(cy - via_r),
+                Num3(via_r * 2.0),
+                Num3(via_r * 2.0),
+            )?;
+            if theme == SvgTheme::Plotter {
+                write!(w, r#"fill="none" stroke="{c}" stroke-width="{sw}"/>"#)?;
             } else {
-                format!(r#"fill="{c}""#)
-            };
-            format!(
-                r#"<rect x="{}" y="{}" width="{}" height="{}" {f}/>"#,
-                num3(cx - via_r),
-                num3(cy - via_r),
-                num3(via_r * 2.0),
-                num3(via_r * 2.0),
-            )
+                write!(w, r#"fill="{c}"/>"#)?;
+            }
         }
         Primitive::Label {
             pos,
@@ -834,33 +945,139 @@ fn phys_primitive(p: &Primitive, theme: SvgTheme, scale: f64, sw: f64, via_r: f6
             anchor,
             color,
         } => {
-            let anchor = match anchor {
-                Anchor::Left => "start",
-                Anchor::Center => "middle",
-                Anchor::Right => "end",
-            };
-            format!(
-                r#"<text x="{}" y="{}" text-anchor="{anchor}" {}>{}</text>"#,
-                num3(pos.x * scale),
-                num3(pos.y * scale),
-                text_paint(&ink(*color, theme), theme),
-                escape(text),
-            )
+            write!(
+                w,
+                r#"    <text x="{}" y="{}" text-anchor="{}" {}>{}</text>"#,
+                Num3(pos.x * scale),
+                Num3(pos.y * scale),
+                text_anchor(*anchor),
+                TextPaint(Hex(ink(*color, theme)), theme),
+                Escaped(text),
+            )?;
+        }
+    }
+    w.write_all(b"\n")
+}
+
+/// A coordinate with one decimal.
+#[derive(Clone, Copy)]
+struct Num1(f64);
+
+impl Display for Num1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.1}", self.0)
+    }
+}
+
+/// A physical coordinate with three decimals.
+#[derive(Clone, Copy)]
+struct Num3(f64);
+
+impl Display for Num3 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:.3}", self.0)
+    }
+}
+
+/// A point as `x,y`.
+struct Pt(f64, f64);
+
+impl Display for Pt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{},{}", Num1(self.0), Num1(self.1))
+    }
+}
+
+/// A colour as `#rrggbb`.
+#[derive(Clone, Copy)]
+struct Hex(Rgba);
+
+impl Display for Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Rgba { r, g, b, .. } = self.0;
+        write!(f, "#{r:02x}{g:02x}{b:02x}")
+    }
+}
+
+/// The fill attributes of an area.
+struct Fill(Option<Rgba>, SvgTheme);
+
+impl Display for Fill {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.0, self.1) {
+            (None, _) | (_, SvgTheme::Plotter) => f.write_str(r#"fill="none""#),
+            (Some(c), SvgTheme::Dark) if c.a == 255 => write!(f, r#"fill="{}""#, Hex(c)),
+            (Some(c), SvgTheme::Dark) => write!(
+                f,
+                r#"fill="{}" fill-opacity="{:.2}""#,
+                Hex(c),
+                f64::from(c.a) / 255.0
+            ),
+            (Some(c), SvgTheme::Light) if c.a == 255 => {
+                write!(f, r#"fill="{}" fill-opacity="0.2""#, Hex(c))
+            }
+            (Some(c), SvgTheme::Light) => write!(
+                f,
+                r#"fill="{}" fill-opacity="{:.2}""#,
+                Hex(c),
+                0.2 * (f64::from(c.a) / 255.0)
+            ),
         }
     }
 }
 
-fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
+/// Paint of the thin open strokes inside a gate symbol.
+struct LinePaint(Hex);
+
+impl Display for LinePaint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, r#"fill="none" stroke="{}" stroke-width="1.5""#, self.0)
+    }
+}
+
+/// A marker is filled, or outlined when `false`.
+struct MarkerPaint(Hex, bool);
+
+impl Display for MarkerPaint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.1 {
+            write!(f, r#"fill="{}""#, self.0)
+        } else {
+            write!(f, r#"fill="none" stroke="{}" stroke-width="1.2""#, self.0)
         }
     }
-    out
+}
+
+/// A pen cannot fill glyphs, so plotter text is drawn as thin outlines.
+struct TextPaint(Hex, SvgTheme);
+
+impl Display for TextPaint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.1 == SvgTheme::Plotter {
+            write!(f, r#"fill="none" stroke="{}" stroke-width="0.6""#, self.0)
+        } else {
+            write!(f, r#"fill="{}""#, self.0)
+        }
+    }
+}
+
+/// Text with the XML special characters escaped.
+struct Escaped<'a>(&'a str);
+
+impl Display for Escaped<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut rest = self.0;
+        while let Some(i) = rest.find(['&', '<', '>', '"', '\'']) {
+            f.write_str(&rest[..i])?;
+            f.write_str(match rest.as_bytes()[i] {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                b'"' => "&quot;",
+                _ => "&apos;",
+            })?;
+            rest = &rest[i + 1..];
+        }
+        f.write_str(rest)
+    }
 }

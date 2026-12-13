@@ -4,12 +4,14 @@
 //! Run with `cargo bench --bench sililand_bench` (add `-- --quick` for a short pass).
 
 use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use sililand::export::svg::{SvgTheme, export_svg};
+use sililand::export::svg::{SvgTheme, export_svg, write_svg};
 use sililand::ir::{
     Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, Port,
     PortConn, PortDir, PortId,
@@ -25,6 +27,21 @@ use smol_str::SmolStr;
 
 #[path = "../tests/common/gds_gen.rs"]
 mod gds_gen;
+
+/// Counts the bytes written to it. Unlike `io::sink()`, which skips
+/// formatting altogether, it receives every byte.
+struct ByteCount(u64);
+
+impl Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -352,11 +369,33 @@ fn phys_100k(c: &mut Criterion) {
     let _ = std::fs::remove_file(&flat_path);
 
     let export_scene = flat.export_scene(None).unwrap();
+    let svg_path = std::env::temp_dir().join(format!("sililand_bench_{}.svg", std::process::id()));
+    let write_file = |theme| {
+        let mut out = BufWriter::new(File::create(&svg_path).unwrap());
+        write_svg(&export_scene, theme, &mut out).unwrap();
+        out.flush().unwrap();
+    };
+    let count = |theme| {
+        let mut bytes = ByteCount(0);
+        write_svg(&export_scene, theme, &mut bytes).unwrap();
+        bytes.0
+    };
+    // The file and the counter get the bytes `export_svg` returns.
+    write_file(SvgTheme::Dark);
+    let bytes = export_svg(&export_scene, SvgTheme::Dark).len() as u64;
+    assert_eq!(std::fs::metadata(&svg_path).unwrap().len(), bytes);
+    assert_eq!(count(SvgTheme::Dark), bytes);
     let mut svg_g = c.benchmark_group("svg_export_100k");
     svg_g.bench_function("dark", |b| {
         b.iter(|| export_svg(&export_scene, SvgTheme::Dark))
     });
+    svg_g.bench_function("dark_write_count", |b| b.iter(|| count(SvgTheme::Dark)));
+    svg_g.bench_function("dark_write_file", |b| b.iter(|| write_file(SvgTheme::Dark)));
+    svg_g.bench_function("plotter_write_count", |b| {
+        b.iter(|| count(SvgTheme::Plotter))
+    });
     svg_g.finish();
+    let _ = std::fs::remove_file(&svg_path);
 }
 
 fn def_lef_load(c: &mut Criterion) {

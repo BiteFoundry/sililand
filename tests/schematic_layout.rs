@@ -585,10 +585,8 @@ fn scene_digest(design: &Design) -> u64 {
         })
 }
 
-/// Pins every scene, item order included, to the output of the layout
-/// (updated for `DesignRef::Instance(ModuleId, InstanceId)`).
-#[test]
-fn fixture_scenes_match_pinned_digests() {
+/// The parsed fixtures and the synthetic designs above.
+fn fixture_designs() -> [Design; 10] {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
     let load = |rel: &str, include: &str| {
         LoadConfig {
@@ -599,7 +597,7 @@ fn fixture_scenes_match_pinned_digests() {
         .load()
         .unwrap()
     };
-    let designs = [
+    [
         load("verilog/01_counter.v", "verilog"),
         load("verilog/02_alu_hier.v", "verilog"),
         load("verilog/03_uart_multi", "verilog/03_uart_multi/inc"),
@@ -610,26 +608,94 @@ fn fixture_scenes_match_pinned_digests() {
         alu_design(true),
         ports_only_design(true),
         ports_only_design(false),
-    ];
-    let digests: Vec<String> = designs
+    ]
+}
+
+/// Pins every scene, item order included, to the output of the layout
+/// (updated for `DesignRef::Instance(ModuleId, InstanceId)`, then for wires
+/// joined at their corners: same segments and markers per net, fewer items).
+#[test]
+fn fixture_scenes_match_pinned_digests() {
+    let digests: Vec<String> = fixture_designs()
         .iter()
         .map(|d| format!("{:016x}", scene_digest(d)))
         .collect();
     assert_eq!(
         digests,
         [
-            "677fb80415bfb5c7",
-            "330b2f79ab25ea58",
-            "29f501a7139c528a",
-            "656e132bd7635008",
-            "bdf3c42be19e09e3",
-            "7485b03d754e9d10",
-            "672d73f61ad192b9",
-            "ba879f34d28f484c",
-            "e96b8542c1476c18",
+            "d2e37d9f9387c463",
+            "6ed6a7ee71dfe819",
+            "64698f38112ab903",
+            "271a1541cdc251f3",
+            "09157c31920306b9",
+            "5d8b44d8b1af97db",
+            "b9760426d55bb080",
+            "e7696c0ffc750d71",
+            "150a0a1c02700346",
             "c80cd08e0c523db3",
         ]
     );
+}
+
+/// Junction dots sit exactly where three or more wire directions of one net
+/// meet; a wire passing through a point counts twice there.
+#[test]
+fn junctions_mark_every_branch_point() {
+    type Seg = ((i64, i64), (i64, i64));
+    let at = |p: Point| (p.x as i64, p.y as i64);
+    for design in fixture_designs() {
+        for m in &design.modules {
+            let scene = layout_module(&design, m.id);
+            let mut nets: Vec<(DesignRef, Vec<Seg>)> = Vec::new();
+            for item in &scene.items {
+                if let (Primitive::Polyline { points, .. }, Some(r)) =
+                    (&item.primitive, item.design_ref)
+                {
+                    let segs = points.windows(2).map(|w| (at(w[0]), at(w[1])));
+                    match nets.iter_mut().find(|(n, _)| *n == r) {
+                        Some((_, all)) => all.extend(segs),
+                        None => nets.push((r, segs.collect())),
+                    }
+                }
+            }
+            let mut expected = Vec::new();
+            for (_, segs) in &nets {
+                let mut points: Vec<(i64, i64)> = segs.iter().flat_map(|&(a, b)| [a, b]).collect();
+                points.sort_unstable();
+                points.dedup();
+                expected.extend(points.into_iter().filter(|&p| {
+                    let degree: u32 = segs
+                        .iter()
+                        .map(|&(a, b)| {
+                            let inside = (a.0.min(b.0)..=a.0.max(b.0)).contains(&p.0)
+                                && (a.1.min(b.1)..=a.1.max(b.1)).contains(&p.1);
+                            if p == a || p == b {
+                                1
+                            } else {
+                                2 * u32::from(inside)
+                            }
+                        })
+                        .sum();
+                    degree >= 3
+                }));
+            }
+            let mut dots: Vec<(i64, i64)> = scene
+                .items
+                .iter()
+                .filter_map(|item| match item.primitive {
+                    Primitive::Marker {
+                        pos,
+                        kind: MarkerKind::Junction,
+                        ..
+                    } => Some(at(pos)),
+                    _ => None,
+                })
+                .collect();
+            expected.sort_unstable();
+            dots.sort_unstable();
+            assert_eq!(dots, expected, "module {}", m.name);
+        }
+    }
 }
 
 /// One buffer per column: 50,000 columns lay out without exhausting the
