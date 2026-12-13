@@ -174,7 +174,7 @@ fn lef_geometry(t: &mut Lexer) -> Result<Vec<(SmolStr, Aabb)>> {
 /// real outline, pins and obstructions; without one, only the placement
 /// origin and instance name are drawn.
 pub fn load_def(path: &Path, lef: Option<&LefLibrary>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    read_def(path, lef, pdk, true)
+    read_def(path, lef, PdkStack::from_preset(pdk), true)
 }
 
 /// `load_def` without the cell indexes, for whole-layout export.
@@ -183,13 +183,32 @@ pub fn load_def_unindexed(
     lef: Option<&LefLibrary>,
     pdk: PdkPreset,
 ) -> Result<PhysicalLayout> {
-    read_def(path, lef, pdk, false)
+    read_def(path, lef, PdkStack::from_preset(pdk), false)
+}
+
+/// `load_def` on a copy of `stack`, such as a `--layer-map`, so the file's
+/// unknown layers stay out of `stack`.
+pub fn load_def_with_stack(
+    path: &Path,
+    lef: Option<&LefLibrary>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    read_def(path, lef, stack.clone(), true)
+}
+
+/// `load_def_unindexed` on a copy of `stack`.
+pub fn load_def_unindexed_with_stack(
+    path: &Path,
+    lef: Option<&LefLibrary>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    read_def(path, lef, stack.clone(), false)
 }
 
 fn read_def(
     path: &Path,
     lef: Option<&LefLibrary>,
-    pdk: PdkPreset,
+    pdk: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
     let text = fs::read_to_string(path)
@@ -210,12 +229,12 @@ fn parse_def(
     text: &str,
     stem: &str,
     lef: Option<&LefLibrary>,
-    pdk: PdkPreset,
+    pdk: PdkStack,
 ) -> Result<PhysicalLayout> {
     let mut b = DefBuilder {
         lef,
         dbu: 1000.0,
-        pdk: PdkStack::from_preset(pdk),
+        pdk,
         used: UsedLayers::default(),
         shapes: Vec::new(),
         cells: Vec::new(),
@@ -226,12 +245,25 @@ fn parse_def(
         net_ids: HashMap::new(),
     };
     let mut title = SmolStr::new(stem);
+    let (mut divider_char, mut bus_bit_chars) = ('/', ('[', ']'));
     let mut t = Lexer::new(text);
     loop {
         // A file cut short, for instance while a flow still writes it, is not a design.
         let tok = t.next().context("the file ends before END DESIGN")?;
         match tok {
             "DESIGN" => title = t.stmt().word()?.into(),
+            // `DIVIDERCHAR "/"` and `BUSBITCHARS "[]"`, as the names below write them.
+            "DIVIDERCHAR" => {
+                if let Some(c) = t.stmt().word()?.trim_matches('"').chars().next() {
+                    divider_char = c;
+                }
+            }
+            "BUSBITCHARS" => {
+                let mut c = t.stmt().word()?.trim_matches('"').chars();
+                if let (Some(open), Some(close)) = (c.next(), c.next()) {
+                    bus_bit_chars = (open, close);
+                }
+            }
             // `UNITS DISTANCE MICRONS n`
             "UNITS" => {
                 let dbu = num(t.stmt().last().unwrap_or_default())?;
@@ -268,6 +300,8 @@ fn parse_def(
         cells,
         components: b.components,
         nets: b.nets,
+        divider_char,
+        bus_bit_chars,
     })
 }
 

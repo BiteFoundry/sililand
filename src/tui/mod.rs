@@ -5,15 +5,15 @@ mod app;
 mod live;
 mod view;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind, MouseEventKind,
-};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind};
 use crossterm::execute;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
@@ -97,8 +97,11 @@ pub fn run(design: Design, config: &LoadConfig, surface: SurfaceArg, watch: bool
     let surface = resolve_surface(surface, &caps)?;
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
     let app = App::with_surface(design, caps, surface);
-    let reload = watcher.as_ref().map(|(_, rx)| (config, rx));
-    run_app(app, reload)
+    let reloads = watcher.map(|(watcher, events)| {
+        let config = config.clone();
+        (watcher, spawn_loader(events, move || config.load()))
+    });
+    run_app(app, reloads.as_ref().map(|(_, designs)| designs))
 }
 
 /// Opens the live P&R view of the top module with `seed`; `animate` plays
@@ -147,7 +150,7 @@ pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<d
     )
 }
 
-fn run_app(mut app: App, reload: Option<(&LoadConfig, &WatchEvents)>) -> Result<()> {
+fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<()> {
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; mouse capture is ours to undo.
     let hook = std::panic::take_hook();
@@ -157,8 +160,10 @@ fn run_app(mut app: App, reload: Option<(&LoadConfig, &WatchEvents)>) -> Result<
     }));
     let result = execute!(io::stdout(), EnableMouseCapture)
         .map_err(Into::into)
-        .and_then(|()| event_loop(&mut terminal, &mut app, reload));
+        .and_then(|()| event_loop(&mut terminal, &mut app, reloads));
     let _ = execute!(io::stdout(), DisableMouseCapture);
+    app.surface.clear_graphics();
+    app.right_surface.clear_graphics();
     ratatui::restore();
     result
 }
@@ -168,16 +173,21 @@ type WatchEvents = Receiver<notify::Result<notify::Event>>;
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
-    watch: Option<(&LoadConfig, &WatchEvents)>,
+    reloads: Option<&Receiver<Result<Design>>>,
 ) -> Result<()> {
     terminal.draw(|frame| app.render(frame))?;
     let mut last_tick = Instant::now();
     while !app.quit {
         let mut redraw = false;
-        // Without a watch or a tick to wake for, wait for input.
-        if !(watch.is_some() || app.needs_tick())
-            || event::poll(Duration::from_millis(33).min(app.tick_interval()))?
-        {
+        // Wake for the next tick, or now and then for a reloaded design;
+        // with neither, wait for input.
+        let wait = if app.needs_tick() {
+            Some(Duration::from_millis(33).min(app.tick_interval()))
+        } else {
+            reloads.map(|_| Duration::from_millis(200))
+        };
+        let before = playback(app);
+        if wait.map_or(Ok(true), event::poll)? {
             redraw = handle_events(app, event::read()?, || {
                 Ok(if event::poll(Duration::ZERO)? {
                     Some(event::read()?)
@@ -186,30 +196,85 @@ fn event_loop(
                 })
             })?;
         }
-        // One save arrives as several events; drain them and reload once.
-        if let Some((config, events)) = watch
-            && events.try_iter().flatten().filter(is_reload_event).count() > 0
-        {
-            app.reload(config.load());
+        if let Some(result) = reloads.and_then(|rx| rx.try_iter().last()) {
+            app.reload(result);
             redraw = true;
         }
-        // Due ticks run during a stream of input too, such as a mouse drag.
-        if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
+        // A replay or resume shows its first frame for a whole interval; due
+        // ticks otherwise run during a stream of input too, such as a drag.
+        let restarted = restarted(before, playback(app));
+        if restarted {
+            redraw = true;
+        } else if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
             redraw |= app.tick();
             last_tick = Instant::now();
         }
         if redraw {
             terminal.draw(|frame| app.render(frame))?;
         }
+        if restarted {
+            last_tick = Instant::now();
+        }
     }
     Ok(())
 }
 
+/// The P&R playback cursor and whether it plays.
+fn playback(app: &App) -> Option<(usize, bool)> {
+    app.pnr().map(|s| (s.cursor, s.playing))
+}
+
+/// Whether input started playback or sent it back: it plays now, and was
+/// paused or further along.
+fn restarted(before: Option<(usize, bool)>, after: Option<(usize, bool)>) -> bool {
+    matches!((before, after), (Some((c0, p0)), Some((c1, true))) if !p0 || c1 < c0)
+}
+
+/// Loads the design again after its inputs change, off the UI thread. Saves
+/// less than [`RELOAD_SETTLE`] apart load once, and a save during a load
+/// drops that load's result for a fresh one.
+fn spawn_loader(
+    events: WatchEvents,
+    mut load: impl FnMut() -> Result<Design> + Send + 'static,
+) -> Receiver<Result<Design>> {
+    let (tx, rx) = mpsc::channel();
+    let changed = |e: &notify::Result<notify::Event>| e.as_ref().is_ok_and(is_reload_event);
+    thread::spawn(move || {
+        while let Ok(event) = events.recv() {
+            if !changed(&event) {
+                continue;
+            }
+            let result = loop {
+                let mut quiet = Instant::now() + RELOAD_SETTLE;
+                loop {
+                    match events.recv_timeout(quiet.saturating_duration_since(Instant::now())) {
+                        Ok(e) if changed(&e) => quiet = Instant::now() + RELOAD_SETTLE,
+                        Ok(_) => {}
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let result = load();
+                if !events.try_iter().any(|e| changed(&e)) {
+                    break result;
+                }
+            };
+            if tx.send(result).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// Quiet time after the last save before the design loads again.
+const RELOAD_SETTLE: Duration = Duration::from_millis(100);
+
 /// Handles `first` and the events queued behind it, which `next` yields, in
 /// order; returns whether anything on screen changed. A drag followed by
 /// another drag is left to the later one, which pans from the same start, and
-/// drags and zooms re-query the layout once, before the next other event or
-/// at the end.
+/// drags, zooms and camera keys re-query the layout once, before the next
+/// other event or at the end.
 fn handle_events(
     app: &mut App,
     first: Event,
@@ -224,17 +289,20 @@ fn handle_events(
             Event::Mouse(m) if matches!(m.kind, Drag(_) | ScrollUp | ScrollDown) => {
                 let superseded = matches!(m.kind, Drag(_))
                     && matches!(&queued, Some(Event::Mouse(n)) if n.kind == m.kind);
-                if !superseded {
+                if superseded {
+                    app.skip_drag(&m);
+                } else {
                     moved |= app.apply_mouse(m);
                 }
             }
+            Event::Key(key) if app.moves_camera(&key) => moved |= app.apply_key(key),
             event => {
                 if std::mem::take(&mut moved) {
                     app.requery();
                     changed = true;
                 }
                 changed |= match event {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                    Event::Key(key) => app.handle_key(key),
                     Event::Mouse(mouse) => app.handle_mouse(mouse),
                     Event::Resize(..) => true,
                     _ => false,
@@ -253,6 +321,17 @@ fn handle_events(
 pub fn watch_inputs(config: &LoadConfig) -> Result<(RecommendedWatcher, WatchEvents)> {
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(tx)?;
+    for (dir, mode) in watch_dirs(config) {
+        watcher
+            .watch(dir, mode)
+            .with_context(|| format!("cannot watch {}", dir.display()))?;
+    }
+    Ok((watcher, rx))
+}
+
+/// Each folder to watch once, recursively when any input needs that.
+fn watch_dirs(config: &LoadConfig) -> BTreeMap<&Path, RecursiveMode> {
+    let mut dirs = BTreeMap::new();
     for path in config.paths.iter().chain(&config.include_dirs) {
         let (dir, mode) = if path.is_dir() {
             (path.as_path(), RecursiveMode::Recursive)
@@ -263,23 +342,31 @@ pub fn watch_inputs(config: &LoadConfig) -> Result<(RecommendedWatcher, WatchEve
                 RecursiveMode::NonRecursive,
             )
         };
-        watcher
-            .watch(dir, mode)
-            .with_context(|| format!("cannot watch {}", dir.display()))?;
+        let kept = dirs.entry(dir).or_insert(mode);
+        if matches!(mode, RecursiveMode::Recursive) {
+            *kept = mode;
+        }
     }
-    Ok((watcher, rx))
+    dirs
 }
 
-/// Whether a watch event should reload: a change to anything but the `.svg`
-/// files `e` writes next to the sources and editor swap and backup files
-/// (`.swp`, `~`). Opening a file is not a change, and the reload itself
-/// opens every input.
+/// Whether a watch event should reload: a change to any file but the `.svg`
+/// files `e` writes next to the sources, notes (`.md`), and editor swap,
+/// backup and temporary files. Either name of a rename counts, so a file
+/// saved by renaming a temporary one over it reloads. Opening a file is not a
+/// change, and the reload itself opens every input.
 pub fn is_reload_event(event: &notify::Event) -> bool {
     !matches!(event.kind, notify::EventKind::Access(_))
         && event.paths.iter().any(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             let name = name.to_ascii_lowercase();
-            !(name.ends_with(".svg") || name.ends_with(".swp") || name.ends_with('~'))
+            let scratch = [".svg", ".md", ".swp", ".swx", ".tmp", "~"]
+                .iter()
+                .any(|end| name.ends_with(end))
+                || name.starts_with(".#")
+                || (name.starts_with('#') && name.ends_with('#'))
+                || name == "4913";
+            !scratch
         })
 }
 
@@ -293,11 +380,14 @@ pub fn describe(d: &Diagnostic) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     use super::*;
+    use crate::ir::DesignRef;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
         Event::Mouse(MouseEvent {
@@ -355,5 +445,152 @@ mod tests {
         let (a, b) = (app.camera, one_by_one.camera);
         assert!((a.offset_x - b.offset_x).abs() < 1e-9 && (a.offset_y - b.offset_y).abs() < 1e-9);
         assert!((a.offset_x - fitted.offset_x) * a.zoom > 8.9);
+    }
+
+    fn key(code: KeyCode, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind))
+    }
+
+    #[test]
+    fn camera_keys_apply_as_one_burst_and_held_toggles_do_not_repeat() {
+        let events = [
+            key(KeyCode::Char('l'), KeyEventKind::Press),
+            key(KeyCode::Char('l'), KeyEventKind::Repeat),
+            key(KeyCode::Char('l'), KeyEventKind::Release),
+            key(KeyCode::Char('+'), KeyEventKind::Repeat),
+            key(KeyCode::Char('v'), KeyEventKind::Repeat),
+            key(KeyCode::Char('n'), KeyEventKind::Press),
+        ];
+        let mut one_by_one = counter();
+        for event in &events {
+            if let Event::Key(k) = event {
+                one_by_one.handle_key(*k);
+            }
+        }
+        let mut app = counter();
+        let fitted = app.camera;
+        assert!(feed(&mut app, &events));
+        assert_eq!(app.camera, one_by_one.camera);
+        assert_ne!(app.camera, fitted);
+        assert_eq!(
+            app.view_mode(),
+            ViewMode::Schematic,
+            "a held v does not switch"
+        );
+        assert_eq!(app.selected, one_by_one.selected);
+        assert!(app.selected.is_some());
+    }
+
+    #[test]
+    fn a_drag_back_to_its_press_is_no_click_when_drags_collapse() {
+        let mut app = counter();
+        let c = app.canvas();
+        let (x, y) = (c.x + 2, c.y + 2);
+        let kept = Some(DesignRef::Module(app.module_id()));
+        app.selected = kept;
+        let left = MouseButton::Left;
+        let events = [
+            mouse(MouseEventKind::Down(left), x, y),
+            mouse(MouseEventKind::Drag(left), x + 4, y),
+            mouse(MouseEventKind::Drag(left), x, y),
+            mouse(MouseEventKind::Up(left), x, y),
+        ];
+        feed(&mut app, &events);
+        assert_eq!(app.selected, kept);
+        feed(&mut app, &[events[0].clone(), events[3].clone()]);
+        assert_ne!(app.selected, kept, "a press and release in place clicks");
+    }
+
+    #[test]
+    fn reloads_for_any_input_and_either_name_of_a_rename() {
+        use notify::event::{AccessKind, ModifyKind, RenameMode};
+        let event = |kind, names: &[&str]| {
+            names.iter().fold(notify::Event::new(kind), |e, n| {
+                e.add_path(PathBuf::from(n))
+            })
+        };
+        let modify = notify::EventKind::Modify(ModifyKind::Any);
+        let rename = notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        assert!(is_reload_event(&event(modify, &["rtl/defs.inc"])));
+        assert!(is_reload_event(&event(modify, &["top.sv"])));
+        assert!(is_reload_event(&event(rename, &["top.v.tmp", "top.v"])));
+        for scratch in [
+            "top.svg",
+            "NOTES.md",
+            ".top.v.swp",
+            "top.v~",
+            "4913",
+            ".#top.v",
+            "#top.v#",
+        ] {
+            assert!(!is_reload_event(&event(modify, &[scratch])), "{scratch}");
+        }
+        let access = notify::EventKind::Access(AccessKind::Any);
+        assert!(!is_reload_event(&event(access, &["top.v"])));
+    }
+
+    #[test]
+    fn each_folder_is_watched_once_recursively_when_any_input_needs_it() {
+        let dir = std::env::temp_dir().join(format!("sililand_watch_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("inc")).unwrap();
+        let config = LoadConfig {
+            paths: vec![dir.join("a.v"), dir.join("b.v"), dir.clone()],
+            include_dirs: vec![dir.join("inc"), dir.join("inc")],
+            ..Default::default()
+        };
+        let dirs = watch_dirs(&config);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.values().all(|m| matches!(m, RecursiveMode::Recursive)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_during_a_load_drops_that_load_for_a_fresh_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (tx, events) = mpsc::channel();
+        let save = || {
+            let kind = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+            Ok(notify::Event::new(kind).add_path(PathBuf::from("top.v")))
+        };
+        let loads = Arc::new(AtomicUsize::new(0));
+        let n = Arc::clone(&loads);
+        let designs = spawn_loader(events, move || {
+            if n.fetch_add(1, Ordering::SeqCst) == 0 {
+                thread::sleep(Duration::from_millis(600));
+                anyhow::bail!("the first, stale load");
+            }
+            Ok(counter().design.unwrap())
+        });
+        // Two quick saves load once; a third during that load loads again.
+        tx.send(save()).unwrap();
+        tx.send(save()).unwrap();
+        thread::sleep(Duration::from_millis(350));
+        tx.send(save()).unwrap();
+        let first = designs.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(first.is_ok(), "the stale result is dropped");
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+        drop(tx);
+        assert!(designs.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    #[test]
+    fn replays_and_resumes_restart_the_playback_clock() {
+        assert!(
+            restarted(Some((5, false)), Some((0, true))),
+            "Space at the end"
+        );
+        assert!(
+            restarted(Some((5, true)), Some((0, true))),
+            "r while playing"
+        );
+        assert!(
+            restarted(Some((3, false)), Some((3, true))),
+            "Space resumes"
+        );
+        assert!(!restarted(Some((3, true)), Some((4, true))), "a tick");
+        assert!(!restarted(Some((3, true)), Some((3, false))), "a pause");
+        assert!(!restarted(Some((0, true)), Some((0, true))));
+        assert!(!restarted(None, None));
     }
 }

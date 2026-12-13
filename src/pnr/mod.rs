@@ -56,6 +56,9 @@ pub enum CellKind {
     And2,
     Or2,
     Xor2,
+    Nand2,
+    Nor2,
+    Xnor2,
     Mux2,
     Dff,
     Alu,
@@ -73,6 +76,9 @@ impl CellKind {
             CellKind::And2 => "AND2",
             CellKind::Or2 => "OR2",
             CellKind::Xor2 => "XOR2",
+            CellKind::Nand2 => "NAND2",
+            CellKind::Nor2 => "NOR2",
+            CellKind::Xnor2 => "XNOR2",
             CellKind::Mux2 => "MUX2",
             CellKind::Dff => "DFF",
             CellKind::Alu => "ALU",
@@ -183,6 +189,9 @@ pub struct RoutingResult {
     pub cong_cols: usize,
     pub cong_rows: usize,
     pub cong_tile: i32,
+    /// Indices into `PnrNetlist::nets` of the nets without metal in this
+    /// snapshot; `routed_nets + unrouted_nets.len() == total_nets`.
+    pub unrouted_nets: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,12 +277,12 @@ pub fn run_steps_cancelable(
 ) -> Option<PnrFrame> {
     let (placement, next_step) =
         place::run_placement_cancelable(netlist, floorplan, cfg.seed, cancel, &mut emit)?;
-    let routing = route::run_routing_cancelable(
+    let (routing, next_step) = route::run_routing_cancelable(
         netlist, floorplan, &placement, next_step, cancel, &mut emit,
     )?;
     let done = PnrFrame {
         stage: PnrStage::Done,
-        step: next_step + routing.total_nets as u32 + 1,
+        step: next_step,
         temperature: 0.0,
         placement,
         routing: Some(routing),

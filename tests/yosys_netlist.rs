@@ -2,8 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use std::sync::Arc;
+
 use sililand::ir::{
-    Design, DesignRef, GateKind, Instance, Module, ModuleId, ModuleKind, NetId, PortConn, PortDir,
+    BitRange, Design, DesignRef, GateKind, Instance, Module, ModuleId, ModuleKind, NetId, PortConn,
+    PortDir,
 };
 use sililand::scene::{Aabb, Point, Primitive, Scene};
 use sililand::schematic::layout_module;
@@ -180,14 +183,17 @@ fn assert_clean(scene: &Scene) {
     }
 }
 
-/// Each gate has one pin row per input/output connection, inside its box, and
-/// every connected pin row has a wire ending on the box edge.
+/// Each gate has one pin row per distinct net of each connection, or one for
+/// a connection without nets: inputs on the left, outputs on the right and
+/// pins of unknown direction on either, inside its box. Exactly the rows of
+/// drawn nets (those with another end) have a wire ending on the box edge.
 fn assert_gate_pins(design: &Design, module_id: ModuleId, scene: &Scene) {
     let m = design.module(module_id);
     let ends: Vec<Point> = wire_segments(scene)
         .into_iter()
         .flat_map(|(_, a, b)| [a, b])
         .collect();
+    let drawn: Vec<DesignRef> = wire_segments(scene).into_iter().map(|s| s.0).collect();
     for s in symbols(scene) {
         let DesignRef::Instance(owner, id) = s.inst else {
             panic!("symbol without instance ref")
@@ -195,25 +201,36 @@ fn assert_gate_pins(design: &Design, module_id: ModuleId, scene: &Scene) {
         assert_eq!(owner, module_id);
         let i = m.instance(id);
         let child = design.module(i.module_id);
-        let wired = |dir: PortDir| {
-            i.connections
+        // Rows of inputs, outputs and the rest, and the rows with a net.
+        let (mut rows, mut nets) = ([0; 3], 0);
+        for c in &i.connections {
+            let port = child
+                .ports
                 .iter()
-                .filter(|c| {
-                    child
-                        .ports
-                        .iter()
-                        .any(|p| Some(&p.name) == c.port_name.as_ref() && p.dir == dir)
-                })
-                .map(|c| !c.net_ids.is_empty())
-                .collect::<Vec<bool>>()
-        };
-        let (ins, outs) = (wired(PortDir::Input), wired(PortDir::Output));
-        assert_eq!(s.left.len(), ins.len(), "{} left pins", i.name);
-        assert_eq!(s.right.len(), outs.len(), "{} right pins", i.name);
-        for (ys, x, conns) in [
-            (&s.left, s.bounds.min_x, &ins),
-            (&s.right, s.bounds.max_x, &outs),
-        ] {
+                .find(|p| Some(&p.name) == c.port_name.as_ref());
+            let side = match port.map(|p| p.dir) {
+                Some(PortDir::Input) => 0,
+                Some(PortDir::Output) => 1,
+                _ => 2,
+            };
+            let mut distinct = c.net_ids.clone();
+            distinct.sort();
+            distinct.dedup();
+            rows[side] += distinct.len().max(1);
+            nets += (distinct.iter())
+                .filter(|&&n| drawn.contains(&DesignRef::Net(module_id, n)))
+                .count();
+        }
+        assert!(s.left.len() >= rows[0], "{} left pins", i.name);
+        assert!(s.right.len() >= rows[1], "{} right pins", i.name);
+        assert_eq!(
+            s.left.len() + s.right.len(),
+            rows.iter().sum::<usize>(),
+            "{} pins",
+            i.name
+        );
+        let mut reached = 0;
+        for (ys, x) in [(&s.left, s.bounds.min_x), (&s.right, s.bounds.max_x)] {
             for y in ys {
                 assert!(
                     s.bounds.min_y < *y && *y < s.bounds.max_y,
@@ -221,13 +238,11 @@ fn assert_gate_pins(design: &Design, module_id: ModuleId, scene: &Scene) {
                     i.name
                 );
             }
-            let reached = ys
-                .iter()
+            reached += (ys.iter())
                 .filter(|&&y| ends.contains(&Point::new(x, y)))
                 .count();
-            let connected = conns.iter().filter(|&&c| c).count();
-            assert_eq!(reached, connected, "{} wired pins", i.name);
         }
+        assert_eq!(reached, nets, "{} wired pins", i.name);
     }
 }
 
@@ -472,11 +487,169 @@ fn hidden_names_synthesized_nets_and_port_aliases() {
     assert_eq!(gate(&design, inst(m, "$ff")), GateKind::Dff);
     assert_eq!(gate(&design, inst(m, "$rd")), GateKind::Mem);
 
-    // The I pin concatenates two nets; route.rs draws their stubs on one row,
-    // so only the symbols and the black-box box are checked here.
+    // The I pin concatenates two nets and a constant: one row per net.
     let scene = layout_module(&design, ModuleId(0));
     assert_eq!(symbols(&scene).len(), 3);
     assert_eq!(boxes(&scene).len(), 3 + 1 + m.ports.len() + m.assigns.len());
+    assert_gate_pins(&design, ModuleId(0), &scene);
+    assert_clean(&scene);
+    let (_, u_box) = boxes(&scene)
+        .into_iter()
+        .find(|(r, _)| *r == Some(DesignRef::Instance(m.id, u.id)))
+        .unwrap();
+    let row = |name: &str| {
+        let ends = net_endpoints(&scene, m.id, m.find_net(name).unwrap());
+        ends.into_iter().find(|p| p.x == u_box.min_x).unwrap().y
+    };
+    assert_eq!((row("visible") - row("a")).abs(), 2.0);
+}
+
+/// A pin tied only to constants shows its value and has no wire; a pin that
+/// mixes nets and constants, or has no bits, shows its name. Long values are
+/// cut to 32 characters with ASCII dots.
+#[test]
+fn constant_pins_show_their_value_without_a_wire() {
+    let json = r#"{"modules": {"m": {
+        "ports": {
+            "a": {"direction": "input", "bits": [2]},
+            "y": {"direction": "output", "bits": [3]}
+        },
+        "cells": {
+            "$c": {"type": "$and",
+                   "port_directions": {"A": "input", "B": "input", "C": "input", "D": "input", "Y": "output"},
+                   "connections": {"A": [2, "0"], "B": ["1", "0"], "C": [],
+                                   "D": ["1","0","1","0","1","0","1","0","1","0","1","0","1","0","1","0","1","0","1","0",
+                                         "1","0","1","0","1","0","1","0","1","0","1","0","1","0","1","0","1","0","1","0"],
+                                   "Y": [3]}}
+        }
+    }}}"#;
+    let design = parse_text("constants", json, None).unwrap();
+    let m = design.module(ModuleId(0));
+    let c = inst(m, "$c");
+    let scene = layout_module(&design, m.id);
+    assert_gate_pins(&design, m.id, &scene);
+    assert_clean(&scene);
+    let texts = labels(&scene);
+    let b = format!("B={}", conn(c, "B").expr);
+    for label in ["A", b.as_str(), "C", "Y"] {
+        assert!(texts.iter().any(|t| t == label), "{label} in {texts:?}");
+    }
+    let d = texts.iter().find(|t| t.starts_with("D=")).unwrap();
+    assert_eq!(d.chars().count(), 32);
+    assert!(d.is_ascii() && d.ends_with("..."), "{d}");
+    // Four input rows, one of them wired.
+    let s = symbol_of(&scene, m, "$c");
+    assert_eq!((s.left.len(), s.right.len()), (4, 1));
+}
+
+#[test]
+fn cell_types_map_to_gate_kinds() {
+    use GateKind::*;
+    let kinds = [
+        ("$pmux", Mux),
+        ("$ff", Dff),
+        ("$_FF_", Dff),
+        ("$dlatch", Dff),
+        ("$_DLATCH_P_", Dff),
+        ("$_NAND_", Nand),
+        ("$_NOR_", Nor),
+        ("$_XNOR_", Xnor),
+        ("$xnor", Xnor),
+        ("$lt", Cmp),
+        ("$ne", Cmp),
+        ("$ge", Cmp),
+        ("$eqx", Eq),
+        ("$logic_and", And),
+        ("$logic_or", Or),
+        ("$logic_not", Not),
+        ("$reduce_and", And),
+        ("$reduce_or", Or),
+        ("$reduce_bool", Or),
+        ("$reduce_xor", Xor),
+        ("$shiftx", Other),
+    ];
+    let cells: Vec<String> = (kinds.iter().enumerate())
+        .map(|(i, (t, _))| {
+            format!(r#""c{i}": {{"type": "{t}", "connections": {{"A": [2], "Y": [3]}}}}"#)
+        })
+        .collect();
+    let json = format!(
+        r#"{{"modules": {{"m": {{"ports": {{}}, "cells": {{{}}}}}}}}}"#,
+        cells.join(",")
+    );
+    let design = parse_text("kinds", &json, None).unwrap();
+    let m = design.module(ModuleId(0));
+    for (i, (t, kind)) in kinds.iter().enumerate() {
+        assert_eq!(gate(&design, inst(m, &format!("c{i}"))), *kind, "{t}");
+    }
+    let texts: Vec<&str> = [Nand, Nor, Xnor, Cmp].map(GateKind::symbol_text).into();
+    assert_eq!(texts, ["NAND", "NOR", "XNOR", "CMP"]);
+}
+
+/// Each instance keeps the start of the first readable range of its own
+/// `src`, with Windows and Unix paths; the leaf it shares has none.
+#[test]
+fn src_attributes_give_each_instance_its_position() {
+    let json = r#"{"modules": {"m": {
+        "attributes": {"src": "/home/u/rtl/top.v:1.1-20.10"},
+        "ports": {"a": {"direction": "input", "bits": [2]}},
+        "cells": {
+            "win": {"type": "$not", "attributes": {"src": "C:\\work\\rtl\\top.v:12.5-12.20|other.v:3.1-3.4"},
+                    "connections": {"A": [2], "Y": [3]}},
+            "unix": {"type": "$not", "attributes": {"src": "/home/u/rtl/top.v:7.3-9.4"},
+                     "connections": {"A": [3], "Y": [4]}},
+            "skip": {"type": "$not", "attributes": {"src": "generated|/home/u/rtl/top.v:30"},
+                     "connections": {"A": [4], "Y": [5]}},
+            "none": {"type": "$not", "connections": {"A": [5], "Y": [6]}}
+        }
+    }}}"#;
+    let design = parse_text("src", json, None).unwrap();
+    let m = design.module(ModuleId(0));
+    let span = |s: &Option<sililand::ir::SourceSpan>| {
+        s.as_ref()
+            .map(|s| (s.file.to_string_lossy().into_owned(), s.line, s.col))
+    };
+    let at = |file: &str, line, col| Some((file.to_owned(), line, col));
+    assert_eq!(span(&m.source_span), at("/home/u/rtl/top.v", 1, 1));
+    let cells = ["win", "unix", "skip", "none"].map(|n| inst(m, n));
+    assert_eq!(span(&cells[0].source_span), at(r"C:\work\rtl\top.v", 12, 5));
+    assert_eq!(span(&cells[1].source_span), at("/home/u/rtl/top.v", 7, 3));
+    assert_eq!(span(&cells[2].source_span), at("/home/u/rtl/top.v", 30, 1));
+    assert_eq!(cells[3].source_span, None);
+    // One path per file, one leaf for the four cells.
+    let file = |i: &Instance| i.source_span.as_ref().unwrap().file.clone();
+    assert!(Arc::ptr_eq(&file(cells[1]), &file(cells[2])));
+    assert!(cells.iter().all(|c| c.module_id == cells[0].module_id));
+    let leaf = design.module(cells[0].module_id);
+    assert_eq!(leaf.source_span, None);
+    assert!(leaf.ports.iter().all(|p| p.net_id.is_none()));
+}
+
+/// Cells of one type share a leaf only when their pins have the same widths.
+#[test]
+fn leaves_differ_by_pin_width() {
+    let json = r#"{"modules": {"m": {
+        "ports": {},
+        "cells": {
+            "narrow": {"type": "$and", "connections": {"A": [2], "B": [3], "Y": [4]}},
+            "wide": {"type": "$and", "connections": {"A": [2, 3, 4, 5], "B": [6, 7, 8, 9], "Y": [10, 11, 12, 13]}},
+            "wide2": {"type": "$and", "connections": {"A": [6, 7, 8, 9], "B": [2, 3, 4, 5], "Y": [14, 15, 16, 17]}}
+        }
+    }}}"#;
+    let design = parse_text("widths", json, None).unwrap();
+    let m = design.module(ModuleId(0));
+    let leaf = |name: &str| inst(m, name).module_id;
+    assert_ne!(leaf("narrow"), leaf("wide"));
+    assert_eq!(leaf("wide"), leaf("wide2"));
+    assert_eq!(design.modules.len(), 3);
+    let ranges = |name: &str| {
+        let ports = &design.module(leaf(name)).ports;
+        assert!(ports.iter().all(|p| p.net_id.is_none()));
+        ports.iter().map(|p| p.range.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(ranges("narrow"), [None, None, None]);
+    let nibble = Some(BitRange::numeric(3, 0));
+    assert_eq!(ranges("wide"), [nibble.clone(), nibble.clone(), nibble]);
 }
 
 // ---- top selection and errors ----

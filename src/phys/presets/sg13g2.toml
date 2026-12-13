@@ -1,9 +1,10 @@
-# IHP SG13G2 layer stack (GDS layer/datatype from the open PDK layer map).
+# IHP SG13G2 layer stack: GDS layer/datatype pairs from the IHP open PDK
+# layer table; prBoundary also as KLayout's boundary datatype 4.
 name = "sg13g2"
 
 [[layers]]
 name = "prBoundary"
-gds = [189, 0]
+gds = [[189, 0], [189, 4]]
 z = 0
 color = [110, 118, 136]
 
@@ -97,3 +98,40 @@ gds = [134, 0]
 z = 130
 color = [190, 190, 255]
 aliases = ["TM2"]
+
+[[layers]]
+name = "NWell"
+gds = [[31, 0], [31, 2]]
+z = 3
+color = [120, 140, 100]
+
+[[layers]]
+name = "nSD"
+gds = [7, 0]
+z = 5
+color = [150, 110, 80]
+
+[[layers]]
+name = "pSD"
+gds = [14, 0]
+z = 7
+color = [170, 90, 140]
+
+[[layers]]
+name = "Via4"
+gds = [66, 0]
+z = 105
+color = [255, 140, 200]
+aliases = ["V4"]
+
+[[layers]]
+name = "TopVia1"
+gds = [125, 0]
+z = 115
+color = [230, 190, 140]
+
+[[layers]]
+name = "TopVia2"
+gds = [133, 0]
+z = 125
+color = [160, 210, 255]

@@ -65,11 +65,11 @@ pub(super) fn route(
             for pin in pins {
                 // Input ports (column 0) have no left pins.
                 let channel = if right { node.col } else { node.col - 1 };
-                ends.extend(pin.nets.iter().map(|&net| End {
+                ends.extend(pin.nets.iter().zip(pin.row_ys()).map(|(&net, y)| End {
                     net,
                     node: i,
                     right,
-                    y: pin.y,
+                    y,
                     channel,
                 }));
             }

@@ -31,7 +31,8 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
     let mut cells = Vec::with_capacity(module.instances.len() + module.assigns.len());
     // Ports of each child module by name; the first port wins a repeated name.
     let mut child_ports: HashMap<ModuleId, HashMap<&str, &Port>> = HashMap::new();
-    // (child port, is_output, net) for every connected net, in child port order.
+    // (child port, side, net) for every connected net, in child port order;
+    // the side is `None` for inouts.
     let mut ends = Vec::new();
     for inst in &module.instances {
         let child = design.module(inst.module_id);
@@ -50,7 +51,7 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
                 None => child.ports.get(conn.port_index),
             };
             let Some(port) = port else { continue };
-            let is_output = port.dir != PortDir::Input;
+            let is_output = (port.dir != PortDir::InOut).then_some(port.dir == PortDir::Output);
             ends.extend(conn.net_ids.iter().map(|&net| (port.id, is_output, net)));
         }
         ends.sort_by_key(|&(port, _, _)| port);
@@ -68,8 +69,8 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
     }
 
     for (i, a) in module.assigns.iter().enumerate() {
-        let ins = a.rhs_nets.iter().map(|&net| (false, net));
-        let outs = a.lhs_nets.iter().map(|&net| (true, net));
+        let ins = a.rhs_nets.iter().map(|&net| (Some(false), net));
+        let outs = a.lhs_nets.iter().map(|&net| (Some(true), net));
         // Same representative driven net as the schematic's assign box.
         let design_ref = a
             .lhs_nets
@@ -113,20 +114,32 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
 
 /// Builds cell `cell_idx` with one pin per distinct net on each edge, taken
 /// from `ends` (is_output, net) in slot order, and records each pin as a
-/// terminal of its net.
+/// terminal of its net. An inout (`None`) net no edge has yet goes to the
+/// edge with fewer pins, the output edge on a tie, so a black box of inouts
+/// alternates between the two.
 fn add_cell(
     terminals: &mut [Vec<Terminal>],
     cell_idx: usize,
     name: SmolStr,
     (template, width, color): (CellKind, i32, Rgba),
     design_ref: DesignRef,
-    ends: impl Iterator<Item = (bool, NetId)>,
+    ends: impl Iterator<Item = (Option<bool>, NetId)>,
 ) -> PnrCell {
     let mut sides: [Vec<NetId>; 2] = [Vec::new(), Vec::new()];
+    let mut inouts = Vec::new();
     for (is_output, net) in ends {
-        let side = &mut sides[usize::from(is_output)];
+        let side = match is_output {
+            Some(is_output) => &mut sides[usize::from(is_output)],
+            None => &mut inouts,
+        };
         if !side.contains(&net) {
             side.push(net);
+        }
+    }
+    for net in inouts {
+        if !sides.iter().any(|s| s.contains(&net)) {
+            let side = usize::from(sides[1].len() <= sides[0].len());
+            sides[side].push(net);
         }
     }
     let width = fit_width(width, sides[0].len().max(sides[1].len()));

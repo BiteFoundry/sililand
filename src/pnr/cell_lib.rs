@@ -31,7 +31,10 @@ pub fn template_for(kind: ModuleKind, port_count: usize) -> (CellKind, i32, Rgba
         GateKind::Mux => (CellKind::Mux2, 8, fill(250, 150, 190)),
         GateKind::Dff => (CellKind::Dff, 8, fill(240, 110, 110)),
         GateKind::Add | GateKind::Sub => (CellKind::Alu, 10, fill(255, 170, 90)),
-        GateKind::Eq => (CellKind::Cmp, 8, fill(230, 220, 110)),
+        GateKind::Nand => (CellKind::Nand2, 6, fill(110, 220, 210)),
+        GateKind::Nor => (CellKind::Nor2, 6, fill(130, 200, 120)),
+        GateKind::Xnor => (CellKind::Xnor2, 6, fill(190, 150, 250)),
+        GateKind::Eq | GateKind::Cmp => (CellKind::Cmp, 8, fill(230, 220, 110)),
         GateKind::Mem => (CellKind::Mem, 12, fill(150, 160, 180)),
         GateKind::Other => (CellKind::Cell, 6, fill(160, 210, 230)),
     }

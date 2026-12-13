@@ -555,11 +555,17 @@ fn cross_probe_map_insert_overwrites_and_resolves_sparse_ids() {
     map.insert_phys(PhysRef::Component(5), a);
     map.insert_phys(PhysRef::Net(9), b);
     assert_eq!(map.phys_len(), 2);
-    // Replacing a match does not count it twice.
+    // Replacing a match does not count it twice, and moves it in reverse too.
+    map.insert_phys(PhysRef::Component(5), b);
     map.insert_phys(PhysRef::Component(5), b);
     assert_eq!(map.phys_len(), 2);
     assert_eq!(map.resolve(PhysRef::Component(5)), b);
     assert_eq!(map.resolve(PhysRef::Net(9)), b);
+    assert!(!map.rtl_to_phys.contains_key(&a));
+    assert_eq!(
+        map.rtl_to_phys[&b],
+        [PhysRef::Net(9), PhysRef::Component(5)]
+    );
     // Ids before, between and past the matched ones resolve to themselves.
     for id in [0, 4, 6, 9, 1000] {
         if id != 9 {
@@ -620,6 +626,13 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
         DesignRef::PhysicalCell(blk_b)
     );
     assert!(!map.rtl_to_phys.contains_key(&inst("u_alu")));
+    // An escaped divider is part of the name, not a hierarchy boundary.
+    let escaped = add_comp(&mut layout, "u_dec\\/x");
+    let map = CrossProbeMap::build(&design, top_id, &layout);
+    assert_eq!(
+        map.resolve(PhysRef::Component(escaped)),
+        DesignRef::PhysicalCell(escaped)
+    );
     // u_rf is already matched exactly, so a suffix claim on it stays physical.
     assert_eq!(
         map.resolve(PhysRef::Component(shadow)),
@@ -640,6 +653,290 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
         map.resolve(PhysRef::Net(ghost)),
         DesignRef::PhysicalNet(ghost)
     );
+}
+
+#[test]
+fn cross_probe_maps_cells_under_an_instance_to_its_first_segment() {
+    let design = alu_design();
+    let top_id = design.find_module("alu_top").unwrap();
+    let top = design.module(top_id);
+    let inst = |name: &str| {
+        DesignRef::Instance(
+            top_id,
+            top.instances.iter().find(|i| i.name == name).unwrap().id,
+        )
+    };
+    let mut layout = alu_def(Some(&alu_lef()));
+    // Flattened cells of u_alu, one placed where u_dec is; the old u_dec block
+    // now names a cell under u_dec.
+    layout.components[2].inst_name = "u_alu/_0042_".into();
+    let cell = add_comp(&mut layout, "u_alu/_0043_");
+    layout.components[0].inst_name = "u_dec/u_alu".into();
+    let map = CrossProbeMap::build(&design, top_id, &layout);
+
+    assert_eq!(map.resolve(PhysRef::Component(0)), inst("u_dec"));
+    assert_eq!(map.resolve(PhysRef::Component(1)), inst("u_rf"));
+    for id in [2, cell] {
+        assert_eq!(map.resolve(PhysRef::Component(id)), inst("u_alu"));
+    }
+    assert_eq!(
+        map.rtl_to_phys[&inst("u_alu")],
+        [PhysRef::Component(2), PhysRef::Component(cell)]
+    );
+    let bbox = |id: u32| layout.component(id).unwrap().bbox;
+    assert_eq!(
+        layout.bounds_of(inst("u_alu"), Some(&map)),
+        Some(bbox(2).union(bbox(cell)))
+    );
+    assert_eq!(layout.bounds_of(inst("u_dec"), Some(&map)), Some(bbox(0)));
+}
+
+#[test]
+fn def_divider_and_bus_bit_chars_set_how_names_split() {
+    let alu = alu_def(None);
+    assert_eq!((alu.divider_char, alu.bus_bit_chars), ('/', ('[', ']')));
+    let layout = load_text(
+        "dot_angle.def",
+        "VERSION 5.8 ;\nDIVIDERCHAR \".\" ;\nBUSBITCHARS \"<>\" ;\nDESIGN alu_top ;\n\
+         UNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 3 ;\n\
+         - u_alu._0042_ blk + PLACED ( 1000 1000 ) N ;\n\
+         - u_alu._0043_ blk + PLACED ( 9000 4000 ) N ;\n\
+         - u_dec/u_alu blk + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nNETS 3 ;\n\
+         - alu_result<1> + ROUTED met1 ( 0 0 ) ( 1000 0 ) ;\n\
+         - u_alu.y<0> + ROUTED met1 ( 0 1000 ) ( 1000 1000 ) ;\n\
+         - op_a[2] + ROUTED met1 ( 0 2000 ) ( 1000 2000 ) ;\nEND NETS\nEND DESIGN\n",
+    )
+    .unwrap();
+    assert_eq!(
+        (layout.divider_char, layout.bus_bit_chars),
+        ('.', ('<', '>'))
+    );
+
+    let design = alu_design();
+    let top_id = design.find_module("alu_top").unwrap();
+    let top = design.module(top_id);
+    let alu_id = design.find_module("alu_core").unwrap();
+    let u_alu = top.instances.iter().find(|i| i.name == "u_alu").unwrap().id;
+    let map = CrossProbeMap::build(&design, top_id, &layout);
+    let pnet = |name: &str| PhysRef::Net(net(&layout, name).id);
+    for id in [0, 1] {
+        assert_eq!(
+            map.resolve(PhysRef::Component(id)),
+            DesignRef::Instance(top_id, u_alu)
+        );
+    }
+    // `/` is no divider here.
+    assert_eq!(
+        map.resolve(PhysRef::Component(2)),
+        DesignRef::PhysicalCell(2)
+    );
+    assert_eq!(
+        map.resolve(pnet("alu_result<1>")),
+        DesignRef::Net(top_id, top.find_net("alu_result").unwrap())
+    );
+    assert_eq!(
+        map.resolve(pnet("u_alu.y<0>")),
+        DesignRef::Net(alu_id, design.module(alu_id).find_net("y").unwrap())
+    );
+    // `[2]` is no bus bit here.
+    let op_a = net(&layout, "op_a[2]").id;
+    assert_eq!(
+        map.resolve(PhysRef::Net(op_a)),
+        DesignRef::PhysicalNet(op_a)
+    );
+}
+
+/// The physical nets of `layout` replaced by unrouted nets named `names`.
+fn with_nets(mut layout: PhysicalLayout, names: &[&str]) -> PhysicalLayout {
+    layout.nets = (0..)
+        .zip(names)
+        .map(|(id, name)| PhysNetMeta {
+            id,
+            net_name: (*name).into(),
+            bbox: None,
+        })
+        .collect();
+    layout
+}
+
+/// What each net of `names` resolves to under `top`.
+fn resolve_nets(design: &sililand::ir::Design, top: &str, names: &[&str]) -> Vec<DesignRef> {
+    let layout = with_nets(alu_def(None), names);
+    let map = CrossProbeMap::build(design, design.find_module(top).unwrap(), &layout);
+    (0..names.len() as u32)
+        .map(|id| map.resolve(PhysRef::Net(id)))
+        .collect()
+}
+
+fn rtl_net(design: &sililand::ir::Design, module: &str, net: &str) -> DesignRef {
+    let id = design.find_module(module).unwrap();
+    DesignRef::Net(id, design.module(id).find_net(net).unwrap())
+}
+
+#[test]
+fn cross_probe_follows_hierarchical_nets_into_their_module() {
+    let alu = alu_design();
+    let got = resolve_nets(
+        &alu,
+        "alu_top",
+        &[
+            "u_alu/y[0]",
+            "u_alu/zero",
+            "u_alu/nope[0]",
+            "u_ghost/alu_result[0]",
+        ],
+    );
+    assert_eq!(
+        got,
+        [
+            rtl_net(&alu, "alu_core", "y"),
+            rtl_net(&alu, "alu_core", "zero"),
+            DesignRef::PhysicalNet(2),
+            // No path falls back on the top net of the same name.
+            DesignRef::PhysicalNet(3),
+        ]
+    );
+    // A port net found through the hierarchy lists under its port too.
+    let layout = with_nets(alu_def(None), &["u_alu/y[0]"]);
+    let map = CrossProbeMap::build(&alu, alu.find_module("alu_top").unwrap(), &layout);
+    let core = alu.find_module("alu_core").unwrap();
+    let port = DesignRef::Port(core, alu.module(core).find_port("y").unwrap());
+    assert_eq!(map.rtl_to_phys[&port], [PhysRef::Net(0)]);
+
+    let rv = parse_verilog(&ParseOptions {
+        paths: vec![fixture("verilog/04_rv32i_mini")],
+        ..ParseOptions::default()
+    })
+    .unwrap();
+    let got = resolve_nets(
+        &rv,
+        "rv32i_top",
+        &[
+            "u_core/u_ex/alu_y[3]",
+            "u_core/alu_y[3]",
+            "u_core/u_ex/u_alu/y[3]",
+        ],
+    );
+    assert_eq!(
+        got,
+        [
+            rtl_net(&rv, "ex_stage", "alu_y"),
+            rtl_net(&rv, "cpu_core", "alu_y"),
+            rtl_net(&rv, "rv_alu", "y"),
+        ]
+    );
+}
+
+const CARRY_RTL: &str = r"
+module leaf (input a, output y);
+    wire carry;
+    assign carry = a;
+    assign y = carry;
+endmodule
+
+module twice (input a, output y);
+    wire carry;
+    assign carry = a;
+    assign y = carry;
+endmodule
+
+module xtop (input [1:0] a, output [2:0] y);
+    wire [7:0] mem;
+    wire \mem[3] ;
+    wire carry;
+    assign carry = a[0];
+    assign \mem[3] = a[1];
+    assign mem = {6'd0, a};
+    leaf  gen (.a(a[0]), .y(y[0]));
+    twice u_a (.a(\mem[3] ), .y(y[1]));
+    twice u_b (.a(carry), .y(y[2]));
+endmodule
+";
+
+#[test]
+fn cross_probe_carry_nets_follow_one_path_and_most_specific_bus() {
+    let path = tmp_dir().join("carry.v");
+    fs::write(&path, CARRY_RTL).unwrap();
+    let design = parse_verilog(&ParseOptions {
+        paths: vec![path],
+        ..ParseOptions::default()
+    })
+    .unwrap();
+    let names = [
+        "carry",
+        "gen/carry",
+        "u_missing/carry",
+        // twice is instantiated twice: one RTL net would stand for both paths.
+        "u_a/carry",
+        "u_b/carry",
+        "gen[3]/carry",
+        "mem[3][0]",
+        "mem[5][0]",
+        "mem[i]",
+        "mem[]",
+    ];
+    let got = resolve_nets(&design, "xtop", &names);
+    let physical = DesignRef::PhysicalNet;
+    let xtop = design.find_module("xtop").unwrap();
+    let escaped_mem3 = design
+        .module(xtop)
+        .nets
+        .iter()
+        .find(|n| n.name.trim_start_matches('\\').trim() == "mem[3]")
+        .unwrap_or_else(|| panic!("{:?}", design.module(xtop).nets));
+    assert_eq!(
+        got,
+        [
+            rtl_net(&design, "xtop", "carry"),
+            rtl_net(&design, "leaf", "carry"),
+            physical(2),
+            physical(3),
+            physical(4),
+            physical(5),
+            DesignRef::Net(xtop, escaped_mem3.id),
+            rtl_net(&design, "xtop", "mem"),
+            physical(8),
+            physical(9),
+        ]
+    );
+}
+
+#[test]
+fn cross_probe_overwrite_moves_net_and_port_entries_together() {
+    let design = alu_design();
+    let top_id = design.find_module("alu_top").unwrap();
+    let top = design.module(top_id);
+    let layout = alu_def(Some(&alu_lef()));
+    let mut map = CrossProbeMap::build(&design, top_id, &layout);
+    let pnet = |name: &str| PhysRef::Net(net(&layout, name).id);
+    let rnet = |name: &str| DesignRef::Net(top_id, top.find_net(name).unwrap());
+    let port = |name: &str| DesignRef::Port(top_id, top.find_port(name).unwrap());
+    let len = map.phys_len();
+
+    // The same pair again changes nothing.
+    map.insert_phys(pnet("zero_flag"), rnet("zero_flag"));
+    assert_eq!(map.rtl_to_phys[&rnet("zero_flag")], [pnet("zero_flag")]);
+    assert_eq!(map.rtl_to_phys[&port("zero_flag")], [pnet("zero_flag")]);
+
+    // Moving zero_flag onto result_out empties both of its old entries and
+    // joins both of the new ones.
+    map.insert_phys(pnet("zero_flag"), rnet("result_out"));
+    assert_eq!(map.resolve(pnet("zero_flag")), rnet("result_out"));
+    assert!(!map.rtl_to_phys.contains_key(&rnet("zero_flag")));
+    assert!(!map.rtl_to_phys.contains_key(&port("zero_flag")));
+    let both = [pnet("result_out"), pnet("zero_flag")];
+    assert_eq!(map.rtl_to_phys[&rnet("result_out")], both);
+    assert_eq!(map.rtl_to_phys[&port("result_out")], both);
+
+    // Onto a net with no port, it leaves the port it had.
+    map.insert_phys(pnet("zero_flag"), rnet("alu_result"));
+    assert_eq!(map.rtl_to_phys[&rnet("result_out")], [pnet("result_out")]);
+    assert_eq!(map.rtl_to_phys[&port("result_out")], [pnet("result_out")]);
+    assert_eq!(
+        map.rtl_to_phys[&rnet("alu_result")],
+        [pnet("alu_result[0]"), pnet("zero_flag")]
+    );
+    assert_eq!(map.phys_len(), len);
 }
 
 fn add_comp(layout: &mut PhysicalLayout, name: &str) -> u32 {

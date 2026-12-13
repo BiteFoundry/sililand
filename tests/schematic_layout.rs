@@ -1,10 +1,10 @@
 use std::path::Path;
 
 use sililand::ir::{
-    AssignEdge, BitRange, Design, DesignRef, Instance, InstanceId, Module, ModuleId, ModuleKind,
-    Net, NetId, Port, PortConn, PortDir, PortId,
+    AssignEdge, BitRange, Design, DesignRef, GateKind, Instance, InstanceId, Module, ModuleId,
+    ModuleKind, Net, NetId, Port, PortConn, PortDir, PortId,
 };
-use sililand::scene::{Aabb, LayerId, MarkerKind, Point, Primitive, Scene};
+use sililand::scene::{Aabb, Anchor, LayerId, MarkerKind, Point, Primitive, Scene};
 use sililand::schematic::layout_module;
 use sililand::tui::LoadConfig;
 use smol_str::SmolStr;
@@ -220,7 +220,101 @@ fn ports_only_design(with_assign: bool) -> Design {
     }
 }
 
+/// `clk` and `a` in, `y` out: `y = dff(xor(a, y))` with a chain of `bufs`
+/// buffers between the xor and the register, whose clock the first port
+/// drives. Instances: the register, the xor, then the buffers.
+fn register_loop(bufs: usize) -> Design {
+    use PortDir::{Input, Output};
+    let mut dff = module(1, "dff", ModuleKind::PrimitiveGate(GateKind::Dff));
+    let mut xor = module(2, "xor", ModuleKind::PrimitiveGate(GateKind::Xor));
+    let mut buf = module(3, "buf", ModuleKind::UserModule);
+    for (m, ports) in [
+        (
+            &mut dff,
+            [("CLK", Input), ("D", Input), ("Q", Output)].as_slice(),
+        ),
+        (&mut xor, &[("A", Input), ("B", Input), ("Y", Output)]),
+        (&mut buf, &[("a", Input), ("y", Output)]),
+    ] {
+        for &(name, dir) in ports {
+            add_port(m, name, dir, 1);
+        }
+    }
+    let mut top = module(0, "loop", ModuleKind::UserModule);
+    add_port(&mut top, "clk", Input, 1);
+    add_port(&mut top, "a", Input, 1);
+    add_port(&mut top, "y", Output, 1);
+    for k in 0..=bufs {
+        add_net(&mut top, &format!("n{k}"), 1, false);
+    }
+    // Net n_k of the chain; clk, a and y are nets 0, 1 and 2.
+    let n = |k: usize| NetId(3 + k as u32);
+    let conns = |pins: &[(&str, NetId)]| {
+        (pins.iter().enumerate())
+            .map(|(i, &(port, net))| PortConn {
+                port_name: Some(port.into()),
+                port_index: i,
+                expr: port.into(),
+                net_ids: vec![net],
+            })
+            .collect()
+    };
+    let cells = [
+        (
+            "u_r",
+            &dff,
+            conns(&[("CLK", NetId(0)), ("D", n(bufs)), ("Q", NetId(2))]),
+        ),
+        (
+            "u_x",
+            &xor,
+            conns(&[("A", NetId(1)), ("B", NetId(2)), ("Y", n(0))]),
+        ),
+    ];
+    let chain = (0..bufs).map(|k| {
+        (
+            format!("u{k}"),
+            &buf,
+            conns(&[("a", n(k)), ("y", n(k + 1))]),
+        )
+    });
+    let cells = (cells
+        .into_iter()
+        .map(|(name, m, c)| (name.to_string(), m, c)))
+    .chain(chain);
+    for (k, (name, child, connections)) in cells.enumerate() {
+        top.instances.push(Instance {
+            id: InstanceId(k as u32),
+            name: name.into(),
+            module_name: child.name.clone(),
+            module_id: child.id,
+            connections,
+            source_span: None,
+        });
+    }
+    Design {
+        top_modules: vec![ModuleId(0)],
+        modules: vec![top, dff, xor, buf],
+        diagnostics: vec![],
+    }
+}
+
 // ---- scene queries ----
+
+/// Box bounds of every instance (rects and gate symbols), by instance index.
+fn instance_boxes(scene: &Scene, count: usize) -> Vec<Aabb> {
+    let mut boxes = vec![None; count];
+    for item in &scene.items {
+        if let (
+            Some(DesignRef::Instance(_, id)),
+            Primitive::Rect { .. } | Primitive::Symbol { .. },
+        ) = (item.design_ref, &item.primitive)
+        {
+            boxes[id.0 as usize] = Some(item.bounds());
+        }
+    }
+    boxes.into_iter().map(Option::unwrap).collect()
+}
 
 fn rects(scene: &Scene) -> Vec<(Option<DesignRef>, Aabb, bool)> {
     scene
@@ -613,7 +707,9 @@ fn fixture_designs() -> [Design; 10] {
 
 /// Pins every scene, item order included, to the output of the layout
 /// (updated for `DesignRef::Instance(ModuleId, InstanceId)`, then for wires
-/// joined at their corners: same segments and markers per net, fewer items).
+/// joined at their corners: same segments and markers per net, fewer items;
+/// then for constant pin labels, 32-character assign titles, gate widths
+/// that clear the centred symbol, and registers after their loop).
 #[test]
 fn fixture_scenes_match_pinned_digests() {
     let digests: Vec<String> = fixture_designs()
@@ -624,11 +720,11 @@ fn fixture_scenes_match_pinned_digests() {
         digests,
         [
             "d2e37d9f9387c463",
-            "6ed6a7ee71dfe819",
-            "64698f38112ab903",
-            "271a1541cdc251f3",
-            "09157c31920306b9",
-            "5d8b44d8b1af97db",
+            "820c091bfdea2b35",
+            "9fe043899ac38889",
+            "527dad7d8c8f5d7d",
+            "bafcd2a4a15b25f1",
+            "ba376b6b23941aa8",
             "b9760426d55bb080",
             "e7696c0ffc750d71",
             "150a0a1c02700346",
@@ -696,6 +792,159 @@ fn junctions_mark_every_branch_point() {
             assert_eq!(dots, expected, "module {}", m.name);
         }
     }
+}
+
+/// An 80-character assign shows a 32-character ASCII title; the edge keeps
+/// the whole expression.
+#[test]
+fn long_assign_title_is_cut_with_ascii_dots() {
+    let mut m = module(0, "glue", ModuleKind::UserModule);
+    add_port(&mut m, "a", PortDir::Input, 1);
+    add_port(&mut m, "y", PortDir::Output, 1);
+    let rhs = format!("{}a", "~".repeat(75));
+    add_assign(&mut m, "y", &["a"], &rhs);
+    let design = Design {
+        top_modules: vec![ModuleId(0)],
+        modules: vec![m],
+        diagnostics: vec![],
+    };
+    let scene = layout_module(&design, ModuleId(0));
+    let title = format!("y = {}...", "~".repeat(25));
+    assert_eq!(title.len(), 32);
+    assert!(labels(&scene).contains(&title));
+    assert_eq!(design.modules[0].assigns[0].rhs_expr, rhs);
+    let assign_box = rects(&scene)
+        .into_iter()
+        .find(|r| r.0 == Some(DesignRef::Net(ModuleId(0), NetId(1))))
+        .unwrap()
+        .1;
+    assert!(assign_box.width() >= 36.0);
+}
+
+/// The gate symbol drawn in the middle of its box clears pin labels of very
+/// different lengths on the two sides.
+#[test]
+fn gate_symbol_clears_asymmetric_pin_labels() {
+    let mut nand = module(1, "nand", ModuleKind::PrimitiveGate(GateKind::Nand));
+    add_port(&mut nand, "long_input_a", PortDir::Input, 1);
+    add_port(&mut nand, "Y", PortDir::Output, 1);
+    let mut top = module(0, "top", ModuleKind::UserModule);
+    add_port(&mut top, "a", PortDir::Input, 1);
+    add_port(&mut top, "y", PortDir::Output, 1);
+    add_inst(
+        &mut top,
+        "u",
+        &nand,
+        &[(Some("long_input_a"), "a"), (Some("Y"), "y")],
+    );
+    let design = Design {
+        top_modules: vec![ModuleId(0)],
+        modules: vec![top, nand],
+        diagnostics: vec![],
+    };
+    let scene = layout_module(&design, ModuleId(0));
+    let gate = instance_boxes(&scene, 1)[0];
+    let half = GateKind::Nand.symbol_text().len() as f64 / 2.0;
+    let (sym_min, sym_max) = (gate.center().x - half, gate.center().x + half);
+    let span = |label: &str| {
+        scene
+            .items
+            .iter()
+            .find_map(|item| match &item.primitive {
+                Primitive::Label {
+                    pos, text, anchor, ..
+                } if text == label => {
+                    let len = text.chars().count() as f64;
+                    Some(match anchor {
+                        Anchor::Left => (pos.x, pos.x + len),
+                        _ => (pos.x - len, pos.x),
+                    })
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(span("long_input_a").1 <= sym_min, "{gate:?}");
+    assert!(sym_max <= span("Y").0, "{gate:?}");
+}
+
+/// Pins of black boxes in series take their sides from the driver before
+/// them, whatever their order; an inout port read by the first one drives
+/// from the input column, its marker on the outer edge.
+#[test]
+fn series_black_boxes_and_inout_ports_take_sides_from_drivers() {
+    let bb = module(1, "ext", ModuleKind::BlackBox);
+    let mut top = module(0, "top", ModuleKind::UserModule);
+    let pad = add_port(&mut top, "pad", PortDir::InOut, 1);
+    let y = add_port(&mut top, "y", PortDir::Output, 1);
+    add_net(&mut top, "n1", 1, false);
+    add_net(&mut top, "n2", 1, false);
+    add_inst(&mut top, "u2", &bb, &[(None, "y"), (None, "n2")]);
+    add_inst(&mut top, "u1", &bb, &[(None, "n2"), (None, "n1")]);
+    add_inst(&mut top, "u0", &bb, &[(None, "pad"), (None, "n1")]);
+    let design = Design {
+        top_modules: vec![ModuleId(0)],
+        modules: vec![top, bb],
+        diagnostics: vec![],
+    };
+    let scene = layout_module(&design, ModuleId(0));
+    let top = design.module(ModuleId(0));
+    let [u2, u1, u0] = instance_boxes(&scene, 3).try_into().unwrap();
+    let (pad_box, _) = rect_of(&scene, DesignRef::Port(ModuleId(0), pad));
+    let (y_box, _) = rect_of(&scene, DesignRef::Port(ModuleId(0), y));
+    let xs = [pad_box, u0, u1, u2, y_box];
+    assert!(xs.windows(2).all(|w| w[0].max_x < w[1].min_x), "{xs:?}");
+    let touches = |name: &str, x: f64| {
+        net_segments(&scene, net(top, name))
+            .iter()
+            .any(|(a, b, ..)| a.x == x || b.x == x)
+    };
+    assert!(touches("n1", u1.min_x) && touches("n2", u1.max_x));
+    assert!(touches("n2", u2.min_x) && touches("y", u2.max_x));
+    let inout = scene.items.iter().find_map(|item| match item.primitive {
+        Primitive::Marker {
+            pos,
+            kind: MarkerKind::PortInOut,
+            ..
+        } => Some(pos),
+        _ => None,
+    });
+    assert_eq!(inout.map(|p| p.x), Some(pad_box.min_x));
+    assert_wires_clean(&scene);
+}
+
+/// A register closing a loop comes after the logic it feeds back into, even
+/// when the clock reaches it first, and its output still wires back.
+#[test]
+fn register_feedback_leaves_the_column_order_but_keeps_its_wire() {
+    let design = register_loop(0);
+    let scene = layout_module(&design, ModuleId(0));
+    let [u_r, u_x] = instance_boxes(&scene, 2).try_into().unwrap();
+    let y_port = rect_of(&scene, DesignRef::Port(ModuleId(0), PortId(2))).0;
+    assert!(u_x.max_x < u_r.min_x && u_r.max_x < y_port.min_x);
+    let y = net_segments(&scene, NetId(2));
+    assert!(
+        y.iter()
+            .any(|(a, b, ..)| a.x == u_x.min_x || b.x == u_x.min_x)
+    );
+    assert!(
+        y.iter()
+            .any(|(a, b, ..)| a.x == u_r.max_x || b.x == u_r.max_x)
+    );
+    assert_wires_clean(&scene);
+}
+
+/// A 50,000-cell loop closed by one register: one component, laid out in
+/// chain order with the register last.
+#[test]
+fn fifty_thousand_cell_register_loop_lays_out_in_chain_order() {
+    const N: usize = 50_000;
+    let design = register_loop(N - 2);
+    let scene = layout_module(&design, ModuleId(0));
+    let boxes = instance_boxes(&scene, N);
+    let order = (1..N).chain([0]).map(|k| boxes[k]);
+    let order: Vec<Aabb> = order.collect();
+    assert!(order.windows(2).all(|w| w[0].max_x < w[1].min_x));
 }
 
 /// One buffer per column: 50,000 columns lay out without exhausting the

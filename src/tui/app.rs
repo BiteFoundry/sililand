@@ -3,8 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 use smol_str::SmolStr;
 
 use super::live::{FlowSession, PnrSession, ViewMode};
@@ -12,7 +15,7 @@ use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
-use crate::phys::{CrossProbeMap, PhysicalLayout, world_to_chip};
+use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout, world_to_chip};
 use crate::pnr::PnrConfig;
 use crate::render::{
     BoxSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceKind, TerminalCaps,
@@ -25,6 +28,11 @@ use crate::schematic::layout_module;
 const PAN_X: f64 = 4.0;
 const PAN_Y: f64 = 2.0;
 const ZOOM_STEP: f64 = 1.25;
+/// Steps of `z` kept per pane.
+const HISTORY_CAP: usize = 64;
+/// A layout pane also queries this share of its width and height beyond each
+/// edge, so small pans reuse the scene.
+const OVERSCAN: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -87,6 +95,16 @@ pub struct SearchHit {
     pub target: Option<DesignRef>,
 }
 
+impl SearchHit {
+    /// A cell or net of the layout, found by its own name.
+    pub fn physical(&self) -> bool {
+        matches!(
+            self.target,
+            Some(DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_))
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Search {
     pub query: String,
@@ -95,13 +113,16 @@ pub struct Search {
     /// The lowercased label of each entry, and the entries matching `query`.
     keys: Vec<String>,
     hits: Vec<usize>,
+    /// [`App::overview_gen`] of the layout the physical entries come from.
+    layout_gen: u64,
 }
 
 impl Search {
-    fn new(entries: Vec<SearchHit>) -> Self {
+    fn new(entries: Vec<SearchHit>, layout_gen: u64) -> Self {
         Self {
             query: String::new(),
             cursor: 0,
+            layout_gen,
             keys: entries.iter().map(|e| e.label.to_lowercase()).collect(),
             hits: (0..entries.len()).collect(),
             entries,
@@ -123,15 +144,90 @@ impl Search {
     }
 }
 
-/// A layout query: pane (`true` for the right), viewport and zoom bits, cell
-/// depth, and the overview generation, which changes with the layout and
-/// with layer visibility.
-type QueryKey = (bool, [u64; 5], Option<usize>, u64);
+/// A layout query: pane (`true` for the right), zoom bits, cell depth, and
+/// the overview generation, which changes with the layout and with layer
+/// visibility.
+type QueryKey = (bool, u64, Option<usize>, u64);
+
+/// What the Inspector's item lines depend on: selection, level and layout.
+pub(super) type InspectorKey = (Option<DesignRef>, HierarchyPath, u64);
 
 #[derive(Debug, Clone)]
 pub enum Modal {
     Help,
     Search(Search),
+}
+
+/// A left-button press on a canvas: its pane, the cell it was last at, and
+/// whether it has moved since the press.
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    right: bool,
+    at: (u16, u16),
+    moved: bool,
+}
+
+/// Camera bookkeeping of one pane beside its [`Camera`].
+#[derive(Debug)]
+struct PaneCam {
+    /// `z` / `Z` steps as view centres and zooms, so they survive a resize.
+    undo: Vec<(Point, f64)>,
+    redo: Vec<(Point, f64)>,
+    /// The last step was a pan, which a further pan extends.
+    panning: bool,
+    /// Not yet fitted on a canvas with room and something to show.
+    fit_pending: bool,
+    /// Canvas size of the last frame with room; the camera's centre refers to it.
+    size: (f64, f64),
+}
+
+impl Default for PaneCam {
+    fn default() -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            panning: false,
+            fit_pending: true,
+            size: (0.0, 0.0),
+        }
+    }
+}
+
+/// A scrolled panel as of the last frame: the first line shown, its largest
+/// value, and the rows on screen.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct Scroll {
+    pub(super) at: u16,
+    pub(super) max: u16,
+    page: u16,
+}
+
+impl Scroll {
+    /// Moves for `j`/`k`, arrows, Page Up/Down, Home and End; `false` for
+    /// other keys.
+    fn key(&mut self, code: KeyCode) -> bool {
+        let page = self.page.max(1);
+        self.at = match code {
+            KeyCode::Up | KeyCode::Char('k') => self.at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.at.saturating_add(1),
+            KeyCode::PageUp => self.at.saturating_sub(page),
+            KeyCode::PageDown => self.at.saturating_add(page),
+            KeyCode::Home => 0,
+            KeyCode::End => self.max,
+            _ => return false,
+        }
+        .min(self.max);
+        true
+    }
+
+    /// Takes the frame's line count and rows, keeping the offset in range.
+    pub(super) fn fit(&mut self, lines: usize, rows: u16) {
+        self.page = rows;
+        self.max = u16::try_from(lines)
+            .unwrap_or(u16::MAX)
+            .saturating_sub(rows);
+        self.at = self.at.min(self.max);
+    }
 }
 
 pub struct App {
@@ -156,8 +252,7 @@ pub struct App {
     pub(super) surface: Box<dyn RenderSurface>,
     /// Canvas area of the last frame, used for fitting, zooming and mouse hits.
     pub(super) canvas: Rect,
-    /// Last drag position and whether it pans the right pane.
-    drag: Option<(u16, u16, bool)>,
+    drag: Option<Drag>,
     /// Schematic, P&R, layout or Split view (`v`).
     pub(super) view_mode: ViewMode,
     /// The run shown in the P&R view; kept while the schematic is shown.
@@ -196,9 +291,20 @@ pub struct App {
     pub(super) scene_gen: u64,
     pub(super) right_scene_gen: u64,
     pub(super) overview_gen: u64,
-    /// The layout query behind the scene of the pane it names.
-    last_query_key: Option<QueryKey>,
+    /// The layout query behind the scene of the pane it names, and the world
+    /// area it covers.
+    last_query: Option<(QueryKey, Aabb)>,
     pub(super) minimap_cache: MinimapCache,
+    /// Camera bookkeeping of the left and the right pane.
+    cams: [PaneCam; 2],
+    /// Frame area of the last draw, to lay out the canvases of a new view.
+    pub(super) area: Rect,
+    /// The canvas last focused, which Hierarchy and Inspector keys act on in Split.
+    last_canvas_right: bool,
+    pub(super) inspector_scroll: Scroll,
+    pub(super) help_scroll: Scroll,
+    /// The Inspector's item lines and what they were made for.
+    pub(super) inspector_cache: Option<(InspectorKey, Vec<Line<'static>>)>,
 }
 
 impl App {
@@ -309,8 +415,14 @@ impl App {
             scene_gen: 1,
             right_scene_gen: 2,
             overview_gen: 3,
-            last_query_key: None,
+            last_query: None,
             minimap_cache: MinimapCache::default(),
+            cams: Default::default(),
+            area: Rect::default(),
+            last_canvas_right: false,
+            inspector_scroll: Scroll::default(),
+            help_scroll: Scroll::default(),
+            inspector_cache: None,
         }
     }
 
@@ -334,8 +446,8 @@ impl App {
     pub(super) fn put_scene(&mut self, right: bool, scene: Scene) {
         *self.pane_mut(right).0 = scene;
         self.touch(right);
-        if self.last_query_key.is_some_and(|k| k.0 == right) {
-            self.last_query_key = None;
+        if self.last_query.is_some_and(|(k, _)| k.0 == right) {
+            self.last_query = None;
         }
     }
 
@@ -344,9 +456,22 @@ impl App {
         self.design.as_ref().expect("RTL views have a design")
     }
 
-    /// Whether keys act on the right pane: Split view, focus off the left canvas.
+    /// Whether keys act on the right pane in Split: its canvas or the layout's
+    /// Layers have focus, or a side panel entered from the right canvas.
     pub(super) fn right_active(&self) -> bool {
-        self.view_mode == ViewMode::Split && self.focus != Focus::Canvas
+        self.view_mode == ViewMode::Split
+            && match self.focus {
+                Focus::Canvas => false,
+                Focus::RightCanvas | Focus::Layers => true,
+                Focus::Hierarchy | Focus::Inspector => self.last_canvas_right,
+            }
+    }
+
+    fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
+        if matches!(focus, Focus::Canvas | Focus::RightCanvas) {
+            self.last_canvas_right = focus == Focus::RightCanvas;
+        }
     }
 
     /// What the main pane, or the right pane of Split, shows.
@@ -463,9 +588,42 @@ impl App {
 
     /// Applies a key press; returns whether anything on screen changed.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
+        let changed = self.apply_key(key);
+        self.requery();
+        changed
+    }
+
+    /// Whether `key` only moves the camera of the focused canvas, so the
+    /// event loop can apply a run of them with [`App::apply_key`] and query
+    /// the layout once.
+    pub(super) fn moves_camera(&self, key: &KeyEvent) -> bool {
+        self.modal.is_none()
+            && matches!(self.focus, Focus::Canvas | Focus::RightCanvas)
+            && key.kind != KeyEventKind::Release
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && (pan_step(key.code).is_some() || matches!(key.code, KeyCode::Char('+' | '=' | '-')))
+    }
+
+    /// [`App::handle_key`] without the layout re-query.
+    pub(super) fn apply_key(&mut self, key: KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release {
+            return false;
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
             return true;
+        }
+        // Other Ctrl and Alt chords belong to the terminal (Shift only types
+        // capitals), and a held key repeats moves, zooms, list steps and
+        // typing, not toggles or saves.
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            || (key.kind == KeyEventKind::Repeat && !self.repeats(key.code))
+        {
+            return false;
         }
         let cleared = !self.status.is_empty();
         self.status.clear();
@@ -475,7 +633,8 @@ impl App {
                 if close {
                     self.modal = None;
                 }
-                return cleared || close;
+                let scrolled = self.help_scroll.key(key.code);
+                return cleared || close || scrolled;
             }
             Some(Modal::Search(_)) => {
                 self.search_key(key.code);
@@ -483,21 +642,40 @@ impl App {
             }
             None => {}
         }
+        if self.focus == Focus::Inspector && self.inspector_scroll.key(key.code) {
+            return true;
+        }
         if self.focus == Focus::Hierarchy && self.tree_key(key.code) {
             return true;
         }
+        if self.focus == Focus::Layers && self.layer_key(key.code) {
+            return true;
+        }
         let right = self.right_active();
-        let changed = if self.focus == Focus::Layers && self.layer_key(key.code) {
-            true
-        } else if let Some((dx, dy)) = pan_step(key.code) {
+        let changed = if let Some((dx, dy)) = pan_step(key.code) {
+            self.record(right, true);
             let camera = self.pane_mut(right).1;
             camera.pan(dx / camera.zoom, dy / camera.zoom);
             true
         } else {
             self.command_key(key.code, right)
         };
-        self.requery();
         cleared || changed
+    }
+
+    /// Keys that act again while held: moves, zooms, list and scroll steps,
+    /// and typing into Search.
+    fn repeats(&self, code: KeyCode) -> bool {
+        match self.modal {
+            Some(Modal::Search(_)) => !matches!(code, KeyCode::Enter | KeyCode::Esc),
+            _ => {
+                pan_step(code).is_some()
+                    || matches!(
+                        code,
+                        KeyCode::Char('+' | '=' | '-') | KeyCode::PageUp | KeyCode::PageDown
+                    )
+            }
+        }
     }
 
     /// Runs the command bound to `code`; `false` for an unbound key.
@@ -505,12 +683,17 @@ impl App {
         let (w, h) = self.canvas_size(right);
         match code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('+' | '=') => self.pane_mut(right).1.zoom_at(ZOOM_STEP, w / 2.0, h / 2.0),
-            KeyCode::Char('-') => self
-                .pane_mut(right)
-                .1
-                .zoom_at(1.0 / ZOOM_STEP, w / 2.0, h / 2.0),
-            KeyCode::Char('f') => self.fit_pane(right),
+            KeyCode::Char(c @ ('+' | '=' | '-')) => {
+                self.record(right, false);
+                let factor = if c == '-' { 1.0 / ZOOM_STEP } else { ZOOM_STEP };
+                self.pane_mut(right).1.zoom_at(factor, w / 2.0, h / 2.0);
+            }
+            KeyCode::Char('f') => {
+                self.record(right, false);
+                self.fit_pane(right);
+            }
+            KeyCode::Char('z') => return self.step_history(right, true),
+            KeyCode::Char('Z') => return self.step_history(right, false),
             KeyCode::Enter if self.ruler.is_some() => self.ruler_at_center(),
             KeyCode::Enter => self.drill_down(),
             KeyCode::Backspace | KeyCode::Char('u') => self.go_up(),
@@ -518,8 +701,9 @@ impl App {
             KeyCode::BackTab => self.cycle_focus(false),
             KeyCode::Char('n') => self.cycle_selection(true),
             KeyCode::Char('N') => self.cycle_selection(false),
-            KeyCode::Char('/') if self.design.is_some() => {
-                self.modal = Some(Modal::Search(Search::new(self.search_entries())));
+            KeyCode::Char('/') if self.design.is_some() || self.layout_shown() => {
+                let search = Search::new(self.search_entries(), self.overview_gen);
+                self.modal = Some(Modal::Search(search));
             }
             KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
             // Congestion is the third P&R layer, the same as key `3`.
@@ -551,7 +735,7 @@ impl App {
             KeyCode::Char('<') if self.layout_shown() => {
                 self.max_depth = Some(self.max_depth.unwrap_or(self.phys_levels).saturating_sub(1));
             }
-            KeyCode::Char('>') => {
+            KeyCode::Char('>') if self.layout_shown() => {
                 self.max_depth = self
                     .max_depth
                     .map(|d| d + 1)
@@ -560,7 +744,10 @@ impl App {
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
-            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('?') => {
+                self.help_scroll = Scroll::default();
+                self.modal = Some(Modal::Help);
+            }
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
             KeyCode::Esc => self.selected = None,
             _ => return false,
@@ -673,7 +860,7 @@ impl App {
         let order = self.focus_order();
         let n = order.len();
         let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        self.focus = order[if forward { i + 1 } else { i + n - 1 } % n];
+        self.set_focus(order[if forward { i + 1 } else { i + n - 1 } % n]);
     }
 
     /// Rebuilds the layout pane's scene for its camera, layers and depth.
@@ -691,14 +878,33 @@ impl App {
             self.camera
         };
         let view = camera.viewport_aabb(w, h);
-        let bits = [view.min_x, view.min_y, view.max_x, view.max_y, camera.zoom].map(f64::to_bits);
-        let key = (right, bits, self.max_depth, self.overview_gen);
-        if self.last_query_key == Some(key) {
+        let key = (
+            right,
+            camera.zoom.to_bits(),
+            self.max_depth,
+            self.overview_gen,
+        );
+        // The last query still serves while the whole viewport is inside it.
+        let inside = |area: Aabb| {
+            area.contains(Point::new(view.min_x, view.min_y))
+                && area.contains(Point::new(view.max_x, view.max_y))
+        };
+        if self
+            .last_query
+            .is_some_and(|(k, area)| k == key && inside(area))
+        {
             return;
         }
-        let scene = phys.query_viewport(view, camera.zoom, self.max_depth, self.xprobe.as_ref());
+        let (mx, my) = (view.width() * OVERSCAN, view.height() * OVERSCAN);
+        let area = Aabb::new(
+            view.min_x - mx,
+            view.min_y - my,
+            view.max_x + mx,
+            view.max_y + my,
+        );
+        let scene = phys.query_viewport(area, camera.zoom, self.max_depth, self.xprobe.as_ref());
         self.put_scene(right, scene);
-        self.last_query_key = Some(key);
+        self.last_query = Some((key, area));
     }
 
     /// Applies a mouse event; returns whether anything on screen changed.
@@ -711,6 +917,11 @@ impl App {
     /// [`App::handle_mouse`] without the layout re-query, so a burst of pans
     /// and zooms can query once.
     pub(super) fn apply_mouse(&mut self, mouse: MouseEvent) -> bool {
+        // Behind a modal the canvases take no clicks, drags or wheel turns.
+        if self.modal.is_some() {
+            self.drag = None;
+            return false;
+        }
         let pos = Position::new(mouse.column, mouse.row);
         let right = self.view_mode == ViewMode::Split && self.right_canvas.contains(pos);
         let c = if right {
@@ -724,11 +935,43 @@ impl App {
         let sy = f64::from(mouse.row) - f64::from(c.y) + 0.5;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
-                self.focus = if right {
+                self.set_focus(if right {
                     Focus::RightCanvas
                 } else {
                     Focus::Canvas
+                });
+                self.drag = Some(Drag {
+                    right,
+                    at: (mouse.column, mouse.row),
+                    moved: false,
+                });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(mut drag) = self.drag else {
+                    return false;
                 };
+                let (x, y) = drag.at;
+                if (x, y) == (mouse.column, mouse.row) {
+                    return false;
+                }
+                self.record(drag.right, true);
+                let camera = self.pane_mut(drag.right).1;
+                let z = camera.zoom;
+                let dx = f64::from(x) - f64::from(mouse.column);
+                let dy = f64::from(y) - f64::from(mouse.row);
+                camera.pan(dx / z, dy / z);
+                drag.at = (mouse.column, mouse.row);
+                drag.moved = true;
+                self.drag = Some(drag);
+            }
+            // A press and release in one place of one pane is a click.
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(drag) = self.drag.take() else {
+                    return false;
+                };
+                if drag.moved || drag.right != right || !inside {
+                    return false;
+                }
                 let (scene, camera) = self.pane_mut(right);
                 let world = camera.screen_to_world(sx, sy);
                 let hit = scene.hit_test(world, 0.75 / camera.zoom);
@@ -736,31 +979,28 @@ impl App {
                     Some(ruler) if ruler.right == right => ruler.click(world),
                     _ => self.selected = hit,
                 }
-                self.drag = Some((mouse.column, mouse.row, right));
             }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some((x, y, right)) = self.drag {
-                    let camera = self.pane_mut(right).1;
-                    let z = camera.zoom;
-                    let dx = f64::from(x) - f64::from(mouse.column);
-                    let dy = f64::from(y) - f64::from(mouse.row);
-                    camera.pan(dx / z, dy / z);
-                    self.drag = Some((mouse.column, mouse.row, right));
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if inside => {
+                self.record(right, false);
+                let factor = if mouse.kind == MouseEventKind::ScrollUp {
+                    ZOOM_STEP
                 } else {
-                    return false;
-                }
-            }
-            MouseEventKind::Up(_) => {
-                self.drag = None;
-                return false;
-            }
-            MouseEventKind::ScrollUp if inside => self.pane_mut(right).1.zoom_at(ZOOM_STEP, sx, sy),
-            MouseEventKind::ScrollDown if inside => {
-                self.pane_mut(right).1.zoom_at(1.0 / ZOOM_STEP, sx, sy);
+                    1.0 / ZOOM_STEP
+                };
+                self.pane_mut(right).1.zoom_at(factor, sx, sy);
             }
             _ => return false,
         }
         true
+    }
+
+    /// A drag the event loop skips for a later one still moved the press.
+    pub(super) fn skip_drag(&mut self, mouse: &MouseEvent) {
+        if let Some(drag) = &mut self.drag
+            && drag.at != (mouse.column, mouse.row)
+        {
+            drag.moved = true;
+        }
     }
 
     /// Fits every pane on screen to its whole scene, a layout to the whole chip.
@@ -772,14 +1012,113 @@ impl App {
         self.requery();
     }
 
+    /// Fits one pane; an empty canvas, or a flow's layout before its first
+    /// stage, is fitted once it has room and something to show.
     pub(super) fn fit_pane(&mut self, right: bool) {
-        let bounds = match (&self.phys, self.pane_view(right)) {
+        let (w, h) = self.canvas_size(right);
+        let view = self.pane_view(right);
+        let pending = w == 0.0 || h == 0.0 || (view == ViewMode::Layout && self.phys.is_none());
+        self.cams[usize::from(right)].fit_pending = pending;
+        if pending {
+            return;
+        }
+        let bounds = match (&self.phys, view) {
             (Some(phys), ViewMode::Layout) => phys.bounds,
             _ if right => self.right_scene.bounds,
             _ => self.scene.bounds,
         };
-        let (w, h) = self.canvas_size(right);
         self.pane_mut(right).1.fit_to(bounds, w, h);
+    }
+
+    /// Takes the canvases of a new frame layout. A pane gets its first fit
+    /// once it has room; after that a resize keeps the world point at its
+    /// centre and its zoom, and a hidden pane keeps both until it returns.
+    pub(super) fn set_canvases(&mut self, canvas: Rect, right_canvas: Rect) {
+        let mut changed = false;
+        for (right, rect) in [(false, canvas), (true, right_canvas)] {
+            let old = if right {
+                &mut self.right_canvas
+            } else {
+                &mut self.canvas
+            };
+            if std::mem::replace(old, rect) == rect || rect.is_empty() {
+                continue;
+            }
+            let view = self.view_of(right);
+            let cam = &mut self.cams[usize::from(right)];
+            cam.size = (f64::from(rect.width), f64::from(rect.height));
+            if cam.fit_pending {
+                self.fit_pane(right);
+            } else {
+                self.place(right, view);
+            }
+            changed = true;
+        }
+        if changed {
+            self.requery();
+        }
+    }
+
+    /// The world point at the centre of a pane, and its zoom.
+    fn view_of(&self, right: bool) -> (Point, f64) {
+        let (w, h) = self.cams[usize::from(right)].size;
+        let camera = if right {
+            &self.right_camera
+        } else {
+            &self.camera
+        };
+        (camera.screen_to_world(w / 2.0, h / 2.0), camera.zoom)
+    }
+
+    /// Puts world point `c` at the centre of a pane, at `zoom`.
+    fn place(&mut self, right: bool, (c, zoom): (Point, f64)) {
+        let (w, h) = self.cams[usize::from(right)].size;
+        let camera = self.pane_mut(right).1;
+        camera.zoom = zoom;
+        camera.offset_x = c.x - w / 2.0 / zoom;
+        camera.offset_y = c.y - h / 2.0 / zoom;
+    }
+
+    /// Keeps a pane's view for `z` before it changes. A run of pans is one
+    /// step, and a new step drops the ones `z` went back over.
+    fn record(&mut self, right: bool, pan: bool) {
+        let view = self.view_of(right);
+        let cam = &mut self.cams[usize::from(right)];
+        if !(pan && cam.panning) {
+            if cam.undo.len() == HISTORY_CAP {
+                cam.undo.remove(0);
+            }
+            cam.undo.push(view);
+            cam.redo.clear();
+        }
+        cam.panning = pan;
+    }
+
+    /// `z` / `Z`: the view before the last change, or forward again.
+    fn step_history(&mut self, right: bool, back: bool) -> bool {
+        let view = self.view_of(right);
+        let cam = &mut self.cams[usize::from(right)];
+        let (from, to) = if back {
+            (&mut cam.undo, &mut cam.redo)
+        } else {
+            (&mut cam.redo, &mut cam.undo)
+        };
+        let Some(step) = from.pop() else {
+            return false;
+        };
+        to.push(view);
+        cam.panning = false;
+        self.place(right, step);
+        true
+    }
+
+    /// Forgets the `z` steps of both panes when what they show changes.
+    fn reset_history(&mut self) {
+        for cam in &mut self.cams {
+            cam.undo.clear();
+            cam.redo.clear();
+            cam.panning = false;
+        }
     }
 
     fn canvas_size(&self, right: bool) -> (f64, f64) {
@@ -796,6 +1135,7 @@ impl App {
     pub fn goto(&mut self, path: HierarchyPath, target: Option<DesignRef>) {
         if path != self.path {
             self.path = path;
+            self.reset_history();
             self.relayout();
             self.fit();
         }
@@ -873,6 +1213,7 @@ impl App {
 
         self.selected = None;
         self.pnr = None;
+        self.inspector_cache = None;
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.modal = None;
         }
@@ -882,12 +1223,13 @@ impl App {
         // one and query the layout pane again, even with the same camera.
         if let Some(phys) = &self.phys {
             self.xprobe = Some(CrossProbeMap::build(self.rtl(), self.top, phys));
-            self.last_query_key = None;
+            self.last_query = None;
             self.requery();
         }
         self.status = if found.is_some() {
             "Reloaded".to_string()
         } else {
+            self.reset_history();
             self.fit();
             "Reloaded (path removed, returned to top)".to_string()
         };
@@ -896,11 +1238,17 @@ impl App {
     /// Shows the current module in `mode`, fitted and centred on the
     /// selection, which is kept.
     pub(super) fn set_view(&mut self, mode: ViewMode) {
+        if self.view_mode == ViewMode::Split && mode != ViewMode::Split {
+            self.right_surface.clear_graphics();
+        }
         self.view_mode = mode;
         self.ruler = None;
         if !self.focus_order().contains(&self.focus) {
-            self.focus = Focus::Canvas;
+            self.set_focus(Focus::Canvas);
         }
+        self.reset_history();
+        // Fit and centre on the canvases of the new view, not the old one.
+        self.layout_canvases();
         self.show_module();
         self.fit();
         if let Some(target) = self.selected {
@@ -970,6 +1318,8 @@ impl App {
         let open = || create_surface(kinds[next], &self.caps);
         match open().and_then(|left| Ok((left, open()?))) {
             Ok((left, right)) => {
+                self.surface.clear_graphics();
+                self.right_surface.clear_graphics();
                 self.surface = left;
                 self.right_surface = right;
                 self.status = format!("Surface: {}", kinds[next].label());
@@ -993,16 +1343,14 @@ impl App {
                     .items
                     .iter()
                     .filter(|i| i.design_ref == Some(target))
-                    .map(|i| i.bounds())
+                    .filter_map(|i| i.try_bounds())
                     .reduce(Aabb::union)
             }
         };
         let Some(b) = bounds else { return };
-        let (w, h) = self.canvas_size(right);
-        let camera = self.pane_mut(right).1;
-        let c = b.center();
-        camera.offset_x = c.x - w / 2.0 / camera.zoom;
-        camera.offset_y = c.y - h / 2.0 / camera.zoom;
+        self.record(right, false);
+        let zoom = self.pane_mut(right).1.zoom;
+        self.place(right, (b.center(), zoom));
         self.requery();
     }
 
@@ -1067,13 +1415,23 @@ impl App {
         true
     }
 
-    /// Steps the selection through the scene's instances, then ports, then nets.
+    /// Steps the selection through the instances, then ports, then nets shown
+    /// in the active pane: on screen and on a visible layer.
     fn cycle_selection(&mut self, forward: bool) {
+        let right = self.right_active();
+        let (w, h) = self.canvas_size(right);
+        let (scene, camera) = if right {
+            (&self.right_scene, &self.right_camera)
+        } else {
+            (&self.scene, &self.camera)
+        };
+        let view = camera.viewport_aabb(w, h);
         let mut seen = HashSet::new();
-        let mut refs: Vec<DesignRef> = self
-            .scene
+        let mut refs: Vec<DesignRef> = scene
             .items
             .iter()
+            .filter(|i| scene.layer_visible(i.layer))
+            .filter(|i| i.try_bounds().is_some_and(|b| b.intersects(view)))
             .filter_map(|i| i.design_ref)
             .filter(|r| seen.insert(*r))
             .collect();
@@ -1096,10 +1454,66 @@ impl App {
             (Some(i), false) => (i + n - 1) % n,
         };
         self.selected = Some(refs[next]);
-        self.center_pane(false, refs[next]);
+        self.center_pane(right, refs[next]);
     }
 
+    /// Search rows: the RTL hierarchy, then the cells and nets of a layout on
+    /// screen that have no RTL match, as the others are found by RTL name.
     fn search_entries(&self) -> Vec<SearchHit> {
+        let mut out = if self.design.is_some() {
+            self.rtl_entries()
+        } else {
+            Vec::new()
+        };
+        let Some(phys) = self.phys.as_ref().filter(|_| self.layout_shown()) else {
+            return out;
+        };
+        let unmatched = |r: PhysRef| {
+            self.xprobe.as_ref().is_none_or(|x| {
+                matches!(
+                    x.resolve(r),
+                    DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
+                )
+            })
+        };
+        let hit = |kind, label: &SmolStr, target| SearchHit {
+            kind,
+            label: label.to_string(),
+            path: HierarchyPath::default(),
+            target: Some(target),
+        };
+        out.extend(
+            phys.components
+                .iter()
+                .filter(|c| unmatched(PhysRef::Component(c.id)))
+                .map(|c| hit("cell", &c.inst_name, DesignRef::PhysicalCell(c.id))),
+        );
+        out.extend(
+            phys.nets
+                .iter()
+                .filter(|n| unmatched(PhysRef::Net(n.id)))
+                .map(|n| hit("net", &n.net_name, DesignRef::PhysicalNet(n.id))),
+        );
+        out
+    }
+
+    /// A flow stage replaced the layout under an open Search: list the new
+    /// layout's items for the same query, so no row names an old item.
+    pub(super) fn refresh_search(&mut self) {
+        let Some(Modal::Search(search)) = &self.modal else {
+            return;
+        };
+        if search.layout_gen == self.overview_gen {
+            return;
+        }
+        let query = search.query.clone();
+        let mut fresh = Search::new(self.search_entries(), self.overview_gen);
+        fresh.query = query;
+        fresh.refilter();
+        self.modal = Some(Modal::Search(fresh));
+    }
+
+    fn rtl_entries(&self) -> Vec<SearchHit> {
         let top = self.rtl().module(self.top);
         let mut out = vec![SearchHit {
             kind: "module",
@@ -1143,6 +1557,7 @@ impl App {
     }
 
     fn search_key(&mut self, code: KeyCode) {
+        self.refresh_search();
         let Some(Modal::Search(search)) = &mut self.modal else {
             return;
         };
@@ -1152,7 +1567,15 @@ impl App {
                 if let Some(&i) = search.hits.get(search.cursor) {
                     let hit = search.entries[i].clone();
                     self.modal = None;
-                    self.goto(hit.path, hit.target);
+                    match hit.target {
+                        // A layout item: select it and centre the layout on it
+                        // when it has an extent; the RTL level stays.
+                        Some(target) if hit.physical() => {
+                            self.selected = Some(target);
+                            self.center_pane(self.view_mode == ViewMode::Split, target);
+                        }
+                        _ => self.goto(hit.path, hit.target),
+                    }
                 }
             }
             KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
@@ -1314,6 +1737,299 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
     }
 
+    fn rtl(rel: &str) -> Design {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/verilog")
+            .join(rel);
+        parse_verilog(&ParseOptions {
+            paths: vec![path],
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn drawn(mut app: App, w: u16, h: u16) -> (App, Terminal<TestBackend>) {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.render(f)).unwrap();
+        (app, term)
+    }
+
+    fn split() -> App {
+        let design = rtl("01_counter.v");
+        let phys = chip();
+        let xprobe = CrossProbeMap::build(&design, design.primary_top().unwrap(), &phys);
+        App::new_layout(phys, Some((design, xprobe)))
+    }
+
+    fn key(app: &mut App, code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind) -> bool {
+        app.handle_key(KeyEvent::new_with_kind(code, modifiers, kind))
+    }
+
+    fn click(app: &mut App, kind: MouseEventKind, (column, row): (u16, u16)) -> bool {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn same_view(a: Camera, b: Camera) -> bool {
+        (a.offset_x - b.offset_x).abs() < 1e-9
+            && (a.offset_y - b.offset_y).abs() < 1e-9
+            && (a.zoom - b.zoom).abs() < 1e-12
+    }
+
+    #[test]
+    fn small_pans_reuse_the_overscanned_query_until_the_view_leaves_it() {
+        let (mut app, _term) = drawn(App::new_layout(chip(), None), 160, 50);
+        let queried = app.scene_gen;
+        let (w, _) = app.canvas_size(false);
+        // Pans of PAN_X cells stay inside the margin until they add up past it.
+        let steps = (w * OVERSCAN / PAN_X).ceil() as usize;
+        for _ in 1..steps {
+            assert!(press(&mut app, 'l'));
+            assert_eq!(app.scene_gen, queried, "a small pan reuses the scene");
+        }
+        assert!(press(&mut app, 'l'));
+        let requeried = app.scene_gen;
+        assert_ne!(requeried, queried, "leaving the stored area queries once");
+        assert!(press(&mut app, 'h'));
+        assert_eq!(app.scene_gen, requeried);
+        // A zoom is a new query.
+        assert!(press(&mut app, '+'));
+        assert_ne!(app.scene_gen, requeried);
+    }
+
+    #[test]
+    fn z_steps_back_over_a_run_of_pans_as_one_and_a_new_step_drops_redo() {
+        let (mut app, _term) = drawn(App::new(rtl("02_alu_hier.v")), 120, 40);
+        let fitted = app.camera;
+        for _ in 0..3 {
+            press(&mut app, 'l');
+        }
+        let panned = app.camera;
+        press(&mut app, '+');
+        assert!(press(&mut app, 'z'));
+        assert!(same_view(app.camera, panned));
+        assert!(press(&mut app, 'z'));
+        assert!(same_view(app.camera, fitted), "three pans are one step");
+        assert!(!press(&mut app, 'z'));
+        assert!(press(&mut app, 'Z'));
+        assert!(same_view(app.camera, panned));
+        press(&mut app, 'h');
+        assert!(!press(&mut app, 'Z'), "a new step drops the redo");
+
+        // Only the last HISTORY_CAP steps are kept; zooming goes on.
+        for i in 0..HISTORY_CAP + 6 {
+            press(&mut app, if i % 2 == 0 { '+' } else { '-' });
+        }
+        let mut steps = 0;
+        while press(&mut app, 'z') {
+            steps += 1;
+        }
+        assert_eq!(steps, HISTORY_CAP);
+    }
+
+    #[test]
+    fn a_resize_keeps_the_view_centre_and_zoom() {
+        let (mut app, mut term) = drawn(App::new(rtl("02_alu_hier.v")), 120, 40);
+        press(&mut app, '+');
+        press(&mut app, 'l');
+        let (centre, zoom) = app.view_of(false);
+        for (w, h) in [(150, 45), (90, 30), (60, 20)] {
+            term.backend_mut().resize(w, h);
+            term.draw(|f| app.render(f)).unwrap();
+            let (c, z) = app.view_of(false);
+            assert_eq!(z, zoom);
+            assert!((c.x - centre.x).abs() < 1e-9 && (c.y - centre.y).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn v_fits_and_centres_on_the_canvases_of_the_new_view() {
+        let (mut app, mut term) = drawn(App::new(rtl("02_alu_hier.v")), 160, 40);
+        press(&mut app, 'n');
+        let target = app.selected.unwrap();
+        // Schematic, P&R, then Split halves the left canvas.
+        press(&mut app, 'v');
+        press(&mut app, 'v');
+        assert_eq!(app.view_mode, ViewMode::Split);
+        let camera = app.camera;
+        term.draw(|f| app.render(f)).unwrap();
+        assert_eq!(app.camera, camera, "the draw does not fit again");
+        let item = app
+            .scene
+            .items
+            .iter()
+            .find(|i| i.design_ref == Some(target));
+        let (sx, _) = app.camera.world_to_screen(item.unwrap().bounds().center());
+        assert!((sx - f64::from(app.canvas.width) / 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn held_keys_repeat_moves_only_and_chords_are_left_to_the_terminal() {
+        let (mut app, _term) = drawn(App::new(rtl("02_alu_hier.v")), 120, 40);
+        let fitted = app.camera;
+        let (none, repeat) = (KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(key(&mut app, KeyCode::Char('l'), none, repeat));
+        assert_ne!(app.camera, fitted);
+        assert!(!key(&mut app, KeyCode::Char('v'), none, repeat));
+        assert_eq!(app.view_mode, ViewMode::Schematic);
+        assert!(!key(
+            &mut app,
+            KeyCode::Char('l'),
+            none,
+            KeyEventKind::Release
+        ));
+        let ctrl = KeyModifiers::CONTROL;
+        assert!(!key(
+            &mut app,
+            KeyCode::Char('q'),
+            ctrl,
+            KeyEventKind::Press
+        ));
+        assert!(!key(
+            &mut app,
+            KeyCode::Char('e'),
+            KeyModifiers::ALT,
+            KeyEventKind::Press
+        ));
+        assert!(!app.quit && app.status.is_empty());
+        // Shift types capitals.
+        assert!(key(
+            &mut app,
+            KeyCode::Char('N'),
+            KeyModifiers::SHIFT,
+            KeyEventKind::Press
+        ));
+        assert!(app.selected.is_some());
+        // Ctrl+C quits from inside a modal.
+        press(&mut app, '/');
+        assert!(key(&mut app, KeyCode::Char('c'), ctrl, KeyEventKind::Press));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn split_panels_act_on_the_canvas_they_were_entered_from() {
+        let (mut app, _term) = drawn(split(), 160, 50);
+        let tab = |app: &mut App, code| key(app, code, KeyModifiers::NONE, KeyEventKind::Press);
+        tab(&mut app, KeyCode::Tab);
+        tab(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::Hierarchy);
+        assert!(app.right_active());
+        for _ in 0..3 {
+            tab(&mut app, KeyCode::BackTab);
+        }
+        assert_eq!(app.focus, Focus::Inspector);
+        assert!(!app.right_active(), "entered from the left canvas");
+        tab(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focus, Focus::Layers);
+        assert!(app.right_active(), "Layers belong to the layout pane");
+
+        // Depth keys need the layout on screen.
+        app.focus = Focus::Canvas;
+        press(&mut app, '<');
+        let depth = app.max_depth;
+        assert!(depth.is_some());
+        press(&mut app, 'v');
+        press(&mut app, 'v');
+        assert_eq!(app.view_mode, ViewMode::Schematic);
+        press(&mut app, '>');
+        assert_eq!(app.max_depth, depth);
+    }
+
+    #[test]
+    fn only_a_press_and_release_in_place_of_one_pane_clicks() {
+        let (mut app, _term) = drawn(split(), 160, 50);
+        let (l, r) = (app.canvas, app.right_canvas);
+        let (left, right) = ((l.x + 2, l.y + 2), (r.x + 2, r.y + 2));
+        let (down, up) = (
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        );
+        let kept = Some(DesignRef::Module(app.module_id()));
+        app.selected = kept;
+        // A release over the other pane is no click.
+        click(&mut app, down, left);
+        assert!(!click(&mut app, up, right));
+        assert_eq!(app.selected, kept);
+        // Nor is a press that moved, even back to where it started.
+        click(&mut app, down, left);
+        click(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            (left.0 + 3, left.1),
+        );
+        click(&mut app, MouseEventKind::Drag(MouseButton::Left), left);
+        assert!(!click(&mut app, up, left));
+        assert_eq!(app.selected, kept);
+        // Behind a modal the canvas takes no clicks.
+        press(&mut app, '?');
+        click(&mut app, down, left);
+        assert!(!click(&mut app, up, left));
+        assert_eq!(app.selected, kept);
+        press(&mut app, '?');
+        // In place, the release selects what is under it.
+        assert!(click(&mut app, down, left));
+        assert!(click(&mut app, up, left));
+        assert_ne!(app.selected, kept);
+    }
+
+    #[test]
+    fn an_open_search_lists_the_new_layout_after_a_stage_swap() {
+        let def = |name: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout/alu_sky130.def");
+            let mut phys = crate::phys::load_def(&path, None, PdkPreset::Sky130).unwrap();
+            let alu = phys.components.iter_mut().find(|c| c.inst_name == "u_alu");
+            alu.unwrap().inst_name = name.into();
+            phys
+        };
+        let (mut app, _term) = drawn(App::new_layout(def("u_alu"), None), 160, 50);
+        press(&mut app, '/');
+        for c in "u_al".chars() {
+            press(&mut app, c);
+        }
+        // What a flow stage does to the layout on screen.
+        app.phys = Some(def("u_alu_next"));
+        app.overview_gen = app.fresh_gen();
+        press(&mut app, 'u');
+        let Some(Modal::Search(search)) = &app.modal else {
+            panic!("Search stays open")
+        };
+        assert_eq!(search.query, "u_alu");
+        assert_eq!(search.matches()[0].label, "u_alu_next");
+    }
+
+    /// Counts the terminal images it is asked to drop.
+    struct Clears(Rc<RefCell<usize>>);
+
+    impl RenderSurface for Clears {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::Box
+        }
+
+        fn render(&mut self, _: &Scene, _: &Camera, _: Option<DesignRef>, _: Rect, _: &mut Buffer) {
+        }
+
+        fn clear_graphics(&mut self) {
+            *self.0.borrow_mut() += 1;
+        }
+    }
+
+    #[test]
+    fn hiding_a_pane_or_switching_surfaces_drops_its_graphics() {
+        let (mut app, _term) = drawn(split(), 160, 50);
+        let (left, right) = (Rc::new(RefCell::new(0)), Rc::new(RefCell::new(0)));
+        app.surface = Box::new(Clears(Rc::clone(&left)));
+        app.right_surface = Box::new(Clears(Rc::clone(&right)));
+        press(&mut app, 'v');
+        assert_eq!(app.view_mode, ViewMode::Layout);
+        assert_eq!((*left.borrow(), *right.borrow()), (0, 1));
+        press(&mut app, 'g');
+        assert_eq!((*left.borrow(), *right.borrow()), (1, 2));
+    }
+
     #[test]
     fn layer_edits_renew_the_generations_they_change() {
         let frames = Rc::new(RefCell::new(Vec::new()));
@@ -1362,9 +2078,9 @@ mod tests {
         term.draw(|f| app.render(f)).unwrap();
 
         app.set_view(ViewMode::Layout);
-        assert!(app.last_query_key.is_some_and(|k| !k.0));
+        assert!(app.last_query.is_some_and(|(k, _)| !k.0));
         app.set_view(ViewMode::Schematic);
-        assert_eq!(app.last_query_key, None);
+        assert!(app.last_query.is_none());
         // Fitted to the same camera, the layout is queried again.
         app.set_view(ViewMode::Layout);
         assert_eq!(app.scene.title, title);

@@ -11,8 +11,8 @@ const FLYLINE: Rgba = Rgba::rgb(150, 160, 180);
 const METALS: [LayerId; 3] = [LayerId::METAL1, LayerId::METAL2, LayerId::METAL3];
 
 /// Builds the P&R scene for one frame: die and row guides, placed cells,
-/// congestion tiles, flylines (before routing) or metal and vias, I/O pins
-/// and labels.
+/// congestion tiles, flylines (before routing, and for the nets routing has
+/// not connected) or metal and vias, I/O pins and labels.
 pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) -> Scene {
     let layers = Layer::default_pnr_layers();
     let color = |id: LayerId| {
@@ -27,16 +27,21 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
     let metal_colors = METALS.map(color);
     let mut scene = Scene::new(netlist.module_id, netlist.module_name.clone());
     scene.layers = layers;
-    let wires = match &frame.routing {
-        None => netlist
-            .nets
-            .iter()
-            .map(|n| n.terminals.len().saturating_sub(1))
-            .sum(),
-        Some(r) => {
-            r.congestion.iter().filter(|&&c| c > 0).count() + r.segments.len() + r.vias.len()
+    let all: Vec<usize>;
+    let unrouted = match &frame.routing {
+        None => {
+            all = (0..netlist.nets.len()).collect();
+            &all
         }
+        Some(r) => &r.unrouted_nets,
     };
+    let flylines: usize = (unrouted.iter())
+        .map(|&n| netlist.nets[n].terminals.len().saturating_sub(1))
+        .sum();
+    let wires = flylines
+        + frame.routing.as_ref().map_or(0, |r| {
+            r.congestion.iter().filter(|&&c| c > 0).count() + r.segments.len() + r.vias.len()
+        });
     scene.items.reserve(
         2 + 2 * fp.row_ys.len() + 3 * netlist.cells.len() + wires + 2 * netlist.pins.len(),
     );
@@ -109,75 +114,73 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
         );
     }
 
-    match &frame.routing {
-        None => {
-            for net in &netlist.nets {
-                let mut ends = net
-                    .terminals
-                    .iter()
-                    .map(|&t| terminal_pos(t, fp, &frame.placement));
-                let Some(first) = ends.next() else {
-                    continue;
-                };
-                for p in ends {
-                    add(
-                        LayerId::METAL1,
-                        Some(net.design_ref),
-                        line(&[first, p], FLYLINE, net.is_bus),
-                    );
-                }
-            }
+    for net in unrouted.iter().map(|&n| &netlist.nets[n]) {
+        let mut ends = net
+            .terminals
+            .iter()
+            .map(|&t| terminal_pos(t, fp, &frame.placement));
+        let Some(first) = ends.next() else {
+            continue;
+        };
+        for p in ends {
+            add(
+                LayerId::METAL1,
+                Some(net.design_ref),
+                line(&[first, p], FLYLINE, net.is_bus),
+            );
         }
-        Some(routing) => {
-            let max = routing.congestion.iter().copied().max().unwrap_or(0);
-            let t = routing.cong_tile;
-            for (i, &count) in routing.congestion.iter().enumerate() {
-                if count == 0 {
-                    continue;
-                }
-                let (col, row) = (
-                    (i % routing.cong_cols) as i32,
-                    (i / routing.cong_cols) as i32,
-                );
-                let heat = heat(f64::from(count) / f64::from(max));
-                // A tile covers the cells of its grid nodes, clipped to the grid.
-                let edge = |c: i32, limit: i32| f64::from((c * t).min(limit + 1)) - 0.5;
-                add(
-                    LayerId::CONGESTION,
-                    None,
-                    Primitive::Rect {
-                        min: Point::new(edge(col, w), edge(row, h)),
-                        max: Point::new(edge(col + 1, w), edge(row + 1, h)),
-                        fill: Some(Rgba { a: 110, ..heat }),
-                        stroke: heat,
-                        double_border: false,
-                    },
-                );
+    }
+    if let Some(routing) = &frame.routing {
+        let t = routing.cong_tile;
+        for (i, &count) in routing.congestion.iter().enumerate() {
+            if count == 0 {
+                continue;
             }
-            for s in &routing.segments {
-                let net = &netlist.nets[s.net];
-                let layer = s.layer as usize;
-                add(
-                    METALS[layer],
-                    Some(net.design_ref),
-                    line(
-                        &[(s.x0, s.y0), (s.x1, s.y1)],
-                        metal_colors[layer],
-                        net.is_bus,
-                    ),
-                );
-            }
-            for v in &routing.vias {
-                add(
-                    LayerId::VIAS,
-                    Some(netlist.nets[v.net].design_ref),
-                    Primitive::Marker {
-                        pos: pt(v.x, v.y),
-                        kind: MarkerKind::Via,
-                        color: via_color,
-                    },
-                );
-            }
+            let (col, row) = (
+                (i % routing.cong_cols) as i32,
+                (i / routing.cong_cols) as i32,
+            );
+            // A tile covers the cells of its grid nodes, clipped to the grid,
+            // and holds as many nodes on each metal layer.
+            let edge = |c: i32, limit: i32| f64::from((c * t).min(limit + 1)) - 0.5;
+            let nodes = |c: i32, limit: i32| edge(c + 1, limit) - edge(c, limit);
+            let capacity = nodes(col, w) * nodes(row, h) * METALS.len() as f64;
+            let heat = heat(f64::from(count) / capacity);
+            add(
+                LayerId::CONGESTION,
+                None,
+                Primitive::Rect {
+                    min: Point::new(edge(col, w), edge(row, h)),
+                    max: Point::new(edge(col + 1, w), edge(row + 1, h)),
+                    fill: Some(Rgba { a: 110, ..heat }),
+                    stroke: heat,
+                    double_border: false,
+                },
+            );
+        }
+        for s in &routing.segments {
+            let net = &netlist.nets[s.net];
+            let layer = s.layer as usize;
+            add(
+                METALS[layer],
+                Some(net.design_ref),
+                line(
+                    &[(s.x0, s.y0), (s.x1, s.y1)],
+                    metal_colors[layer],
+                    net.is_bus,
+                ),
+            );
+        }
+        for v in &routing.vias {
+            add(
+                LayerId::VIAS,
+                Some(netlist.nets[v.net].design_ref),
+                Primitive::Marker {
+                    pos: pt(v.x, v.y),
+                    kind: MarkerKind::Via,
+                    color: via_color,
+                },
+            );
         }
     }
 

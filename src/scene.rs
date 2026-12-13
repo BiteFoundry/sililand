@@ -638,19 +638,20 @@ impl Default for Camera {
     }
 }
 
+/// Zoom limits shared by [`Camera::fit_to`] and [`Camera::zoom_at`], in
+/// cells per world unit: 1,000 cells per µm.
+const MIN_ZOOM: f64 = 1e-4;
+const MAX_ZOOM: f64 = 1e3;
+
 impl Camera {
+    /// Centres `bounds` with 5% padding on each side. An axis of zero size,
+    /// such as the height of a horizontal line, spans 4 units instead.
     pub fn fit_to(&mut self, bounds: Aabb, view_w: f64, view_h: f64) {
-        let pad_x = (bounds.width() * 0.05)
-            .max(2.0)
-            .min(bounds.width().max(2.0));
-        let pad_y = (bounds.height() * 0.05)
-            .max(2.0)
-            .min(bounds.height().max(2.0));
-        let w = (bounds.width() + pad_x * 2.0).max(1e-3);
-        let h = (bounds.height() + pad_y * 2.0).max(1e-3);
-        let zx = (view_w.max(1.0) / w).clamp(1e-4, 1000.0);
-        let zy = (view_h.max(1.0) / h).clamp(1e-4, 1000.0);
-        self.zoom = zx.min(zy);
+        // At least 1e-3 wide, so the zoom stays finite before its clamp.
+        let padded = |len: f64| if len > 0.0 { len * 1.1 } else { 4.0 }.max(1e-3);
+        let zx = view_w.max(1.0) / padded(bounds.width());
+        let zy = view_h.max(1.0) / padded(bounds.height());
+        self.zoom = zx.min(zy).clamp(MIN_ZOOM, MAX_ZOOM);
         let center = bounds.center();
         self.offset_x = center.x - (view_w * 0.5) / self.zoom;
         self.offset_y = center.y - (view_h * 0.5) / self.zoom;
@@ -683,7 +684,7 @@ impl Camera {
 
     pub fn zoom_at(&mut self, factor: f64, screen_cx: f64, screen_cy: f64) {
         let anchor = self.screen_to_world(screen_cx, screen_cy);
-        self.zoom = (self.zoom * factor).clamp(1e-4, 1000.0);
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         self.offset_x = anchor.x - screen_cx / self.zoom;
         self.offset_y = anchor.y - screen_cy / self.zoom;
     }

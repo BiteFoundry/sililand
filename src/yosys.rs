@@ -12,6 +12,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -21,7 +22,7 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
     AssignEdge, BitRange, Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind,
-    Net, NetId, Port, PortConn, PortDir, PortId,
+    Net, NetId, Port, PortConn, PortDir, PortId, SourceSpan,
 };
 use crate::verilog::ParseOptions;
 
@@ -53,6 +54,8 @@ struct JsonPort {
 struct JsonCell {
     #[serde(rename = "type")]
     cell_type: String,
+    #[serde(default)]
+    attributes: BTreeMap<String, Value>,
     #[serde(default)]
     port_directions: BTreeMap<String, JsonPortDir>,
     #[serde(default)]
@@ -145,8 +148,9 @@ pub fn parse_yosys_json(path: &Path, top: Option<&str>) -> Result<Design> {
         modules: Vec::new(),
     };
     let mut design = Design::default();
+    let mut files = HashMap::new();
     for (i, (name, m)) in json.modules.iter().enumerate() {
-        let module = build_module(ModuleId(i as u32), name, m, &ids, &mut leaves);
+        let module = build_module(ModuleId(i as u32), name, m, &ids, &mut leaves, &mut files);
         design.modules.push(module);
     }
     design.modules.extend(leaves.modules);
@@ -174,8 +178,10 @@ fn build_module(
     m: &JsonModule,
     ids: &HashMap<&str, ModuleId>,
     leaves: &mut Leaves,
+    files: &mut HashMap<String, Arc<Path>>,
 ) -> Module {
     let mut module = empty_module(id, name, ModuleKind::UserModule);
+    module.source_span = source_span(&m.attributes, files);
     // Yosys numbers a module's bits from 2 up, so its IDs stay below the bit
     // count + 2 and all land in the dense table, as long as the largest of
     // them; other IDs go to `sparse`.
@@ -267,11 +273,36 @@ fn build_module(
             module_name,
             module_id,
             connections,
-            source_span: None,
+            source_span: source_span(&cell.attributes, files),
         });
     }
     module.nets = nets.nets;
     module
+}
+
+/// The start of the first readable range in a Yosys `src` attribute,
+/// `file:line.col-line.col` with ranges joined by `|`. The position is split
+/// off at the last `:`, so a Windows drive letter stays in the path.
+fn source_span(
+    attributes: &BTreeMap<String, Value>,
+    files: &mut HashMap<String, Arc<Path>>,
+) -> Option<SourceSpan> {
+    let Some(Value::String(src)) = attributes.get("src") else {
+        return None;
+    };
+    src.split('|').find_map(|range| {
+        let (file, pos) = range.rsplit_once(':')?;
+        let start = pos.split('-').next()?;
+        let (line, col) = start.split_once('.').unwrap_or((start, "1"));
+        let (line, col) = (line.parse().ok()?, col.parse().ok()?);
+        if file.is_empty() {
+            return None;
+        }
+        let file = (files.entry(file.to_owned()))
+            .or_insert_with(|| Arc::from(Path::new(file)))
+            .clone();
+        Some(SourceSpan { file, line, col })
+    })
 }
 
 fn bus_range(width: usize) -> Option<BitRange> {
@@ -351,10 +382,12 @@ impl Nets {
         ids
     }
 
-    /// Verilog text of an LSB-first bit vector, e.g. `{a[3:1], 1'b0}` or `4'b1000`.
+    /// Verilog text of an LSB-first bit vector, e.g. `{a[3:1], 1'b0}` or `4'b1000`,
+    /// empty for no bits like an unconnected Verilog pin.
     fn expr(&self, bits: &[Bit]) -> SmolStr {
         // A single run, the common case: `a`, `a[3]`, `a[3:1]` or one constant bit.
         match bits {
+            [] => return SmolStr::default(),
             [Bit::Const(c)] => return format_smolstr!("1'b{}", char::from(*c)),
             [Bit::Id(first), rest @ ..] => {
                 if let Some((net, lo)) = self.bit(*first)
@@ -428,8 +461,8 @@ impl Nets {
     }
 }
 
-/// Primitive and black-box definitions, one per cell type and pin signature,
-/// with the pin directions Yosys reports.
+/// Primitive and black-box definitions, one per cell type and pin signature
+/// (names, the directions Yosys reports and widths).
 struct Leaves {
     first_id: usize,
     /// Definitions by cell type, one per pin signature.
@@ -448,8 +481,9 @@ impl Leaves {
         for &id in self.ids.get(&cell.cell_type).into_iter().flatten() {
             let m = &self.modules[id.index() - self.first_id];
             if m.ports.len() == cell.connections.len()
-                && (m.ports.iter().zip(cell.connections.keys()))
-                    .all(|(p, pin)| p.name == *pin && p.dir == dir(pin))
+                && (m.ports.iter().zip(&cell.connections)).all(|(p, (pin, bits))| {
+                    p.name == *pin && p.dir == dir(pin) && p.range == bus_range(bits.len())
+                })
             {
                 return (id, m.name.clone());
             }
@@ -461,12 +495,12 @@ impl Leaves {
             ModuleKind::BlackBox
         };
         let mut module = empty_module(id, &cell.cell_type, kind);
-        module.ports = (cell.connections.keys().enumerate())
-            .map(|(i, pin)| Port {
+        module.ports = (cell.connections.iter().enumerate())
+            .map(|(i, (pin, bits))| Port {
                 id: PortId(i as u32),
                 name: pin.into(),
                 dir: dir(pin),
-                range: None,
+                range: bus_range(bits.len()),
                 net_id: None,
             })
             .collect();
@@ -479,16 +513,27 @@ impl Leaves {
 
 fn gate_kind(cell_type: &str) -> GateKind {
     match cell_type {
-        "$and" | "$_AND_" => GateKind::And,
-        "$or" | "$_OR_" => GateKind::Or,
-        "$xor" | "$_XOR_" => GateKind::Xor,
-        "$not" | "$_NOT_" => GateKind::Not,
-        "$mux" | "$_MUX_" => GateKind::Mux,
+        "$and" | "$_AND_" | "$logic_and" | "$reduce_and" => GateKind::And,
+        "$or" | "$_OR_" | "$logic_or" | "$reduce_or" | "$reduce_bool" => GateKind::Or,
+        "$xor" | "$_XOR_" | "$reduce_xor" => GateKind::Xor,
+        "$not" | "$_NOT_" | "$logic_not" => GateKind::Not,
+        "$_NAND_" => GateKind::Nand,
+        "$_NOR_" => GateKind::Nor,
+        "$xnor" | "$_XNOR_" | "$reduce_xnor" => GateKind::Xnor,
+        "$mux" | "$_MUX_" | "$pmux" => GateKind::Mux,
         "$add" => GateKind::Add,
         "$sub" => GateKind::Sub,
-        "$eq" => GateKind::Eq,
-        // $dff, $sdff, $adffe, $_DFF_P_, $_SDFFE_PP0P_, ...
-        t if t.to_ascii_lowercase().contains("dff") => GateKind::Dff,
+        "$eq" | "$eqx" => GateKind::Eq,
+        "$lt" | "$le" | "$gt" | "$ge" | "$ne" | "$nex" => GateKind::Cmp,
+        "$ff" | "$_FF_" => GateKind::Dff,
+        // $dff, $sdff, $adffe, $_DFF_P_, $_SDFFE_PP0P_, $dlatch, $_DLATCH_P_, ...
+        t if {
+            let t = t.to_ascii_lowercase();
+            t.contains("dff") || t.contains("dlatch")
+        } =>
+        {
+            GateKind::Dff
+        }
         t if t.starts_with("$mem") => GateKind::Mem,
         _ => GateKind::Other,
     }

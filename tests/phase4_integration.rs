@@ -15,11 +15,11 @@ use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::Picker;
 use sililand::ir::{Design, DesignRef};
 use sililand::phys::{
-    CrossProbeMap, PdkPreset, PdkStack, PhysicalLayout, load_def, load_gds, load_lef,
+    CrossProbeMap, PdkPreset, PdkStack, PhysNetMeta, PhysicalLayout, load_def, load_gds, load_lef,
 };
 use sililand::render::{BoxSurface, SurfaceKind, TerminalCaps, create_surface};
 use sililand::scene::{Aabb, Camera, LayerId, Point, Primitive};
-use sililand::tui::{App, Focus, Ruler, ViewMode};
+use sililand::tui::{App, Focus, Modal, Ruler, ViewMode};
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 /// Highlight colour of the Box renderer.
@@ -299,7 +299,12 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
 
 #[test]
 fn def_without_lef_opens_cleanly_without_lef_sizes() {
-    let def = alu_def(false);
+    let mut def = alu_def(false);
+    def.nets.push(PhysNetMeta {
+        id: 900,
+        net_name: "floating".into(),
+        bbox: None,
+    });
     let u_alu = def
         .components
         .iter()
@@ -329,7 +334,7 @@ fn def_without_lef_opens_cleanly_without_lef_sizes() {
     assert!(screen.contains("Origin    (56.000, 17.000) μm"), "{screen}");
 
     // RTL keys do nothing without a design; c centres the only pane.
-    for c in ['v', '/', 'u'] {
+    for c in ['v', 'u'] {
         h.key(c);
     }
     h.press(KeyCode::Enter);
@@ -338,6 +343,30 @@ fn def_without_lef_opens_cleanly_without_lef_sizes() {
     h.keys("++HHK");
     h.key('c');
     assert_centered(&h.app.camera, h.app.canvas(), alu_bounds);
+
+    // `/` lists the layout's own cells and nets, without an RTL path.
+    h.app.selected = None;
+    let screen = h.keys("/u_alu");
+    assert!(screen.contains("cell   u_alu"), "{screen}");
+    h.press(KeyCode::Esc);
+    assert!(h.app.modal.is_none() && h.app.selected.is_none());
+    // Enter selects the cell and centres the layout on it.
+    h.keys("HHHH/u_alu");
+    let Some(Modal::Search(search)) = &h.app.modal else {
+        panic!("Search is open")
+    };
+    assert_eq!(search.matches()[0].target, Some(target));
+    let screen = h.press(KeyCode::Enter);
+    assert_eq!(h.app.selected, Some(target));
+    assert_centered(&h.app.camera, h.app.canvas(), alu_bounds);
+    assert!(screen.contains("Cell u_alu"), "{screen}");
+    // An unrouted net has no extent: it is selected and the view stays.
+    let camera = h.app.camera;
+    h.keys("/floating");
+    let screen = h.press(KeyCode::Enter);
+    assert_eq!(h.app.selected, Some(DesignRef::PhysicalNet(900)));
+    assert_eq!(h.app.camera, camera);
+    assert!(screen.contains("Size      unrouted"), "{screen}");
 }
 
 #[test]
@@ -980,4 +1009,53 @@ fn ruler_on_graphics_panes_reaches_the_terminal_and_leaves_no_marks() {
             }
         }
     }
+}
+
+#[test]
+fn split_layers_take_at_most_half_the_side_column() {
+    let mut phys = alu_def(true);
+    phys.layers = PdkStack::from_preset(PdkPreset::Sky130).layers;
+    let design = verilog("02_alu_hier.v");
+    let xprobe = CrossProbeMap::build(&design, design.primary_top().unwrap(), &phys);
+    let mut h = Harness::new(App::layout_with_surface(
+        phys,
+        Some((design, xprobe)),
+        TerminalCaps::from_env(),
+        Box::<BoxSurface>::default(),
+    ));
+    h.term = Terminal::new(TestBackend::new(240, 20)).unwrap();
+    // The layout pane's many layers.
+    h.press(KeyCode::Tab);
+    let side = h.area_text(Rect::new(0, 1, 28, 18));
+    let rows: Vec<&str> = side.lines().collect();
+    let layers = rows.iter().position(|r| r.contains("Layers")).unwrap();
+    assert_eq!(layers, 9, "{side}");
+    for inst in ["u_dec", "u_rf", "u_alu"] {
+        assert!(side.contains(inst), "{side}");
+    }
+}
+
+#[test]
+fn split_search_lists_rtl_first_then_layout_items_without_rtl() {
+    let (mut h, phys, _) = alu_split();
+    h.draw();
+    // u_alu is one RTL instance, so its placed cell is not listed again.
+    let screen = h.keys("/u_alu");
+    let Some(Modal::Search(search)) = &h.app.modal else {
+        panic!("Search is open\n{screen}")
+    };
+    let kinds: Vec<&str> = search.matches().iter().map(|hit| hit.kind).collect();
+    assert_eq!(kinds, ["inst"], "{screen}");
+    h.press(KeyCode::Esc);
+    // The power net has no RTL net: Enter selects it and centres the layout.
+    let vdd = phys.nets.iter().find(|n| n.net_name == "VDD").unwrap();
+    let screen = h.keys("/VDD");
+    let Some(Modal::Search(search)) = &h.app.modal else {
+        panic!("Search is open\n{screen}")
+    };
+    let hit = search.matches()[0];
+    assert!(hit.physical() && hit.target == Some(DesignRef::PhysicalNet(vdd.id)));
+    h.press(KeyCode::Enter);
+    assert_eq!(h.app.selected, Some(DesignRef::PhysicalNet(vdd.id)));
+    assert_centered(&h.app.right_camera, h.app.right_canvas(), vdd.bbox.unwrap());
 }

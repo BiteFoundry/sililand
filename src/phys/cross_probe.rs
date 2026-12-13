@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::ir::{Design, DesignRef, InstanceId, ModuleId, PortId};
+use crate::ir::{Design, DesignRef, InstanceId, ModuleId};
 use crate::phys::{PhysRef, PhysicalLayout};
 
 #[derive(Debug, Clone, Default)]
@@ -13,17 +13,27 @@ pub struct CrossProbeMap {
     /// Populated slots of `comp_to_rtl` and `net_to_rtl`.
     phys_count: usize,
     pub rtl_to_phys: HashMap<DesignRef, Vec<PhysRef>>,
+    /// The port of each matched port net: a schematic port pin selects the
+    /// port, so the port lists the net's physical matches too.
+    port_of: HashMap<DesignRef, DesignRef>,
 }
 
 impl CrossProbeMap {
     /// Matches the components and nets of `layout` to the instances and nets of
-    /// `module_id` by name, without touching the layout.
+    /// `module_id` by name, without touching the layout. Names split at the
+    /// layout's unescaped `divider_char`; escapes are dropped per segment.
     ///
-    /// Exact names win. A hierarchical component name (`blk/u_alu`) maps to
-    /// `u_alu` only when it is the one component claiming that instance, and a bit
-    /// net (`alu_result[0]`) maps to its RTL bus (`alu_result`).
+    /// A component matches its exact name, else the instance owning its first
+    /// segment (`u_alu/_0042_` -> `u_alu`), else an instance no component
+    /// claimed by then when that instance is its only suffix and no other
+    /// component claims it (`blk/u_alu`).
+    ///
+    /// A net matches its exact name, else follows its parent segments down to
+    /// the net of that module (`u_core/u_ex/alu_y[3]`) and takes the most
+    /// specific existing name, dropping numeric bus bits from the end
+    /// (`mem[3][0]`, `mem[3]`, `mem`). A path through a module that is
+    /// instantiated more than once stays physical: its nets name no one instance.
     pub fn build(design: &Design, module_id: ModuleId, layout: &PhysicalLayout) -> Self {
-        let module = design.module(module_id);
         let mut map = Self {
             module_id: Some(module_id),
             comp_to_rtl: Vec::with_capacity(layout.components.len()),
@@ -31,25 +41,27 @@ impl CrossProbeMap {
             rtl_to_phys: HashMap::with_capacity(layout.components.len() + layout.nets.len()),
             ..Self::default()
         };
+        let divider = layout.divider_char;
+        let step = divider.len_utf8();
+        let mut scopes = HashMap::from([(module_id, Scope::new(design, module_id))]);
 
-        let insts: HashMap<Cow<'_, str>, InstanceId> = module
-            .instances
-            .iter()
-            .map(|i| (plain(&i.name), i.id))
-            .collect();
+        let top = &scopes[&module_id];
         let mut by_suffix: HashMap<InstanceId, Vec<u32>> = HashMap::new();
         for comp in &layout.components {
-            let name = plain(&comp.inst_name);
-            if let Some(&id) = insts.get(&name) {
-                map.link(
+            let name = comp.inst_name.trim();
+            let owner = top.insts.get(&plain(name)).or_else(|| {
+                let cut = cuts(name, divider).next()?;
+                top.insts.get(&plain(&name[..cut]))
+            });
+            if let Some(&id) = owner {
+                map.insert_phys(
                     PhysRef::Component(comp.id),
                     DesignRef::Instance(module_id, id),
                 );
                 continue;
             }
-            let mut hits = name
-                .match_indices('/')
-                .filter_map(|(i, _)| insts.get(&name[i + 1..]));
+            let mut hits =
+                cuts(name, divider).filter_map(|i| top.insts.get(&plain(&name[i + step..])));
             if let (Some(&id), None) = (hits.next(), hits.next()) {
                 by_suffix.entry(id).or_default().push(comp.id);
             }
@@ -59,44 +71,43 @@ impl CrossProbeMap {
             if let [comp] = comps[..]
                 && !map.rtl_to_phys.contains_key(&rtl)
             {
-                map.link(PhysRef::Component(comp), rtl);
+                map.insert_phys(PhysRef::Component(comp), rtl);
             }
         }
 
-        // Ports go in first so a net of the same name replaces them; a port's
-        // net keeps the port it replaced.
-        let mut nets: HashMap<Cow<'_, str>, (DesignRef, Option<PortId>)> =
-            HashMap::with_capacity(module.ports.len() + module.nets.len());
-        for p in &module.ports {
-            nets.insert(plain(&p.name), (DesignRef::Port(module_id, p.id), None));
-        }
-        for n in &module.nets {
-            let name = plain(&n.name);
-            let port = match nets.get(&name) {
-                Some(&(DesignRef::Port(_, p), _)) if n.is_port => Some(p),
-                _ => None,
-            };
-            nets.insert(name, (DesignRef::Net(module_id, n.id), port));
+        // Modules a path may pass through: those instantiated exactly once.
+        let mut uses = vec![0u32; design.modules.len()];
+        for inst in design.modules.iter().flat_map(|m| &m.instances) {
+            uses[inst.module_id.index()] += 1;
         }
         for net in &layout.nets {
-            let name = plain(&net.net_name);
-            let bus = name
-                .strip_suffix(']')
-                .and_then(|n| n.rsplit_once('['))
-                .map(|(base, _)| base);
-            let Some(&(rtl, port)) = nets.get(&name).or_else(|| bus.and_then(|b| nets.get(b)))
-            else {
+            let name = net.net_name.trim();
+            let found = scopes[&module_id]
+                .nets
+                .get(&plain(name))
+                .copied()
+                .or_else(|| {
+                    let (mut module, mut start) = (module_id, 0);
+                    for cut in cuts(name, divider) {
+                        let inst = *scopes[&module].insts.get(&plain(&name[start..cut]))?;
+                        module = design.module(module).instance(inst).module_id;
+                        if uses[module.index()] != 1 {
+                            return None;
+                        }
+                        scopes
+                            .entry(module)
+                            .or_insert_with(|| Scope::new(design, module));
+                        start = cut + step;
+                    }
+                    scopes[&module].bus(&plain(&name[start..]), layout.bus_bit_chars)
+                });
+            let Some((rtl, port)) = found else {
                 continue;
             };
-            let phys = PhysRef::Net(net.id);
-            map.link(phys, rtl);
-            // Schematic port pins select the port, so it finds the routed net too.
             if let Some(port) = port {
-                map.rtl_to_phys
-                    .entry(DesignRef::Port(module_id, port))
-                    .or_default()
-                    .push(phys);
+                map.port_of.insert(rtl, port);
             }
+            map.insert_phys(PhysRef::Net(net.id), rtl);
         }
         map
     }
@@ -109,7 +120,8 @@ impl CrossProbeMap {
         table.get(id as usize).copied().flatten().unwrap_or(own)
     }
 
-    /// Sets the RTL match of `phys`, replacing an earlier one.
+    /// Sets the RTL match of `phys` in both directions: a replaced match, and
+    /// the port of a replaced port net, no longer list `phys`.
     pub fn insert_phys(&mut self, phys: PhysRef, rtl: DesignRef) {
         let (table, id) = match phys {
             PhysRef::Component(id) => (&mut self.comp_to_rtl, id),
@@ -119,8 +131,28 @@ impl CrossProbeMap {
         if table.len() <= i {
             table.resize(i + 1, None);
         }
-        if table[i].replace(rtl).is_none() {
-            self.phys_count += 1;
+        match table[i].replace(rtl) {
+            Some(old) if old == rtl => return,
+            Some(old) => {
+                for key in [Some(old), self.port_of.get(&old).copied()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(list) = self.rtl_to_phys.get_mut(&key) {
+                        list.retain(|&p| p != phys);
+                        if list.is_empty() {
+                            self.rtl_to_phys.remove(&key);
+                        }
+                    }
+                }
+            }
+            None => self.phys_count += 1,
+        }
+        for key in [Some(rtl), self.port_of.get(&rtl).copied()]
+            .into_iter()
+            .flatten()
+        {
+            self.rtl_to_phys.entry(key).or_default().push(phys);
         }
     }
 
@@ -128,11 +160,68 @@ impl CrossProbeMap {
     pub fn phys_len(&self) -> usize {
         self.phys_count
     }
+}
 
-    fn link(&mut self, phys: PhysRef, rtl: DesignRef) {
-        self.insert_phys(phys, rtl);
-        self.rtl_to_phys.entry(rtl).or_default().push(phys);
+/// Names of one module's instances and nets, without escapes.
+struct Scope<'d> {
+    insts: HashMap<Cow<'d, str>, InstanceId>,
+    /// Each net, or port without a net of its name, with the port of a port net.
+    nets: HashMap<Cow<'d, str>, (DesignRef, Option<DesignRef>)>,
+}
+
+impl<'d> Scope<'d> {
+    fn new(design: &'d Design, id: ModuleId) -> Self {
+        let module = design.module(id);
+        let insts = module
+            .instances
+            .iter()
+            .map(|i| (plain(&i.name), i.id))
+            .collect();
+        // Ports go in first so a net of the same name replaces them; a port's
+        // net keeps the port it replaced.
+        let mut nets = HashMap::with_capacity(module.ports.len() + module.nets.len());
+        for p in &module.ports {
+            nets.insert(plain(&p.name), (DesignRef::Port(id, p.id), None));
+        }
+        for n in &module.nets {
+            let name = plain(&n.name);
+            let port = match nets.get(&name) {
+                Some(&(port @ DesignRef::Port(..), _)) if n.is_port => Some(port),
+                _ => None,
+            };
+            nets.insert(name, (DesignRef::Net(id, n.id), port));
+        }
+        Self { insts, nets }
     }
+
+    /// The net named `name`, or the nearest bus above it: each numeric bit
+    /// dropped from the end (`mem[3][0]`, then `mem[3]`, then `mem`).
+    fn bus(
+        &self,
+        mut name: &str,
+        (open, close): (char, char),
+    ) -> Option<(DesignRef, Option<DesignRef>)> {
+        loop {
+            if let Some(&hit) = self.nets.get(name) {
+                return Some(hit);
+            }
+            let (base, bit) = name.strip_suffix(close)?.rsplit_once(open)?;
+            if bit.is_empty() || !bit.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            name = base;
+        }
+    }
+}
+
+/// Byte offsets of the dividers in `name` that no backslash escapes.
+fn cuts(name: &str, divider: char) -> impl Iterator<Item = usize> + '_ {
+    let mut escaped = false;
+    name.char_indices().filter_map(move |(i, c)| {
+        let cut = c == divider && !escaped;
+        escaped = c == '\\' && !escaped;
+        cut.then_some(i)
+    })
 }
 
 /// Name with DEF/Verilog escapes removed (`\\u_alu`, `alu_result\\[0\\]`).

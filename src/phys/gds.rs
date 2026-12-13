@@ -52,7 +52,7 @@ const BGNEXTN: u8 = 0x30;
 const ENDEXTN: u8 = 0x31;
 
 pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    read_gds(path, top, pdk, true)
+    read_gds(path, top, PdkStack::from_preset(pdk), true)
 }
 
 /// `load_gds` without the per-cell indexes, for whole-layout export.
@@ -61,7 +61,26 @@ pub fn load_gds_unindexed(
     top: Option<&str>,
     pdk: PdkPreset,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, pdk, false)
+    read_gds(path, top, PdkStack::from_preset(pdk), false)
+}
+
+/// `load_gds` on a copy of `stack`, such as a `--layer-map`, so the file's
+/// unknown layers stay out of `stack`.
+pub fn load_gds_with_stack(
+    path: &Path,
+    top: Option<&str>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    read_gds(path, top, stack.clone(), true)
+}
+
+/// `load_gds_unindexed` on a copy of `stack`.
+pub fn load_gds_unindexed_with_stack(
+    path: &Path,
+    top: Option<&str>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    read_gds(path, top, stack.clone(), false)
 }
 
 /// A structure as read: its drawn shapes, its references by name, and how
@@ -101,8 +120,12 @@ struct Elem {
     angle: Option<f64>,
 }
 
-fn read_gds(path: &Path, top: Option<&str>, pdk: PdkPreset, index: bool) -> Result<PhysicalLayout> {
-    let mut stack = PdkStack::from_preset(pdk);
+fn read_gds(
+    path: &Path,
+    top: Option<&str>,
+    mut stack: PdkStack,
+    index: bool,
+) -> Result<PhysicalLayout> {
     let mut raw = File::open(path)
         .map_err(anyhow::Error::from)
         .and_then(|f| parse_gds(BufReader::new(f), &mut stack))
@@ -192,6 +215,8 @@ fn read_gds(path: &Path, top: Option<&str>, pdk: PdkPreset, index: bool) -> Resu
         cells,
         components,
         nets: Vec::new(),
+        divider_char: '/',
+        bus_bit_chars: ('[', ']'),
     })
 }
 

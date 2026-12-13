@@ -166,6 +166,11 @@ pub enum GateKind {
     Eq,
     Mem,
     Other,
+    Nand,
+    Nor,
+    Xnor,
+    /// Ordering and inequality comparisons: `<`, `<=`, `>`, `>=`, `!=`.
+    Cmp,
 }
 
 impl GateKind {
@@ -182,6 +187,10 @@ impl GateKind {
             GateKind::Eq => "==",
             GateKind::Mem => "MEM",
             GateKind::Other => "CELL",
+            GateKind::Nand => "NAND",
+            GateKind::Nor => "NOR",
+            GateKind::Xnor => "XNOR",
+            GateKind::Cmp => "CMP",
         }
     }
 }

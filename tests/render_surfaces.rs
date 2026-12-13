@@ -6,9 +6,9 @@ use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::Picker;
 use sililand::ir::{DesignRef, GateKind, InstanceId, ModuleId, NetId};
 use sililand::render::{
-    BoxSurface, BrailleSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceArg,
-    SurfaceKind, TerminalCaps, available_surfaces, create_surface, rasterize_scene, render_minimap,
-    resolve_surface,
+    BoxSurface, BrailleSurface, GfxSurface, HalfBlockSurface, MinimapCache, RenderSurface,
+    SurfaceArg, SurfaceKind, TerminalCaps, available_surfaces, create_surface, rasterize_scene,
+    render_minimap, resolve_surface,
 };
 use sililand::scene::{
     Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem,
@@ -966,11 +966,181 @@ fn kitty_sends_an_unchanged_frame_once() {
     assert!(transmits(s, panned, Some(DATA)));
     s.set_scene_generation(2);
     assert!(transmits(s, panned, Some(DATA)));
-    // Under an overlay every frame is sent, and the first clear frame too.
+}
+
+#[test]
+fn kitty_reuses_its_image_under_an_overlay_and_resends_a_covered_miss() {
+    let mut kitty = create_surface(SurfaceKind::Kitty, &caps(false, true, false)).unwrap();
+    let s = kitty.as_mut();
+    let (still, mut panned) = (Camera::default(), Camera::default());
+    panned.pan(1.0, 0.0);
+    s.set_scene_generation(1);
+    assert!(transmits(s, still, None));
+    // A cache hit under a modal: the terminal already holds the image.
     s.set_overlay_obscured(true);
-    assert!(transmits(s, panned, Some(DATA)));
-    assert!(transmits(s, panned, Some(DATA)));
+    assert!(
+        !transmits(s, still, None),
+        "hit under an overlay sent again"
+    );
+    // A miss under it is sent, but its transmit cell may be covered, so it
+    // is not kept: sent again while covered and on the first clear frame.
+    assert!(transmits(s, panned, None));
+    assert!(transmits(s, panned, None));
     s.set_overlay_obscured(false);
-    assert!(transmits(s, panned, Some(DATA)));
-    assert!(!transmits(s, panned, Some(DATA)));
+    assert!(transmits(s, panned, None));
+    assert!(!transmits(s, panned, None));
+}
+
+/// The Kitty image id an `a=T` transmission in `symbol` sends, if any.
+fn sent_id(symbol: &str) -> Option<u32> {
+    const INTRO: &str = "\x1b_Gq=2,i=";
+    let rest = &symbol[symbol.find(INTRO)? + INTRO.len()..];
+    let (id, rest) = rest.split_once(',')?;
+    rest.starts_with("a=T").then(|| id.parse().unwrap())
+}
+
+/// Renders one frame of the fixture at `area` into a 40×14 buffer.
+fn frame_at(surface: &mut dyn RenderSurface, area: Rect) -> Buffer {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 40, 14));
+    surface.render(&fixture(), &Camera::default(), None, area, &mut buf);
+    buf
+}
+
+#[test]
+fn kitty_deletes_a_replaced_image_id_before_sending_the_new_one() {
+    for in_tmux in [false, true] {
+        let mut kitty = create_surface(SurfaceKind::Kitty, &caps(in_tmux, true, false)).unwrap();
+        let s = kitty.as_mut();
+        s.set_scene_generation(1);
+        let (a, b, c) = (
+            Rect::new(0, 0, 30, 10),
+            Rect::new(4, 2, 30, 10),
+            Rect::new(6, 3, 30, 10),
+        );
+        let first = frame_at(s, a)[(0, 0)].symbol().to_string();
+        let old = sent_id(&first).expect("first frame transmits");
+        assert!(!first.contains("a=d"), "nothing to delete yet: {first:?}");
+
+        // The canvas origin moved (sidebar, split): a new id replaces the old.
+        let moved = frame_at(s, b)[(4, 2)].symbol().to_string();
+        let new = sent_id(&moved).expect("moved frame transmits");
+        assert_ne!(new, old);
+        let delete = if in_tmux {
+            format!("\x1bPtmux;\x1b\x1b_Ga=d,d=I,i={old},q=2\x1b\x1b\\\x1b\\")
+        } else {
+            format!("\x1b_Ga=d,d=I,i={old},q=2\x1b\\")
+        };
+        let at = moved.find(&delete).unwrap_or_else(|| panic!("{moved:?}"));
+        assert!(at < moved.find(",a=T").unwrap(), "delete after a=T");
+        assert!(
+            !frame_at(s, b)[(4, 2)].symbol().contains("a=d"),
+            "deleted twice"
+        );
+
+        // Under an overlay the delete may be covered: it goes out again until
+        // a clear frame carries it.
+        s.set_overlay_obscured(true);
+        for _ in 0..2 {
+            let covered = frame_at(s, c)[(6, 3)].symbol().to_string();
+            assert!(
+                covered.contains(&format!("a=d,d=I,i={new},")),
+                "{covered:?}"
+            );
+        }
+        s.set_overlay_obscured(false);
+        let clear = frame_at(s, c)[(6, 3)].symbol().to_string();
+        assert!(clear.contains(&format!("a=d,d=I,i={new},")) && sent_id(&clear).is_some());
+        assert!(!frame_at(s, c)[(6, 3)].symbol().contains("_G"));
+
+        // `clear_graphics` takes the shown id along: the next frame sends
+        // the image again with nothing left to delete.
+        s.clear_graphics();
+        let reopened = frame_at(s, a)[(0, 0)].symbol().to_string();
+        assert!(
+            sent_id(&reopened).is_some() && !reopened.contains("a=d"),
+            "{reopened:?}"
+        );
+    }
+}
+
+#[test]
+fn sixel_redraws_its_origin_once_when_an_overlay_closes() {
+    use ratatui::widgets::{Clear, Paragraph, Widget};
+    let mut sixel = create_surface(SurfaceKind::Sixel, &caps(false, false, true)).unwrap();
+    let s = sixel.as_mut();
+    s.set_scene_generation(1);
+    let area = Rect::new(0, 0, 30, 10);
+    let frame = |s: &mut dyn RenderSurface, modal: bool| {
+        s.set_overlay_obscured(modal);
+        let mut buf = frame_at(s, area);
+        if modal {
+            // A modal that leaves the image's origin cell alone.
+            let popup = Rect::new(8, 3, 14, 4);
+            Clear.render(popup, &mut buf);
+            Paragraph::new("modal").render(popup, &mut buf);
+        }
+        buf
+    };
+    let open = frame(s, false);
+    assert!(open.diff(&frame(s, false)).is_empty());
+    let covered = frame(s, true);
+    assert!(!open.diff(&covered).is_empty());
+    let closed = frame(s, false);
+    // The cells under the modal are Skip; only the origin brings them back.
+    let restore = covered.diff(&closed);
+    assert_eq!(restore.len(), 1, "{restore:?}");
+    assert_eq!((restore[0].0, restore[0].1), (0, 0));
+    assert!(restore[0].2.symbol().contains("\x1bP"));
+    assert!(
+        closed.diff(&frame(s, false)).is_empty(),
+        "origin sent twice"
+    );
+}
+
+#[test]
+fn a_zero_font_side_falls_back_to_8_by_16() {
+    #[allow(deprecated)]
+    let picker = |w, h| Picker::from_fontsize(ratatui_image::FontSize::new(w, h));
+    for ((w, h), pixels) in [
+        ((0, 20), "s=240,v=160,"),
+        ((10, 0), "s=240,v=160,"),
+        ((10, 20), "s=300,v=200,"),
+    ] {
+        let mut kitty = GfxSurface::new(SurfaceKind::Kitty, &picker(w, h), false);
+        let buf = draw(&mut kitty, &fixture(), Camera::default(), None, 30, 10);
+        let sent = buf[(0, 0)].symbol();
+        assert!(sent.contains(pixels), "({w}, {h}): {}", &sent[..80]);
+    }
+}
+
+#[test]
+fn text_surface_args_skip_the_terminal_query() {
+    for arg in [SurfaceArg::Box, SurfaceArg::Braille, SurfaceArg::HalfBlock] {
+        let caps = TerminalCaps::for_surface(arg);
+        assert!(
+            !caps.kitty && !caps.sixel && caps.picker.is_none(),
+            "{arg:?}"
+        );
+        assert_eq!(caps.in_tmux, std::env::var_os("TMUX").is_some());
+    }
+}
+
+#[test]
+fn graphics_need_the_picker_as_well_as_the_reported_protocol() {
+    let no_picker = TerminalCaps {
+        picker: None,
+        ..caps(false, true, true)
+    };
+    assert_eq!(
+        available_surfaces(&no_picker),
+        [
+            SurfaceKind::Box,
+            SurfaceKind::Braille,
+            SurfaceKind::HalfBlock
+        ]
+    );
+    assert_eq!(resolved(SurfaceArg::Auto, &no_picker), SurfaceKind::Box);
+    for kind in [SurfaceKind::Kitty, SurfaceKind::Sixel] {
+        assert!(create_surface(kind, &no_picker).is_err());
+    }
 }
