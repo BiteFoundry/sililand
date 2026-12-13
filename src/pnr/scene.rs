@@ -22,8 +22,24 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
             .expect("default P&R layer")
             .color
     };
+    let (die_color, label_color) = (color(LayerId::DIE), color(LayerId::PNR_LABELS));
+    let (via_color, pin_color) = (color(LayerId::VIAS), color(LayerId::PINS));
+    let metal_colors = METALS.map(color);
     let mut scene = Scene::new(netlist.module_id, netlist.module_name.clone());
-    scene.layers = layers.clone();
+    scene.layers = layers;
+    let wires = match &frame.routing {
+        None => netlist
+            .nets
+            .iter()
+            .map(|n| n.terminals.len().saturating_sub(1))
+            .sum(),
+        Some(r) => {
+            r.congestion.iter().filter(|&&c| c > 0).count() + r.segments.len() + r.vias.len()
+        }
+    };
+    scene.items.reserve(
+        2 + 2 * fp.row_ys.len() + 3 * netlist.cells.len() + wires + 2 * netlist.pins.len(),
+    );
     let mut add = |layer: LayerId, design_ref: Option<DesignRef>, primitive: Primitive| {
         scene.push(SceneItem {
             layer,
@@ -31,22 +47,18 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
             primitive,
         });
     };
-    let label = |x: f64, y: f64, text: &str, anchor: Anchor| Primitive::Label {
+    let label = |x: f64, y: f64, text: SmolStr, anchor: Anchor| Primitive::Label {
         pos: Point::new(x, y),
-        text: SmolStr::new(text),
+        text,
         anchor,
-        color: color(LayerId::PNR_LABELS),
+        color: label_color,
     };
 
     let (w, h) = (fp.die_w, fp.die_h);
     add(
         LayerId::DIE,
         None,
-        line(
-            &[(0, 0), (w, 0), (w, h), (0, h), (0, 0)],
-            color(LayerId::DIE),
-            false,
-        ),
+        line(&[(0, 0), (w, 0), (w, h), (0, h), (0, 0)], die_color, false),
     );
     let (x0, y0) = (fp.core_x, fp.core_y);
     let (x1, y1) = (x0 + fp.core_w, y0 + fp.core_h);
@@ -83,28 +95,35 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
         add(
             LayerId::PNR_LABELS,
             None,
-            label(cx, cy - 1.0, &cell.name, Anchor::Center),
+            label(cx, cy - 1.0, cell.name.clone(), Anchor::Center),
         );
         add(
             LayerId::PNR_LABELS,
             None,
-            label(cx, cy, cell.template.label(), Anchor::Center),
+            label(
+                cx,
+                cy,
+                SmolStr::new_static(cell.template.label()),
+                Anchor::Center,
+            ),
         );
     }
 
     match &frame.routing {
         None => {
             for net in &netlist.nets {
-                let pts: Vec<(i32, i32)> = net
+                let mut ends = net
                     .terminals
                     .iter()
-                    .map(|&t| terminal_pos(t, fp, &frame.placement))
-                    .collect();
-                for &p in pts.iter().skip(1) {
+                    .map(|&t| terminal_pos(t, fp, &frame.placement));
+                let Some(first) = ends.next() else {
+                    continue;
+                };
+                for p in ends {
                     add(
                         LayerId::METAL1,
                         Some(net.design_ref),
-                        line(&[pts[0], p], FLYLINE, net.is_bus),
+                        line(&[first, p], FLYLINE, net.is_bus),
                     );
                 }
             }
@@ -137,11 +156,15 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
             }
             for s in &routing.segments {
                 let net = &netlist.nets[s.net];
-                let layer = METALS[s.layer as usize];
+                let layer = s.layer as usize;
                 add(
-                    layer,
+                    METALS[layer],
                     Some(net.design_ref),
-                    line(&[(s.x0, s.y0), (s.x1, s.y1)], color(layer), net.is_bus),
+                    line(
+                        &[(s.x0, s.y0), (s.x1, s.y1)],
+                        metal_colors[layer],
+                        net.is_bus,
+                    ),
                 );
             }
             for v in &routing.vias {
@@ -151,7 +174,7 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
                     Primitive::Marker {
                         pos: pt(v.x, v.y),
                         kind: MarkerKind::Via,
-                        color: color(LayerId::VIAS),
+                        color: via_color,
                     },
                 );
             }
@@ -170,7 +193,7 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
             Primitive::Marker {
                 pos: pt(x, y),
                 kind,
-                color: color(LayerId::PINS),
+                color: pin_color,
             },
         );
         let ((lx, ly), anchor) = if x == 0 {
@@ -185,7 +208,7 @@ pub fn frame_to_scene(netlist: &PnrNetlist, fp: &Floorplan, frame: &PnrFrame) ->
         add(
             LayerId::PNR_LABELS,
             None,
-            label(f64::from(lx), f64::from(ly), &pin.name, anchor),
+            label(f64::from(lx), f64::from(ly), pin.name.clone(), anchor),
         );
     }
     scene

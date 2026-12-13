@@ -1,27 +1,25 @@
 //! Extracts the placeable cells, fixed I/O pins and routable nets of one module.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use smol_str::{SmolStr, format_smolstr};
 
-use crate::ir::{Design, DesignRef, ModuleId, NetId, PortDir};
+use crate::ir::{Design, DesignRef, ModuleId, NetId, Port, PortDir};
 use crate::pnr::cell_lib::{ROW_H, assign_template, fit_width, pin_offset, template_for};
 use crate::pnr::{CellKind, PnrCell, PnrNet, PnrNetlist, PnrPin, Terminal};
 use crate::scene::Rgba;
 
-type NetTerminals = BTreeMap<NetId, Vec<Terminal>>;
+/// Terminals of every net of the module, indexed by `NetId`.
+type NetTerminals = Vec<Vec<Terminal>>;
 
 pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
     let module = design.module(module_id);
-    let mut terminals = NetTerminals::new();
+    let mut terminals: NetTerminals = vec![Vec::new(); module.nets.len()];
 
     let mut pins = Vec::with_capacity(module.ports.len());
     for (pin_idx, port) in module.ports.iter().enumerate() {
-        if let Some(net) = module.find_net(&port.name) {
-            terminals
-                .entry(net)
-                .or_default()
-                .push(Terminal::IoPin { pin_idx });
+        if let Some(net) = port.net_id.or_else(|| module.find_net(&port.name)) {
+            terminals[net.index()].push(Terminal::IoPin { pin_idx });
         }
         pins.push(PnrPin {
             name: port.name.clone(),
@@ -31,13 +29,24 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
     }
 
     let mut cells = Vec::with_capacity(module.instances.len() + module.assigns.len());
+    // Ports of each child module by name; the first port wins a repeated name.
+    let mut child_ports: HashMap<ModuleId, HashMap<&str, &Port>> = HashMap::new();
+    // (child port, is_output, net) for every connected net, in child port order.
+    let mut ends = Vec::new();
     for inst in &module.instances {
         let child = design.module(inst.module_id);
-        // (child port, is_output, net) for every connected net, in child port order.
-        let mut ends = Vec::new();
+        let by_name = child_ports.entry(inst.module_id).or_insert_with(|| {
+            child
+                .ports
+                .iter()
+                .rev()
+                .map(|p| (p.name.as_str(), p))
+                .collect()
+        });
+        ends.clear();
         for conn in &inst.connections {
             let port = match &conn.port_name {
-                Some(name) => child.ports.iter().find(|p| p.name == *name),
+                Some(name) => by_name.get(name.as_str()).copied(),
                 None => child.ports.get(conn.port_index),
             };
             let Some(port) = port else { continue };
@@ -45,7 +54,6 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
             ends.extend(conn.net_ids.iter().map(|&net| (port.id, is_output, net)));
         }
         ends.sort_by_key(|&(port, _, _)| port);
-        let ends = ends.into_iter().map(|(_, is_output, net)| (is_output, net));
         let template = template_for(child.kind, child.ports.len());
         let design_ref = DesignRef::Instance(module_id, inst.id);
         let cell = add_cell(
@@ -54,7 +62,7 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
             inst.name.clone(),
             template,
             design_ref,
-            ends,
+            ends.iter().map(|&(_, is_output, net)| (is_output, net)),
         );
         cells.push(cell);
     }
@@ -83,16 +91,14 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
 
     let nets = terminals
         .into_iter()
-        .filter(|(_, t)| t.len() >= 2)
-        .map(|(id, terminals)| {
-            let net = module.net(id);
-            PnrNet {
-                original_net: id,
-                name: net.name.clone(),
-                is_bus: net.is_bus(),
-                design_ref: DesignRef::Net(module_id, id),
-                terminals,
-            }
+        .zip(&module.nets)
+        .filter(|(t, _)| t.len() >= 2)
+        .map(|(terminals, net)| PnrNet {
+            original_net: net.id,
+            name: net.name.clone(),
+            is_bus: net.is_bus(),
+            design_ref: DesignRef::Net(module_id, net.id),
+            terminals,
         })
         .collect();
 
@@ -109,7 +115,7 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
 /// from `ends` (is_output, net) in slot order, and records each pin as a
 /// terminal of its net.
 fn add_cell(
-    terminals: &mut NetTerminals,
+    terminals: &mut [Vec<Terminal>],
     cell_idx: usize,
     name: SmolStr,
     (template, width, color): (CellKind, i32, Rgba),
@@ -127,7 +133,7 @@ fn add_cell(
     for (side, nets) in sides.iter().enumerate() {
         for (slot, &net) in nets.iter().enumerate() {
             let (offset_x, offset_y) = pin_offset(width, ROW_H, slot, side == 1);
-            terminals.entry(net).or_default().push(Terminal::CellPin {
+            terminals[net.index()].push(Terminal::CellPin {
                 cell_idx,
                 offset_x,
                 offset_y,
