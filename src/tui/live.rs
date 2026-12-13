@@ -10,15 +10,16 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use crossterm::event::KeyCode;
 use smol_str::SmolStr;
 
 use super::app::{App, ref_levels};
 use crate::ir::{Design, DesignRef, ModuleId};
+use crate::phys::flow::load_stage;
 use crate::phys::{
     CrossProbeMap, FlowConfig, FlowEvent, FlowHandle, FlowRun, FlowSnapshot, FlowStage, FlowTool,
-    PhysicalLayout, SharedLog,
+    LefLibrary, PdkPreset, PdkStack, PhysicalLayout, SharedLog,
 };
 use crate::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist};
 use crate::render::{HalfBlockSurface, RenderSurface, TerminalCaps};
@@ -152,10 +153,12 @@ impl App {
         self.pnr.as_ref().map(|s| s.cursor)
     }
 
-    /// Whether the event loop should wake without input: the P&R view is
-    /// receiving or playing frames.
+    /// Whether the event loop should wake without input: a flow runs or reads
+    /// a stage back, or the P&R view is receiving or playing frames.
     pub fn needs_tick(&self) -> bool {
-        self.flow.as_ref().is_some_and(|f| f.running)
+        self.flow
+            .as_ref()
+            .is_some_and(|f| f.running || f.reload.is_some())
             || (self.pnr_shown()
                 && self
                     .pnr
@@ -271,11 +274,23 @@ impl App {
 }
 
 /// One stage of a flow run. The stage on screen lends its layout to
-/// [`App::phys`], so no layout is ever copied.
+/// [`App::phys`], so no layout is ever copied, and at most one other stage
+/// keeps its layout: the others read theirs again when shown.
 pub struct FlowStageEntry {
     pub stage: FlowStage,
     pub path: PathBuf,
     pub layout: Option<PhysicalLayout>,
+    /// Outputs of this stage received so far, to tell a read of an older one.
+    version: u64,
+}
+
+/// A stage being read again for `[` / `]`: shown once read, if it is still
+/// the latest stage asked for and still the same output.
+struct Reload {
+    stage: FlowStage,
+    path: PathBuf,
+    version: u64,
+    rx: Receiver<Result<PhysicalLayout>>,
 }
 
 /// A LibreLane / OpenROAD run streaming its stages into the Layout or Split view.
@@ -297,6 +312,26 @@ pub struct FlowSession {
     _handle: FlowHandle,
     /// Visibility and opacity by layer name, carried from stage to stage.
     layer_prefs: HashMap<SmolStr, (bool, u8)>,
+    /// How stage outputs are read, for reading one again.
+    lef: Option<Arc<LefLibrary>>,
+    pdk: PdkPreset,
+    layer_stack: Option<PdkStack>,
+    reload: Option<Reload>,
+}
+
+impl FlowSession {
+    fn index(&self, stage: FlowStage) -> usize {
+        self.stages
+            .binary_search_by_key(&stage, |e| e.stage)
+            .expect("stages stay once they arrive")
+    }
+
+    /// Drops the layout kept off screen, before another takes its place.
+    fn evict(&mut self) {
+        for entry in &mut self.stages {
+            entry.layout = None;
+        }
+    }
 }
 
 impl App {
@@ -335,6 +370,10 @@ impl App {
             rx: run.events,
             _handle: run.handle,
             layer_prefs: HashMap::new(),
+            lef: run.lef,
+            pdk: run.pdk,
+            layer_stack: run.layer_stack,
+            reload: None,
         });
         let mode = if app.design.is_some() {
             ViewMode::Split
@@ -350,28 +389,77 @@ impl App {
     }
 
     /// Takes the stages, log lines and the end of the run sent since the last
-    /// tick; returns whether there were any.
+    /// tick, and a stage read again; returns whether there were any.
     fn receive_flow(&mut self) -> bool {
         let Some(flow) = &mut self.flow else {
             return false;
         };
         let log_gen = flow.log.lock().map_or(flow.log_seen, |log| log.log_gen);
-        let logged = std::mem::replace(&mut flow.log_seen, log_gen) != log_gen;
-        let events: Vec<FlowEvent> = flow.rx.try_iter().collect();
-        let changed = logged || !events.is_empty();
-        for event in events {
+        let mut changed = std::mem::replace(&mut flow.log_seen, log_gen) != log_gen;
+        // One at a time: each stage is filed before the next is taken.
+        loop {
+            let flow = self.flow.as_mut().expect("a flow is running");
+            let event = match flow.rx.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                // A run says how it ended before it hangs up.
+                Err(TryRecvError::Disconnected) => {
+                    if flow.running {
+                        flow.running = false;
+                        let exe = flow.tool.exe();
+                        flow.error = Some(format!("{exe}: the run stopped without an outcome"));
+                        changed = true;
+                    }
+                    break;
+                }
+            };
+            changed = true;
             match event {
                 FlowEvent::Stage(snapshot) => self.add_stage(snapshot),
-                FlowEvent::Done | FlowEvent::Failed(_) => {
-                    let flow = self.flow.as_mut().expect("a flow sent it");
+                FlowEvent::Done => flow.running = false,
+                FlowEvent::Failed(err) => {
                     flow.running = false;
-                    if let FlowEvent::Failed(err) = event {
-                        flow.error = Some(err);
-                    }
+                    flow.error = Some(err);
                 }
             }
         }
-        changed
+        self.receive_reload() || changed
+    }
+
+    /// Shows the stage read again once it is read, if it is still the one
+    /// asked for last and its output has not changed since; on failure, the
+    /// stage on screen stays and the status line says why.
+    fn receive_reload(&mut self) -> bool {
+        let Some(flow) = &mut self.flow else {
+            return false;
+        };
+        let Some(reload) = &flow.reload else {
+            return false;
+        };
+        let read = match reload.rx.try_recv() {
+            Ok(read) => read,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err(anyhow!("the read stopped")),
+        };
+        let reload = flow.reload.take().expect("a read is waiting");
+        let index = flow.index(reload.stage);
+        let entry = &flow.stages[index];
+        let current = (&entry.path, entry.version) == (&reload.path, reload.version);
+        match read {
+            Ok(layout) if current => {
+                flow.evict();
+                flow.stages[index].layout = Some(layout);
+                flow.follow = index == flow.stages.len() - 1;
+                self.status.clear();
+                self.show_stage(index);
+            }
+            // A newer output of the stage arrived meanwhile.
+            Ok(_) => self.goto_stage(index),
+            Err(err) => {
+                self.status = format!("{} did not load: {err:#}", reload.path.display());
+            }
+        }
+        true
     }
 
     /// Files a stage output: a newer output of the stage on screen replaces
@@ -384,57 +472,96 @@ impl App {
         } = snapshot;
         let shown = self.phys.is_some();
         let flow = self.flow.as_mut().expect("stages arrive for a flow");
-        match flow.stages.binary_search_by_key(&stage, |e| e.stage) {
-            Ok(i) if shown && i == flow.cursor => {
-                flow.stages[i].path = path;
-                self.put_layout(layout);
-                return;
-            }
+        let i = match flow.stages.binary_search_by_key(&stage, |e| e.stage) {
             Ok(i) => {
-                flow.stages[i].path = path;
-                flow.stages[i].layout = Some(layout);
+                let entry = &mut flow.stages[i];
+                entry.path = path;
+                entry.version += 1;
+                if shown && i == flow.cursor {
+                    self.put_layout(layout);
+                    return;
+                }
+                i
             }
             Err(i) => {
-                let layout = Some(layout);
-                flow.stages.insert(
-                    i,
-                    FlowStageEntry {
-                        stage,
-                        path,
-                        layout,
-                    },
-                );
+                let entry = FlowStageEntry {
+                    stage,
+                    path,
+                    layout: None,
+                    version: 0,
+                };
+                flow.stages.insert(i, entry);
                 if shown && i <= flow.cursor {
                     flow.cursor += 1;
                 }
+                i
             }
-        }
+        };
+        // The newest output takes the one place off screen.
+        flow.evict();
+        flow.stages[i].layout = Some(layout);
         let last = flow.stages.len() - 1;
         if !shown || (flow.follow && flow.cursor != last) {
             self.show_stage(last);
         }
     }
 
-    /// `[` / `]` on a flow's layout: the previous or next stage. Stepping back
-    /// stays put as stages arrive; the last stage follows the run again.
+    /// `[` / `]` on a flow's layout: the previous or next stage, counted from
+    /// the one still being read, if any. Stepping back stays put as stages
+    /// arrive; the last stage follows the run again.
     pub(super) fn step_stage(&mut self, forward: bool) {
-        let Some(flow) = &mut self.flow else { return };
+        let Some(flow) = &self.flow else { return };
         if self.phys.is_none() {
             return;
         }
+        let from = flow
+            .reload
+            .as_ref()
+            .map_or(flow.cursor, |r| flow.index(r.stage));
         let last = flow.stages.len() - 1;
         let index = if forward {
-            (flow.cursor + 1).min(last)
+            (from + 1).min(last)
         } else {
-            flow.cursor.saturating_sub(1)
+            from.saturating_sub(1)
         };
-        flow.follow = index == last;
-        if index != flow.cursor {
-            self.show_stage(index);
-        }
+        self.goto_stage(index);
     }
 
-    /// Swaps the layout of stage `index` with the one on screen.
+    /// Shows stage `index` at once when its layout is at hand; otherwise
+    /// reads its output on a thread and shows it once read, the stage on
+    /// screen, its cursor and following the run staying until then.
+    fn goto_stage(&mut self, index: usize) {
+        let flow = self.flow.as_mut().expect("stages belong to a flow");
+        let entry = &flow.stages[index];
+        if flow.reload.as_ref().is_some_and(|r| r.stage == entry.stage) {
+            return;
+        }
+        flow.reload = None;
+        if index == flow.cursor || entry.layout.is_some() {
+            flow.follow = index == flow.stages.len() - 1;
+            if index != flow.cursor {
+                self.show_stage(index);
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let path = entry.path.clone();
+        let (lef, pdk, stack) = (flow.lef.clone(), flow.pdk, flow.layer_stack.clone());
+        let read = path.clone();
+        thread::spawn(move || {
+            let _ = tx.send(load_stage(&read, lef.as_deref(), pdk, stack.as_ref()));
+        });
+        self.status = format!("Loading {}", path.display());
+        flow.reload = Some(Reload {
+            stage: entry.stage,
+            path,
+            version: entry.version,
+            rx,
+        });
+    }
+
+    /// Swaps the layout of stage `index` with the one on screen, which then
+    /// is the one kept off screen.
     fn show_stage(&mut self, index: usize) {
         let flow = self.flow.as_mut().expect("stages belong to a flow");
         let layout = flow.stages[index]

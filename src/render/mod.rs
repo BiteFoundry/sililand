@@ -152,22 +152,26 @@ impl TerminalCaps {
             SurfaceArg::Auto | SurfaceArg::Kitty | SurfaceArg::Sixel => Self::probe(),
         }
     }
+
+    /// Whether `kind` opens here: Kitty and Sixel need the reported protocol
+    /// and the picker's cell size.
+    fn shows(&self, kind: SurfaceKind) -> bool {
+        let reported = match kind {
+            SurfaceKind::Kitty => self.kitty,
+            SurfaceKind::Sixel => self.sixel,
+            SurfaceKind::Box | SurfaceKind::Braille | SurfaceKind::HalfBlock => return true,
+        };
+        reported && self.picker.is_some()
+    }
 }
 
 /// Surfaces this terminal can show, in `g` cycling order.
 pub fn available_surfaces(caps: &TerminalCaps) -> Vec<SurfaceKind> {
-    let mut kinds = vec![
-        SurfaceKind::Box,
-        SurfaceKind::Braille,
-        SurfaceKind::HalfBlock,
-    ];
-    if caps.kitty {
-        kinds.push(SurfaceKind::Kitty);
-    }
-    if caps.sixel {
-        kinds.push(SurfaceKind::Sixel);
-    }
-    kinds
+    use SurfaceKind::*;
+    [Box, Braille, HalfBlock, Kitty, Sixel]
+        .into_iter()
+        .filter(|&kind| caps.shows(kind))
+        .collect()
 }
 
 /// The surface for `--surface`. `Auto` picks Kitty, then Sixel, outside
@@ -176,8 +180,8 @@ pub fn available_surfaces(caps: &TerminalCaps) -> Vec<SurfaceKind> {
 pub fn resolve_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<dyn RenderSurface>> {
     let kind = match arg {
         SurfaceArg::Auto if caps.in_tmux => SurfaceKind::Box,
-        SurfaceArg::Auto if caps.kitty && caps.picker.is_some() => SurfaceKind::Kitty,
-        SurfaceArg::Auto if caps.sixel && caps.picker.is_some() => SurfaceKind::Sixel,
+        SurfaceArg::Auto if caps.shows(SurfaceKind::Kitty) => SurfaceKind::Kitty,
+        SurfaceArg::Auto if caps.shows(SurfaceKind::Sixel) => SurfaceKind::Sixel,
         SurfaceArg::Auto | SurfaceArg::Box => SurfaceKind::Box,
         SurfaceArg::Braille => SurfaceKind::Braille,
         SurfaceArg::HalfBlock => SurfaceKind::HalfBlock,
@@ -194,19 +198,14 @@ pub fn create_surface(kind: SurfaceKind, caps: &TerminalCaps) -> Result<Box<dyn 
         SurfaceKind::Box => Box::<BoxSurface>::default(),
         SurfaceKind::Braille => Box::<BrailleSurface>::default(),
         SurfaceKind::HalfBlock => Box::<HalfBlockSurface>::default(),
-        SurfaceKind::Kitty | SurfaceKind::Sixel => {
-            let reported = if kind == SurfaceKind::Kitty {
-                caps.kitty
-            } else {
-                caps.sixel
-            };
-            match &caps.picker {
-                Some(picker) if reported => Box::new(GfxSurface::new(kind, picker, caps.in_tmux)),
-                _ => bail!(
-                    "this terminal did not report {} graphics support; run again with `--surface box`",
-                    kind.label()
-                ),
+        SurfaceKind::Kitty | SurfaceKind::Sixel => match &caps.picker {
+            Some(picker) if caps.shows(kind) => {
+                Box::new(GfxSurface::new(kind, picker, caps.in_tmux))
             }
-        }
+            _ => bail!(
+                "this terminal did not report {} graphics support; run again with `--surface box`",
+                kind.label()
+            ),
+        },
     })
 }

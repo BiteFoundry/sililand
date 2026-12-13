@@ -9,6 +9,11 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::mpsc;
+#[cfg(unix)]
+use std::sync::mpsc::RecvTimeoutError;
+#[cfg(unix)]
+use std::thread;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -19,7 +24,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 #[cfg(unix)]
 use sililand::ir::{Design, DesignRef};
-use sililand::phys::{FlowConfig, FlowStage, FlowTool, PdkPreset};
+use sililand::phys::{FlowConfig, FlowEvent, FlowRun, FlowStage, FlowTool, PdkPreset};
+use sililand::render::{HalfBlockSurface, TerminalCaps};
 #[cfg(unix)]
 use sililand::scene::{Aabb, Camera};
 #[cfg(unix)]
@@ -77,9 +83,8 @@ publish() {{ mkdir -p "$R/$1"; printf '{{"def": "%s", "gds": %s, "metrics": {{}}
     );
 }
 
-/// Compiles the Rust program `src` to `bin/name.exe`: `Command::new(name)`
-/// finds an `.exe` on PATH, not a script.
-#[cfg(windows)]
+/// Compiles the Rust program `src` to `bin/name` (`name.exe` on Windows,
+/// where `Command::new(name)` finds an `.exe` on PATH, not a script).
 fn exe(bin: &Path, name: &str, src: &str) {
     use std::io::Write;
     use std::process::Stdio;
@@ -87,7 +92,7 @@ fn exe(bin: &Path, name: &str, src: &str) {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let mut rustc = Command::new(rustc)
         .args(["--edition=2021", "--crate-name", name, "-o"])
-        .arg(bin.join(format!("{name}.exe")))
+        .arg(bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
         .arg("-")
         .stdin(Stdio::piped())
         .spawn()
@@ -124,11 +129,79 @@ fn path_with(bin: &Path) -> OsString {
 }
 
 /// `path` canonical as the tool is given it: without the `\\?\` prefix.
-#[cfg(windows)]
 fn plain(path: &Path) -> String {
     let path = path.canonicalize().unwrap().display().to_string();
     path.strip_prefix(r"\\?\")
         .map_or(path.clone(), str::to_string)
+}
+
+/// A fake tool for either OS that records its arguments next to its last one
+/// (`args`) and follows `STEPS` in its run folder: `put NAME FROM` publishes
+/// a copy of FROM as NAME through a `.tmp` name, `step STEP FROM` publishes
+/// it into a LibreLane step folder with the `state_out.json` that names it,
+/// `sleep MS`, and `wait FILE` until FILE appears next to its last argument.
+const FAKE_TOOL: &str = r##"
+use std::{env, fs, path::{Path, PathBuf}, thread::sleep, time::Duration};
+const STEPS: &[&str] = &@STEPS@;
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let here = Path::new(args.last().unwrap()).parent().unwrap().to_path_buf();
+    fs::write(here.join("args"), args.join("\n")).unwrap();
+    let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| PathBuf::from(&args[i + 1]));
+    let run = env::var_os("SILILAND_RUN_DIR")
+        .map(PathBuf::from)
+        .or_else(|| after("--force-run-dir"))
+        .or_else(|| after("--run-tag").map(|tag| here.join("runs").join(tag)))
+        .unwrap();
+    let publish = |from: &str, to: &Path| {
+        let tmp = to.with_extension("tmp");
+        fs::copy(from, &tmp).unwrap();
+        fs::rename(&tmp, to).unwrap();
+    };
+    for step in STEPS {
+        let w: Vec<&str> = step.splitn(3, ' ').collect();
+        match w[0] {
+            "sleep" => sleep(Duration::from_millis(w[1].parse().unwrap())),
+            "put" => publish(w[2], &run.join(w[1])),
+            "step" => {
+                let dir = run.join(w[1]);
+                fs::create_dir_all(&dir).unwrap();
+                let ext = Path::new(w[2]).extension().unwrap().to_str().unwrap();
+                publish(w[2], &dir.join(format!("out.{ext}")));
+                let view = if ext == "def" { "def" } else { "gds" };
+                fs::write(dir.join("state.tmp"), format!("{{\"{view}\": \"out.{ext}\"}}")).unwrap();
+                fs::rename(dir.join("state.tmp"), dir.join("state_out.json")).unwrap();
+            }
+            "wait" => while !here.join(w[1]).exists() {
+                sleep(Duration::from_millis(20));
+            },
+            other => panic!("unknown step {other}"),
+        }
+    }
+}
+"##;
+
+fn fake_tool(bin: &Path, name: &str, steps: &[String]) {
+    exe(
+        bin,
+        name,
+        &FAKE_TOOL.replace("@STEPS@", &format!("{steps:?}")),
+    );
+}
+
+/// Layouts the viewer holds: the one on screen and those kept off screen.
+fn resident(app: &App) -> usize {
+    let flow = app.flow().unwrap();
+    let kept = flow.stages.iter().filter(|e| e.layout.is_some()).count();
+    kept + usize::from(app.phys.is_some())
+}
+
+/// Why `FlowRun::start` refused `config`.
+fn refusal(config: FlowConfig) -> String {
+    match FlowRun::start(config) {
+        Ok(_) => panic!("the run started"),
+        Err(err) => format!("{err:#}"),
+    }
 }
 
 fn config(tool: FlowTool, input: PathBuf, run_dir: Option<PathBuf>, bin: &Path) -> FlowConfig {
@@ -685,9 +758,12 @@ echo "[librelane] Flow complete."
     let screen = h.draw();
     assert!(screen.contains("[Flow: Done | Floorplan 1/4]"), "{screen}");
 
-    // ] to the route DEF: a physical-only net (VDD) is selected there.
+    // ] ] to the route DEF: both stages were let go, so the latest one asked
+    // for is read again, and a physical-only net (VDD) is selected there.
     h.key(']');
     h.key(']');
+    assert_eq!(h.app.flow().unwrap().cursor, 0, "on screen once read");
+    h.tick_until("the route DEF", |app| app.flow().unwrap().cursor == 2);
     let vdd = |h: &Harness| {
         let phys = h.app.phys.as_ref().unwrap();
         phys.nets.iter().find(|n| n.net_name == "VDD").map(|n| n.id)
@@ -698,7 +774,9 @@ echo "[librelane] Flow complete."
 
     // ] to the GDS, which has no VDD net: the selection clears, nothing
     // panics, and the last stage follows the run again.
-    let screen = h.key(']');
+    h.key(']');
+    h.tick_until("the GDS", |app| app.flow().unwrap().cursor == 3);
+    let screen = h.draw();
     let flow = h.app.flow().unwrap();
     assert_eq!((flow.cursor, flow.follow), (3, true));
     assert_eq!(h.app.selected, None);
@@ -793,6 +871,371 @@ exit 3
         "{screen}"
     );
     assert!(design.join("runs/earlier").is_dir());
+}
+
+#[test]
+fn extra_args_reach_librelane_only_and_keep_to_the_container_boundary() {
+    let dir = tmp("extra_args");
+    let bin = dir.join("bin");
+    let marker = dir.join("ran");
+    for tool in ["librelane", "openroad"] {
+        marker_tool(&bin, tool, &marker);
+    }
+
+    // OpenROAD takes no extra arguments: refused before the run folder exists.
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "exit\n").unwrap();
+    let mut cfg = config(FlowTool::OpenRoad, tcl, Some(dir.join("tcl_run")), &bin);
+    cfg.extra_args = vec!["-gui".into()];
+    let err = refusal(cfg);
+    assert!(err.contains("go to LibreLane only"), "{err}");
+    assert!(!dir.join("tcl_run").exists());
+
+    // Options that choose, reuse or wipe LibreLane's run folder, in either
+    // spelling, are refused, and the earlier run stays.
+    let design = dir.join("design");
+    fs::create_dir_all(design.join("runs/earlier")).unwrap();
+    let cfg_file = design.join("config.json");
+    fs::write(&cfg_file, "{}").unwrap();
+    let earlier = design.join("runs/earlier").display().to_string();
+    for args in [
+        vec!["--overwrite"],
+        vec!["--last-run"],
+        vec!["--run-tag", "earlier"],
+        vec!["--run-tag=earlier"],
+        vec!["-F", "Floorplan", "--force-run-dir", &earlier],
+        vec![&format!("--force-run-dir={earlier}")],
+    ] {
+        let mut cfg = config(FlowTool::LibreLane, cfg_file.clone(), None, &bin);
+        cfg.extra_args = args.iter().map(|a| a.to_string()).collect();
+        let err = refusal(cfg);
+        assert!(
+            err.contains("is not passed on to librelane") && err.contains("earlier runs stay"),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(fs::read_dir(design.join("runs")).unwrap().count(), 1);
+    assert!(design.join("runs/earlier").is_dir());
+    assert!(!marker.exists(), "no tool ran");
+
+    // A containerized run: our options and the folders of this run (the RTL
+    // folder and the generated config's) before --dockerized, mounted at the
+    // same paths; the PDK, the user's other options, the tag and the config
+    // after it.
+    fake_tool(&bin, "librelane", &[]);
+    let rtl = fixture("verilog/02_alu_hier.v");
+    let args_of = |extra: &[&str], name: &str| {
+        let run = dir.join(name);
+        let mut cfg = config(FlowTool::LibreLane, rtl.clone(), Some(run.clone()), &bin);
+        cfg.librelane_pdk = Some("sky130A".into());
+        cfg.extra_args = extra.iter().map(|a| a.to_string()).collect();
+        let started = FlowRun::start(cfg).unwrap();
+        // The fake ends without output.
+        assert!(matches!(
+            started.events.iter().last(),
+            Some(FlowEvent::Failed(_))
+        ));
+        let args = fs::read_to_string(run.join("args")).unwrap();
+        let config = plain(&run.join("sililand_config.json"));
+        let args: Vec<String> = args.lines().map(str::to_string).collect();
+        let n = args.len();
+        assert_eq!(args[n - 3], "--run-tag", "{args:?}");
+        assert!(args[n - 2].starts_with("sililand-"), "{args:?}");
+        assert_eq!(args[n - 1], config, "{args:?}");
+        (args[..n - 3].to_vec(), plain(&run))
+    };
+    let (args, run) = args_of(
+        &[
+            "-m",
+            "/opt/cells",
+            "--dockerized",
+            "--manual-pdk",
+            "-F",
+            "Floorplan",
+        ],
+        "docker_run",
+    );
+    let docker = args.iter().position(|a| a == "--dockerized").unwrap();
+    assert_eq!(
+        args[..3],
+        ["-m", "/opt/cells", "--docker-no-tty"],
+        "{args:?}"
+    );
+    let mut mounts: Vec<&str> = args[3..docker]
+        .chunks(2)
+        .map(|m| {
+            assert_eq!(m[0], "--docker-mount", "{args:?}");
+            m[1].as_str()
+        })
+        .collect();
+    mounts.sort();
+    let verilog = plain(&fixture("verilog"));
+    let mut expected = [verilog.as_str(), run.as_str()];
+    expected.sort();
+    assert_eq!(mounts, expected, "{args:?}");
+    assert_eq!(
+        args[docker + 1..],
+        ["--pdk", "sky130A", "--manual-pdk", "-F", "Floorplan"],
+        "{args:?}"
+    );
+
+    // Without a container nothing is mounted, and a PDK given by hand wins.
+    let (args, _) = args_of(&["--pdk", "gf180mcuD"], "pdk_run");
+    assert_eq!(args, ["--pdk", "gf180mcuD"]);
+}
+
+#[test]
+fn the_last_stage_comes_before_a_single_done_and_a_run_that_hangs_up_fails() {
+    let dir = tmp("last_stage");
+    let bin = dir.join("bin");
+    let def = fixture("layout/alu_sky130.def").display().to_string();
+    // The route is published just before the tool exits.
+    fake_tool(
+        &bin,
+        "openroad",
+        &["sleep 200".into(), format!("put route.def {def}")],
+    );
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "# write_def ...\n").unwrap();
+    let cfg = |run: &str| config(FlowTool::OpenRoad, tcl.clone(), Some(dir.join(run)), &bin);
+    let run = FlowRun::start(cfg("run")).unwrap();
+    let events: Vec<String> = run
+        .events
+        .iter()
+        .map(|e| match e {
+            FlowEvent::Stage(s) => s.stage.label().to_string(),
+            FlowEvent::Done => "Done".to_string(),
+            FlowEvent::Failed(err) => err,
+        })
+        .collect();
+    assert_eq!(events, ["Route", "Done"]);
+
+    // The viewer keeps the outcome once the run hangs up after it.
+    let mut h = Harness::new(App::new_flow(cfg("run2"), None).unwrap());
+    h.tick_until("the end of the run", |app| !app.flow().unwrap().running);
+    for _ in 0..5 {
+        h.app.tick();
+    }
+    assert_eq!(h.app.flow().unwrap().error, None);
+    assert!(h.draw().contains("[Flow: Done | Route 1/1]"));
+
+    // A run that hangs up without saying how it ended has failed.
+    let mut run = FlowRun::start(cfg("run3")).unwrap();
+    let (tx, rx) = mpsc::sync_channel(0);
+    drop(tx);
+    run.events = rx;
+    let surface = Box::<HalfBlockSurface>::default();
+    let app = App::flow_with_surface(run, None, TerminalCaps::default(), surface);
+    let mut h = Harness::new(app);
+    assert!(h.app.tick(), "the status changed");
+    let flow = h.app.flow().unwrap();
+    assert!(!flow.running);
+    let err = flow.error.clone().unwrap();
+    assert!(err.contains("stopped without an outcome"), "{err}");
+    assert!(h.draw().contains("[Flow: Failed]"));
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_run_while_a_stage_is_read_stops_the_tool_at_once() {
+    let dir = tmp("drop_reading");
+    let bin = dir.join("bin");
+    // The stage DEF is a FIFO nobody writes: reading it blocks.
+    fake_librelane(
+        &bin,
+        r#"echo $$ > "$(dirname "$3")/tool.pid"
+mkdir -p "$R/13-openroad-floorplan"
+mkfifo "$R/13-openroad-floorplan/fp.def"
+publish 13-openroad-floorplan fp.def null
+sleep 600
+"#,
+    );
+    let run_dir = dir.join("run");
+    let rtl = fixture("verilog/02_alu_hier.v");
+    let run = FlowRun::start(config(
+        FlowTool::LibreLane,
+        rtl,
+        Some(run_dir.clone()),
+        &bin,
+    ))
+    .unwrap();
+    let step = run.run_dir.join("13-openroad-floorplan");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !step.join("state_out.json").exists() {
+        assert!(Instant::now() < deadline, "the tool never published");
+        sleep(Duration::from_millis(10));
+    }
+    // Time for the loader to start reading the FIFO.
+    sleep(Duration::from_millis(500));
+    let tool = pid(&run_dir.join("tool.pid"));
+    assert!(alive(tool));
+
+    let FlowRun { events, handle, .. } = run;
+    let (done, dropped) = mpsc::channel();
+    let started = Instant::now();
+    thread::spawn(move || {
+        drop(handle);
+        done.send(()).unwrap();
+    });
+    assert!(
+        dropped.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "dropping the run waited for the read"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!alive(tool), "the tool was stopped");
+
+    // Once the read ends, the stopped run shows nothing more.
+    let fifo = step.join("fp.def");
+    let def = fs::read(fixture("layout/alu_sky130.def")).unwrap();
+    thread::spawn(move || fs::write(fifo, def));
+    assert!(matches!(
+        events.recv_timeout(Duration::from_secs(10)),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+}
+
+#[test]
+fn a_run_folder_made_under_a_missing_runs_folder_is_seen_at_once() {
+    let dir = tmp("watch_parent");
+    let bin = dir.join("bin");
+    let design = dir.join("design");
+    fs::create_dir_all(&design).unwrap();
+    let cfg = design.join("config.json");
+    fs::write(&cfg, "{}").unwrap();
+    let def = fixture("layout/alu_sky130.def").display().to_string();
+    fake_tool(
+        &bin,
+        "librelane",
+        &[
+            "sleep 300".into(),
+            format!("step 13-openroad-floorplan {def}"),
+            "wait go".into(),
+        ],
+    );
+    let mut h =
+        Harness::new(App::new_flow(config(FlowTool::LibreLane, cfg, None, &bin), None).unwrap());
+    assert!(!design.join("runs").exists(), "no runs/ folder yet");
+    let state = h
+        .app
+        .flow()
+        .unwrap()
+        .run_dir
+        .join("13-openroad-floorplan/state_out.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !state.exists() {
+        assert!(Instant::now() < deadline, "the tool never published");
+        sleep(Duration::from_millis(2));
+    }
+    let published = Instant::now();
+    h.tick_until("the floorplan", |app| app.phys.is_some());
+    let seen = published.elapsed();
+    // The scan without a watch comes every 2 s.
+    assert!(
+        seen < Duration::from_secs(1),
+        "seen {seen:?} after it was published"
+    );
+    fs::write(design.join("go"), "").unwrap();
+    h.tick_until("the end of the run", |app| !app.flow().unwrap().running);
+    assert_eq!(h.app.flow().unwrap().error, None);
+    assert_eq!(h.stages(), [FlowStage::Floorplan]);
+}
+
+#[test]
+fn a_run_keeps_two_layouts_and_reads_the_others_back_in_the_background() {
+    let dir = tmp("resident");
+    let bin = dir.join("bin");
+    let def = fixture("layout/alu_sky130.def").display().to_string();
+    let gds = fixture("layout/sample_chip.gds").display().to_string();
+    let mut steps: Vec<String> = ["floorplan", "place", "cts", "route"]
+        .iter()
+        .map(|s| format!("put {s}.def {def}"))
+        .collect();
+    steps.extend([format!("put chip.gds {gds}"), "wait go".into()]);
+    fake_tool(&bin, "openroad", &steps);
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "# write_def ...\n").unwrap();
+    let run = dir.join("run");
+    let app = App::new_flow(
+        config(FlowTool::OpenRoad, tcl, Some(run.clone()), &bin),
+        None,
+    )
+    .unwrap();
+    let mut h = Harness::new(app);
+
+    // Five stages arrive faster than the ticks take them; the viewer never
+    // holds more than the one on screen and one more.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while h.app.flow().unwrap().stages.len() < 5 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for every stage"
+        );
+        h.app.tick();
+        assert!(resident(&h.app) <= 2, "{} layouts", resident(&h.app));
+        sleep(Duration::from_millis(20));
+    }
+    use FlowStage::*;
+    assert_eq!(h.stages(), [Floorplan, Place, Cts, Route, Gds]);
+    let flow = h.app.flow().unwrap();
+    assert_eq!(flow.cursor, 4);
+    assert!(
+        flow.stages[3].layout.is_some(),
+        "the route, shown before the GDS"
+    );
+    assert_eq!(resident(&h.app), 2);
+
+    // [ to the route: at once. [ to CTS, which was let go: read again while
+    // the route stays on screen.
+    h.key('[');
+    assert_eq!(h.app.flow().unwrap().cursor, 3);
+    let screen = h.key('[');
+    assert_eq!(h.app.flow().unwrap().cursor, 3);
+    assert!(
+        screen.contains("Loading") && screen.contains("cts.def"),
+        "{screen}"
+    );
+    h.tick_until("CTS", |app| app.flow().unwrap().cursor == 2);
+    let flow = h.app.flow().unwrap();
+    assert!(!flow.follow);
+    assert_eq!(resident(&h.app), 2);
+    assert!(h.draw().contains("[Flow: Running | CTS 3/5]"));
+
+    // A stage whose output is gone: the screen, cursor and following stay,
+    // and the status line says which file and why.
+    fs::remove_file(run.join("place.def")).unwrap();
+    let camera = h.app.camera;
+    h.key('[');
+    h.tick_until("the failed read", |app| app.status.contains("did not load"));
+    let flow = h.app.flow().unwrap();
+    assert_eq!((flow.cursor, flow.follow), (2, false));
+    assert_eq!(h.app.camera, camera);
+    let screen = h.draw();
+    assert!(
+        screen.contains("place.def") && screen.contains("[Flow: Running | CTS 3/5]"),
+        "{screen}"
+    );
+
+    // ] to the route at once, ] to the GDS once read: following the run again.
+    h.key(']');
+    assert_eq!(h.app.flow().unwrap().cursor, 3);
+    h.key(']');
+    h.tick_until("the GDS", |app| app.flow().unwrap().cursor == 4);
+    assert!(h.app.flow().unwrap().follow);
+
+    // After the run, a read still keeps the viewer ticking until it lands.
+    fs::write(dir.join("go"), "").unwrap();
+    h.tick_until("the end of the run", |app| !app.flow().unwrap().running);
+    assert_eq!(h.app.flow().unwrap().error, None);
+    h.key('[');
+    h.key('[');
+    assert!(h.app.needs_tick(), "reading CTS");
+    h.tick_until("CTS", |app| app.flow().unwrap().cursor == 2);
+    assert!(!h.app.needs_tick());
+    assert!(resident(&h.app) <= 2);
 }
 
 /// A fake `openroad`: records what it was given, starts a copy of itself

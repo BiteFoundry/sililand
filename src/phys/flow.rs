@@ -1,28 +1,35 @@
 //! Background LibreLane / OpenROAD runs: the tool runs in its own process
-//! group (a process tree on Windows) while one supervisor thread loads each
-//! stage's DEF or GDS once the tool has published it, for the TUI to show live.
+//! group (a process tree on Windows) under a supervisor thread, while a loader
+//! thread loads each stage's DEF or GDS once the tool has published it, for
+//! the TUI to show live.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{LefLibrary, PdkPreset, PdkStack, PhysicalLayout, load_def, load_gds, load_lef};
 use crate::verilog::{ParseOptions, parse_verilog};
 
-/// How often the run directory is scanned for new stage outputs.
-const SCAN_INTERVAL: Duration = Duration::from_millis(250);
+/// How often the run directory is scanned when the watcher reports nothing.
+const FALLBACK_SCAN: Duration = Duration::from_secs(2);
+/// LibreLane options that pick, reuse or wipe a run folder: sililand picks it
+/// (`--run-dir`, or a new tag), so earlier runs stay untouched.
+const RUN_OPTIONS: [&str; 4] = ["--run-tag", "--last-run", "--force-run-dir", "--overwrite"];
+/// Where LibreLane's own options end and those of the containerized run begin.
+const CONTAINER: [&str; 2] = ["--dockerized", "--containerized"];
 /// Output lines kept for the TUI.
 const LOG_LINES: usize = 40;
 /// stderr lines quoted when the tool fails.
@@ -135,11 +142,19 @@ pub struct FlowRun {
     /// Directory the stage outputs appear in.
     pub run_dir: PathBuf,
     pub log: SharedLog,
+    /// Each stage as it loads, then `Done` or `Failed` once; handed over one
+    /// at a time, so loaded layouts never pile up unreceived.
     pub events: Receiver<FlowEvent>,
     pub handle: FlowHandle,
+    /// The LEF the stage DEFs are read with, for reading a stage again.
+    pub lef: Option<Arc<LefLibrary>>,
+    pub pdk: PdkPreset,
+    /// The display layer stack (`--layer-map`), when one was given.
+    pub layer_stack: Option<PdkStack>,
 }
 
-/// Owns the supervisor; dropping it stops the tool and everything it started.
+/// Owns the supervisor; dropping it stops the tool and everything it started
+/// at once, even while the loader is still reading a stage.
 pub struct FlowHandle {
     cancel: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
@@ -193,6 +208,7 @@ impl FlowRun {
                 names(&config.inputs)
             );
         }
+        check_extra_args(tool, &config.extra_args)?;
         let lef = (!config.lef.is_empty())
             .then(|| load_lef(&config.lef))
             .transpose()?;
@@ -210,32 +226,35 @@ impl FlowRun {
         let rtl = matches!(input, Input::Rtl(_));
         let mut cmd = Command::new(tool.exe());
         let mut generated = None;
+        // The run folder and the input, last on the command line, and the
+        // folders the run reads and writes.
+        let mut tail: Vec<OsString> = Vec::new();
+        let mut mounts = Vec::new();
         let run_dir = match input {
             Input::Tcl(script) => {
                 let script = absolute(&script)?;
                 let dir = fresh_dir()?;
-                cmd.arg("-exit")
-                    .arg(strip_verbatim(&script))
-                    .env("SILILAND_RUN_DIR", strip_verbatim(&dir));
+                cmd.env("SILILAND_RUN_DIR", strip_verbatim(&dir));
+                tail.extend(["-exit".into(), strip_verbatim(&script).into()]);
                 dir
             }
             Input::Config(file) => {
                 let file = absolute(&file)?;
+                let parent = file.parent().expect("an absolute file has a parent");
                 let dir = match &config.run_dir {
                     Some(dir) => {
                         let dir = empty_dir(dir)?;
-                        cmd.arg("--force-run-dir").arg(strip_verbatim(&dir));
+                        tail.extend(["--force-run-dir".into(), strip_verbatim(&dir).into()]);
+                        mounts.push(dir.clone());
                         dir
                     }
                     None => {
-                        cmd.args(["--run-tag", &tag]);
-                        file.parent()
-                            .expect("an absolute file has a parent")
-                            .join("runs")
-                            .join(&tag)
+                        tail.extend(["--run-tag".into(), tag.clone().into()]);
+                        parent.join("runs").join(&tag)
                     }
                 };
-                cmd.arg(strip_verbatim(&file));
+                mounts.push(parent.to_path_buf());
+                tail.push(strip_verbatim(&file).into());
                 dir
             }
             Input::Rtl(files) => {
@@ -243,15 +262,35 @@ impl FlowRun {
                     .iter()
                     .map(|f| absolute(f))
                     .collect::<Result<Vec<_>>>()?;
+                mounts.extend(
+                    files
+                        .iter()
+                        .filter_map(|f| f.parent())
+                        .map(Path::to_path_buf),
+                );
+                mounts.extend(config.include_dirs.iter().filter_map(|d| absolute(d).ok()));
                 let json = rtl_config(&config, files)?;
                 let dir = fresh_dir()?;
                 let file = dir.join("sililand_config.json");
                 fs::write(&file, json).with_context(|| format!("writing {}", file.display()))?;
-                cmd.args(["--run-tag", &tag]).arg(strip_verbatim(&file));
+                tail.extend([
+                    "--run-tag".into(),
+                    tag.clone().into(),
+                    strip_verbatim(&file).into(),
+                ]);
+                mounts.push(dir.clone());
                 generated = Some(file);
                 dir.join("runs").join(&tag)
             }
         };
+        match tool {
+            FlowTool::LibreLane => cmd.args(librelane_args(&config, &mounts, tail)),
+            FlowTool::OpenRoad => cmd.args(tail),
+        };
+        let docker = config
+            .extra_args
+            .iter()
+            .any(|a| CONTAINER.contains(&a.as_str()));
 
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -289,20 +328,28 @@ impl FlowRun {
                 true,
             ),
         ];
-        let (tx, events) = mpsc::channel();
+        // Handing stages over one at a time keeps loaded layouts from piling up.
+        let (tx, events) = mpsc::sync_channel(0);
+        let (wake_tx, wake) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let scanner = Scanner {
+        let lef = lef.map(Arc::new);
+        let scanner = Scanner::new(
             tool,
-            dir: run_dir.clone(),
-            lef,
-            pdk: config.pdk,
-            loaded: BTreeMap::new(),
-            broken: BTreeMap::new(),
-            states: HashMap::new(),
-        };
+            run_dir.clone(),
+            lef.clone(),
+            config.pdk,
+            config.layer_stack.clone(),
+        );
+        {
+            let (cancel, log, wake_tx) = (cancel.clone(), log.clone(), wake_tx.clone());
+            thread::spawn(move || load(scanner, wake_tx, &wake, &tx, &log, &cancel));
+        }
         let supervisor = {
-            let (cancel, log) = (cancel.clone(), log.clone());
-            thread::spawn(move || supervise(child, readers, scanner, &tx, &log, &cancel))
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                let status = supervise(child, readers, &cancel, tool.exe(), docker);
+                let _ = wake_tx.send(Wake::Exit(status));
+            })
         };
         Ok(Self {
             tool,
@@ -313,75 +360,242 @@ impl FlowRun {
                 cancel,
                 supervisor: Some(supervisor),
             },
+            lef,
+            pdk: config.pdk,
+            layer_stack: config.layer_stack,
         })
     }
 }
 
-/// Scans while the tool runs and stops it on cancel; after it exits, scans
-/// once more and sends every last stage before `Done` or `Failed`.
+/// `extra_args` go to LibreLane only, and never the options that choose its
+/// run folder; checked before anything is created or started.
+fn check_extra_args(tool: FlowTool, args: &[String]) -> Result<()> {
+    if tool == FlowTool::OpenRoad && !args.is_empty() {
+        bail!(
+            "extra arguments ({}) go to LibreLane only; openroad runs the .tcl script as it is",
+            args.join(" ")
+        );
+    }
+    let run_option = |a: &&String| RUN_OPTIONS.iter().any(|o| a.split('=').next() == Some(*o));
+    if let Some(arg) = args.iter().find(run_option) {
+        bail!(
+            "{arg} is not passed on to librelane: sililand picks the run folder (--run-dir, or a new tag), so earlier runs stay untouched"
+        );
+    }
+    Ok(())
+}
+
+/// LibreLane's command line: `extra_args` around the PDK and `tail` (the run
+/// folder and the config). A containerized run reads only `--docker-*`
+/// options before `--dockerized`, so no terminal (stdin is not one) and the
+/// folders of this run, mounted at the same paths, go there; LibreLane mounts
+/// the home and working folders itself.
+fn librelane_args(config: &FlowConfig, mounts: &[PathBuf], tail: Vec<OsString>) -> Vec<OsString> {
+    let extra = &config.extra_args;
+    let (host, inner) = match extra.iter().position(|a| CONTAINER.contains(&a.as_str())) {
+        Some(i) => extra.split_at(i + 1),
+        None => extra.split_at(0),
+    };
+    let mut args: Vec<OsString> = Vec::new();
+    if let Some((flag, before)) = host.split_last() {
+        args.extend(before.iter().map(OsString::from));
+        args.push("--docker-no-tty".into());
+        let mut dirs: Vec<PathBuf> = mounts.iter().map(|d| strip_verbatim(d)).collect();
+        dirs.sort();
+        dirs.dedup();
+        let own = [std::env::home_dir(), std::env::current_dir().ok()];
+        for dir in dirs
+            .into_iter()
+            .filter(|d| own.iter().flatten().all(|o| o != d))
+        {
+            args.extend(["--docker-mount".into(), dir.into_os_string()]);
+        }
+        args.push(flag.into());
+    }
+    let named = inner
+        .iter()
+        .any(|a| a == "-p" || a == "--pdk" || a.starts_with("--pdk="));
+    if let (Some(pdk), false) = (&config.librelane_pdk, named) {
+        args.extend(["--pdk".into(), pdk.into()]);
+    }
+    args.extend(inner.iter().map(OsString::from));
+    args.extend(tail);
+    args
+}
+
+/// What wakes the loader.
+enum Wake {
+    /// The watcher saw a file the scanner reads, or a folder on its way.
+    Files,
+    /// The tool exited (or was stopped) with this status.
+    Exit(io::Result<ExitStatus>),
+}
+
+/// Watches the tool: stops it at once on cancel, otherwise returns its exit
+/// status once the pipe readers have its last lines (or after a second).
 fn supervise(
     mut child: Child,
     readers: [JoinHandle<()>; 2],
+    cancel: &AtomicBool,
+    exe: &str,
+    docker: bool,
+) -> io::Result<ExitStatus> {
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            stop(&mut child, &readers, exe, docker);
+            return Err(ErrorKind::Interrupted.into());
+        }
+        match child.try_wait() {
+            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(Some(status)) => break Ok(status),
+            Err(err) => break Err(err),
+        }
+    };
+    let until = Instant::now() + Duration::from_secs(1);
+    while !readers.iter().all(JoinHandle::is_finished)
+        && Instant::now() < until
+        && !cancel.load(Ordering::Relaxed)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    status
+}
+
+/// Owns the scanner: scans when the watcher reports a file it reads (or
+/// every `FALLBACK_SCAN`, should the watcher miss one or fail), and once the
+/// tool has exited, a last time before sending how the run ended, so the
+/// last stage always comes before the one `Done` or `Failed`.
+fn load(
     mut scanner: Scanner,
-    tx: &Sender<FlowEvent>,
+    wake_tx: Sender<Wake>,
+    wake: &Receiver<Wake>,
+    tx: &SyncSender<FlowEvent>,
     log: &SharedLog,
     cancel: &AtomicBool,
 ) {
-    let status = 'run: loop {
-        scanner.scan(tx);
-        let next = Instant::now() + SCAN_INTERVAL;
-        while Instant::now() < next {
-            if cancel.load(Ordering::Relaxed) {
-                return stop(&mut child, &readers, scanner.tool.exe());
-            }
-            match child.try_wait() {
-                Ok(None) => thread::sleep(Duration::from_millis(10)),
-                Ok(Some(status)) => break 'run Ok(status),
-                Err(err) => break 'run Err(err),
-            }
+    let mut watch = Watch::new(scanner.tool, &scanner.dir, wake_tx);
+    let status = loop {
+        watch.narrow();
+        if !scanner.scan(tx, cancel) {
+            return;
+        }
+        let first = match wake.recv_timeout(FALLBACK_SCAN) {
+            Err(RecvTimeoutError::Disconnected) => return,
+            first => first.ok(),
+        };
+        // One scan for a burst of changes.
+        let exit = first
+            .into_iter()
+            .chain(wake.try_iter())
+            .find_map(|w| match w {
+                Wake::Exit(status) => Some(status),
+                Wake::Files => None,
+            });
+        if let Some(status) = exit {
+            break status;
         }
     };
-    scanner.scan(tx);
-    // The readers may still hold the tool's last lines.
-    let until = Instant::now() + Duration::from_secs(1);
-    while !readers.iter().all(JoinHandle::is_finished) && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
+    if scanner.scan(tx, cancel) && !cancel.load(Ordering::Relaxed) {
+        let _ = tx.send(scanner.outcome(status, log));
     }
-    let exe = scanner.tool.exe();
-    let event = match status {
-        Ok(status) if status.success() => scanner.outcome(),
-        Ok(status) => {
-            let tail = log
-                .lock()
-                .map(|l| Vec::from(l.stderr.clone()).join(" | "))
-                .unwrap_or_default();
-            let sep = if tail.is_empty() { "" } else { ": " };
-            FlowEvent::Failed(format!("{exe} failed ({status}){sep}{tail}"))
+}
+
+/// The watch on the run folder, or until it exists on the nearest folder
+/// above it that does.
+struct Watch {
+    watcher: Option<RecommendedWatcher>,
+    dir: PathBuf,
+    /// For the run folder itself: LibreLane writes into step folders.
+    mode: RecursiveMode,
+    watched: Option<PathBuf>,
+}
+
+impl Watch {
+    fn new(tool: FlowTool, dir: &Path, wake: Sender<Wake>) -> Self {
+        let run = dir.to_path_buf();
+        // The files the scanner reads and the folders on the way to the run
+        // folder; not its own reads, `.tmp` files or logs.
+        let read = move |p: &Path| match tool {
+            FlowTool::LibreLane => p.ends_with("state_out.json"),
+            FlowTool::OpenRoad => matches!(extension(p).as_str(), "def" | "gds" | "gds2"),
+        };
+        let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if let Ok(event) = event
+                && !event.kind.is_access()
+                && event.paths.iter().any(|p| read(p) || run.starts_with(p))
+            {
+                let _ = wake.send(Wake::Files);
+            }
+        });
+        let mode = match tool {
+            FlowTool::LibreLane => RecursiveMode::Recursive,
+            FlowTool::OpenRoad => RecursiveMode::NonRecursive,
+        };
+        Self {
+            watcher: watcher.ok(),
+            dir: dir.to_path_buf(),
+            mode,
+            watched: None,
         }
-        Err(err) => FlowEvent::Failed(format!("cannot wait for {exe}: {err}")),
-    };
-    let _ = tx.send(event);
+    }
+
+    /// Moves the watch down to the nearest existing folder on the way to the
+    /// run folder; the scan that follows reads what is already there.
+    fn narrow(&mut self) {
+        let Some(watcher) = &mut self.watcher else {
+            return;
+        };
+        let Some(dir) = self.dir.ancestors().find(|d| d.is_dir()) else {
+            return;
+        };
+        if self.watched.as_deref() == Some(dir) {
+            return;
+        }
+        let mode = if dir == self.dir {
+            self.mode
+        } else {
+            RecursiveMode::NonRecursive
+        };
+        if watcher.watch(dir, mode).is_ok()
+            && let Some(old) = self.watched.replace(dir.to_path_buf())
+        {
+            let _ = watcher.unwatch(&old);
+        }
+    }
 }
 
 /// Stops the tool and what it started, then reaps it. Only this thread reaps
 /// `child`, so while it runs unreaped its id is still the tool's.
-fn stop(child: &mut Child, readers: &[JoinHandle<()>], exe: &str) {
+fn stop(child: &mut Child, readers: &[JoinHandle<()>], exe: &str, docker: bool) {
     if matches!(child.try_wait(), Ok(None)) {
-        kill_tree(child, readers, exe);
+        kill_tree(child, readers, exe, docker);
     }
     let _ = child.wait();
 }
 
-/// TERM to the tool's process group (it leads it: `process_group(0)`), then
-/// KILL to whatever ignored it. The leader stays unreaped in between, so the
-/// group id cannot pass to another process before the KILL.
+/// Signals the tool's process group (it leads it: `process_group(0)`): TERM,
+/// or for a containerized run INT, which Docker passes on to the container,
+/// and TERM halfway through its 3 s; then KILL to whatever is left as soon as
+/// the tool's output closes or the time is up. The leader stays unreaped in
+/// between, so the group id cannot pass to another process before the KILL.
 #[cfg(unix)]
-fn kill_tree(child: &mut Child, readers: &[JoinHandle<()>], _exe: &str) {
-    signal_group(child, "TERM");
+fn kill_tree(child: &mut Child, readers: &[JoinHandle<()>], _exe: &str, docker: bool) {
+    let (signals, grace): (&[&str], _) = if docker {
+        (&["INT", "TERM"], Duration::from_millis(1500))
+    } else {
+        (&["TERM"], Duration::from_millis(500))
+    };
     // The pipe readers end once nothing holds the tool's output open.
-    let until = Instant::now() + Duration::from_millis(500);
-    while !readers.iter().all(JoinHandle::is_finished) && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
+    let closed = || readers.iter().all(JoinHandle::is_finished);
+    for signal in signals {
+        signal_group(child, signal);
+        let until = Instant::now() + grace;
+        while !closed() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if closed() {
+            break;
+        }
     }
     if !signal_group(child, "KILL") {
         let _ = child.kill();
@@ -410,7 +624,7 @@ fn signal_group(child: &Child, signal: &str) -> bool {
 /// `taskkill /T /F` on the tool's process tree; when that fails, the tool
 /// alone, with word that what it started may still run.
 #[cfg(windows)]
-fn kill_tree(child: &mut Child, _readers: &[JoinHandle<()>], exe: &str) {
+fn kill_tree(child: &mut Child, _readers: &[JoinHandle<()>], exe: &str, _docker: bool) {
     let status = Command::new("taskkill")
         .args(["/T", "/F", "/PID", &child.id().to_string()])
         .stdin(Stdio::null())
@@ -452,12 +666,28 @@ fn push(lines: &mut VecDeque<String>, line: String, cap: usize) {
     lines.push_back(line);
 }
 
+/// One stage output, a DEF or a GDS, read with the run's LEF and display
+/// layers; the same for the first read and a later one.
+pub fn load_stage(
+    path: &Path,
+    lef: Option<&LefLibrary>,
+    pdk: PdkPreset,
+    _stack: Option<&PdkStack>,
+) -> Result<PhysicalLayout> {
+    if extension(path) == "def" {
+        load_def(path, lef, pdk)
+    } else {
+        load_gds(path, None, pdk)
+    }
+}
+
 /// Finds the stage outputs the tool has published and loads new ones.
 struct Scanner {
     tool: FlowTool,
     dir: PathBuf,
-    lef: Option<LefLibrary>,
+    lef: Option<Arc<LefLibrary>>,
     pdk: PdkPreset,
+    stack: Option<PdkStack>,
     /// Output last loaded per stage, with its modification time and length.
     loaded: BTreeMap<FlowStage, (PathBuf, SystemTime, u64)>,
     /// Why a stage's newest output did not load, with the file's path,
@@ -469,12 +699,36 @@ struct Scanner {
 }
 
 impl Scanner {
-    fn scan(&mut self, tx: &Sender<FlowEvent>) {
+    fn new(
+        tool: FlowTool,
+        dir: PathBuf,
+        lef: Option<Arc<LefLibrary>>,
+        pdk: PdkPreset,
+        stack: Option<PdkStack>,
+    ) -> Self {
+        Self {
+            tool,
+            dir,
+            lef,
+            pdk,
+            stack,
+            loaded: BTreeMap::new(),
+            broken: BTreeMap::new(),
+            states: HashMap::new(),
+        }
+    }
+
+    /// Loads the outputs that changed since the last scan and sends each;
+    /// `false` once the run is stopped or nobody receives.
+    fn scan(&mut self, tx: &SyncSender<FlowEvent>, cancel: &AtomicBool) -> bool {
         let outputs = match self.tool {
             FlowTool::LibreLane => librelane_outputs(&self.dir, &mut self.states),
             FlowTool::OpenRoad => openroad_outputs(&self.dir),
         };
         for (stage, path) in outputs {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
@@ -494,21 +748,24 @@ impl Scanner {
             {
                 continue;
             }
-            let loaded = if extension(path) == "def" {
-                load_def(path, self.lef.as_ref(), self.pdk)
-            } else {
-                load_gds(path, None, self.pdk)
-            };
+            let loaded = load_stage(path, self.lef.as_deref(), self.pdk, self.stack.as_ref());
+            // A stopped run shows nothing more, however long the read took.
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
             match loaded {
                 Ok(layout) => {
                     self.broken.remove(&stage);
                     let path = path.clone();
                     self.loaded.insert(stage, key);
-                    let _ = tx.send(FlowEvent::Stage(FlowSnapshot {
+                    let stage = FlowEvent::Stage(FlowSnapshot {
                         stage,
                         path,
                         layout,
-                    }));
+                    });
+                    if tx.send(stage).is_err() {
+                        return false;
+                    }
                 }
                 // Read again once its path, time or length changes: the tool
                 // may still be writing it (a DEF without `END DESIGN`, say).
@@ -519,11 +776,25 @@ impl Scanner {
                 }
             }
         }
+        true
     }
 
-    /// `Done`, or why a successful run left a stage broken or nothing at all.
-    fn outcome(&self) -> FlowEvent {
+    /// How the run ended, its tool having exited with `status`: `Done`, or
+    /// why its results are not all on screen.
+    fn outcome(&self, status: io::Result<ExitStatus>, log: &SharedLog) -> FlowEvent {
         let exe = self.tool.exe();
+        match status {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                let tail = log
+                    .lock()
+                    .map(|l| Vec::from(l.stderr.clone()).join(" | "))
+                    .unwrap_or_default();
+                let sep = if tail.is_empty() { "" } else { ": " };
+                return FlowEvent::Failed(format!("{exe} failed ({status}){sep}{tail}"));
+            }
+            Err(err) => return FlowEvent::Failed(format!("cannot wait for {exe}: {err}")),
+        }
         let dir = self.dir.display();
         if let Some((.., err)) = self.broken.values().next() {
             FlowEvent::Failed(format!("{exe} finished, but {err}"))
@@ -823,34 +1094,33 @@ mod tests {
             let f = fs::OpenOptions::new().write(true).open(&file).unwrap();
             f.set_modified(modified).unwrap();
         };
-        let mut scanner = Scanner {
-            tool: FlowTool::OpenRoad,
-            dir: dir.clone(),
-            lef: None,
-            pdk: PdkPreset::Sky130,
-            loaded: BTreeMap::new(),
-            broken: BTreeMap::new(),
-            states: HashMap::new(),
-        };
-        let (tx, rx) = mpsc::channel();
+        let mut scanner = Scanner::new(
+            FlowTool::OpenRoad,
+            dir.clone(),
+            None,
+            PdkPreset::Sky130,
+            None,
+        );
+        let (tx, rx) = mpsc::sync_channel(4);
+        let go = AtomicBool::new(false);
         let error = |s: &Scanner| s.broken[&FlowStage::Place].3.clone();
         let t0 = UNIX_EPOCH + Duration::from_secs(1_000_000);
 
         put("XX", t0);
-        scanner.scan(&tx);
+        scanner.scan(&tx, &go);
         assert!(error(&scanner).contains("`XX`"), "{}", error(&scanner));
         // Same length and time: not read again, so the first error stays.
         put("YY", t0);
-        scanner.scan(&tx);
+        scanner.scan(&tx, &go);
         assert!(error(&scanner).contains("`XX`"), "{}", error(&scanner));
         // A new length is read again.
         put("YYY", t0);
-        scanner.scan(&tx);
+        scanner.scan(&tx, &go);
         assert!(error(&scanner).contains("`YYY`"), "{}", error(&scanner));
         assert!(rx.try_recv().is_err());
         // So is a new time, at the same length; the load clears the error.
         put("N  ", t0 + Duration::from_secs(1));
-        scanner.scan(&tx);
+        scanner.scan(&tx, &go);
         assert!(scanner.broken.is_empty());
         assert!(matches!(rx.try_recv(), Ok(FlowEvent::Stage(s)) if s.stage == FlowStage::Place));
         fs::remove_dir_all(&dir).unwrap();
@@ -885,18 +1155,16 @@ mod tests {
             .unwrap();
             set_modified(&file, t0);
         };
-        let mut scanner = Scanner {
-            tool: FlowTool::OpenRoad,
-            dir: dir.clone(),
-            lef: None,
-            pdk: PdkPreset::Sky130,
-            loaded: BTreeMap::new(),
-            broken: BTreeMap::new(),
-            states: HashMap::new(),
-        };
-        let (tx, rx) = mpsc::channel();
+        let mut scanner = Scanner::new(
+            FlowTool::OpenRoad,
+            dir.clone(),
+            None,
+            PdkPreset::Sky130,
+            None,
+        );
+        let (tx, rx) = mpsc::sync_channel(4);
         let mut loaded = || {
-            scanner.scan(&tx);
+            scanner.scan(&tx, &AtomicBool::new(false));
             rx.try_iter()
                 .map(|e| match e {
                     FlowEvent::Stage(s) => s.layout.components.len(),
