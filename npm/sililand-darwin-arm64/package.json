@@ -1,6 +1,6 @@
 {
   "name": "@bitefoundry/sililand-darwin-arm64",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Prebuilt sililand binary for macOS arm64",
   "repository": {
     "type": "git",
