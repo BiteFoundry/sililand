@@ -1,0 +1,639 @@
+/*
+ * mini_stdcell.lib -- sililand learning standard-cell library (Liberty syntax)
+ *
+ * Copyright (c) 2026 sililand contributors. MIT License, see LICENSE.
+ *
+ * Hand-written for teaching. Cell and pin names follow common open-library
+ * conventions (INV_X1, NAND2_X1, DFFR_X1, ...); areas, capacitances, power
+ * and NLDM delay tables are invented round numbers, not characterized silicon
+ * data, and nothing here is taken from a foundry or vendor library.
+ *
+ * Shared by the S1-S4 learning fixtures: fixtures/synopsys/alu_syn.vg
+ * instantiates these cells, and the timing/parasitic fixtures name their pins.
+ *
+ * Pin order: signal pins in declaration order, then the pg_pins, which every
+ * cell declares first (VDD, VSS) as many real libraries do.
+ */
+
+library (mini_stdcell) {
+  /* ---- units and defaults ---- */
+  technology (cmos) ;
+  delay_model : table_lookup ;
+  revision : 1.0 ;
+  date : "2026-12-14" ;
+  comment : "sililand learning library; MIT License" ;
+  time_unit : "1ns" ;
+  voltage_unit : "1V" ;
+  current_unit : "1mA" ;
+  pulling_resistance_unit : "1kohm" ;
+  leakage_power_unit : "1nW" ;
+  capacitive_load_unit (1, pf) ;    // capacitance values below are in pF
+  nom_process : 1.0 ;
+  nom_temperature : 25.0 ;
+  nom_voltage : 1.10 ;
+  default_max_transition : 0.50 ;
+  default_fanout_load : 1.0 ;
+  input_threshold_pct_rise : 50.0 ;
+  input_threshold_pct_fall : 50.0 ;
+  output_threshold_pct_rise : 50.0 ;
+  output_threshold_pct_fall : 50.0 ;
+  slew_lower_threshold_pct_rise : 20.0 ;
+  slew_upper_threshold_pct_rise : 80.0 ;
+  slew_lower_threshold_pct_fall : 20.0 ;
+  slew_upper_threshold_pct_fall : 80.0 ;
+
+  voltage_map (VDD, 1.10) ;
+  voltage_map (VSS, 0.00) ;
+
+  operating_conditions (typical) {
+    process : 1.0 ;
+    temperature : 25.0 ;
+    voltage : 1.10 ;
+    tree_type : balanced_tree ;
+  }
+  default_operating_conditions : typical ;
+
+  /* ---- table templates: 2x2 NLDM look-up tables ---- */
+  lu_table_template (delay_2x2) {
+    variable_1 : input_net_transition ;          // ns
+    variable_2 : total_output_net_capacitance ;  // pF
+    index_1 ("0.0200, 0.2000") ;
+    index_2 ("0.0010, 0.0200") ;
+  }
+  lu_table_template (constraint_2x2) {
+    variable_1 : related_pin_transition ;
+    variable_2 : constrained_pin_transition ;
+    index_1 ("0.0200, 0.2000") ;
+    index_2 ("0.0200, 0.2000") ;
+  }
+  power_lut_template (power_2x2) {
+    variable_1 : input_transition_time ;
+    variable_2 : total_output_net_capacitance ;
+    index_1 ("0.0200, 0.2000") ;
+    index_2 ("0.0010, 0.0200") ;
+  }
+  power_lut_template (passive_1d) {
+    variable_1 : input_transition_time ;
+    index_1 ("0.0200, 0.2000") ;
+  }
+
+  /* ---- combinational cells ---- */
+  // INV_X1 spells out every group; the other cells use the compact forms.
+  cell (INV_X1) {
+    area : 0.532 ;
+    cell_leakage_power : 1.42 ;
+    pg_pin (VDD) {
+      voltage_name : VDD ;
+      pg_type : primary_power ;
+    }
+    pg_pin (VSS) {
+      voltage_name : VSS ;
+      pg_type : primary_ground ;
+    }
+    leakage_power () {
+      when : "A" ;
+      value : 1.21 ;
+    }
+    leakage_power () {
+      when : "!A" ;
+      value : 1.63 ;
+    }
+    pin (A) {
+      direction : input ;
+      related_power_pin : VDD ;
+      related_ground_pin : VSS ;
+      capacitance : 0.0016 ;
+    }
+    pin (Y) {
+      direction : output ;
+      related_power_pin : VDD ;
+      related_ground_pin : VSS ;
+      function : "!A" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A" ;
+        timing_sense : negative_unate ;
+        cell_rise (delay_2x2) {
+          values ("0.0110, 0.0352", \
+                  "0.0176, 0.0451") ;
+        }
+        cell_fall (delay_2x2) {
+          values ("0.0093, 0.0299", \
+                  "0.0150, 0.0383") ;
+        }
+        rise_transition (delay_2x2) {
+          values ("0.0143, 0.0458", \
+                  "0.0229, 0.0586") ;
+        }
+        fall_transition (delay_2x2) {
+          values ("0.0121, 0.0387", \
+                  "0.0194, 0.0496") ;
+        }
+      }
+      internal_power () {
+        related_pin : "A" ;
+        rise_power (power_2x2) {
+          values ("0.0012, 0.0039", \
+                  "0.0019, 0.0050") ;
+        }
+        fall_power (power_2x2) {
+          values ("0.0011, 0.0035", \
+                  "0.0017, 0.0045") ;
+        }
+      }
+    }
+  }
+
+  cell (BUF_X1) {
+    area : 0.798 ;
+    cell_leakage_power : 2.10 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (Y) {
+      direction : output ;
+      function : "A" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0190, 0.0608", "0.0304, 0.0779") ; }
+        cell_fall (delay_2x2) { values ("0.0161, 0.0517", "0.0258, 0.0662") ; }
+      }
+    }
+  }
+
+  cell (NAND2_X1) {
+    area : 0.798 ;
+    cell_leakage_power : 2.55 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "!(A&B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : negative_unate ;
+        cell_rise (delay_2x2) { values ("0.0140, 0.0448", "0.0224, 0.0574") ; }
+        cell_fall (delay_2x2) { values ("0.0119, 0.0381", "0.0190, 0.0488") ; }
+      }
+    }
+  }
+
+  cell (NOR2_X1) {
+    area : 0.798 ;
+    cell_leakage_power : 2.61 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "(A+B)'" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : negative_unate ;
+        cell_rise (delay_2x2) { values ("0.0170, 0.0544", "0.0272, 0.0697") ; }
+        cell_fall (delay_2x2) { values ("0.0145, 0.0462", "0.0231, 0.0592") ; }
+      }
+    }
+  }
+
+  cell (AND2_X1) {
+    area : 1.064 ;
+    cell_leakage_power : 3.02 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "(A*B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0240, 0.0768", "0.0384, 0.0984") ; }
+        cell_fall (delay_2x2) { values ("0.0204, 0.0653", "0.0326, 0.0836") ; }
+      }
+    }
+  }
+
+  cell (OR2_X1) {
+    area : 1.064 ;
+    cell_leakage_power : 3.11 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "(A+B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0260, 0.0832", "0.0416, 0.1066") ; }
+        cell_fall (delay_2x2) { values ("0.0221, 0.0707", "0.0354, 0.0906") ; }
+      }
+    }
+  }
+
+  cell (XOR2_X1) {
+    area : 1.596 ;
+    cell_leakage_power : 4.73 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "(A^B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) { values ("0.0310, 0.0992", "0.0496, 0.1271") ; }
+        cell_fall (delay_2x2) { values ("0.0263, 0.0843", "0.0422, 0.1080") ; }
+      }
+    }
+  }
+
+  cell (XNOR2_X1) {
+    area : 1.596 ;
+    cell_leakage_power : 4.69 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "!(A^B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) { values ("0.0300, 0.0960", "0.0480, 0.1230") ; }
+        cell_fall (delay_2x2) { values ("0.0255, 0.0816", "0.0408, 0.1045") ; }
+      }
+    }
+  }
+
+  cell (AOI21_X1) {
+    area : 1.064 ;
+    cell_leakage_power : 2.94 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A1) { direction : input ; capacitance : 0.0016 ; }
+    pin (A2) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "!((A1&A2)|B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A1 A2 B" ;
+        timing_sense : negative_unate ;
+        cell_rise (delay_2x2) { values ("0.0190, 0.0608", "0.0304, 0.0779") ; }
+        cell_fall (delay_2x2) { values ("0.0161, 0.0517", "0.0258, 0.0662") ; }
+      }
+    }
+  }
+
+  cell (OAI21_X1) {
+    area : 1.064 ;
+    cell_leakage_power : 2.97 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A1) { direction : input ; capacitance : 0.0016 ; }
+    pin (A2) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) {
+      direction : output ;
+      function : "!((A1|A2)&B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A1 A2 B" ;
+        timing_sense : negative_unate ;
+        cell_rise (delay_2x2) { values ("0.0200, 0.0640", "0.0320, 0.0820") ; }
+        cell_fall (delay_2x2) { values ("0.0170, 0.0544", "0.0272, 0.0697") ; }
+      }
+    }
+  }
+
+  cell (MUX2_X1) {
+    area : 1.862 ;
+    cell_leakage_power : 5.20 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (S) { direction : input ; capacitance : 0.0021 ; }
+    pin (Y) {
+      direction : output ;
+      function : "((A&!S)|(B&S))" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0340, 0.1088", "0.0544, 0.1394") ; }
+        cell_fall (delay_2x2) { values ("0.0289, 0.0925", "0.0462, 0.1185") ; }
+      }
+      timing () {
+        related_pin : "S" ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) { values ("0.0391, 0.1251", "0.0626, 0.1603") ; }
+        cell_fall (delay_2x2) { values ("0.0332, 0.1064", "0.0532, 0.1363") ; }
+      }
+      internal_power () {
+        related_pin : "A B S" ;
+        rise_power (power_2x2) {
+          values ("0.0037, 0.0120", \
+                  "0.0060, 0.0153") ;
+        }
+        fall_power (power_2x2) {
+          values ("0.0034, 0.0108", \
+                  "0.0054, 0.0138") ;
+        }
+      }
+    }
+  }
+
+  cell (MUX4_X1) {
+    area : 3.990 ;
+    cell_leakage_power : 9.85 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (D0) { direction : input ; capacitance : 0.0015 ; }
+    pin (D1) { direction : input ; capacitance : 0.0015 ; }
+    pin (D2) { direction : input ; capacitance : 0.0015 ; }
+    pin (D3) { direction : input ; capacitance : 0.0015 ; }
+    pin (S0) { direction : input ; capacitance : 0.0026 ; }
+    pin (S1) { direction : input ; capacitance : 0.0023 ; }
+    pin (Y) {
+      direction : output ;
+      function : "((D0&!S0&!S1)|(D1&S0&!S1)|(D2&!S0&S1)|(D3&S0&S1))" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "D0 D1 D2 D3" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0520, 0.1664", "0.0832, 0.2132") ; }
+        cell_fall (delay_2x2) { values ("0.0442, 0.1414", "0.0707, 0.1812") ; }
+      }
+      timing () {
+        related_pin : "S0 S1" ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) { values ("0.0598, 0.1914", "0.0957, 0.2452") ; }
+        cell_fall (delay_2x2) { values ("0.0508, 0.1627", "0.0813, 0.2084") ; }
+      }
+    }
+  }
+
+  cell (HA_X1) {
+    area : 2.660 ;
+    cell_leakage_power : 6.12 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (S) {
+      direction : output ;
+      function : "(A^B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) { values ("0.0290, 0.0928", "0.0464, 0.1189") ; }
+        cell_fall (delay_2x2) { values ("0.0247, 0.0789", "0.0394, 0.1011") ; }
+      }
+      internal_power () {
+        related_pin : "A B" ;
+        rise_power (power_2x2) { values ("0.0032, 0.0102", "0.0051, 0.0131") ; }
+        fall_power (power_2x2) { values ("0.0029, 0.0092", "0.0046, 0.0118") ; }
+      }
+    }
+    pin (CO) {
+      direction : output ;
+      function : "(A&B)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0290, 0.0928", "0.0464, 0.1189") ; }
+        cell_fall (delay_2x2) { values ("0.0247, 0.0789", "0.0394, 0.1011") ; }
+      }
+      internal_power () {
+        related_pin : "A B" ;
+        rise_power (power_2x2) { values ("0.0032, 0.0102", "0.0051, 0.0131") ; }
+        fall_power (power_2x2) { values ("0.0029, 0.0092", "0.0046, 0.0118") ; }
+      }
+    }
+  }
+
+  cell (FA_X1) {
+    area : 4.256 ;
+    cell_leakage_power : 10.40 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (CI) { direction : input ; capacitance : 0.0024 ; }
+    pin (S) {
+      direction : output ;
+      function : "(A^B^CI)" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B CI" ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) {
+          values ("0.0450, 0.1440", \
+                  "0.0720, 0.1845") ;
+        }
+        cell_fall (delay_2x2) {
+          values ("0.0382, 0.1224", \
+                  "0.0612, 0.1568") ;
+        }
+      }
+      internal_power () {
+        related_pin : "A B CI" ;
+        rise_power (power_2x2) { values ("0.0049, 0.0158", "0.0079, 0.0203") ; }
+        fall_power (power_2x2) { values ("0.0045, 0.0143", "0.0071, 0.0183") ; }
+      }
+    }
+    pin (CO) {
+      direction : output ;
+      function : "((A&B)|(A&CI)|(B&CI))" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "A B CI" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0450, 0.1440", "0.0720, 0.1845") ; }
+        cell_fall (delay_2x2) { values ("0.0382, 0.1224", "0.0612, 0.1568") ; }
+      }
+      internal_power () {
+        related_pin : "A B CI" ;
+        rise_power (power_2x2) { values ("0.0049, 0.0158", "0.0079, 0.0203") ; }
+        fall_power (power_2x2) { values ("0.0045, 0.0143", "0.0071, 0.0183") ; }
+      }
+    }
+  }
+
+  /* ---- tie cells: constant outputs, no timing arcs ---- */
+  cell (TIEH_X1) {
+    area : 0.532 ;
+    cell_leakage_power : 0.95 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (Y) {
+      direction : output ;
+      function : "1" ;
+    }
+  }
+
+  cell (TIEL_X1) {
+    area : 0.532 ;
+    cell_leakage_power : 0.93 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    pin (Y) {
+      direction : output ;
+      function : "0" ;
+    }
+  }
+
+  /* ---- sequential cells ---- */
+  // DFFR_X1: rising-edge D flip-flop, active-low asynchronous reset RN.
+  cell (DFFR_X1) {
+    area : 5.320 ;
+    cell_leakage_power : 18.70 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    ff (IQ, IQN) {
+      clocked_on : "CK" ;
+      next_state : "D" ;
+      clear : "!RN" ;
+    }
+    pin (CK) {
+      direction : input ;
+      clock : true ;
+      capacitance : 0.0009 ;
+      internal_power () {
+        rise_power (passive_1d) { values ("0.0031, 0.0036") ; }
+        fall_power (passive_1d) { values ("0.0027, 0.0030") ; }
+      }
+    }
+    pin (D) {
+      direction : input ;
+      capacitance : 0.0011 ;
+      timing () {
+        related_pin : "CK" ;
+        timing_type : setup_rising ;
+        rise_constraint (constraint_2x2) { values ("0.0320, 0.1024", "0.0512, 0.1312") ; }
+        fall_constraint (constraint_2x2) { values ("0.0410, 0.1312", "0.0656, 0.1681") ; }
+      }
+      timing () {
+        related_pin : "CK" ;
+        timing_type : hold_rising ;
+        rise_constraint (constraint_2x2) { values ("0.0060, 0.0192", "0.0096, 0.0246") ; }
+        fall_constraint (constraint_2x2) { values ("0.0090, 0.0288", "0.0144, 0.0369") ; }
+      }
+    }
+    pin (RN) {
+      direction : input ;
+      capacitance : 0.0017 ;
+      timing () {
+        related_pin : "CK" ;
+        timing_type : recovery_rising ;
+        rise_constraint (constraint_2x2) { values ("0.0280, 0.0896", "0.0448, 0.1148") ; }
+      }
+    }
+    pin (Q) {
+      direction : output ;
+      function : "IQ" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "CK" ;
+        timing_type : rising_edge ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) {
+          values ("0.0710, 0.2272", \
+                  "0.1136, 0.2911") ;
+        }
+        cell_fall (delay_2x2) {
+          values ("0.0640, 0.2048", \
+                  "0.1024, 0.2624") ;
+        }
+        rise_transition (delay_2x2) {
+          values ("0.0180, 0.0576", \
+                  "0.0288, 0.0738") ;
+        }
+        fall_transition (delay_2x2) {
+          values ("0.0150, 0.0480", \
+                  "0.0240, 0.0615") ;
+        }
+      }
+      timing () {
+        related_pin : "RN" ;
+        timing_type : clear ;
+        timing_sense : positive_unate ;
+        cell_fall (delay_2x2) { values ("0.0520, 0.1664", "0.0832, 0.2132") ; }
+      }
+      internal_power () {
+        related_pin : "CK" ;
+        rise_power (power_2x2) {
+          values ("0.0089, 0.0285", \
+                  "0.0142, 0.0365") ;
+        }
+        fall_power (power_2x2) {
+          values ("0.0080, 0.0256", \
+                  "0.0128, 0.0328") ;
+        }
+      }
+    }
+  }
+
+  // DLATCH_X1: latch, transparent while G is high.
+  cell (DLATCH_X1) {
+    area : 3.724 ;
+    cell_leakage_power : 12.30 ;
+    pg_pin (VDD) { voltage_name : VDD ; pg_type : primary_power ; }
+    pg_pin (VSS) { voltage_name : VSS ; pg_type : primary_ground ; }
+    latch (IQ, IQN) {
+      enable : "G" ;
+      data_in : "D" ;
+    }
+    pin (G) { direction : input ; clock : true ; capacitance : 0.0010 ; }
+    pin (D) {
+      direction : input ;
+      capacitance : 0.0011 ;
+      timing () {
+        related_pin : "G" ;
+        timing_type : setup_falling ;
+        rise_constraint (constraint_2x2) { values ("0.0270, 0.0864", "0.0432, 0.1107") ; }
+        fall_constraint (constraint_2x2) { values ("0.0330, 0.1056", "0.0528, 0.1353") ; }
+      }
+    }
+    pin (Q) {
+      direction : output ;
+      function : "IQ" ;
+      max_capacitance : 0.0600 ;
+      timing () {
+        related_pin : "D" ;
+        timing_sense : positive_unate ;
+        cell_rise (delay_2x2) { values ("0.0480, 0.1536", "0.0768, 0.1968") ; }
+        cell_fall (delay_2x2) { values ("0.0440, 0.1408", "0.0704, 0.1804") ; }
+      }
+      timing () {
+        related_pin : "G" ;
+        timing_type : rising_edge ;
+        timing_sense : non_unate ;
+        cell_rise (delay_2x2) { values ("0.0550, 0.1760", "0.0880, 0.2255") ; }
+        cell_fall (delay_2x2) { values ("0.0500, 0.1600", "0.0800, 0.2050") ; }
+      }
+    }
+  }
+}

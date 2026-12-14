@@ -173,7 +173,7 @@ impl Drop for FlowHandle {
 pub enum FlowInput {
     Tcl(PathBuf),
     Config(PathBuf),
-    /// Verilog sources, each directory replaced by the sorted `.v`/`.sv`
+    /// Verilog sources, each directory replaced by the sorted `.v`/`.sv`/`.vg`
     /// files under it: the files LibreLane builds and the Split view shows.
     Rtl(Vec<PathBuf>),
 }
@@ -183,7 +183,7 @@ impl FlowInput {
     /// they are.
     pub fn classify(inputs: &[PathBuf]) -> Result<Self> {
         let all = |exts: &[&str]| inputs.iter().all(|p| exts.contains(&extension(p).as_str()));
-        let rtl = |p: &PathBuf| p.is_dir() || matches!(extension(p).as_str(), "v" | "sv");
+        let rtl = |p: &PathBuf| p.is_dir() || matches!(extension(p).as_str(), "v" | "sv" | "vg");
         Ok(match inputs {
             [one] if all(&["tcl"]) => FlowInput::Tcl(one.clone()),
             [one] if all(&["json", "yaml", "yml"]) => FlowInput::Config(one.clone()),
@@ -195,7 +195,7 @@ impl FlowInput {
                 FlowInput::Rtl(files)
             }
             _ => bail!(
-                "cannot run {}: flow takes one OpenROAD .tcl script, one LibreLane config (.json, .yaml, .yml) or Verilog sources (.v, .sv files or directories)",
+                "cannot run {}: flow takes one OpenROAD .tcl script, one LibreLane config (.json, .yaml, .yml) or Verilog sources (.v, .sv, .vg files or directories)",
                 names(inputs)
             ),
         })
