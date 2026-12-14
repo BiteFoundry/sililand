@@ -8,18 +8,23 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
+use crate::phys::cross_probe::unescape_def;
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
     Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta,
     PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
-use crate::scene::{Aabb, Anchor, LayerId, Point};
+use crate::scene::{Aabb, Anchor, LayerId, Point, Rgba};
 
 /// Width of regular `NETS` wiring, which DEF leaves to the LEF routing rule.
 const DEFAULT_WIRE_WIDTH_UM: f64 = 0.2;
 /// Layer of the die area, component outlines, placement markers and instance names.
 const BOUNDARY_LAYER: &str = "prBoundary";
 const ORIGIN: Point = Point::new(0.0, 0.0);
+/// Guide layers drawn under the cells, registered by their first shape.
+const ROWS: (&str, i32, Rgba) = ("rows", 2, Rgba::rgb(112, 128, 144));
+const PLACEMENT_BLOCKAGE: (&str, i32, Rgba) = ("placementBlockage", 4, Rgba::rgb(255, 127, 80));
+const ROUTING_BLOCKAGE: (&str, i32, Rgba) = ("routingBlockage", 5, Rgba::rgb(230, 120, 170));
 
 #[derive(Debug, Clone, Default)]
 pub struct LefMacro {
@@ -33,6 +38,8 @@ pub struct LefMacro {
 #[derive(Debug, Clone, Default)]
 pub struct LefLibrary {
     pub macros: HashMap<SmolStr, LefMacro>,
+    /// `SITE name ... SIZE w BY h` in μm, which DEF `ROW`s repeat.
+    pub sites: HashMap<SmolStr, (f64, f64)>,
 }
 
 /// Reads the macros of every LEF file into one library (μm, macro origin at lower-left).
@@ -54,6 +61,28 @@ fn parse_lef(text: &str, lib: &mut LefLibrary) -> Result<()> {
             "MACRO" => {
                 let m = parse_macro(&mut t)?;
                 lib.macros.insert(m.name.clone(), m);
+            }
+            "SITE" => {
+                let name = t.word()?;
+                let mut size = (0.0, 0.0);
+                loop {
+                    match t.word()? {
+                        "END" if t.peek() == Some(name) => {
+                            t.next();
+                            break;
+                        }
+                        "SIZE" => {
+                            let mut s = t.stmt();
+                            size.0 = s.num()?;
+                            s.word()?; // BY
+                            size.1 = s.num()?;
+                        }
+                        _ => {
+                            t.stmt();
+                        }
+                    }
+                }
+                lib.sites.insert(name.into(), size);
             }
             // Skipped as a block: a property of object type `MACRO` is no macro.
             "PROPERTYDEFINITIONS" => t.skip_block(tok)?,
@@ -243,6 +272,8 @@ fn parse_def(
         components: Vec::new(),
         nets: Vec::new(),
         net_ids: HashMap::new(),
+        vias: HashMap::new(),
+        rows: Vec::new(),
     };
     let mut title = SmolStr::new(stem);
     let (mut divider_char, mut bus_bit_chars) = ('/', ('[', ']'));
@@ -276,6 +307,9 @@ fn parse_def(
             "COMPONENTS" => section(&mut t, |s| b.component(s))?,
             "PINS" => section(&mut t, |s| b.pin(s))?,
             "NETS" | "SPECIALNETS" => section(&mut t, |s| b.net(s, tok == "SPECIALNETS"))?,
+            "VIAS" => section(&mut t, |s| b.via_def(s))?,
+            "BLOCKAGES" => section(&mut t, |s| b.blockage(s))?,
+            "ROW" => b.row(t.stmt())?,
             // Skipped as a block: property names such as `DESIGN` would read as statements.
             "PROPERTYDEFINITIONS" => t.skip_block(tok)?,
             // `END DESIGN` ends the file; any other `END` closes a skipped section.
@@ -289,6 +323,7 @@ fn parse_def(
             }
         }
     }
+    b.draw_rows();
     let mut cells = b.cells;
     cells.push(PhysCellDef::new_unindexed(title.clone(), b.shapes, b.refs));
     let top_cell = cells.len() - 1;
@@ -338,7 +373,14 @@ struct DefBuilder<'l> {
     components: Vec<PhysComponentMeta>,
     nets: Vec<PhysNetMeta>,
     net_ids: HashMap<SmolStr, u32>,
+    /// `VIAS` definitions: their shapes about the via origin, by via name.
+    vias: HashMap<SmolStr, Vec<(SmolStr, PhysGeom)>>,
+    /// `ROW`s as (origin, `DO` counts, `STEP`, LEF site size), drawn once
+    /// all are read so a row without a site can take the pitch of the others.
+    rows: Vec<Row>,
 }
+
+type Row = (Point, (f64, f64), Option<(f64, f64)>, Option<(f64, f64)>);
 
 impl<'l> DefBuilder<'l> {
     fn layer(&mut self, name: &str) -> LayerId {
@@ -399,6 +441,18 @@ impl<'l> DefBuilder<'l> {
         id
     }
 
+    /// Draws a guide shape that selects nothing on layer `(name, z, color)`,
+    /// unless the stack already has a layer of that name.
+    fn guide(&mut self, (name, z, color): (&str, i32, Rgba), geom: PhysGeom) {
+        let layer = self.pdk.resolve_def_with_default(name, z, color);
+        self.used.insert(layer);
+        self.shapes.push(PhysShape {
+            layer,
+            ref_id: None,
+            geom,
+        });
+    }
+
     /// A new net that no later entry joins by name.
     fn add_net(&mut self, name: &str) -> u32 {
         let id = self.nets.len() as u32;
@@ -411,8 +465,9 @@ impl<'l> DefBuilder<'l> {
         id
     }
 
-    /// Reads `x y [ext] )` after an opening `(`; `*` repeats the coordinate of `prev`.
-    fn point(&self, s: &mut Stmt, prev: Point) -> Result<Point> {
+    /// Reads `x y [ext] )` after an opening `(`; `*` repeats the coordinate of
+    /// `prev`, never its extension.
+    fn point(&self, s: &mut Stmt, prev: Point) -> Result<(Point, Option<f64>)> {
         let coord = |w: &str, prev: f64| {
             if w == "*" {
                 Ok(prev)
@@ -421,8 +476,14 @@ impl<'l> DefBuilder<'l> {
             }
         };
         let p = Point::new(coord(s.word()?, prev.x)?, coord(s.word()?, prev.y)?);
-        while s.word()? != ")" {}
-        Ok(p)
+        let ext = match s.word()? {
+            ")" => None,
+            w => {
+                while s.word()? != ")" {}
+                Some(num(w)? / self.dbu)
+            }
+        };
+        Ok((p, ext))
     }
 
     /// Reads the `( x y )` points that follow.
@@ -430,7 +491,7 @@ impl<'l> DefBuilder<'l> {
         let mut pts: Vec<Point> = Vec::new();
         while s.peek() == Some("(") {
             s.next();
-            pts.push(self.point(s, pts.last().copied().unwrap_or(ORIGIN))?);
+            pts.push(self.point(s, pts.last().copied().unwrap_or(ORIGIN))?.0);
         }
         Ok(pts)
     }
@@ -448,7 +509,7 @@ impl<'l> DefBuilder<'l> {
     /// Reads `( x y ) orient` after `PLACED` / `FIXED` / `COVER`.
     fn placement<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<(Point, &'a str)> {
         s.word()?; // (
-        let p = self.point(s, ORIGIN)?;
+        let (p, _) = self.point(s, ORIGIN)?;
         Ok((p, s.word()?))
     }
 
@@ -559,13 +620,7 @@ impl<'l> DefBuilder<'l> {
         };
         let r = Some(PhysRef::Net(self.net_id(net)));
         for (layer, geom) in shapes.drain(..) {
-            let geom = match geom {
-                PhysGeom::Polygon(pts) => {
-                    PhysGeom::Polygon(pts.iter().map(|&p| xf.apply(p)).collect())
-                }
-                PhysGeom::Rect(b) => PhysGeom::Rect(xf.apply_aabb(b)),
-                g => g,
-            };
+            let geom = placed(geom, xf);
             let center = geom.bbox().center();
             self.push(layer, r, geom);
             self.push(layer, r, label(pin, center, Anchor::Center));
@@ -586,7 +641,8 @@ impl<'l> DefBuilder<'l> {
         let r = Some(PhysRef::Net(id));
         let mut layer = None;
         let mut width = DEFAULT_WIRE_WIDTH_UM;
-        let mut last: Option<Point> = None;
+        // The last point of the wire and its extension.
+        let mut last: Option<(Point, Option<f64>)> = None;
         while let Some(w) = s.next() {
             match w {
                 "+" => match s.word()? {
@@ -624,7 +680,7 @@ impl<'l> DefBuilder<'l> {
                         *v = s.num()? / self.dbu;
                     }
                     s.word()?; // )
-                    if let (Some(l), Some(p)) = (layer, last) {
+                    if let (Some(l), Some((p, _))) = (layer, last) {
                         let a = Point::new(p.x + d[0], p.y + d[1]);
                         let b = Point::new(p.x + d[2], p.y + d[3]);
                         self.push(l, r, PhysGeom::Rect(corners(a, b)));
@@ -633,15 +689,28 @@ impl<'l> DefBuilder<'l> {
                 // The wire goes on from here without a segment to it.
                 "VIRTUAL" => {
                     s.word()?; // (
-                    last = Some(self.point(&mut s, last.unwrap_or(ORIGIN))?);
+                    last = Some(self.point(&mut s, last.map_or(ORIGIN, |(p, _)| p))?);
                 }
                 "(" => match layer {
                     Some(l) => {
-                        let p = self.point(&mut s, last.unwrap_or(ORIGIN))?;
-                        if let Some(a) = last {
-                            self.push(l, r, PhysGeom::Rect(corners(a, p).expand(width / 2.0)));
+                        let (p, ext) = self.point(&mut s, last.map_or(ORIGIN, |(p, _)| p))?;
+                        // A width-0 wire only places the vias on its points.
+                        if let Some((a, a_ext)) = last
+                            && width > 0.0
+                        {
+                            let rect = match (a_ext, ext) {
+                                (None, None) => corners(a, p).expand(width / 2.0),
+                                // DEF 5.8: special wiring stops at a point given no extension.
+                                _ => {
+                                    let omitted = if special { 0.0 } else { width / 2.0 };
+                                    let (ea, eb) =
+                                        (a_ext.unwrap_or(omitted), ext.unwrap_or(omitted));
+                                    segment(a, ea, p, eb, width)
+                                }
+                            };
+                            self.push(l, r, PhysGeom::Rect(rect));
                         }
-                        last = Some(p);
+                        last = Some((p, ext));
                     }
                     // `( component pin [ + ... ] )` connection
                     None => {
@@ -655,7 +724,7 @@ impl<'l> DefBuilder<'l> {
                         }
                     }
                 },
-                via if layer.is_some() => self.via(&mut s, via, r, last)?,
+                via if layer.is_some() => self.via(&mut s, via, r, last.map(|(p, _)| p))?,
                 _ => {}
             }
         }
@@ -673,8 +742,9 @@ impl<'l> DefBuilder<'l> {
         Ok((layer, width))
     }
 
-    /// Marks via `name` at `at`, with the orientation or `DO nx BY ny STEP sx sy`
-    /// array that may follow it.
+    /// Places via `name` at `at`, with the orientation or `DO nx BY ny STEP sx sy`
+    /// array that may follow it: a `VIAS` definition draws its shapes turned
+    /// by the orientation, any other via a marker.
     fn via(
         &mut self,
         s: &mut Stmt,
@@ -682,23 +752,160 @@ impl<'l> DefBuilder<'l> {
         r: Option<PhysRef>,
         at: Option<Point>,
     ) -> Result<()> {
-        if s.peek()
-            .is_some_and(|w| matches!(w, "N" | "S" | "E" | "W" | "FN" | "FS" | "FE" | "FW"))
-        {
-            s.next();
-        }
+        let orient = match s.peek() {
+            Some(o @ ("N" | "S" | "E" | "W" | "FN" | "FS" | "FE" | "FW")) => {
+                s.next();
+                o
+            }
+            _ => "N",
+        };
         let (n, (sx, sy)) = if s.peek() == Some("DO") {
             s.next();
             s.array()?
         } else {
             ((1, 1), (0.0, 0.0))
         };
-        if let Some(p) = at {
-            for (dx, dy) in offsets(n, (sx / self.dbu, sy / self.dbu)) {
-                self.push(name, r, PhysGeom::Via(Point::new(p.x + dx, p.y + dy)));
+        let Some(p) = at else {
+            return Ok(());
+        };
+        let rot = orientation(orient)?.0;
+        let def = self.vias.remove_entry(name);
+        for (dx, dy) in offsets(n, (sx / self.dbu, sy / self.dbu)) {
+            let at = Point::new(p.x + dx, p.y + dy);
+            match &def {
+                Some((_, shapes)) => {
+                    let xf = Affine2d {
+                        tx: at.x,
+                        ty: at.y,
+                        ..rot
+                    };
+                    for (layer, geom) in shapes {
+                        self.push(layer, r, placed(geom.clone(), xf));
+                    }
+                }
+                None => self.push(name, r, PhysGeom::Via(at)),
+            }
+        }
+        if let Some((name, shapes)) = def {
+            self.vias.insert(name, shapes);
+        }
+        Ok(())
+    }
+
+    /// Reads one `VIAS` entry: `+ RECT` / `+ POLYGON` shapes, or a `+ VIARULE`
+    /// array of `ROWCOL rows cols` cuts (`cols` along X) centred on the via
+    /// origin, with `ENCLOSURE` metal below and above it, all moved by `ORIGIN`.
+    fn via_def(&mut self, mut s: Stmt) -> Result<()> {
+        let name = SmolStr::new(s.word()?);
+        let mut shapes = Vec::new();
+        let (mut cut, mut space, mut enc) = ((0.0, 0.0), (0.0, 0.0), [0.0; 4]);
+        let (mut rows, mut cols, mut origin, mut layers) = (1.0, 1.0, ORIGIN, None);
+        let dbu = self.dbu;
+        let pair = |s: &mut Stmt| -> Result<(f64, f64)> { Ok((s.num()? / dbu, s.num()? / dbu)) };
+        while let Some(w) = s.next() {
+            match w {
+                "RECT" | "POLYGON" => {
+                    let (layer, geom) = self.shape(&mut s)?;
+                    shapes.push((SmolStr::new(layer), geom));
+                }
+                "CUTSIZE" => cut = pair(&mut s)?,
+                "CUTSPACING" => space = pair(&mut s)?,
+                "ENCLOSURE" => {
+                    let ((bx, by), (tx, ty)) = (pair(&mut s)?, pair(&mut s)?);
+                    enc = [bx, by, tx, ty];
+                }
+                "ROWCOL" => (rows, cols) = (s.num()?, s.num()?),
+                "ORIGIN" => origin = pair(&mut s).map(|(x, y)| Point::new(x, y))?,
+                "LAYERS" => layers = Some([s.word()?, s.word()?, s.word()?].map(SmolStr::new)),
+                _ => {}
+            }
+        }
+        if let Some([bottom, cut_layer, top]) = layers {
+            let (w, h) = (
+                cols * cut.0 + (cols - 1.0) * space.0,
+                rows * cut.1 + (rows - 1.0) * space.1,
+            );
+            let (x0, y0) = (-w / 2.0, -h / 2.0);
+            for i in 0..cols as u32 {
+                for j in 0..rows as u32 {
+                    let x = x0 + f64::from(i) * (cut.0 + space.0);
+                    let y = y0 + f64::from(j) * (cut.1 + space.1);
+                    let rect = Aabb::new(x, y, x + cut.0, y + cut.1);
+                    shapes.push((cut_layer.clone(), PhysGeom::Rect(rect)));
+                }
+            }
+            let around =
+                |ex: f64, ey: f64| PhysGeom::Rect(Aabb::new(x0 - ex, y0 - ey, ex - x0, ey - y0));
+            shapes.push((bottom, around(enc[0], enc[1])));
+            shapes.push((top, around(enc[2], enc[3])));
+        }
+        let shift = Affine2d {
+            tx: origin.x,
+            ty: origin.y,
+            ..Affine2d::IDENTITY
+        };
+        let shapes = shapes
+            .into_iter()
+            .map(|(l, g)| (l, placed(g, shift)))
+            .collect();
+        self.vias.insert(name, shapes);
+        Ok(())
+    }
+
+    /// Reads one `BLOCKAGES` entry, `- LAYER name ...` or `- PLACEMENT ...`,
+    /// and draws each of its `RECT` / `POLYGON` shapes as a guide.
+    fn blockage(&mut self, mut s: Stmt) -> Result<()> {
+        let kind = match s.word()? {
+            "PLACEMENT" => PLACEMENT_BLOCKAGE,
+            _ => ROUTING_BLOCKAGE,
+        };
+        while let Some(w) = s.next() {
+            if matches!(w, "RECT" | "POLYGON") {
+                let geom = outline(self.points(&mut s)?)?;
+                self.guide(kind, geom);
             }
         }
         Ok(())
+    }
+
+    /// Reads `ROW name site x y orient [DO nx BY ny [STEP sx sy]]`.
+    fn row(&mut self, mut s: Stmt) -> Result<()> {
+        s.word()?; // row name
+        let site = s.word()?;
+        let origin = Point::new(s.num()? / self.dbu, s.num()? / self.dbu);
+        s.word()?; // orient: a flipped site keeps its footprint
+        let (mut n, mut step) = ((1.0, 1.0), None);
+        if s.peek() == Some("DO") {
+            s.next();
+            n.0 = s.num()?;
+            s.word()?; // BY
+            n.1 = s.num()?;
+            if s.peek() == Some("STEP") {
+                s.next();
+                step = Some((s.num()? / self.dbu, s.num()? / self.dbu));
+            }
+        }
+        let size = self.lef.and_then(|l| l.sites.get(site)).copied();
+        self.rows.push((origin, n, step, size));
+        Ok(())
+    }
+
+    /// Draws each `ROW` from its first site over its repeats. A site the LEF
+    /// does not give is as tall as the nearest gap between rows (1 μm for a
+    /// lone row) and has no width, so the row spans only its repeat points.
+    fn draw_rows(&mut self) {
+        let mut ys: Vec<f64> = self.rows.iter().map(|r| r.0.y).collect();
+        ys.sort_by(f64::total_cmp);
+        let pitch = (ys.windows(2).map(|w| w[1] - w[0]))
+            .filter(|&d| d > 0.0)
+            .reduce(f64::min)
+            .unwrap_or(1.0);
+        for (o, (nx, ny), step, size) in std::mem::take(&mut self.rows) {
+            let (w, h) = size.unwrap_or((0.0, pitch));
+            let (sx, sy) = step.unwrap_or((w, h));
+            let end = Point::new(o.x + (nx - 1.0) * sx + w, o.y + (ny - 1.0) * sy + h);
+            self.guide(ROWS, PhysGeom::Rect(corners(o, end)));
+        }
     }
 }
 
@@ -733,6 +940,38 @@ fn corners(a: Point, b: Point) -> Aabb {
     Aabb::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
 }
 
+/// Wire `a` -> `b` of width `w`: each end goes past its point by its own
+/// extension along the wire, and the sides `w / 2` either side of it.
+fn segment(a: Point, ext_a: f64, b: Point, ext_b: f64, w: f64) -> Aabb {
+    let dir = |d: f64| {
+        if d > 0.0 {
+            1.0
+        } else if d < 0.0 {
+            -1.0
+        } else {
+            0.0
+        }
+    };
+    let (ux, uy) = (dir(b.x - a.x), dir(b.y - a.y));
+    let r = corners(
+        Point::new(a.x - ux * ext_a, a.y - uy * ext_a),
+        Point::new(b.x + ux * ext_b, b.y + uy * ext_b),
+    );
+    let h = w / 2.0;
+    let hx = if ux != 0.0 && uy == 0.0 { 0.0 } else { h };
+    let hy = if uy != 0.0 && ux == 0.0 { 0.0 } else { h };
+    Aabb::new(r.min_x - hx, r.min_y - hy, r.max_x + hx, r.max_y + hy)
+}
+
+/// `geom` under the transform `xf`.
+fn placed(geom: PhysGeom, xf: Affine2d) -> PhysGeom {
+    match geom {
+        PhysGeom::Polygon(pts) => PhysGeom::Polygon(pts.iter().map(|&p| xf.apply(p)).collect()),
+        PhysGeom::Rect(b) => PhysGeom::Rect(xf.apply_aabb(b)),
+        g => g,
+    }
+}
+
 fn moved(b: Aabb, dx: f64, dy: f64) -> Aabb {
     Aabb::new(b.min_x + dx, b.min_y + dy, b.max_x + dx, b.max_y + dy)
 }
@@ -751,8 +990,9 @@ fn offsets((nx, ny): (u32, u32), (sx, sy): (f64, f64)) -> impl Iterator<Item = (
     (0..nx).flat_map(move |i| (0..ny).map(move |j| (f64::from(i) * sx, f64::from(j) * sy)))
 }
 
+/// A name label, shown with its DEF escapes read (`u_dec\/x` as `u_dec/x`).
 fn label(text: &str, pos: Point, anchor: Anchor) -> PhysGeom {
-    PhysGeom::label(pos, text, anchor)
+    PhysGeom::label(pos, &*unescape_def(text), anchor)
 }
 
 fn num(w: &str) -> Result<f64> {

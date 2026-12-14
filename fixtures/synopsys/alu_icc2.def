@@ -1,0 +1,124 @@
+# alu_top floorplan in the style of an ICC2 / Fusion Compiler DEF 5.8 write_def:
+# standard-cell ROWs above the three blocks, a custom and a generated via,
+# placement and routing blockages, and VDD/VSS stripes, straps and followpin
+# rails. Hand-written learning fixture for sililand (MIT); open it with
+#   sililand layout fixtures/synopsys/alu_icc2.def --lef fixtures/layout/alu_sky130.lef
+VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN alu_top ;
+UNITS DISTANCE MICRONS 1000 ;
+
+DIEAREA ( 0 0 ) ( 80000 50000 ) ;
+
+# Six 2.72 um rows of 0.46 um unithd sites, flipped every other row so
+# neighbours share a power rail.
+ROW ROW_0 unithd 2000 32000 N DO 166 BY 1 STEP 460 0 ;
+ROW ROW_1 unithd 2000 34720 FS DO 166 BY 1 STEP 460 0 ;
+ROW ROW_2 unithd 2000 37440 N DO 166 BY 1 STEP 460 0 ;
+ROW ROW_3 unithd 2000 40160 FS DO 166 BY 1 STEP 460 0 ;
+ROW ROW_4 unithd 2000 42880 N DO 166 BY 1 STEP 460 0 ;
+ROW ROW_5 unithd 2000 45600 FS DO 166 BY 1 STEP 460 0 ;
+
+VIAS 2 ;
+  # met1-met2 via drawn shape by shape.
+  - VIA12_CUSTOM
+    + RECT met1 ( -170 -100 ) ( 170 100 )
+    + RECT via ( -75 -75 ) ( 75 75 )
+    + RECT met2 ( -100 -170 ) ( 100 170 ) ;
+  # met3-met4 power via generated from a rule: 2 x 2 cuts of 0.4 um.
+  - VIA34_PG
+    + VIARULE M3M4_PR
+    + CUTSIZE 400 400
+    + LAYERS met3 via3 met4
+    + CUTSPACING 400 400
+    + ENCLOSURE 100 100 200 200
+    + ROWCOL 2 2 ;
+END VIAS
+
+COMPONENTS 5 ;
+  - u_dec decoder + PLACED ( 6000 18000 ) N ;
+  - u_rf regfile + PLACED ( 28000 16000 ) N ;
+  - u_alu alu_core + PLACED ( 56000 17000 ) N ;
+  # A flattened adder cell of u_alu; its escaped "/" is part of the name.
+  - u_alu/u_add\/0 sky130_fd_sc_hd__fa_1 + PLACED ( 60000 34720 ) FS ;
+  # One cell whose whole name is "u_dec/x": no instance of alu_top.
+  - u_dec\/x sky130_fd_sc_hd__buf_1 + PLACED ( 10000 32000 ) N ;
+END COMPONENTS
+
+PINS 4 ;
+  - clk + NET clk + DIRECTION INPUT + USE CLOCK + LAYER met1 ( -500 -500 ) ( 500 500 ) + PLACED ( 0 10000 ) N ;
+  - instr + NET instr + DIRECTION INPUT + LAYER met1 ( -500 -500 ) ( 500 500 ) + PLACED ( 0 22000 ) N ;
+  - result_out + NET alu_result\[0\] + DIRECTION OUTPUT + LAYER met1 ( -500 -500 ) ( 500 500 ) + PLACED ( 80000 22000 ) N ;
+  - zero_flag + NET zero_flag + DIRECTION OUTPUT + LAYER met1 ( -500 -500 ) ( 500 500 ) + PLACED ( 80000 25500 ) N ;
+END PINS
+
+BLOCKAGES 2 ;
+  # Keep standard cells out of the routing channels beside the blocks.
+  - PLACEMENT
+    RECT ( 18000 16000 ) ( 28000 28000 )
+    RECT ( 44000 16000 ) ( 56000 28000 ) ;
+  - LAYER met2
+    RECT ( 2000 26000 ) ( 5000 30000 )
+    POLYGON ( 60000 4000 ) ( 76000 4000 ) ( 76000 8000 ) ( 68000 8000 ) ( 68000 6000 ) ( 60000 6000 ) ;
+END BLOCKAGES
+
+SPECIALNETS 2 ;
+  - VDD ( * VPWR ) + USE POWER
+    + ROUTED met4 2400 + SHAPE STRIPE ( 22000 1000 0 ) ( * 49000 0 )
+      NEW met4 2400 + SHAPE STRIPE ( 50000 1000 0 ) ( * 49000 0 )
+      NEW met3 1600 + SHAPE STRIPE ( 1000 48000 ) ( 79000 * )
+      NEW met3 0 + SHAPE STRIPE ( 22000 48000 ) VIA34_PG DO 2 BY 1 STEP 28000 0
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 34720 ) ( 77900 * )
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 40160 ) ( 77900 * )
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 45600 ) ( 77900 * ) ;
+  - VSS ( * VGND ) + USE GROUND
+    + ROUTED met4 2400 + SHAPE STRIPE ( 25000 1000 0 ) ( * 49000 0 )
+      NEW met4 2400 + SHAPE STRIPE ( 53000 1000 0 ) ( * 49000 0 )
+      NEW met3 1600 + SHAPE STRIPE ( 1000 2000 ) ( 79000 * )
+      NEW met3 0 + SHAPE STRIPE ( 25000 2000 ) VIA34_PG DO 2 BY 1 STEP 28000 0
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 32000 ) ( 77900 * )
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 37440 ) ( 77900 * )
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 42880 ) ( 77900 * )
+      NEW met1 480 + SHAPE FOLLOWPIN ( 2000 48320 ) ( 77900 * ) ;
+END SPECIALNETS
+
+NETS 12 ;
+  - clk ( PIN clk ) ( u_rf clk ) + USE CLOCK
+    + ROUTED met1 ( 0 10000 ) ( 28000 * ) VIA12_CUSTOM
+      NEW met2 ( 28000 10000 ) ( * 17500 ) ;
+  - instr ( PIN instr ) ( u_dec instr )
+    + ROUTED met1 ( 0 22000 ) ( 6000 * ) ;
+  - alu_op ( u_dec alu_op ) ( u_alu op )
+    + ROUTED met1 ( 18000 19500 ) ( 22000 * ) VIA12_CUSTOM
+      NEW met2 ( 22000 19500 ) ( * 12000 ) via2
+      NEW met3 ( 22000 12000 ) ( 52000 * ) via2
+      NEW met2 ( 52000 12000 ) ( * 18500 ) VIA12_CUSTOM
+      NEW met1 ( 52000 18500 ) ( 56000 * ) ;
+  - rs1 ( u_dec rs1 ) ( u_rf rs1 )
+    + ROUTED met1 ( 18000 21500 ) ( 28000 * ) ;
+  - rs2 ( u_dec rs2 ) ( u_rf rs2 )
+    + ROUTED met1 ( 18000 23500 ) ( 28000 * ) ;
+  - rd ( u_dec rd ) ( u_rf rd )
+    + ROUTED met1 ( 18000 25000 ) ( 28000 * ) ;
+  - reg_we ( u_dec reg_we ) ( u_rf we )
+    + ROUTED met1 ( 18000 18500 ) ( 28000 * ) ;
+  - op_a ( u_rf rdata1 ) ( u_alu a )
+    + ROUTED met1 ( 44000 20000 ) ( 56000 * ) ;
+  - op_b ( u_rf rdata2 ) ( u_alu b )
+    + ROUTED met1 ( 44000 24000 ) ( 56000 * ) ;
+  # The long feedback from the ALU result back into the register file.
+  - alu_result\[0\] ( u_alu y ) ( u_rf wdata ) ( PIN result_out )
+    + ROUTED met1 ( 70000 22000 ) ( 72000 * ) VIA12_CUSTOM
+      NEW met2 ( 72000 22000 ) ( * 36000 ) via2
+      NEW met3 ( 72000 36000 ) ( 36000 * ) via2
+      NEW met2 ( 36000 36000 ) ( * 28000 )
+      NEW met1 ( 72000 22000 ) ( 80000 * ) ;
+  - zero_flag ( u_alu zero ) ( PIN zero_flag )
+    + ROUTED met1 ( 70000 25500 ) ( 80000 * ) ;
+  # A bit of u_alu's output bus y, routed inside the flattened block.
+  - u_alu/y\[0\] ( u_alu/u_add\/0 SUM )
+    + ROUTED met2 ( 60500 35000 ) ( * 27000 ) ;
+END NETS
+
+END DESIGN
