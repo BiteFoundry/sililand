@@ -127,12 +127,13 @@ impl LayerId {
     pub const PORTS: LayerId = LayerId(3);
     pub const LABELS: LayerId = LayerId(4);
 
-    // Analysis overlays (disjoint from schematic 0..=4, P&R 10..=18, waveform 20..=29, physical 100+)
+    // Analysis overlays (disjoint from schematic 0..=4, P&R 10..=18, physical 100+)
     pub const TIMING_PATH: LayerId = LayerId(5);
     pub const CLOCK_TREE: LayerId = LayerId(6);
     pub const PARASITIC_RC: LayerId = LayerId(7);
     pub const DRC_MARKERS: LayerId = LayerId(8);
     pub const LOGIC_CONE: LayerId = LayerId(9);
+    pub const WAVEFORM: LayerId = LayerId(20);
 
     // P&R physical layout layers (disjoint from schematic IDs 0..=4)
     pub const DIE: LayerId = LayerId(10);
@@ -165,7 +166,7 @@ impl LayerId {
     }
 
     pub fn is_overlay(self) -> bool {
-        matches!(self.0, 5..=9)
+        matches!(self.0, 5..=9 | 20)
     }
 }
 
@@ -198,6 +199,17 @@ impl Layer {
             z_order: 900,
             visible,
             color: Rgba::rgb(80, 210, 255),
+            opacity: 255,
+        }
+    }
+
+    pub fn waveform(visible: bool) -> Self {
+        Self {
+            id: LayerId::WAVEFORM,
+            name: SmolStr::new_static("Waveform"),
+            z_order: 920,
+            visible,
+            color: Rgba::rgb(74, 222, 128),
             opacity: 255,
         }
     }

@@ -8,5 +8,6 @@ pub mod scene;
 pub mod schematic;
 pub mod sta;
 pub mod tui;
+pub mod vcd;
 pub mod verilog;
 pub mod yosys;
