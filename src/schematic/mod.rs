@@ -16,8 +16,8 @@ use std::iter;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
-    Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, NetId, Port, PortDir,
-    PortId,
+    Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, NetId, NetKind, Port,
+    PortDir, PortId,
 };
 use crate::scene::{Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
@@ -138,9 +138,9 @@ pub fn layout_module(design: &Design, module_id: ModuleId) -> Scene {
 
 /// Lays out `module_id`; when `show_pg` is `false`, Liberty `pg_pin`
 /// connections are hidden for readability.
-pub fn layout_module_with_pg(design: &Design, module_id: ModuleId, _show_pg: bool) -> Scene {
+pub fn layout_module_with_pg(design: &Design, module_id: ModuleId, show_pg: bool) -> Scene {
     let module = design.module(module_id);
-    let mut nodes = build_nodes(design, module);
+    let mut nodes = build_nodes(design, module, show_pg);
     let edges = signal_edges(&nodes);
     let columns = order_columns(&mut nodes, &edges);
     place_rows(&mut nodes, &columns);
@@ -159,16 +159,23 @@ pub fn layout_module_with_pg(design: &Design, module_id: ModuleId, _show_pg: boo
     scene
 }
 
-fn build_nodes(design: &Design, module: &Module) -> Vec<Node> {
+fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> Vec<Node> {
     let port_net = |port: &Port| port.net_id.or_else(|| module.find_net(&port.name));
+    let is_supply = |n: &NetId| {
+        let net = module.net(*n);
+        !net.is_port && matches!(net.kind, NetKind::Supply0 | NetKind::Supply1)
+    };
     // Ports of each child by name; the first of a repeated name wins.
     let mut child_ports: Vec<Option<HashMap<&str, &Port>>> = iter::repeat_with(|| None)
         .take(design.modules.len())
         .collect();
-    // Every instance's pins in connection order, and whether each is a load
-    // where the child port says so (inouts and unknown ports are sided below).
+    // Every instance's shown pins in connection order, instance `i` owning
+    // `starts[i]..starts[i + 1]`, and whether each is a load where the child
+    // port says so (inouts and unknown ports are sided below).
     let count = module.instances.iter().map(|i| i.connections.len()).sum();
     let (mut pins, mut loads) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    let mut starts = Vec::with_capacity(module.instances.len() + 1);
+    starts.push(0);
     for inst in &module.instances {
         let child = design.module(inst.module_id);
         for conn in &inst.connections {
@@ -185,22 +192,36 @@ fn build_nodes(design: &Design, module: &Module) -> Vec<Node> {
                     .copied(),
                 None => child.ports.get(conn.port_index),
             };
-            let label = conn
-                .port_name
-                .clone()
-                .or_else(|| port.map(|p| p.name.clone()))
+            let name = conn.port_name.as_ref().or(port.map(|p| &p.name));
+            // Liberty power pins show only when asked for, then wired like signals.
+            let is_pg = name.is_some_and(|n| design.is_pg_pin(inst.module_id, n));
+            if is_pg && !show_pg {
+                continue;
+            }
+            let label = name
+                .cloned()
                 .unwrap_or_else(|| SmolStr::from(format!("#{}", conn.port_index)));
-            let nets = sorted_unique(&conn.net_ids);
-            // A pin tied to a constant shows it and gets no wire.
-            let label = if nets.is_empty() && !conn.expr.is_empty() {
+            let mut nets = sorted_unique(&conn.net_ids);
+            // A signal pin on internal supply nets is tied off like a constant.
+            if !is_pg && !nets.is_empty() && nets.iter().all(is_supply) {
+                nets.clear();
+            }
+            // A pin tied to a constant shows it, gets no wire and reads it on the left.
+            let tied = nets.is_empty() && !conn.expr.is_empty();
+            let label = if tied {
                 shorten(format_smolstr!("{label}={}", conn.expr))
             } else {
                 label
             };
             let dir = port.map(|p| p.dir).filter(|d| *d != PortDir::InOut);
-            loads.push(dir.map(|d| d == PortDir::Input));
+            loads.push(if tied {
+                Some(true)
+            } else {
+                dir.map(|d| d == PortDir::Input)
+            });
             pins.push(pin(label, nets));
         }
+        starts.push(pins.len());
     }
 
     // Nets with a known driver or load.
@@ -248,13 +269,13 @@ fn build_nodes(design: &Design, module: &Module) -> Vec<Node> {
         let kind = NodeKind::Port(port.id, port.dir);
         nodes.push(Node::new(kind, port.name.clone(), left, right));
     }
-    side_unknown_pins(module, &pins, &mut loads, &mut driven);
+    side_unknown_pins(module, &pins, &starts, &mut loads, &mut driven);
 
     let mut pins = pins.into_iter().zip(loads);
-    for inst in &module.instances {
+    for (i, inst) in module.instances.iter().enumerate() {
         let kind = design.module(inst.module_id).kind;
         let (mut left, mut right) = (Vec::new(), Vec::new());
-        for (p, load) in pins.by_ref().take(inst.connections.len()) {
+        for (p, load) in pins.by_ref().take(starts[i + 1] - starts[i]) {
             if load == Some(true) {
                 left.push(p)
             } else {
@@ -297,18 +318,15 @@ fn build_nodes(design: &Design, module: &Module) -> Vec<Node> {
 /// pins past the port list, inouts) from the known drivers: a pin whose nets
 /// all have a driver is a load, and an instance with a load drives the nets
 /// of its other such pins, which may give the next instance of a chain its
-/// driver. Pins still unknown once nothing changes are drivers.
+/// driver. Pins still unknown once nothing changes are drivers. Instance `i`
+/// owns `pins[starts[i]..starts[i + 1]]`.
 fn side_unknown_pins(
     module: &Module,
     pins: &[Pin],
+    starts: &[usize],
     loads: &mut [Option<bool>],
     driven: &mut [bool],
 ) {
-    let mut starts = vec![0];
-    starts.extend(module.instances.iter().scan(0, |end, inst| {
-        *end += inst.connections.len();
-        Some(*end)
-    }));
     let owner = |k: usize| starts.partition_point(|&s| s <= k) - 1;
     // Undriven nets per unknown pin, and the unknown pins on each net.
     let mut waiting = vec![0; pins.len()];
