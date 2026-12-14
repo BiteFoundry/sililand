@@ -1,0 +1,340 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  ci:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --component rustfmt --component clippy --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Verify Rust & npm packaging
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo bench --locked --no-run
+          node scripts/sync-version.mjs --check
+          node --test scripts/npm.test.mjs
+
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      MATRIX_TARGET: ${{ matrix.target }}
+      MATRIX_PACKAGE: ${{ matrix.package }}
+      MATRIX_ARCHIVE: ${{ matrix.archive }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            package: sililand-win32-x64
+            archive: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            package: sililand-win32-arm64
+            archive: zip
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            package: sililand-darwin-x64
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            package: sililand-darwin-arm64
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            package: sililand-linux-x64
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            package: sililand-linux-arm64
+            archive: tar.gz
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$MATRIX_TARGET"
+
+      - name: Install Zig (for static Linux musl builds)
+        if: matrix.os == 'ubuntu-latest'
+        uses: mlugg/setup-zig@53fc45b17fe98b52f92ee5ea08ff48a85a3e7eb7 # v1
+        with:
+          version: 0.13.0
+          use-cache: false
+
+      - name: Install cargo-zigbuild
+        if: matrix.os == 'ubuntu-latest'
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-zigbuild
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build static Linux musl binary
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: cargo zigbuild --release --locked --target "$MATRIX_TARGET"
+
+      - name: Build release binary
+        if: matrix.os != 'ubuntu-latest'
+        shell: bash
+        run: cargo build --release --locked --target "$MATRIX_TARGET"
+
+      - name: Smoke test native binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$MATRIX_TARGET" in
+            x86_64-unknown-linux-musl)
+              "./target/${MATRIX_TARGET}/release/sililand" --version
+              "./target/${MATRIX_TARGET}/release/sililand" --help >/dev/null
+              ;;
+            aarch64-apple-darwin)
+              "./target/${MATRIX_TARGET}/release/sililand" --version
+              "./target/${MATRIX_TARGET}/release/sililand" --help >/dev/null
+              ;;
+            x86_64-pc-windows-msvc)
+              "./target/${MATRIX_TARGET}/release/sililand.exe" --version
+              "./target/${MATRIX_TARGET}/release/sililand.exe" --help >/dev/null
+              ;;
+          esac
+
+      - name: Stage binary into npm package
+        shell: bash
+        run: node scripts/build-npm.mjs --target "$MATRIX_TARGET"
+
+      - name: Create release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          name="sililand-${version}-${MATRIX_TARGET}"
+          mkdir -p release-staging
+          if [ "${MATRIX_ARCHIVE}" = "zip" ]; then
+            7z a "release-staging/${name}.zip" "target/${MATRIX_TARGET}/release/sililand.exe" LICENSE
+          else
+            tar -czf "release-staging/${name}.tar.gz" LICENSE -C "target/${MATRIX_TARGET}/release" sililand
+          fi
+
+      - name: Stage npm artifact directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          cp -R "npm/${MATRIX_PACKAGE}" staging/
+
+      - name: Upload npm platform package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-${{ matrix.target }}
+          path: staging
+          if-no-files-found: error
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: release-staging/*
+          if-no-files-found: error
+
+  publish:
+    name: publish npm packages
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm Trusted Publishing OIDC
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Download npm packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          pattern: npm-*
+          merge-multiple: true
+
+      - name: Verify packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} does not match package version v${version}" >&2
+            exit 1
+          fi
+
+          node scripts/sync-version.mjs --check
+          node --test scripts/npm.test.mjs
+
+          for package in sililand-win32-x64 sililand-win32-arm64 sililand-darwin-x64 \
+                         sililand-darwin-arm64 sililand-linux-x64 sililand-linux-arm64; do
+            test -f "dist/${package}/package.json"
+            test -f "dist/${package}/LICENSE"
+            actual=$(node -p "require('./dist/${package}/package.json').version")
+            if [ "${actual}" != "${version}" ]; then
+              echo "${package} version ${actual} != ${version}" >&2
+              exit 1
+            fi
+          done
+
+          test -f bin/sililand.js
+          test -f scripts/postinstall.mjs
+          test -f dist/sililand-win32-x64/bin/sililand.exe
+          test -f dist/sililand-win32-arm64/bin/sililand.exe
+          test -f dist/sililand-darwin-x64/bin/sililand
+          test -f dist/sililand-darwin-arm64/bin/sililand
+          test -f dist/sililand-linux-x64/bin/sililand
+          test -f dist/sililand-linux-arm64/bin/sililand
+
+      - name: Configure npm authentication
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm_version=$(npm --version)
+          echo "npm version: ${npm_version}"
+          if [ -n "${NPM_TOKEN}" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > "${HOME}/.npmrc"
+            chmod 600 "${HOME}/.npmrc"
+            echo "Using NPM_TOKEN secret for npm publish"
+          else
+            if ! node -e '
+              const [maj, min, pat] = process.argv[1].split(".").map(Number);
+              process.exit(maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1))) ? 0 : 1);
+            ' "${npm_version}"; then
+              echo "npm ${npm_version} is below 11.5.1 required for Trusted Publishing" >&2
+              exit 1
+            fi
+            echo "Using npm Trusted Publishing (OIDC)"
+          fi
+
+      - name: Publish platform packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          for dir in dist/sililand-*; do
+            pkg=$(node -p "require('./${dir}/package.json').name")
+            if npm view "${pkg}@${version}" version >/dev/null 2>&1; then
+              echo "${pkg}@${version} already published; skipping"
+              continue
+            fi
+            echo "publishing ${pkg}@${version}"
+            chmod +x "${dir}"/bin/*
+            npm publish "./${dir}" --provenance --access public
+          done
+
+      - name: Publish root package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          if npm view "sililand@${version}" version >/dev/null 2>&1; then
+            echo "sililand@${version} already published; skipping"
+            exit 0
+          fi
+          npm publish --provenance --access public
+
+  release:
+    name: create GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create GitHub Release and upload binaries
+      id-token: write # GitHub build provenance OIDC
+      attestations: write # publish artifact provenance attestations
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          pattern: binary-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -- * > SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

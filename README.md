@@ -50,7 +50,15 @@ hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R
 
 ## Installation
 
-Requires Rust 1.85+ (Edition 2024).
+### Via npm (prebuilt native binaries for Windows, macOS, and Linux)
+
+```bash
+npm install -g sililand
+# or run without installing globally:
+npx sililand --version
+```
+
+### From source (Rust 1.85+, Edition 2024)
 
 ```bash
 # Install from source

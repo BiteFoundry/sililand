@@ -1,0 +1,53 @@
+{
+  "name": "sililand",
+  "version": "0.1.0",
+  "description": "Terminal EDA schematic, mini P&R, and physical IC layout (GDSII/DEF/LEF) viewer in pure Rust",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shinick-dev/sililand.git"
+  },
+  "homepage": "https://github.com/shinick-dev/sililand#readme",
+  "bugs": {
+    "url": "https://github.com/shinick-dev/sililand/issues"
+  },
+  "license": "MIT",
+  "bin": {
+    "sililand": "bin/sililand.js"
+  },
+  "files": [
+    "bin/sililand.js",
+    "scripts/postinstall.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "eda",
+    "verilog",
+    "systemverilog",
+    "gdsii",
+    "def",
+    "lef",
+    "schematic",
+    "pnr",
+    "rtl",
+    "tui",
+    "cli"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/postinstall.mjs",
+    "sync-version": "node scripts/sync-version.mjs",
+    "build:npm": "node scripts/build-npm.mjs",
+    "test:npm": "node --test scripts/npm.test.mjs"
+  },
+  "optionalDependencies": {
+    "sililand-win32-x64": "0.1.0",
+    "sililand-win32-arm64": "0.1.0",
+    "sililand-darwin-x64": "0.1.0",
+    "sililand-darwin-arm64": "0.1.0",
+    "sililand-linux-x64": "0.1.0",
+    "sililand-linux-arm64": "0.1.0"
+  }
+}

@@ -1,4 +1,7 @@
 /target
+/node_modules
+/npm/*/bin/
+/npm/*/LICENSE
 *.svg
 !docs/assets/*.svg
 !.gitkeep

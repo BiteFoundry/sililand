@@ -1,0 +1,21 @@
+{
+  "name": "sililand-win32-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt sililand binary for Windows x64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shinick-dev/sililand.git",
+    "directory": "npm/sililand-win32-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "win32"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin",
+    "LICENSE"
+  ]
+}

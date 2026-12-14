@@ -4,10 +4,17 @@ version = "0.1.0"
 edition = "2024"
 description = "Terminal EDA schematic, P&R, and physical layout viewer in Rust"
 license = "MIT"
+repository = "https://github.com/shinick-dev/sililand"
+homepage = "https://github.com/shinick-dev/sililand"
 readme = "README.md"
 keywords = ["eda", "verilog", "gdsii", "tui", "rtl"]
 categories = ["command-line-utilities", "visualization"]
 exclude = [
+    ".github/",
+    "bin/",
+    "npm/",
+    "scripts/",
+    "package.json",
     "docs/PLAN.md",
     "docs/PHASE*.md",
     "docs/REVIEW_*.md",

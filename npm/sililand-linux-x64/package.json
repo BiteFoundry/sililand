@@ -1,0 +1,21 @@
+{
+  "name": "sililand-linux-x64",
+  "version": "0.1.0",
+  "description": "Prebuilt static sililand binary for Linux x64",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shinick-dev/sililand.git",
+    "directory": "npm/sililand-linux-x64"
+  },
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin",
+    "LICENSE"
+  ]
+}
