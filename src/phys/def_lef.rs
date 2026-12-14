@@ -253,6 +253,7 @@ fn read_def(
         for c in &mut layout.cells {
             c.build_index();
         }
+        layout.build_die_map();
     }
     Ok(layout)
 }
