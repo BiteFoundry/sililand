@@ -65,16 +65,7 @@ pub fn parse_verilog_with_lib(
                 .push(diagnostic(&path, err, &mut sources)),
         }
     }
-    // Parsing an empty string clears sv-parser's thread-local packrat cache,
-    // which otherwise keeps ~160 MB alive after a large design.
-    let _ = sv_parser::parse_sv_str(
-        "",
-        Path::new(""),
-        &HashMap::new(),
-        &[] as &[PathBuf],
-        false,
-        false,
-    );
+    clear_packrat_cache();
     if design.modules.is_empty() {
         let inputs: Vec<String> = opts.paths.iter().map(|p| p.display().to_string()).collect();
         let mut msg = format!(
@@ -91,6 +82,51 @@ pub fn parse_verilog_with_lib(
     design.cell_lib = lib;
     design.top_modules = select_tops(&design, opts.top.as_deref())?;
     Ok(design)
+}
+
+/// Parses a single self-contained Verilog/SystemVerilog source string in memory
+/// with zero disk reads (`ignore_include = true`), using `name` as the virtual
+/// filename in [`SourceSpan`]s and diagnostics.
+pub fn parse_verilog_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>) -> Result<Design> {
+    let mut design = Design::default();
+    let mut sources = Sources::default();
+    let mut wildcards = Vec::new();
+    let path = Path::new(name);
+    sources.insert_str(path, src);
+    let parsed =
+        sv_parser::parse_sv_str(src, path, &HashMap::new(), &[] as &[PathBuf], true, false);
+    match parsed {
+        Ok((tree, _)) => {
+            extract_modules(&tree, &mut sources, &mut design.modules, &mut wildcards);
+            drop(tree);
+            clear_packrat_cache();
+        }
+        Err(err) => {
+            let diag = diagnostic(path, err, &mut sources);
+            clear_packrat_cache();
+            bail!("{}", describe(&diag));
+        }
+    }
+    if design.modules.is_empty() {
+        bail!("no Verilog modules could be parsed from {name}");
+    }
+    link_instances(&mut design, &wildcards, lib.as_deref());
+    design.cell_lib = lib;
+    design.top_modules = select_tops(&design, None)?;
+    Ok(design)
+}
+
+/// Parsing an empty string clears sv-parser's thread-local packrat cache,
+/// which otherwise keeps ~160 MB alive after a large design.
+fn clear_packrat_cache() {
+    let _ = sv_parser::parse_sv_str(
+        "",
+        Path::new(""),
+        &HashMap::new(),
+        &[] as &[PathBuf],
+        false,
+        false,
+    );
 }
 
 /// `paths` with each directory replaced by the `.v`/`.sv`/`.vg` files under it, sorted.
@@ -133,20 +169,27 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn index_text(path: &Path, text: &str) -> (Arc<Path>, Vec<usize>, usize) {
+    let starts = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    (Arc::from(path), starts, text.len())
+}
+
 /// Per file: the path every span shares, line start offsets and byte length,
 /// for turning byte offsets into line/column.
 #[derive(Default)]
 struct Sources(HashMap<PathBuf, (Arc<Path>, Vec<usize>, usize)>);
 
 impl Sources {
+    fn insert_str(&mut self, path: &Path, text: &str) {
+        self.0.insert(path.to_path_buf(), index_text(path, text));
+    }
+
     fn file(&mut self, path: &Path) -> &(Arc<Path>, Vec<usize>, usize) {
         if !self.0.contains_key(path) {
             let text = fs::read_to_string(path).unwrap_or_default();
-            let starts = std::iter::once(0)
-                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-                .collect();
-            let index = (Arc::from(path), starts, text.len());
-            self.0.insert(path.to_path_buf(), index);
+            self.0.insert(path.to_path_buf(), index_text(path, &text));
         }
         &self.0[path]
     }
