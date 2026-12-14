@@ -1,0 +1,85 @@
+// alu_syn.vg -- gate-level netlist of alu_top, written the way Synopsys
+// Design Compiler / Fusion Compiler write a flattened design
+// (ungroup -flatten; write_verilog -pg): escaped hierarchical names, named
+// pin connections, constant tie-offs and explicit VDD/VSS pins.
+//
+// sililand learning fixture. Copyright (c) 2026 sililand contributors.
+// MIT License, see LICENSE. Every cell comes from mini_stdcell.lib.
+//
+// Bit 0 of the datapath of fixtures/verilog/02_alu_hier.v, hand-mapped:
+//   u_dec  instruction fields -> alu_op, rs1, rs2, rd, reg_we
+//   u_rf   two registers (regs[0], regs[1]); alu_result[0] is written back
+//   u_alu  adder and logic ops on op_a/op_b, muxed into alu_result[0]
+// alu_op[1:0] selects 00 add, 01 and, 10 or, 11 xor.
+// result_out[31:1] are tied low.
+
+module alu_top ( clk, instr, result_out, zero_flag );
+  input [31:0] instr;
+  output [31:0] result_out;
+  input clk;
+  output zero_flag;
+  wire   [3:0] alu_op;
+  wire   [4:0] rs1;
+  wire   [4:0] rs2;
+  wire   [4:0] rd;
+  wire   reg_we;
+  wire   [31:0] op_a;
+  wire   [31:0] op_b;
+  wire   [31:0] alu_result;
+  wire   \u_rf/regs[0][0] , \u_rf/regs[1][0] , \u_rf/rd_n , \u_rf/we0 , \u_rf/we1 ,
+         \u_rf/n0 , \u_rf/n1 , \u_alu/sum[0] , \u_alu/n0 , \u_alu/and[0] ,
+         \u_alu/xor[0] , \u_alu/nor[0] , \u_alu/or[0] , \u_alu/n1 , \u_alu/n2 ;
+  // Driven by one cell here; declared tri as a shared status line would be.
+  tri    alu_zero;
+  supply1 VDD;
+  supply0 VSS;
+
+  // ---- u_dec: instruction fields --------------------------------------
+  BUF_X1 \u_dec/U0  ( .A(instr[28]), .Y(alu_op[0]) );
+  BUF_X1 \u_dec/U1  ( .A(instr[29]), .Y(alu_op[1]) );
+  BUF_X1 \u_dec/U2  ( .A(instr[23]), .Y(rs1[0]) );
+  BUF_X1 \u_dec/U3  ( .A(instr[18]), .Y(rs2[0]) );
+  BUF_X1 \u_dec/U4  ( .A(instr[13]), .Y(rd[0]) );
+  BUF_X1 \u_dec/U5  ( .A(instr[0]), .Y(reg_we) );
+
+  // ---- u_rf: write enables, registers, read ports --------------------
+  INV_X1 \u_rf/U0  ( .A(rd[0]), .Y(\u_rf/rd_n ) );
+  AND2_X1 \u_rf/U1  ( .A(reg_we), .B(\u_rf/rd_n ), .Y(\u_rf/we0 ) );
+  AND2_X1 \u_rf/U2  ( .A(reg_we), .B(rd[0]), .Y(\u_rf/we1 ) );
+  MUX2_X1 \u_rf/U3  ( .A(\u_rf/regs[0][0] ), .B(alu_result[0]), .S(\u_rf/we0 ),
+        .Y(\u_rf/n0 ) );
+  MUX2_X1 \u_rf/U4  ( .A(\u_rf/regs[1][0] ), .B(alu_result[0]), .S(\u_rf/we1 ),
+        .Y(\u_rf/n1 ) );
+  // RN is tied off two ways: a 1'b1 constant, and the VDD supply net.
+  DFFR_X1 \u_rf/U_REG_0  ( .CK(clk), .D(\u_rf/n0 ), .RN(1'b1), .Q(\u_rf/regs[0][0] ),
+        .VDD(VDD), .VSS(VSS) );
+  DFFR_X1 \u_rf/U_REG_1  ( .CK(clk), .D(\u_rf/n1 ), .RN(VDD), .Q(\u_rf/regs[1][0] ),
+        .VDD(VDD), .VSS(VSS) );
+  MUX2_X1 \u_rf/U5  ( .A(\u_rf/regs[0][0] ), .B(\u_rf/regs[1][0] ), .S(rs1[0]),
+        .Y(op_a[0]) );
+  MUX2_X1 \u_rf/U6  ( .A(\u_rf/regs[0][0] ), .B(\u_rf/regs[1][0] ), .S(rs2[0]),
+        .Y(op_b[0]) );
+
+  // ---- u_alu: add, and, or, xor, then the result mux ------------------
+  FA_X1 \u_alu/u_add/0  ( .A(op_a[0]), .B(op_b[0]), .CI(1'b0), .S(\u_alu/sum[0] ),
+        .CO(), .VDD(VDD), .VSS(VSS) );
+  NAND2_X1 \u_alu/U0  ( .A(op_a[0]), .B(op_b[0]), .Y(\u_alu/n0 ) );
+  INV_X1 \u_alu/U1  ( .A(\u_alu/n0 ), .Y(\u_alu/and[0] ) );
+  XOR2_X1 \u_alu/U2  ( .A(op_a[0]), .B(op_b[0]), .Y(\u_alu/xor[0] ) );
+  // a | b == (a & b) | (a ^ b): the OR shares the XOR.
+  AOI21_X1 \u_alu/U3  ( .A1(op_a[0]), .A2(op_b[0]), .B(\u_alu/xor[0] ),
+        .Y(\u_alu/nor[0] ) );
+  INV_X1 \u_alu/U4  ( .A(\u_alu/nor[0] ), .Y(\u_alu/or[0] ) );
+  MUX2_X1 \u_alu/U_MUX_0  ( .A(\u_alu/sum[0] ), .B(\u_alu/and[0] ), .S(alu_op[0]),
+        .Y(\u_alu/n1 ) );
+  MUX2_X1 \u_alu/U_MUX_1  ( .A(\u_alu/or[0] ), .B(\u_alu/xor[0] ), .S(alu_op[0]),
+        .Y(\u_alu/n2 ) );
+  MUX2_X1 \u_alu/U5  ( .A(\u_alu/n1 ), .B(\u_alu/n2 ), .S(alu_op[1]),
+        .Y(alu_result[0]) );
+  INV_X1 \u_alu/U6  ( .A(alu_result[0]), .Y(alu_zero) );
+  BUF_X1 \u_alu/U7  ( .A(alu_zero), .Y(zero_flag) );
+
+  // ---- outputs ----------------------------------------------------------
+  BUF_X1 U_OBUF_0 ( .A(alu_result[0]), .Y(result_out[0]) );
+  assign result_out[31:1] = 31'b0;
+endmodule

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use smol_str::{SmolStr, format_smolstr};
 
-use crate::ir::{Design, DesignRef, ModuleId, NetId, Port, PortDir};
+use crate::ir::{Design, DesignRef, Module, ModuleId, NetId, NetKind, Port, PortDir};
 use crate::pnr::cell_lib::{ROW_H, assign_template, fit_width, pin_offset, template_for};
 use crate::pnr::{CellKind, PnrCell, PnrNet, PnrNetlist, PnrPin, Terminal};
 use crate::scene::Rgba;
@@ -51,6 +51,9 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
                 None => child.ports.get(conn.port_index),
             };
             let Some(port) = port else { continue };
+            if design.is_pg_pin(inst.module_id, &port.name) {
+                continue;
+            }
             let is_output = (port.dir != PortDir::InOut).then_some(port.dir == PortDir::Output);
             ends.extend(conn.net_ids.iter().map(|&net| (port.id, is_output, net)));
         }
@@ -59,6 +62,7 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
         let design_ref = DesignRef::Instance(module_id, inst.id);
         let cell = add_cell(
             &mut terminals,
+            module,
             cells.len(),
             inst.name.clone(),
             template,
@@ -81,6 +85,7 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
         let ends = ins.chain(outs);
         let cell = add_cell(
             &mut terminals,
+            module,
             cells.len(),
             name,
             assign_template(),
@@ -116,9 +121,10 @@ pub fn from_module(design: &Design, module_id: ModuleId) -> PnrNetlist {
 /// from `ends` (is_output, net) in slot order, and records each pin as a
 /// terminal of its net. An inout (`None`) net no edge has yet goes to the
 /// edge with fewer pins, the output edge on a tie, so a black box of inouts
-/// alternates between the two.
+/// alternates between the two. Internal `supply0`/`supply1` nets get no pin.
 fn add_cell(
     terminals: &mut [Vec<Terminal>],
+    module: &Module,
     cell_idx: usize,
     name: SmolStr,
     (template, width, color): (CellKind, i32, Rgba),
@@ -127,7 +133,11 @@ fn add_cell(
 ) -> PnrCell {
     let mut sides: [Vec<NetId>; 2] = [Vec::new(), Vec::new()];
     let mut inouts = Vec::new();
-    for (is_output, net) in ends {
+    let signal = |&(_, n): &(Option<bool>, NetId)| {
+        let net = module.net(n);
+        net.is_port || !matches!(net.kind, NetKind::Supply0 | NetKind::Supply1)
+    };
+    for (is_output, net) in ends.filter(signal) {
         let side = match is_output {
             Some(is_output) => &mut sides[usize::from(is_output)],
             None => &mut inouts,

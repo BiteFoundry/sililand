@@ -196,6 +196,7 @@ impl App {
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
+            KeyCode::Char('P') if self.design.is_some() => self.toggle_pg(),
             KeyCode::Char('?') => {
                 self.help_scroll = Scroll::default();
                 self.modal = Some(Modal::Help);

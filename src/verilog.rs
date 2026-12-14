@@ -8,8 +8,8 @@ use smol_str::{SmolStr, SmolStrBuilder, format_smolstr};
 use sv_parser::{
     AnsiPortDeclaration, Define, DefineText, Defines, Description, Expression, GateInstantiation,
     ListOfPortConnections, ListOfPorts, Locate, ModuleDeclaration, NamedPortConnection,
-    NetPortHeaderOrInterfacePortHeader, NodeEvent, PortDeclaration, PortDirection, RefNode,
-    RefNodes, SyntaxTree, parse_sv, unwrap_locate, unwrap_node,
+    NetPortHeaderOrInterfacePortHeader, NetType, NodeEvent, PortDeclaration, PortDirection,
+    RefNode, RefNodes, SyntaxTree, parse_sv, unwrap_locate, unwrap_node,
 };
 
 use crate::ir::{
@@ -36,7 +36,7 @@ pub fn parse_verilog(opts: &ParseOptions) -> Result<Design> {
 }
 
 /// Parses Verilog/SystemVerilog files and directories into a [`Design`],
-/// optionally resolving undefined standard-cell instances against `lib`.
+/// resolving instances of undefined modules that `lib` has as its cells.
 pub fn parse_verilog_with_lib(
     opts: &ParseOptions,
     lib: Option<Arc<CellLibrary>>,
@@ -87,15 +87,13 @@ pub fn parse_verilog_with_lib(
         }
         bail!(msg);
     }
-    link_instances(&mut design, &wildcards);
-    if let Some(lib) = lib {
-        design.apply_cell_library(lib);
-    }
+    link_instances(&mut design, &wildcards, lib.as_deref());
+    design.cell_lib = lib;
     design.top_modules = select_tops(&design, opts.top.as_deref())?;
     Ok(design)
 }
 
-/// `paths` with each directory replaced by the `.v`/`.sv` files under it, sorted.
+/// `paths` with each directory replaced by the `.v`/`.sv`/`.vg` files under it, sorted.
 pub(crate) fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for path in paths {
@@ -125,7 +123,10 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             if !name.starts_with('.') && !matches!(&*name, "runs" | "build" | "target") {
                 walk_dir(&path, out)?;
             }
-        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("v" | "sv")) {
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("v" | "sv" | "vg")
+        ) {
             out.push(path);
         }
     }
@@ -216,6 +217,49 @@ fn text<'a>(tree: &SyntaxTree, nodes: impl Into<RefNodes<'a>>) -> SmolStr {
         out.push_str(word);
     }
     out.finish()
+}
+
+/// [`text`] with escaped identifiers made plain: `\u_alu/U1 ` is `u_alu/U1`
+/// and `{a, \q[0] }` is `{a, q[0]}`. Allocates only when there is a `\`.
+fn ident<'a>(tree: &SyntaxTree, nodes: impl Into<RefNodes<'a>>) -> SmolStr {
+    let text = text(tree, nodes);
+    if !text.contains('\\') {
+        return text;
+    }
+    let mut out = SmolStrBuilder::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        // The name runs to the space ending it, which goes too before punctuation.
+        let name = &rest[at + 1..];
+        let end = name.find(' ').unwrap_or(name.len());
+        out.push_str(&name[..end]);
+        rest = &name[end..];
+        if let Some(after) = rest.strip_prefix(' ')
+            && after.starts_with([',', ')', '}', ']', '[', '.'])
+        {
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.finish()
+}
+
+/// The kind of the first net type under `node`: `supply0`, `supply1`, `tri*`.
+fn net_kind<'a>(node: impl IntoIterator<Item = RefNode<'a>>) -> NetKind {
+    match unwrap_node!(node, NetType) {
+        Some(RefNode::NetType(NetType::Supply0(_))) => NetKind::Supply0,
+        Some(RefNode::NetType(NetType::Supply1(_))) => NetKind::Supply1,
+        Some(RefNode::NetType(
+            NetType::Tri(_)
+            | NetType::Triand(_)
+            | NetType::Trior(_)
+            | NetType::Trireg(_)
+            | NetType::Tri0(_)
+            | NetType::Tri1(_),
+        )) => NetKind::Tri,
+        _ => NetKind::Wire,
+    }
 }
 
 /// Evaluates decimal integers joined by `+`, `-`, unary signs and
@@ -335,7 +379,7 @@ fn extract_modules(
             tree,
             module: Module {
                 id: ModuleId(modules.len() as u32),
-                name: text(tree, name),
+                name: ident(tree, name),
                 kind: ModuleKind::UserModule,
                 params: Vec::new(),
                 ports: Vec::new(),
@@ -403,9 +447,10 @@ impl ModuleBuilder<'_> {
     /// source order, for [`Self::connections`] once every net is declared.
     fn declarations<'a>(&mut self, node: RefNode<'a>) -> Vec<RefNode<'a>> {
         let tree = self.tree;
-        // ANSI ports without their own header inherit direction and range.
+        // ANSI ports without their own header inherit direction, range and kind.
         let mut ansi_dir = PortDir::InOut;
         let mut ansi_range = None;
+        let mut ansi_kind = NetKind::Wire;
         let mut later = Vec::new();
         for n in module_scope(node) {
             match n {
@@ -429,6 +474,7 @@ impl ModuleBuilder<'_> {
                         // An interface port has neither a direction nor a range.
                         ansi_dir = PortDir::InOut;
                         ansi_range = None;
+                        ansi_kind = NetKind::Wire;
                     } else if has_header {
                         if let Some(RefNode::PortDirection(d)) = unwrap_node!(p, PortDirection) {
                             ansi_dir = match d {
@@ -438,9 +484,10 @@ impl ModuleBuilder<'_> {
                             };
                         }
                         ansi_range = packed_range(tree, p);
+                        ansi_kind = net_kind(p);
                     }
                     if let Some(RefNode::PortIdentifier(name)) = unwrap_node!(p, PortIdentifier) {
-                        self.add_port(text(tree, name), ansi_dir, ansi_range.clone());
+                        self.add_port(ident(tree, name), ansi_dir, ansi_range.clone(), ansi_kind);
                     }
                 }
                 RefNode::PortDeclaration(p) => {
@@ -450,18 +497,18 @@ impl ModuleBuilder<'_> {
                         PortDeclaration::Inout(_) => PortDir::InOut,
                         _ => continue,
                     };
-                    let range = packed_range(tree, p);
+                    let (range, kind) = (packed_range(tree, p), net_kind(p));
                     for n in p {
                         if let RefNode::PortIdentifier(name) = n {
-                            self.add_port(text(tree, name), dir, range.clone());
+                            self.add_port(ident(tree, name), dir, range.clone(), kind);
                         }
                     }
                 }
                 RefNode::NetDeclaration(d) => {
-                    let range = packed_range(tree, d);
+                    let (range, kind) = (packed_range(tree, d), net_kind(d));
                     for n in d {
                         if let RefNode::NetIdentifier(name) = n {
-                            self.add_net(text(tree, name), range.clone(), false);
+                            self.add_net(ident(tree, name), range.clone(), false, kind);
                         }
                     }
                 }
@@ -469,7 +516,7 @@ impl ModuleBuilder<'_> {
                     let range = packed_range(tree, d);
                     for n in d {
                         if let RefNode::VariableIdentifier(name) = n {
-                            self.add_net(text(tree, name), range.clone(), false);
+                            self.add_net(ident(tree, name), range.clone(), false, NetKind::Wire);
                         }
                     }
                 }
@@ -477,13 +524,13 @@ impl ModuleBuilder<'_> {
                 // `#(WIDTH = 8)`: parameter port list without the `parameter` keyword.
                 RefNode::ParameterPortListAssignment(p) => self.add_params(&p.nodes.1.nodes.1.0),
                 RefNode::ParamAssignment(a) => {
-                    self.consts.insert(text(tree, &a.nodes.0));
+                    self.consts.insert(ident(tree, &a.nodes.0));
                 }
                 RefNode::GenvarIdentifier(g) => {
-                    self.consts.insert(text(tree, g));
+                    self.consts.insert(ident(tree, g));
                 }
                 RefNode::EnumNameDeclaration(e) => {
-                    self.consts.insert(text(tree, &e.nodes.0));
+                    self.consts.insert(ident(tree, &e.nodes.0));
                 }
                 _ => {}
             }
@@ -495,15 +542,15 @@ impl ModuleBuilder<'_> {
         for n in node {
             if let RefNode::ParamAssignment(a) = n {
                 self.module.params.push(Parameter {
-                    name: text(self.tree, &a.nodes.0),
+                    name: ident(self.tree, &a.nodes.0),
                     default: a.nodes.2.as_ref().map(|(_, value)| text(self.tree, value)),
                 });
             }
         }
     }
 
-    fn add_port(&mut self, name: SmolStr, dir: PortDir, range: Option<BitRange>) {
-        let net = self.add_net(name.clone(), range.clone(), true);
+    fn add_port(&mut self, name: SmolStr, dir: PortDir, range: Option<BitRange>, kind: NetKind) {
+        let net = self.add_net(name.clone(), range.clone(), true, kind);
         // `reg [3:0] y; output y;`: the width comes from the net declaration.
         let range = range.or_else(|| self.module.nets[net.index()].range.clone());
         let id = PortId(self.module.ports.len() as u32);
@@ -516,10 +563,20 @@ impl ModuleBuilder<'_> {
         });
     }
 
-    fn add_net(&mut self, name: SmolStr, range: Option<BitRange>, is_port: bool) -> NetId {
+    fn add_net(
+        &mut self,
+        name: SmolStr,
+        range: Option<BitRange>,
+        is_port: bool,
+        kind: NetKind,
+    ) -> NetId {
         if let Some(&id) = self.net_ids.get(&name) {
             let net = &mut self.module.nets[id.index()];
             net.is_port |= is_port;
+            // `inout p; tri p;`: the net takes the kind of either declaration.
+            if kind != NetKind::Wire {
+                net.kind = kind;
+            }
             if net.range.is_none() && range.is_some() {
                 net.range = range.clone();
                 // `output y; reg [3:0] y;`: the port takes the width too.
@@ -536,7 +593,7 @@ impl ModuleBuilder<'_> {
             name,
             range,
             is_port,
-            kind: NetKind::Wire,
+            kind,
         });
         id
     }
@@ -546,7 +603,7 @@ impl ModuleBuilder<'_> {
         let order: Vec<SmolStr> = list
             .into_iter()
             .filter_map(|n| match n {
-                RefNode::PortIdentifier(name) => Some(text(self.tree, name)),
+                RefNode::PortIdentifier(name) => Some(ident(self.tree, name)),
                 _ => None,
             })
             .collect();
@@ -568,7 +625,7 @@ impl ModuleBuilder<'_> {
         for n in nodes {
             match n {
                 RefNode::ModuleInstantiation(inst) => {
-                    let module_name = text(tree, &inst.nodes.0);
+                    let module_name = ident(tree, &inst.nodes.0);
                     for hier in inst.nodes.2.contents() {
                         let id = InstanceId(self.module.instances.len() as u32);
                         let mut connections = Vec::new();
@@ -588,7 +645,7 @@ impl ModuleBuilder<'_> {
                                             continue;
                                         }
                                     };
-                                    let name = text(tree, &c.nodes.2);
+                                    let name = ident(tree, &c.nodes.2);
                                     connections.push(match &c.nodes.3 {
                                         Some(paren) => {
                                             self.port_conn(Some(name), i, paren.nodes.1.as_ref())
@@ -610,7 +667,7 @@ impl ModuleBuilder<'_> {
                         }
                         self.module.instances.push(Instance {
                             id,
-                            name: text(tree, &hier.nodes.0),
+                            name: ident(tree, &hier.nodes.0),
                             module_name: module_name.clone(),
                             // Resolved in `link_instances` once every file is parsed.
                             module_id: ModuleId(0),
@@ -634,8 +691,8 @@ impl ModuleBuilder<'_> {
 
     fn assign(&mut self, lhs: RefNode, rhs: RefNode) {
         let edge = AssignEdge {
-            lhs_expr: text(self.tree, vec![lhs.clone()]),
-            rhs_expr: text(self.tree, vec![rhs.clone()]),
+            lhs_expr: ident(self.tree, vec![lhs.clone()]),
+            rhs_expr: ident(self.tree, vec![rhs.clone()]),
             lhs_nets: self.nets_in(lhs, true),
             rhs_nets: self.nets_in(rhs, false),
         };
@@ -673,12 +730,12 @@ impl ModuleBuilder<'_> {
             let mut connections = Vec::new();
             for n in inst.clone() {
                 match n {
-                    RefNode::NameOfInstance(x) => name = Some(text(tree, x)),
+                    RefNode::NameOfInstance(x) => name = Some(ident(tree, x)),
                     RefNode::OutputTerminal(_) | RefNode::InputTerminal(_) => {
                         connections.push(PortConn {
                             port_name: None,
                             port_index: connections.len(),
-                            expr: text(tree, vec![n.clone()]),
+                            expr: ident(tree, vec![n.clone()]),
                             net_ids: self.nets_in(n, true),
                         });
                     }
@@ -707,7 +764,7 @@ impl ModuleBuilder<'_> {
         PortConn {
             port_name,
             port_index,
-            expr: expr.map(|e| text(self.tree, e)).unwrap_or_default(),
+            expr: expr.map(|e| ident(self.tree, e)).unwrap_or_default(),
             net_ids: expr.map(|e| self.nets_in(e, true)).unwrap_or_default(),
         }
     }
@@ -722,8 +779,8 @@ impl ModuleBuilder<'_> {
         let mut ids = Vec::new();
         for n in node {
             let name = match n {
-                RefNode::HierarchicalIdentifier(x) => text(self.tree, x),
-                RefNode::NetIdentifier(x) => text(self.tree, x),
+                RefNode::HierarchicalIdentifier(x) => ident(self.tree, x),
+                RefNode::NetIdentifier(x) => ident(self.tree, x),
                 _ => continue,
             };
             if let Some(id) = self.net_named(name, implicit)
@@ -742,17 +799,22 @@ impl ModuleBuilder<'_> {
         }
         match self.net_ids.get(&name) {
             Some(&id) => Some(id),
-            None if implicit => Some(self.add_net(name, None, false)),
+            None if implicit => Some(self.add_net(name, None, false, NetKind::Wire)),
             None => None,
         }
     }
 }
 
-/// Points every instance at its module, creating a `BlackBox` (with ports
-/// named after its connections) for each module that has no definition and a
-/// `PrimitiveGate` per built-in gate and terminal count. Then connects the
+/// Points every instance at its module, creating a `PrimitiveGate` per
+/// built-in gate and terminal count, one with the pins of each `lib` cell,
+/// and a `BlackBox` for any other module that has no definition. Connections
+/// to ports a leaf lacks add `InOut` ports named after them. Then connects the
 /// ports a `.*` in `wildcards` leaves out to the parent's nets of that name.
-fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
+fn link_instances(
+    design: &mut Design,
+    wildcards: &[(ModuleId, InstanceId)],
+    lib: Option<&CellLibrary>,
+) {
     let user_count = design.modules.len();
     // Gates are told apart by terminal count too.
     let mut ids: HashMap<(SmolStr, Option<usize>), ModuleId> = design
@@ -760,7 +822,7 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
         .iter()
         .map(|m| ((m.name.clone(), None), m.id))
         .collect();
-    // Each leaf with the port names a black box already has.
+    // Each leaf with the port names it already has.
     let mut leaves: Vec<(Module, HashSet<SmolStr>)> = Vec::new();
     for inst in design.modules.iter_mut().flat_map(|m| &mut m.instances) {
         let gate = gate_kind(&inst.module_name);
@@ -768,36 +830,58 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
         let key = (inst.module_name.clone(), gate.map(|_| terminals));
         let id = *ids.entry(key).or_insert_with(|| {
             let id = ModuleId((user_count + leaves.len()) as u32);
+            let cell = lib.and_then(|lib| lib.get(&inst.module_name));
+            let (kind, ports) = match (gate, cell) {
+                (Some(gate), _) => (
+                    ModuleKind::PrimitiveGate(gate),
+                    gate_ports(&inst.module_name, terminals),
+                ),
+                (None, Some(cell)) => (
+                    ModuleKind::PrimitiveGate(cell.gate_kind),
+                    (cell.pins.iter().enumerate())
+                        .map(|(i, pin)| Port {
+                            id: PortId(i as u32),
+                            name: pin.name.clone(),
+                            dir: pin.dir,
+                            range: None,
+                            net_id: None,
+                        })
+                        .collect(),
+                ),
+                (None, None) => (ModuleKind::BlackBox, Vec::new()),
+            };
+            let names = ports.iter().map(|p| p.name.clone()).collect();
             let leaf = Module {
                 id,
                 name: inst.module_name.clone(),
-                kind: gate.map_or(ModuleKind::BlackBox, ModuleKind::PrimitiveGate),
+                kind,
                 params: Vec::new(),
-                ports: match gate {
-                    Some(_) => gate_ports(&inst.module_name, terminals),
-                    None => Vec::new(),
-                },
+                ports,
                 instances: Vec::new(),
                 nets: Vec::new(),
                 assigns: Vec::new(),
                 source_span: None,
             };
-            leaves.push((leaf, HashSet::new()));
+            leaves.push((leaf, names));
             id
         });
         inst.module_id = id;
         if id.index() < user_count || gate.is_some() {
             continue;
         }
-        let (black_box, names) = &mut leaves[id.index() - user_count];
+        let (leaf, names) = &mut leaves[id.index() - user_count];
         for conn in &inst.connections {
+            // A positional connection takes the port in its slot.
+            if conn.port_name.is_none() && conn.port_index < leaf.ports.len() {
+                continue;
+            }
             let name = conn
                 .port_name
                 .clone()
                 .unwrap_or_else(|| format_smolstr!("p{}", conn.port_index));
             if names.insert(name.clone()) {
-                black_box.ports.push(Port {
-                    id: PortId(black_box.ports.len() as u32),
+                leaf.ports.push(Port {
+                    id: PortId(leaf.ports.len() as u32),
                     name,
                     dir: PortDir::InOut,
                     range: None,
@@ -814,7 +898,7 @@ fn link_instances(design: &mut Design, wildcards: &[(ModuleId, InstanceId)]) {
         let module = design.module(parent);
         let inst = module.instance(id);
         let target = design.module(inst.module_id);
-        // A black box has no ports beyond the named connections.
+        // A leaf has no ports to fill in beyond its connections.
         if target.kind != ModuleKind::UserModule {
             continue;
         }
