@@ -16,7 +16,7 @@ pub enum Modal {
     Search(Search),
 }
 
-const HELP: [(&str, &str); 41] = [
+const HELP: [(&str, &str); 42] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -43,6 +43,7 @@ const HELP: [(&str, &str); 41] = [
     ("t", "P&R: toggle congestion heatmap"),
     ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
     ("m", "Toggle minimap"),
+    ("B / F", "Schematic: toggle fanin / fanout logic cone"),
     ("P", "Schematic: toggle PG pins"),
     ("t", "Schematic/Layout: toggle timing overlay"),
     ("{ / }", "STA: previous / next timing path"),

@@ -21,6 +21,7 @@ use crate::ir::{
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
 use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
+use crate::schematic::CompareSummary;
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
@@ -28,9 +29,9 @@ use crate::sta::{
 /// Log lines under the flow's stages in the Inspector.
 const INSPECTOR_LOG_LINES: usize = 8;
 
-/// What the Inspector's item lines depend on: selection, level, layout, and
-/// shared analysis overlay generation.
-pub(super) type InspectorKey = (Option<DesignRef>, HierarchyPath, u64, u64);
+/// What the Inspector's item lines depend on: selection, whether it reads the
+/// Gate netlist, level, layout, and shared analysis overlay generation.
+pub(super) type InspectorKey = (Option<DesignRef>, bool, HierarchyPath, u64, u64);
 
 impl App {
     /// The Inspector in `area`, wrapped to its width and scrolled.
@@ -52,6 +53,7 @@ impl App {
     fn inspector_lines(&mut self) -> Vec<Line<'static>> {
         let key = (
             self.selected,
+            self.inspect_gate(),
             self.path.clone(),
             self.layout.overview_gen,
             self.overlay_gen,
@@ -59,11 +61,13 @@ impl App {
         if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
             // A new item shows from its top; new overlays on it keep the place.
             let same_item = (self.inspector_cache.as_ref())
-                .is_some_and(|(k, _)| (k.0, &k.1, k.2) == (key.0, &key.1, key.2));
+                .is_some_and(|(k, _)| (k.0, k.1, &k.2, k.3) == (key.0, key.1, &key.2, key.3));
             if !same_item {
                 self.inspector_scroll.at = 0;
             }
             let mut lines = self.item_lines();
+            lines.extend(self.cone_lines());
+            lines.extend(self.compare_lines());
             lines.extend(self.rc_lines());
             lines.extend(self.sta_lines());
             lines.extend(self.drc_lines());
@@ -92,21 +96,22 @@ impl App {
         if self.design.is_none() {
             return Vec::new();
         }
-        let module = self.module();
+        let (design, shown, _) = self.inspected_design();
+        let module = design.module(shown);
         let mut out = Vec::new();
         match self.selected {
             Some(DesignRef::Instance(mod_id, id)) => {
                 // A layout click in Split can select an item of the top while
                 // a submodule is shown, so each reference names its module.
-                let inst = self.rtl().module(mod_id).instance(id);
-                let child = self.rtl().module(inst.module_id);
+                let inst = design.module(mod_id).instance(id);
+                let child = design.module(inst.module_id);
                 out.push(heading("Instance", &inst.name));
                 let kind = match child.kind {
                     ModuleKind::PrimitiveGate(gate) => format!("{gate:?} gate"),
                     kind => format!("{kind:?}"),
                 };
                 out.push(field("Module", format!("{} ({kind})", child.name)));
-                if let Some(cell) = self.rtl().cell_meta(inst.module_id) {
+                if let Some(cell) = design.cell_meta(inst.module_id) {
                     if let Some(area) = cell.area {
                         out.push(field("Area", format!("{area:.3}")));
                     }
@@ -133,7 +138,7 @@ impl App {
                         conn_label(child, conn),
                         conn.expr
                     );
-                    if let Some(pin) = cell_pin(self.rtl(), inst, conn) {
+                    if let Some(pin) = cell_pin(design, inst, conn) {
                         if pin.is_clock {
                             line.push_str(" [CLK]");
                         }
@@ -150,7 +155,7 @@ impl App {
                 out.push(field("Nets", format!("{} connected", nets.len())));
             }
             Some(DesignRef::Net(mod_id, id)) => {
-                let module = self.rtl().module(mod_id);
+                let module = design.module(mod_id);
                 let net = module.net(id);
                 out.push(heading("Net", &net.name));
                 out.push(field("Range", range(net.range.as_ref())));
@@ -169,7 +174,7 @@ impl App {
                     .iter()
                     .flat_map(|inst| {
                         let conns = inst.connections.iter().filter(|c| c.net_ids.contains(&id));
-                        conns.filter_map(|c| cell_pin(self.rtl(), inst, c))
+                        conns.filter_map(|c| cell_pin(design, inst, c))
                     })
                     .filter(|p| p.dir == PortDir::Input)
                     .filter_map(|p| p.capacitance_pf)
@@ -182,7 +187,7 @@ impl App {
                     ends.push(format!("port {}", net.name));
                 }
                 for inst in &module.instances {
-                    let child = self.rtl().module(inst.module_id);
+                    let child = design.module(inst.module_id);
                     for conn in inst.connections.iter().filter(|c| c.net_ids.contains(&id)) {
                         ends.push(format!("{}.{}", inst.name, conn_label(child, conn)));
                     }
@@ -196,7 +201,7 @@ impl App {
                 out.extend(ends.into_iter().map(|e| Line::from(format!(" {e}"))));
             }
             Some(DesignRef::Port(mod_id, id)) => {
-                let port = self.rtl().module(mod_id).port(id);
+                let port = design.module(mod_id).port(id);
                 out.push(heading("Port", &port.name));
                 out.push(field("Dir", format!("{:?}", port.dir)));
                 out.push(field("Range", range(port.range.as_ref())));
@@ -224,14 +229,14 @@ impl App {
                 let area = module
                     .instances
                     .iter()
-                    .filter_map(|i| self.rtl().cell_meta(i.module_id)?.area)
+                    .filter_map(|i| design.cell_meta(i.module_id)?.area)
                     .reduce(|a, b| a + b);
                 if let Some(area) = area {
                     out.push(field("Cell Area", format!("{area:.3}")));
                 }
                 out.push(field("Nets", module.nets.len().to_string()));
                 out.push(field("Assigns", module.assigns.len().to_string()));
-                let diags = &self.rtl().diagnostics;
+                let diags = &design.diagnostics;
                 if !diags.is_empty() {
                     out.push(
                         Line::from(format!("Diagnostics ({})", diags.len()))
@@ -265,11 +270,10 @@ impl App {
         let Some(spef) = &self.spef else {
             return Vec::new();
         };
+        let design = || self.inspected_design().0;
         let (name, hit) = match self.selected {
-            Some(DesignRef::Net(m, id)) => self.rc_net(spef, m, &self.rtl().module(m).net(id).name),
-            Some(DesignRef::Port(m, id)) => {
-                self.rc_net(spef, m, &self.rtl().module(m).port(id).name)
-            }
+            Some(DesignRef::Net(m, id)) => self.rc_net(spef, m, &design().module(m).net(id).name),
+            Some(DesignRef::Port(m, id)) => self.rc_net(spef, m, &design().module(m).port(id).name),
             Some(DesignRef::PhysicalNet(id)) => {
                 let Some(n) = self.layout.phys.as_ref().and_then(|p| p.net(id)) else {
                     return Vec::new();
@@ -391,7 +395,13 @@ impl App {
             cell,
             pins,
         };
-        Some(match self.selected? {
+        let selected = self.selected?;
+        let design = || self.inspected_design().0;
+        let is_top = |m| {
+            let (_, shown, gate) = self.inspected_design();
+            m == if gate { shown } else { self.top }
+        };
+        Some(match selected {
             DesignRef::PhysicalCell(id) => {
                 let c = self.layout.phys.as_ref()?.component(id)?;
                 target(c.inst_name.to_string(), None, true, Vec::new())
@@ -401,21 +411,21 @@ impl App {
                 target(n.net_name.to_string(), None, false, n.pins.clone())
             }
             DesignRef::Instance(m, id) => {
-                let name = &self.rtl().module(m).instance(id).name;
+                let name = &design().module(m).instance(id).name;
                 target(self.hier_name(m, name), None, true, Vec::new())
             }
             DesignRef::Port(m, id) => {
-                let module = self.rtl().module(m);
+                let module = design().module(m);
                 let port = module.port(id);
                 let pins =
                     (module.find_net(&port.name)).map_or_else(Vec::new, |n| self.net_pins(m, n));
-                let dir = (m == self.top).then_some(port.dir);
+                let dir = is_top(m).then_some(port.dir);
                 target(self.hier_name(m, &port.name), dir, false, pins)
             }
             DesignRef::Net(m, id) => {
-                let module = self.rtl().module(m);
+                let module = design().module(m);
                 let net = module.net(id);
-                let dir = (m == self.top && net.is_port)
+                let dir = (is_top(m) && net.is_port)
                     .then(|| module.find_port(&net.name))
                     .flatten()
                     .map(|p| module.port(p).dir);
@@ -439,7 +449,8 @@ impl App {
 
     /// [`Self::hier_prefix`] with the instance names joined by `sep`.
     fn hier_prefix_by(&self, m: ModuleId, sep: char) -> Option<String> {
-        (m == self.module_id() && !self.path.0.is_empty()).then(|| self.path_names(sep))
+        (!self.inspect_gate() && m == self.module_id() && !self.path.0.is_empty())
+            .then(|| self.path_names(sep))
     }
 
     fn hier_name(&self, m: ModuleId, name: &str) -> String {
@@ -450,10 +461,11 @@ impl App {
     /// The `(instance, pin)` ends of net `id` of module `m`, as SDF
     /// INTERCONNECTs name them.
     fn net_pins(&self, m: ModuleId, id: NetId) -> Vec<(SmolStr, SmolStr)> {
-        let module = self.rtl().module(m);
+        let design = self.inspected_design().0;
+        let module = design.module(m);
         let mut pins = Vec::new();
         for inst in &module.instances {
-            let child = self.rtl().module(inst.module_id);
+            let child = design.module(inst.module_id);
             let name = SmolStr::from(self.hier_name(m, &inst.name));
             for conn in inst.connections.iter().filter(|c| c.net_ids.contains(&id)) {
                 pins.push((name.clone(), SmolStr::from(conn_label(child, conn))));
@@ -468,6 +480,149 @@ impl App {
         }
         pins
     }
+}
+
+impl App {
+    /// Whether the Inspector reads the Gate netlist: for its selection, or
+    /// with nothing selected, while the active pane shows it.
+    fn inspect_gate(&self) -> bool {
+        self.compare.as_ref().is_some_and(|c| match self.selected {
+            Some(_) => c.selected_is_gate,
+            None => self.is_gate_pane(self.right_active()),
+        })
+    }
+
+    /// The design the Inspector reads, the module of it shown, and whether
+    /// it is the Gate netlist.
+    fn inspected_design(&self) -> (&Design, ModuleId, bool) {
+        let gate = self.inspect_gate();
+        let (design, module) = self.design_of(gate);
+        (design, module, gate)
+    }
+
+    /// The cone of the design inspected: each side's cells, nets, depth,
+    /// flip-flops it stops at and ports it reaches.
+    fn cone_lines(&self) -> Vec<Line<'static>> {
+        let gate = self.inspect_gate();
+        let Some(cone) = self.cone_of(gate) else {
+            return Vec::new();
+        };
+        let module = self.design_of(gate).0.module(cone.module_id);
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names.join(", ")
+        };
+        let sides = [
+            (
+                cone.dir.has_fanin(),
+                "Fanin",
+                cone.fanin_instances.len(),
+                cone.fanin_nets.len(),
+                cone.fanin_depth,
+                &cone.fanin_seq_stops,
+                &cone.fanin_ports,
+            ),
+            (
+                cone.dir.has_fanout(),
+                "Fanout",
+                cone.fanout_instances.len(),
+                cone.fanout_nets.len(),
+                cone.fanout_depth,
+                &cone.fanout_seq_stops,
+                &cone.fanout_ports,
+            ),
+        ];
+        let mut out = vec![Line::default(), Line::from("Logic Cone").bold()];
+        for (_, side, cells, nets, depth, stops, ports) in sides.into_iter().filter(|s| s.0) {
+            out.push(field(
+                side,
+                format!("{cells} cells, {nets} nets, depth {depth}"),
+            ));
+            if !stops.is_empty() {
+                let names = stops.iter().map(|&i| module.instance(i).name.to_string());
+                out.push(field(" [FF]", sorted(names.collect())));
+            }
+            if !ports.is_empty() {
+                let names = ports.iter().map(|&p| module.port(p).name.to_string());
+                out.push(field(" Ports", sorted(names.collect())));
+            }
+        }
+        out
+    }
+
+    /// What the selection, or the whole Gate netlist, matches across `--compare`.
+    fn compare_lines(&self) -> Vec<Line<'static>> {
+        let Some(cmp) = &self.compare else {
+            return Vec::new();
+        };
+        let mut out = vec![Line::default()];
+        match self.selected {
+            Some(sel) if cmp.selected_is_gate => {
+                out.push(Line::from("Compare (Gate → RTL)").bold());
+                let owner = cmp.map.rtl_owner(sel).and_then(|r| ref_name(self.rtl(), r));
+                out.push(field(
+                    "Mapped RTL",
+                    owner.unwrap_or_else(|| "unmatched".to_string()),
+                ));
+            }
+            Some(sel @ DesignRef::Instance(..)) => {
+                out.push(Line::from("Compare (RTL → Gate)").bold());
+                out.extend(summary_lines(
+                    "Matched",
+                    &cmp.map.summary_for_rtl(sel, &cmp.design),
+                ));
+            }
+            Some(DesignRef::Module(_)) | None => {
+                out.push(Line::from("Compare").bold());
+                out.extend(summary_lines("Total", &cmp.map.module_summary(&cmp.design)));
+                out.push(field(
+                    "Unmatched",
+                    format!(
+                        "{} RTL / {} gate",
+                        cmp.map.unmatched_rtl, cmp.map.unmatched_gate
+                    ),
+                ));
+            }
+            Some(_) => return Vec::new(),
+        }
+        out
+    }
+}
+
+/// Gate counts, Liberty area (with the share of cells it covers when
+/// partial) and gate kinds.
+fn summary_lines(label: &str, s: &CompareSummary) -> Vec<Line<'static>> {
+    let mut out = vec![field(
+        label,
+        format!(
+            "{} gates ({} seq, {} comb)",
+            s.gate_count, s.seq_count, s.comb_count
+        ),
+    )];
+    if let Some(area) = s.total_area {
+        let part = if s.area_cells < s.gate_count {
+            format!(" ({}/{} cells)", s.area_cells, s.gate_count)
+        } else {
+            String::new()
+        };
+        out.push(field("Area", format!("{area:.3}{part}")));
+    }
+    if !s.by_kind.is_empty() {
+        out.push(field("Gates", s.format_breakdown()));
+    }
+    out
+}
+
+/// The name of an RTL item.
+fn ref_name(design: &Design, r: DesignRef) -> Option<String> {
+    let name = match r {
+        DesignRef::Module(m) => &design.module(m).name,
+        DesignRef::Instance(m, id) => &design.module(m).instance(id).name,
+        DesignRef::Port(m, id) => &design.module(m).port(id).name,
+        DesignRef::Net(m, id) => &design.module(m).net(id).name,
+        DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_) => return None,
+    };
+    Some(name.to_string())
 }
 
 /// The active path: its ends, check and slack, the stage with the largest

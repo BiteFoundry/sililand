@@ -181,7 +181,7 @@ impl App {
                         // A layout item: select it and centre the layout on it
                         // when it has an extent; the RTL level stays.
                         Some(target) if hit.physical() => {
-                            self.selected = Some(target);
+                            self.select_ref(Some(target), false);
                             self.center_pane(self.view_mode == ViewMode::Split, target);
                         }
                         _ => self.goto(hit.path, hit.target),

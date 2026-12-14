@@ -343,6 +343,7 @@ fn lab_full_flag_cli_and_headless_four_overlay_coexistence() {
         sta: Some(sta),
         spef: Some(spef),
         drc: Some(drc),
+        ..ViewerOptions::default()
     });
 
     let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();

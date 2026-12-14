@@ -175,7 +175,10 @@ impl App {
                 self.step_stage(code == KeyCode::Char(']'));
             }
             KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => return self.playback_key(code),
-            KeyCode::Char('v') if self.design.is_some() => self.set_view(self.next_view()),
+            KeyCode::Char('v') if self.design.is_some() => self.cycle_view(),
+            KeyCode::Char('c') if self.compare.is_some() && self.view_mode == ViewMode::Split => {
+                self.center_opposite(right);
+            }
             KeyCode::Char('c') => {
                 if let Some(target) = self.selected {
                     self.center_pane(self.view_mode == ViewMode::Split && !right, target);
@@ -213,18 +216,40 @@ impl App {
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
             KeyCode::Char('P') if self.design.is_some() => self.toggle_pg(),
+            KeyCode::Char(c @ ('B' | 'F'))
+                if self.design.is_some() && self.pane_view(right) == ViewMode::Schematic =>
+            {
+                self.toggle_cone(right, c == 'B');
+            }
             KeyCode::Char('?') => {
                 self.help_scroll = Scroll::default();
                 self.modal = Some(Modal::Help);
             }
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
-            KeyCode::Esc => self.selected = None,
+            KeyCode::Esc => self.clear_selection_and_cones(),
             _ => return false,
         }
         true
     }
 
-    /// `v`: RTL alone cycles Schematic, P&R and Split; with a layout, Split,
+    /// `v`: Compare cycles its Split, the Gate alone and the RTL alone;
+    /// otherwise [`Self::next_view`].
+    fn cycle_view(&mut self) {
+        let mode = if let Some(cmp) = &mut self.compare {
+            let (solo, mode) = match (self.view_mode, cmp.solo_gate) {
+                (ViewMode::Split, _) => (true, ViewMode::Schematic),
+                (_, true) => (false, ViewMode::Schematic),
+                _ => (false, ViewMode::Split),
+            };
+            cmp.solo_gate = solo;
+            mode
+        } else {
+            self.next_view()
+        };
+        self.set_view(mode);
+    }
+
+    /// RTL alone cycles Schematic, P&R and Split; with a layout, Split,
     /// Layout and Schematic.
     fn next_view(&self) -> ViewMode {
         match (
@@ -393,7 +418,7 @@ impl App {
                 let hit = self.pane(right).scene.hit_test(world, 0.75 / camera.zoom);
                 match &mut self.ruler {
                     Some(ruler) if ruler.right == right => ruler.click(world),
-                    _ => self.selected = hit,
+                    _ => self.select_ref(hit, self.is_gate_pane(right)),
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if inside => {
@@ -432,18 +457,25 @@ impl App {
     }
 
     /// Toggles the layer at `index` of the active pane; a schematic's STA
-    /// and RC overlay layers follow their `t` / `x` / `w` setting, and the
-    /// RC heatmap follows the Buses and Wires it covers.
+    /// and RC overlay layers follow their `t` / `x` / `w` setting, the
+    /// cone layer's key ends the pane's cone, and the RC heatmap follows the
+    /// Buses and Wires it covers. Compare's two schematics share visibility.
     fn toggle_layer(&mut self, index: usize) {
         let right = self.right_active();
         let mut resync = false;
+        let id = self.pane(right).scene.layers.get(index).map(|l| l.id);
         let layers = match self.pane_view(right) {
             ViewMode::Layout => return self.edit_phys_layer(index, |l| l.visible = !l.visible),
             ViewMode::Pnr => &mut self.pnr_layers,
-            _ => match self.pane(right).scene.layers.get(index).map(|l| l.id) {
+            _ => match id {
                 Some(LayerId::TIMING_PATH) => return self.toggle_timing_overlay(),
                 Some(LayerId::CLOCK_TREE) => return self.toggle_clock_overlay(),
                 Some(LayerId::PARASITIC_RC) => return self.toggle_rc_heatmap(),
+                Some(LayerId::LOGIC_CONE) => {
+                    *self.cone_slot(self.is_gate_pane(right)) = None;
+                    self.sync_cone_layer(right);
+                    return self.bump_inspector_overlay();
+                }
                 id => {
                     resync =
                         self.show_rc_heatmap && matches!(id, Some(LayerId::BUSES | LayerId::WIRES));
@@ -454,8 +486,26 @@ impl App {
         if let Some(visible) = layers.get_mut(index) {
             *visible = !*visible;
         }
-        self.pane_mut(right).scene.toggle_layer(index);
-        self.touch(right);
+        let panes = if self.schematic_shown(true) {
+            vec![false, true]
+        } else {
+            vec![right]
+        };
+        // Cones are drawn over the blocks, ports, wires and buses they cover.
+        let under_cone = matches!(
+            id,
+            Some(LayerId::BLOCKS | LayerId::PORTS | LayerId::WIRES | LayerId::BUSES)
+        );
+        for pane in panes {
+            let scene = &mut self.pane_mut(pane).scene;
+            if scene.layers.get(index).map(|l| l.id) == id {
+                scene.toggle_layer(index);
+            }
+            self.touch(pane);
+            if under_cone && self.pane_view(pane) == ViewMode::Schematic {
+                self.sync_cone_layer(pane);
+            }
+        }
         if resync {
             self.reapply_schematic_overlays();
         }
@@ -502,8 +552,9 @@ impl App {
         if n == 0 {
             return;
         }
+        let gate = self.is_gate_pane(right);
         let current = self
-            .selected
+            .pane_selection(gate)
             .and_then(|s| refs.iter().position(|r| *r == s));
         let next = match (current, forward) {
             (None, true) => 0,
@@ -511,7 +562,7 @@ impl App {
             (Some(i), true) => (i + 1) % n,
             (Some(i), false) => (i + n - 1) % n,
         };
-        self.selected = Some(refs[next]);
+        self.select_ref(Some(refs[next]), gate);
         self.center_pane(right, refs[next]);
     }
 }
