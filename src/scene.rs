@@ -463,6 +463,30 @@ impl SceneItem {
             Primitive::Label { .. } => self.bounds().expand(tolerance * 0.5).contains(world),
         }
     }
+
+    /// `self.bounds().intersects(view)`, decided early by a path vertex inside
+    /// `view` or by a label's row.
+    pub fn intersects_aabb(&self, view: Aabb) -> bool {
+        match &self.primitive {
+            Primitive::Marker { pos, .. } => view.contains(*pos),
+            Primitive::Label { pos, .. } => {
+                pos.y <= view.max_y && pos.y + 1.0 >= view.min_y && self.bounds().intersects(view)
+            }
+            Primitive::Polyline { points, .. } | Primitive::Polygon { points, .. }
+                if !points.is_empty() =>
+            {
+                let mut acc = Aabb::from_point(points[0]);
+                for &p in points {
+                    if view.contains(p) {
+                        return true;
+                    }
+                    acc = acc.union(Aabb::from_point(p));
+                }
+                acc.intersects(view)
+            }
+            _ => self.bounds().intersects(view),
+        }
+    }
 }
 
 fn point_to_segment_dist(p: Point, a: Point, b: Point) -> f64 {
@@ -619,15 +643,58 @@ impl Scene {
     pub fn visible_items_into(&self, view: Aabb, out: &mut Vec<(i32, usize)>) -> LayerLookup {
         let layers = self.layer_lookup();
         out.clear();
-        out.extend(
-            self.items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| layers.visible(item.layer) && item.bounds().intersects(view))
-                .map(|(idx, item)| (layers.z_order(item.layer), idx)),
-        );
-        // Already in index order: a stable sort by z-order alone is enough.
-        out.sort_by_key(|&(z, _)| z);
+        let mut prev_z = i32::MIN;
+        let mut is_sorted = true;
+        for (idx, item) in self.items.iter().enumerate() {
+            let p = layers.props(item.layer);
+            if p.visible && item.intersects_aabb(view) {
+                is_sorted &= p.z_order >= prev_z;
+                prev_z = p.z_order;
+                out.push((p.z_order, idx));
+            }
+        }
+        if is_sorted {
+            return layers;
+        }
+        // Stable counting sort by the rank of each z-order among the distinct
+        // ones; an id with no `Layer` has z-order 0.
+        let mut zs: Vec<i32> = layers.0.iter().map(|p| p.z_order).chain([0]).collect();
+        zs.sort_unstable();
+        zs.dedup();
+        let default_rank = zs.binary_search(&0).unwrap();
+        let ranks: Vec<usize> = layers
+            .0
+            .iter()
+            .map(|p| zs.binary_search(&p.z_order).unwrap())
+            .collect();
+        let rank = |idx: usize| {
+            let id = self.items[idx].layer.index();
+            ranks.get(id).copied().unwrap_or(default_rank)
+        };
+        let mut stack = [0usize; 64];
+        let mut heap;
+        let offsets = if zs.len() <= stack.len() {
+            &mut stack[..zs.len()]
+        } else {
+            heap = vec![0usize; zs.len()];
+            &mut heap[..]
+        };
+        for &(_, idx) in out.iter() {
+            offsets[rank(idx)] += 1;
+        }
+        let mut start = 0;
+        for offset in offsets.iter_mut() {
+            let count = *offset;
+            *offset = start;
+            start += count;
+        }
+        let mut sorted = vec![(0, 0); out.len()];
+        for &entry in out.iter() {
+            let r = rank(entry.1);
+            sorted[offsets[r]] = entry;
+            offsets[r] += 1;
+        }
+        out.copy_from_slice(&sorted);
         layers
     }
 
