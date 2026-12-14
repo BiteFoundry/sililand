@@ -24,7 +24,7 @@ use crate::render::{
     available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, Point, Scene};
-use crate::schematic::layout_module;
+use crate::schematic::layout_module_with_pg;
 
 /// Steps of `z` kept per pane.
 const HISTORY_CAP: usize = 64;
@@ -159,6 +159,8 @@ pub struct App {
     pub export_dir: PathBuf,
     /// Whether the Braille overview shows below the Inspector (`m`).
     pub minimap: bool,
+    /// Whether the schematic shows Liberty power/ground pins (`P`).
+    pub show_pg: bool,
     pub quit: bool,
     /// Terminal capabilities from startup, for `g` surface cycling.
     pub caps: TerminalCaps,
@@ -210,7 +212,6 @@ impl App {
         surface: Box<dyn RenderSurface>,
     ) -> Self {
         let top = design.primary_top().expect("a parsed design has a module");
-        let scene = layout_module(&design, top);
         let status = match design.diagnostics.len() {
             0 => String::new(),
             n => format!("{n} parse diagnostics, see Inspector"),
@@ -221,7 +222,7 @@ impl App {
             status,
             ..Self::blank(caps, surface)
         };
-        app.left.scene = scene;
+        app.rebuild_schematic();
         app
     }
 
@@ -275,6 +276,7 @@ impl App {
             status: String::new(),
             export_dir: PathBuf::new(),
             minimap: true,
+            show_pg: false,
             quit: false,
             caps,
             left: PaneState::new(surface, 1),
@@ -710,16 +712,38 @@ impl App {
             ViewMode::Layout => {}
             ViewMode::Pnr => self.show_pnr(),
             ViewMode::Schematic | ViewMode::Split => {
-                let mut scene = layout_module(self.rtl(), self.module_id());
-                for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
-                    layer.visible = visible;
-                }
-                self.put_scene(false, scene);
+                self.rebuild_schematic();
                 if self.pnr_shown() {
                     self.show_pnr();
                 }
             }
         }
+    }
+
+    /// Lays the current module's schematic out again into the left pane with
+    /// the kept layer visibility and PG setting; the camera stays.
+    pub(super) fn rebuild_schematic(&mut self) {
+        let mut scene = layout_module_with_pg(self.rtl(), self.module_id(), self.show_pg);
+        for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
+            layer.visible = visible;
+        }
+        self.put_scene(false, scene);
+    }
+
+    /// Shows or hides Liberty PG pins. A schematic on screen is laid out
+    /// again; other views take the setting when the schematic next shows.
+    pub fn set_show_pg(&mut self, show: bool) {
+        self.show_pg = show;
+        if self.design.is_some() && self.pane_view(false) == ViewMode::Schematic {
+            self.rebuild_schematic();
+        }
+    }
+
+    /// `P`: flips [`App::show_pg`] and says which way.
+    pub(super) fn toggle_pg(&mut self) {
+        self.set_show_pg(!self.show_pg);
+        let state = if self.show_pg { "shown" } else { "hidden" };
+        self.status = format!("PG pins: {state}");
     }
 
     pub(super) fn cycle_surface(&mut self) {

@@ -279,6 +279,9 @@ impl App {
                 Style::new().fg(color).bold(),
             ));
         }
+        if self.show_pg {
+            spans.push(Span::raw(" ─ [PG]"));
+        }
         spans.push(Span::raw(format!(" ─ Zoom: {:.0}%", camera.zoom * 100.0)));
         if self.layout_shown() {
             spans.push(Span::raw(match self.layout.max_depth {

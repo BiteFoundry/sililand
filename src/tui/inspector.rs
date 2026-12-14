@@ -14,7 +14,8 @@ use super::app::{App, Focus};
 use super::flow_session::FlowSession;
 use super::view::{MUTED, field, heading, um_size};
 use crate::ir::{
-    BitRange, DesignRef, HierarchyPath, Module, ModuleKind, PortConn, PortDir, SourceSpan,
+    BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleKind, NetKind,
+    PortConn, PortDir, SourceSpan,
 };
 use crate::phys::PhysicalLayout;
 
@@ -85,16 +86,45 @@ impl App {
                     kind => format!("{kind:?}"),
                 };
                 out.push(field("Module", format!("{} ({kind})", child.name)));
+                if let Some(cell) = self.rtl().cell_meta(inst.module_id) {
+                    if let Some(area) = cell.area {
+                        out.push(field("Area", format!("{area:.3}")));
+                    }
+                    let functions: Vec<String> = cell
+                        .pins
+                        .iter()
+                        .filter(|p| p.dir == PortDir::Output)
+                        .filter_map(|p| Some(format!("{} = {}", p.name, p.function.as_ref()?)))
+                        .collect();
+                    if !functions.is_empty() {
+                        out.push(field("Function", functions.join(", ")));
+                    }
+                    if let Some(seq) = cell.seq {
+                        out.push(field("Seq", format!("{seq:?}")));
+                    }
+                }
                 out.push(field("Source", source(inst.source_span.as_ref())));
                 out.push(Line::from(format!("Ports ({})", inst.connections.len())).bold());
                 for conn in &inst.connections {
                     let dir = conn_port(child, conn).map(|p| p.dir);
-                    out.push(Line::from(format!(
+                    let mut line = format!(
                         " {} {} ─ {}",
                         dir_glyph(dir),
                         conn_label(child, conn),
                         conn.expr
-                    )));
+                    );
+                    if let Some(pin) = cell_pin(self.rtl(), inst, conn) {
+                        if pin.is_clock {
+                            line.push_str(" [CLK]");
+                        }
+                        if pin.is_pg {
+                            line.push_str(" [PG]");
+                        }
+                        if let Some(pf) = pin.capacitance_pf {
+                            line.push_str(&format!(" Cap {}", cap(pf)));
+                        }
+                    }
+                    out.push(Line::from(line));
                 }
                 let nets: HashSet<_> = inst.connections.iter().flat_map(|c| &c.net_ids).collect();
                 out.push(field("Nets", format!("{} connected", nets.len())));
@@ -104,6 +134,29 @@ impl App {
                 let net = module.net(id);
                 out.push(heading("Net", &net.name));
                 out.push(field("Range", range(net.range.as_ref())));
+                let kind = match net.kind {
+                    NetKind::Wire => None,
+                    NetKind::Supply0 => Some("supply0"),
+                    NetKind::Supply1 => Some("supply1"),
+                    NetKind::Tri => Some("tri"),
+                };
+                if let Some(kind) = kind {
+                    out.push(field("Kind", kind.to_string()));
+                }
+                // Liberty input capacitance of the pins this net drives.
+                let load = module
+                    .instances
+                    .iter()
+                    .flat_map(|inst| {
+                        let conns = inst.connections.iter().filter(|c| c.net_ids.contains(&id));
+                        conns.filter_map(|c| cell_pin(self.rtl(), inst, c))
+                    })
+                    .filter(|p| p.dir == PortDir::Input)
+                    .filter_map(|p| p.capacitance_pf)
+                    .reduce(|a, b| a + b);
+                if let Some(pf) = load {
+                    out.push(field("Load Cap", cap(pf)));
+                }
                 let mut ends = Vec::new();
                 if net.is_port {
                     ends.push(format!("port {}", net.name));
@@ -148,6 +201,14 @@ impl App {
                     ),
                 ));
                 out.push(field("Instances", module.instances.len().to_string()));
+                let area = module
+                    .instances
+                    .iter()
+                    .filter_map(|i| self.rtl().cell_meta(i.module_id)?.area)
+                    .reduce(|a, b| a + b);
+                if let Some(area) = area {
+                    out.push(field("Cell Area", format!("{area:.3}")));
+                }
                 out.push(field("Nets", module.nets.len().to_string()));
                 out.push(field("Assigns", module.assigns.len().to_string()));
                 let diags = &self.rtl().diagnostics;
@@ -315,6 +376,22 @@ fn conn_port<'m>(child: &'m Module, conn: &PortConn) -> Option<&'m crate::ir::Po
     match &conn.port_name {
         Some(name) => child.find_port(name).map(|id| child.port(id)),
         None => child.ports.get(conn.port_index),
+    }
+}
+
+/// The Liberty pin that `conn` of standard-cell instance `inst` reaches,
+/// by name or position.
+fn cell_pin<'d>(design: &'d Design, inst: &Instance, conn: &PortConn) -> Option<&'d CellPinMeta> {
+    let port = conn_port(design.module(inst.module_id), conn)?;
+    design.cell_meta(inst.module_id)?.find_pin(&port.name)
+}
+
+/// A capacitance in pF, below 0.1 pF in fF.
+fn cap(pf: f64) -> String {
+    if pf < 0.1 {
+        format!("{:.1} fF", pf * 1000.0)
+    } else {
+        format!("{pf:.2} pF")
     }
 }
 

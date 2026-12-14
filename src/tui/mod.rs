@@ -14,6 +14,7 @@ mod view;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use crate::phys::{CrossProbeMap, FlowConfig, FlowRun, PhysicalLayout};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
-use crate::verilog::{ParseOptions, parse_verilog};
+use crate::verilog::{ParseOptions, parse_verilog_with_lib};
 use crate::yosys;
 
 /// Input selection shared by the viewer, `schematic` and `export`, kept by
@@ -77,15 +78,27 @@ pub struct ViewerOptions {
 
 impl LoadConfig {
     /// One `.json` path is read as a Yosys netlist; otherwise Verilog goes
-    /// through `yosys` with `--yosys` or the built-in parser without.
+    /// through `yosys` with `--yosys` or the built-in parser without. With
+    /// `--lib`, cells the Liberty files describe become standard cells.
     pub fn load(&self) -> Result<Design> {
+        let lib = if self.lib.is_empty() {
+            None
+        } else {
+            Some(crate::liberty::load_liberty(&self.lib).map(Arc::new)?)
+        };
+        let with_lib = |mut design: Design| {
+            if let Some(lib) = &lib {
+                design.apply_cell_library(Arc::clone(lib));
+            }
+            design
+        };
         if let [path] = self.paths.as_slice()
             && !self.yosys
             && path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            return yosys::parse_yosys_json(path, self.top.as_deref());
+            return yosys::parse_yosys_json(path, self.top.as_deref()).map(with_lib);
         }
         let opts = ParseOptions {
             paths: self.paths.clone(),
@@ -94,9 +107,9 @@ impl LoadConfig {
             top: self.top.clone(),
         };
         if self.yosys {
-            yosys::run_yosys_verilog(&opts)
+            yosys::run_yosys_verilog(&opts).map(with_lib)
         } else {
-            parse_verilog(&opts)
+            parse_verilog_with_lib(&opts, lib)
         }
     }
 }
@@ -121,14 +134,17 @@ pub fn run_with_options(
     config: &LoadConfig,
     surface: SurfaceArg,
     watch: bool,
-    _opts: ViewerOptions,
+    opts: ViewerOptions,
 ) -> Result<()> {
     // Both happen before the alternate screen: the probe reads the terminal's
     // replies from stdin, and a surface error prints as a plain message.
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_surface(surface, &caps)?;
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
-    let app = App::with_surface(design, caps, surface);
+    let mut app = App::with_surface(design, caps, surface);
+    if opts.show_pg {
+        app.set_show_pg(true);
+    }
     let reloads = watcher.map(|(watcher, events)| {
         let config = config.clone();
         (watcher, spawn_loader(events, move || config.load()))
@@ -161,11 +177,15 @@ pub fn run_layout_with_options(
     phys: PhysicalLayout,
     rtl: Option<(Design, CrossProbeMap)>,
     surface: SurfaceArg,
-    _opts: ViewerOptions,
+    opts: ViewerOptions,
 ) -> Result<()> {
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
-    run_app(App::layout_with_surface(phys, rtl, caps, surface), None)
+    let mut app = App::layout_with_surface(phys, rtl, caps, surface);
+    if opts.show_pg {
+        app.set_show_pg(true);
+    }
+    run_app(app, None)
 }
 
 /// Starts the LibreLane / OpenROAD run before taking the terminal, so a
@@ -180,12 +200,16 @@ pub fn run_flow_with_options(
     config: FlowConfig,
     rtl: Option<Design>,
     surface: SurfaceArg,
-    _opts: ViewerOptions,
+    opts: ViewerOptions,
 ) -> Result<()> {
     let run = FlowRun::start(config)?;
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
-    run_app(App::flow_with_surface(run, rtl, caps, surface), None)
+    let mut app = App::flow_with_surface(run, rtl, caps, surface);
+    if opts.show_pg {
+        app.set_show_pg(true);
+    }
+    run_app(app, None)
 }
 
 /// The surface for `pnr --surface`: as [`resolve_surface`], except that
@@ -440,6 +464,7 @@ mod tests {
 
     use super::*;
     use crate::ir::DesignRef;
+    use crate::verilog::parse_verilog;
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
         Event::Mouse(MouseEvent {
