@@ -1,7 +1,7 @@
-//! Background LibreLane / OpenROAD runs: the tool runs in its own process
-//! group (a process tree on Windows) under a supervisor thread, while a loader
-//! thread loads each stage's DEF or GDS once the tool has published it, for
-//! the TUI to show live.
+//! Background LibreLane / OpenROAD / Synopsys shell runs: the tool runs in its
+//! own process group (a process tree on Windows) under a supervisor thread,
+//! while a loader thread loads each stage's DEF, GDS or OASIS once the tool has
+//! published it, for the TUI to show live.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 use super::{
     LefLibrary, PdkPreset, PdkStack, PhysicalLayout, load_def, load_def_with_stack, load_gds,
-    load_gds_with_stack, load_lef,
+    load_gds_with_stack, load_lef, load_oasis, load_oasis_with_stack,
 };
 use crate::verilog::{ParseOptions, collect_files, parse_verilog};
 
@@ -44,6 +44,12 @@ static RUNS: AtomicUsize = AtomicUsize::new(0);
 pub enum FlowTool {
     LibreLane,
     OpenRoad,
+    /// Synopsys Fusion Compiler.
+    FcShell,
+    /// Synopsys IC Compiler II.
+    Icc2Shell,
+    /// Synopsys Design Compiler.
+    DcShell,
 }
 
 impl FlowTool {
@@ -52,7 +58,15 @@ impl FlowTool {
         match self {
             FlowTool::LibreLane => "librelane",
             FlowTool::OpenRoad => "openroad",
+            FlowTool::FcShell => "fc_shell",
+            FlowTool::Icc2Shell => "icc2_shell",
+            FlowTool::DcShell => "dc_shell",
         }
+    }
+
+    /// Runs one `.tcl` script that publishes its stages into `SILILAND_RUN_DIR`.
+    pub fn is_tcl(self) -> bool {
+        self != FlowTool::LibreLane
     }
 
     /// OpenROAD for one `.tcl` script; LibreLane for a config file or Verilog sources.
@@ -100,7 +114,7 @@ pub struct FlowConfig {
     pub pdk: PdkPreset,
     /// Optional explicit LibreLane `--pdk` name (e.g. `sky130A`, `ihp-sg13g2`).
     pub librelane_pdk: Option<String>,
-    /// Extra CLI arguments forwarded to LibreLane (`-- ...`).
+    /// Extra CLI arguments forwarded to LibreLane or a Synopsys shell (`-- ...`).
     pub extra_args: Vec<String>,
     /// Custom display layer stack (`--layer-map`), shared across initial &
     /// evicted stage reloads when present.
@@ -217,13 +231,9 @@ impl FlowRun {
     pub fn start(config: FlowConfig) -> Result<Self> {
         let input = FlowInput::classify(&config.inputs)?;
         let tool = config.tool;
-        if matches!(
-            (tool, &input),
-            (FlowTool::OpenRoad, FlowInput::Config(_) | FlowInput::Rtl(_))
-                | (FlowTool::LibreLane, FlowInput::Tcl(_))
-        ) {
+        if tool.is_tcl() != matches!(input, FlowInput::Tcl(_)) {
             bail!(
-                "{} cannot run {}: OpenROAD runs one .tcl script, LibreLane a config file or Verilog sources",
+                "{} cannot run {}: OpenROAD and the Synopsys shells run one .tcl script, LibreLane a config file or Verilog sources",
                 tool.exe(),
                 names(&config.inputs)
             );
@@ -255,7 +265,12 @@ impl FlowRun {
                 let script = absolute(&script)?;
                 let dir = fresh_dir()?;
                 cmd.env("SILILAND_RUN_DIR", strip_verbatim(&dir));
-                tail.extend(["-exit".into(), strip_verbatim(&script).into()]);
+                let flag = if tool == FlowTool::OpenRoad {
+                    "-exit"
+                } else {
+                    "-f"
+                };
+                tail.extend([flag.into(), strip_verbatim(&script).into()]);
                 dir
             }
             FlowInput::Config(file) => {
@@ -305,12 +320,14 @@ impl FlowRun {
         };
         match tool {
             FlowTool::LibreLane => cmd.args(librelane_args(&config, &mounts, tail)),
-            FlowTool::OpenRoad => cmd.args(tail),
+            // OpenROAD's extra arguments are refused above, so it gets the tail alone.
+            _ => cmd.args(&config.extra_args).args(tail),
         };
-        let docker = config
-            .extra_args
-            .iter()
-            .any(|a| CONTAINER.contains(&a.as_str()));
+        let docker = tool == FlowTool::LibreLane
+            && config
+                .extra_args
+                .iter()
+                .any(|a| CONTAINER.contains(&a.as_str()));
 
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -387,8 +404,9 @@ impl FlowRun {
     }
 }
 
-/// `extra_args` go to LibreLane only, and never the options that choose its
-/// run folder; checked before anything is created or started.
+/// `extra_args` go to LibreLane, never with the options that choose its run
+/// folder, or as they are to a Synopsys shell; OpenROAD takes none. Checked
+/// before anything is created or started.
 fn check_extra_args(tool: FlowTool, args: &[String]) -> Result<()> {
     if tool == FlowTool::OpenRoad && !args.is_empty() {
         bail!(
@@ -397,7 +415,9 @@ fn check_extra_args(tool: FlowTool, args: &[String]) -> Result<()> {
         );
     }
     let run_option = |a: &&String| RUN_OPTIONS.iter().any(|o| a.split('=').next() == Some(*o));
-    if let Some(arg) = args.iter().find(run_option) {
+    if tool == FlowTool::LibreLane
+        && let Some(arg) = args.iter().find(run_option)
+    {
         bail!(
             "{arg} is not passed on to librelane: sililand picks the run folder (--run-dir, or a new tag), so earlier runs stay untouched"
         );
@@ -537,9 +557,10 @@ impl Watch {
         // folder; not its own reads, `.tmp` files or logs.
         let read = move |p: &Path| match tool {
             FlowTool::LibreLane => p.ends_with("state_out.json"),
-            FlowTool::OpenRoad => {
-                matches!(extension(p).as_str(), "def" | "gds" | "gds2" | "gdsii")
-            }
+            _ => matches!(
+                extension(p).as_str(),
+                "def" | "gds" | "gds2" | "gdsii" | "oas" | "oasis"
+            ),
         };
         let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             if let Ok(event) = event
@@ -551,7 +572,7 @@ impl Watch {
         });
         let mode = match tool {
             FlowTool::LibreLane => RecursiveMode::Recursive,
-            FlowTool::OpenRoad => RecursiveMode::NonRecursive,
+            _ => RecursiveMode::NonRecursive,
         };
         Self {
             watcher: watcher.ok(),
@@ -688,8 +709,8 @@ fn push(lines: &mut VecDeque<String>, line: String, cap: usize) {
     lines.push_back(line);
 }
 
-/// One stage output, a DEF or a GDS, read with the run's LEF and display
-/// layers; the same for the first read and a later one.
+/// One stage output, a DEF, an OASIS or a GDS, read with the run's LEF and
+/// display layers; the same for the first read and a later one.
 pub fn load_stage(
     path: &Path,
     lef: Option<&LefLibrary>,
@@ -700,6 +721,11 @@ pub fn load_stage(
         match stack {
             Some(stack) => load_def_with_stack(path, lef, stack),
             None => load_def(path, lef, pdk),
+        }
+    } else if matches!(extension(path).as_str(), "oas" | "oasis") {
+        match stack {
+            Some(stack) => load_oasis_with_stack(path, None, stack),
+            None => load_oasis(path, None, pdk),
         }
     } else {
         match stack {
@@ -751,7 +777,7 @@ impl Scanner {
     fn scan(&mut self, tx: &SyncSender<FlowEvent>, cancel: &AtomicBool) -> bool {
         let outputs = match self.tool {
             FlowTool::LibreLane => librelane_outputs(&self.dir, &mut self.states),
-            FlowTool::OpenRoad => openroad_outputs(&self.dir),
+            _ => tcl_outputs(&self.dir),
         };
         for (stage, path) in outputs {
             if cancel.load(Ordering::Relaxed) {
@@ -833,8 +859,8 @@ impl Scanner {
                         "numbered step folders whose state_out.json names a DEF or GDS in {dir}"
                     )
                 }
-                FlowTool::OpenRoad => format!(
-                    "floorplan.def, place.def, cts.def, route.def or a .gds in {dir} ($SILILAND_RUN_DIR), each written to a .tmp name and renamed when complete"
+                _ => format!(
+                    "floorplan.def, place.def, cts.def, route.def or a .gds/.oas in {dir} ($SILILAND_RUN_DIR), each written to a .tmp name and renamed when complete"
                 ),
             };
             FlowEvent::Failed(format!(
@@ -938,9 +964,10 @@ fn step_stage(step: &str) -> Option<FlowStage> {
     })
 }
 
-/// The files an OpenROAD script publishes into `SILILAND_RUN_DIR` by renaming
-/// them into place; `*.tmp` files are still being written.
-fn openroad_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
+/// The files a Tcl script (OpenROAD or a Synopsys shell) publishes into
+/// `SILILAND_RUN_DIR` by renaming them into place; `*.tmp` files are still
+/// being written. The newest GDS or OASIS is the last stage.
+fn tcl_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
     let mut found: Vec<(FlowStage, PathBuf)> = [
         (FlowStage::Floorplan, "floorplan.def"),
         (FlowStage::Place, "place.def"),
@@ -956,7 +983,12 @@ fn openroad_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| matches!(extension(p).as_str(), "gds" | "gds2" | "gdsii") && p.is_file())
+        .filter(|p| {
+            matches!(
+                extension(p).as_str(),
+                "gds" | "gds2" | "gdsii" | "oas" | "oasis"
+            ) && p.is_file()
+        })
         .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     found.extend(gds.map(|p| (FlowStage::Gds, p)));
     found
@@ -1064,6 +1096,9 @@ fn missing_tool(tool: FlowTool, rtl: bool) -> String {
     let install = match tool {
         FlowTool::LibreLane => "install LibreLane (https://librelane.readthedocs.io)",
         FlowTool::OpenRoad => "install OpenROAD (https://openroad.readthedocs.io)",
+        FlowTool::FcShell => "install Synopsys Fusion Compiler",
+        FlowTool::Icc2Shell => "install Synopsys IC Compiler II",
+        FlowTool::DcShell => "install Synopsys Design Compiler",
     };
     let pnr = if rtl {
         "; or run `sililand pnr <FILES>` to place and route the Verilog with the built-in engine"
@@ -1209,22 +1244,49 @@ mod tests {
     }
 
     #[test]
-    fn openroad_outputs_skip_a_newer_gds_directory() {
+    fn tcl_outputs_skip_a_newer_gds_directory() {
         let dir = temp("gds_dir");
         let gds = dir.join("chip.gds");
         fs::write(&gds, "").unwrap();
         set_modified(&gds, UNIX_EPOCH + Duration::from_secs(1_000_000));
         fs::create_dir(dir.join("later.gds")).unwrap();
-        assert_eq!(openroad_outputs(&dir), [(FlowStage::Gds, gds)]);
+        assert_eq!(tcl_outputs(&dir), [(FlowStage::Gds, gds)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn openroad_outputs_take_a_gdsii_in_any_case() {
+    fn tcl_outputs_take_a_gdsii_in_any_case() {
         let dir = temp("gdsii");
         let gds = dir.join("chip.GDSII");
         fs::write(&gds, "").unwrap();
-        assert_eq!(openroad_outputs(&dir), [(FlowStage::Gds, gds)]);
+        assert_eq!(tcl_outputs(&dir), [(FlowStage::Gds, gds)]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tcl_outputs_take_the_newest_oasis_beside_the_defs_and_skip_tmp_files() {
+        let dir = temp("oasis");
+        let put = |name: &str, secs: u64| {
+            let file = dir.join(name);
+            fs::write(&file, "").unwrap();
+            set_modified(&file, UNIX_EPOCH + Duration::from_secs(secs));
+            file
+        };
+        let place = put("place.def", 1_000_000);
+        put("route.tmp", 1_000_010);
+        put("chip.gds", 1_000_001);
+        let oas = put("alu_top.oas", 1_000_002);
+        put("alu_top.tmp", 1_000_010);
+        assert_eq!(
+            tcl_outputs(&dir),
+            [(FlowStage::Place, place.clone()), (FlowStage::Gds, oas)]
+        );
+        // `.OASIS` counts in any case, and the newest layout wins.
+        let upper = put("final.OASIS", 1_000_003);
+        assert_eq!(
+            tcl_outputs(&dir),
+            [(FlowStage::Place, place), (FlowStage::Gds, upper)]
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1349,6 +1411,22 @@ mod tests {
         let plain = strip_verbatim(&here);
         assert!(!plain.to_string_lossy().starts_with(r"\\?\"), "{plain:?}");
         assert_eq!(fs::canonicalize(&plain).unwrap(), here);
+    }
+
+    #[test]
+    fn load_stage_reads_oas_and_oasis_with_the_oasis_loader_for_either_stack() {
+        let dir = temp("load_oasis");
+        let toml = "[[layers]]\nname = \"m1\"\ngds = [68, 20]\nz = 10\ncolor = [1, 2, 3]\n";
+        let stack = PdkStack::from_toml(toml, PdkPreset::Generic).unwrap();
+        for name in ["chip.oas", "chip.OASIS"] {
+            let file = dir.join(name);
+            fs::write(&file, "not a layout").unwrap();
+            for stack in [None, Some(&stack)] {
+                let err = load_stage(&file, None, PdkPreset::Sky130, stack).unwrap_err();
+                assert!(format!("{err:#}").contains("OASIS"), "{name}: {err:#}");
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
