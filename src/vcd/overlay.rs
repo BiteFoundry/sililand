@@ -1,8 +1,11 @@
-//! Live 4-state/bus schematic signal overlay on `LayerId::WAVEFORM`
-//! (palette, strip, and minimal layer stub in L2.0; full overlay in Track L2-B).
+//! Live 4-state/bus schematic signal overlay on `LayerId::WAVEFORM`: matched
+//! port boxes and wires are redrawn in their value colour, and each drawn
+//! signal gets one `=<value>` badge.
+
+use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{Design, HierarchyPath, ModuleId};
-use crate::scene::{Layer, LayerId, Rgba, Scene};
+use crate::scene::{Aabb, Anchor, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
 
 use super::{BitState, VcdData, VcdDesignLink};
 
@@ -11,6 +14,9 @@ pub const COLOR_ZERO: Rgba = Rgba::rgb(96, 165, 250);
 pub const COLOR_X: Rgba = Rgba::rgb(248, 113, 113);
 pub const COLOR_Z: Rgba = Rgba::rgb(251, 191, 36);
 pub const COLOR_BUS_KNOWN: Rgba = Rgba::rgb(56, 217, 210);
+
+/// The margin SVG export draws around `scene.bounds` (`PAD` in `export/svg.rs`).
+const SVG_PAD: f64 = 2.0;
 
 /// Maps a 4-state display category to its live schematic / waveform RGB color.
 pub fn logic_color(state: BitState) -> Rgba {
@@ -43,23 +49,129 @@ pub fn apply_vcd_to_schematic(
     apply_vcd_with_link(scene, &link, vcd, time, visible)
 }
 
-/// Applies the `LayerId::WAVEFORM` overlay using a precomputed [`VcdDesignLink`].
-/// Minimal layer registration stub in L2.0; full geometry & badge placement in Track L2-B.
+/// Where a signal's badge goes: priority (0 port box, 1 horizontal wire,
+/// 2 first wire point, lower wins), position and anchor.
+type Spot = (u8, Point, Anchor);
+
+/// Replaces the `LayerId::WAVEFORM` overlay with the values of `link`'s signals
+/// at `time`, and returns how many of them had visible geometry to draw on.
+///
+/// Visible `PORTS` boxes and `WIRES`/`BUSES` lines of a matched signal are
+/// copied in its value colour. Its badge sits above its port box, else above the
+/// middle of its first horizontal wire segment, else above its first wire point.
+/// The overlay never touches `scene.bounds` and carries no `design_ref`, so
+/// fitting and clicks still see the schematic underneath.
 pub fn apply_vcd_with_link(
     scene: &mut Scene,
     link: &VcdDesignLink,
-    _vcd: &VcdData,
-    _time: u64,
+    vcd: &VcdData,
+    time: u64,
     visible: bool,
 ) -> usize {
     strip_vcd_overlay(scene);
     if link.matched.is_empty() {
         return 0;
     }
+    let styles: Vec<(Rgba, SmolStr)> = (link.matched.iter())
+        .map(|m| {
+            let v = vcd.value_at(m.series, time);
+            (
+                logic_color(v.bit_state()),
+                format_smolstr!("={}", v.format_compact()),
+            )
+        })
+        .collect();
+    let mut spots: Vec<Option<Spot>> = vec![None; styles.len()];
+    let mut prims = Vec::new();
+    let layers = scene.layer_lookup();
+    for item in &scene.items {
+        let Some(idx) = item.design_ref.and_then(|r| link.index_of(r)) else {
+            continue;
+        };
+        if !layers.visible(item.layer) {
+            continue;
+        }
+        let (color, text) = &styles[idx];
+        let (color, len) = (*color, text.chars().count() as f64);
+        let spot = &mut spots[idx];
+        match (&item.primitive, item.layer) {
+            (Primitive::Rect { min, max, .. }, LayerId::PORTS) => {
+                prims.push(Primitive::Rect {
+                    min: *min,
+                    max: *max,
+                    fill: None,
+                    stroke: color,
+                    double_border: false,
+                });
+                if spot.is_none_or(|o| o.0 > 0) {
+                    let y = min.y - 1.0;
+                    *spot = Some(badge_spot(0, scene.bounds, (min.x, max.x), y, len));
+                }
+            }
+            (Primitive::Polyline { points, is_bus, .. }, LayerId::WIRES | LayerId::BUSES)
+                if !points.is_empty() =>
+            {
+                prims.push(Primitive::Polyline {
+                    points: points.clone(),
+                    is_bus: *is_bus,
+                    stroke: color,
+                });
+                let horizontal = points
+                    .windows(2)
+                    .find(|s| (s[0].y - s[1].y).abs() < 1e-6 && (s[0].x - s[1].x).abs() >= 1.0);
+                match horizontal {
+                    Some(s) if spot.is_none_or(|o| o.0 > 1) => {
+                        let span = (s[0].x.min(s[1].x), s[0].x.max(s[1].x));
+                        *spot = Some(badge_spot(1, scene.bounds, span, s[0].y - 1.0, len));
+                    }
+                    _ if spot.is_none() => {
+                        let p = points[0];
+                        *spot = Some(badge_spot(2, scene.bounds, (p.x, p.x), p.y - 1.0, len));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut drawn = 0;
+    for ((_, pos, anchor), (color, text)) in spots
+        .into_iter()
+        .zip(styles)
+        .filter_map(|(spot, style)| Some((spot?, style)))
+    {
+        prims.push(Primitive::Label {
+            pos,
+            text,
+            anchor,
+            color,
+        });
+        drawn += 1;
+    }
     let z_order = 920i32.max(scene.max_base_z().saturating_add(20));
     scene.layers.push(Layer {
         z_order,
         ..Layer::waveform(visible)
     });
-    link.matched.len()
+    scene
+        .items
+        .extend(prims.into_iter().map(|primitive| SceneItem {
+            layer: LayerId::WAVEFORM,
+            design_ref: None,
+            primitive,
+        }));
+    drawn
+}
+
+/// The badge of `len` chars on row `y` above the span `(x0, x1)`: centred, or
+/// from the span's left or right end when centring would leave the SVG margin.
+fn badge_spot(priority: u8, bounds: Aabb, (x0, x1): (f64, f64), y: f64, len: f64) -> Spot {
+    let mid = (x0 + x1) * 0.5;
+    if mid - len * 0.5 < bounds.min_x - SVG_PAD {
+        (priority, Point::new(x0, y), Anchor::Left)
+    } else if mid + len * 0.5 > bounds.max_x + SVG_PAD {
+        (priority, Point::new(x1, y), Anchor::Right)
+    } else {
+        (priority, Point::new(mid, y), Anchor::Center)
+    }
 }
