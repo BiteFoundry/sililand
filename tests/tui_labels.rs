@@ -125,7 +125,7 @@ fn off_clears_the_box_canvas_labels_and_auto_brings_them_back() {
 }
 
 #[test]
-fn help_lists_t_between_d_and_e_in_41_rows_and_scrolls_to_the_end() {
+fn help_lists_t_between_d_and_e_in_45_rows_and_scrolls_to_the_end() {
     let mut app = alu();
     let mut term = Terminal::new(TestBackend::new(80, 50)).unwrap();
     draw(&mut app, &mut term);
@@ -140,7 +140,7 @@ fn help_lists_t_between_d_and_e_in_41_rows_and_scrolls_to_the_end() {
     assert_eq!(y("Layout: toggle optical die / CAD view") + 1, t);
     assert_eq!(y("Save view as <module>.svg"), t + 1);
     assert!(rows[t].contains(" T "), "{}", rows[t]);
-    assert_eq!(y("Search its cells and nets") - y("Pan (k pans up)"), 41);
+    assert_eq!(y("Search its cells and nets") - y("Pan (k pans up)"), 44);
     // 80 columns show the longest descriptions whole.
     y("Cycle surface (Box, Braille, HalfBlock, ...)");
 

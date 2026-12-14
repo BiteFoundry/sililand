@@ -38,6 +38,8 @@ struct Regions {
     right: Rect,
     info: Rect,
     bottom: Rect,
+    /// The docked VCD waveform panel under the canvases; empty while hidden.
+    waveform: Rect,
 }
 
 impl App {
@@ -54,6 +56,7 @@ impl App {
             right,
             info,
             bottom,
+            waveform,
         } = self.regions(frame.area());
         let split = self.view_mode == ViewMode::Split;
         let (canvas, right_canvas) = (self.left.canvas, self.right.canvas);
@@ -120,6 +123,14 @@ impl App {
             );
         }
 
+        if !waveform.is_empty() {
+            let focused = self.focus == Focus::Waveform;
+            let compare = self.compare.is_some();
+            if let Some(vcd) = &mut self.vcd {
+                let side = compare.then_some(if vcd.active_is_gate { "Gate" } else { "RTL" });
+                vcd.render(frame, waveform, focused, side);
+            }
+        }
         frame.render_widget(Paragraph::new(self.top_line()), top);
         if !side.is_empty() {
             self.render_sidebar(frame, side);
@@ -177,6 +188,18 @@ impl App {
             Constraint::Length(info_w),
         ])
         .areas(body);
+        // The waveform panel takes 30% of the canvases' height, 6 to 12 rows,
+        // while it leaves them at least 4.
+        let docked = self.vcd.as_ref().is_some_and(|v| v.visible)
+            && self.design.is_some()
+            && main.height >= 10;
+        let dock_h = if docked {
+            (u32::from(main.height) * 30 / 100).clamp(6, 12) as u16
+        } else {
+            0
+        };
+        let [main, waveform] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(dock_h)]).areas(main);
         let [left, right] = if self.view_mode == ViewMode::Split {
             Layout::horizontal([Constraint::Fill(1); 2]).areas(main)
         } else {
@@ -189,7 +212,13 @@ impl App {
             right,
             info,
             bottom,
+            waveform,
         }
+    }
+
+    /// Whether the waveform panel shows in the last frame's area.
+    pub(super) fn waveform_shown(&self) -> bool {
+        !self.regions(self.area).waveform.is_empty()
     }
 
     /// Sets the canvases for the last frame's area in the current view.
@@ -197,6 +226,15 @@ impl App {
         let r = self.regions(self.area);
         let inner = |rect: Rect| Block::bordered().inner(rect);
         self.set_canvases(inner(r.left), inner(r.right));
+        // A hidden panel takes no clicks, and gives its focus back.
+        if r.waveform.is_empty() {
+            if let Some(vcd) = &mut self.vcd {
+                (vcd.area, vcd.track_area) = (Rect::default(), Rect::default());
+            }
+            if self.focus == Focus::Waveform {
+                self.set_focus(Focus::Canvas);
+            }
+        }
     }
 
     /// P&R HUD, minimap and Inspector; the HUD and minimap make room while
@@ -328,6 +366,11 @@ impl App {
             // Before the name too, after any STA badge.
             let at = spans.len() - 1;
             spans.insert(at, Span::styled(badge, Style::new().fg(color).bold()));
+        }
+        if let Some(vcd) = &self.vcd {
+            // Right after the mode tag, so 80 columns show it beside STA and RC.
+            let badge = format!("[VCD: {}] ", vcd.data.format_time(vcd.cursor_time()));
+            spans.insert(2, Span::styled(badge, Style::new().fg(Color::Cyan).bold()));
         }
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
@@ -559,6 +602,9 @@ impl App {
                 .map(|(_, h)| *h)
                 .collect();
             spans.push(Span::styled(hints, Style::new().fg(ACCENT)));
+        }
+        if self.vcd.is_some() && self.view_mode != ViewMode::Pnr {
+            spans.push(Span::styled("W:Wave  ,;:Step  ", Style::new().fg(ACCENT)));
         }
         let legend = match self.view_mode {
             _ if self.compare.is_some() => COMPARE_LEGEND,

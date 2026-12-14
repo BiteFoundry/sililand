@@ -303,6 +303,8 @@ struct Frame<'a> {
     index: &'a OwnerIndex,
     /// Unselected physical pins and text hide over the optical die.
     optical: bool,
+    /// Area width in cells.
+    width: i32,
 }
 
 impl Frame<'_> {
@@ -407,6 +409,14 @@ impl Frame<'_> {
             _ => (tier, Tone::Normal),
         };
         if !auto {
+            return true;
+        }
+        if self.scene.items[c.idx].layer == LayerId::WAVEFORM {
+            // A value badge shows whole or not at all: `=0x2` must never stand for `=0x2A`.
+            if c.len > self.width {
+                return false;
+            }
+            c.col = c.col.clamp(0, self.width - c.len);
             return true;
         }
         let shown = selected && tier != LabelTier::Overlay;
@@ -574,6 +584,7 @@ impl LabelPlacer {
                 && ctx.die_view
                 && (scene.die_map.as_ref())
                     .is_some_and(|d| die_blend(d.bounds, camera, self.area) > OPTICAL_HIDE_BLEND),
+            width: i32::from(self.area.width),
         };
         let mut cands = std::mem::take(&mut self.cands);
         cands.retain_mut(|c| frame.fit(c, auto));
@@ -995,6 +1006,36 @@ mod tests {
         let out = run(&s, cam, inst(501), LabelMode::Auto);
         assert_eq!(at(&out), ["t@10,11", "t@10,1"]);
         assert_eq!(out.iter().map(|l| l.3).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn auto_moves_waveform_badges_inside_whole_or_hides_them() {
+        let badge = |x, y, text: &str| label(LayerId::WAVEFORM, None, (x, y), text, Anchor::Left);
+        let wide = format!("=0x{}", "F".repeat(38));
+        let s = scene(vec![
+            badge(33.0, 0.0, "=1"),
+            // Moved in to 35, it would touch `=1`.
+            badge(37.0, 0.0, "=0x2A"),
+            badge(38.0, 1.0, "=0x2A"),
+            badge(-2.0, 2.0, "=0x2A"),
+            // 41 chars never fit the 40-wide area.
+            badge(0.0, 3.0, &wide),
+        ]);
+        let out = run(&s, camera(1.0), None, LabelMode::Auto);
+        assert_eq!(at(&out), ["=1@33,0", "=0x2A@35,1", "=0x2A@0,2"]);
+        let all = run(&s, camera(1.0), None, LabelMode::All);
+        let wide_at = format!("{wide}@0,3");
+        assert_eq!(
+            at(&all),
+            [
+                "=1@33,0",
+                "=0x2A@37,0",
+                "=0x2A@38,1",
+                "=0x2A@-2,2",
+                &wide_at
+            ]
+        );
+        assert!(run(&s, camera(1.0), None, LabelMode::Off).is_empty());
     }
 
     #[test]

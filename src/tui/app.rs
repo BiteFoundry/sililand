@@ -16,6 +16,7 @@ use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
 use super::sta_state::StaState;
+use super::waveform::VcdState;
 use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
@@ -62,6 +63,8 @@ pub enum Focus {
     /// The layer list of a physical layout.
     Layers,
     Inspector,
+    /// The docked VCD waveform panel.
+    Waveform,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +270,8 @@ pub struct App {
     pub cone: Option<ConeResult>,
     /// The `--compare` netlist shown beside the RTL.
     pub compare: Option<CompareState>,
+    /// The `--vcd` waveform, its panel and where it matches each design.
+    pub(super) vcd: Option<VcdState>,
 }
 
 impl App {
@@ -381,6 +386,7 @@ impl App {
             label_mode: LabelMode::Auto,
             cone: None,
             compare: None,
+            vcd: None,
         }
     }
 
@@ -507,6 +513,9 @@ impl App {
         }
         if let Some(drc) = opts.drc {
             self.set_drc(drc);
+        }
+        if let Some(vcd) = opts.vcd {
+            self.set_vcd(vcd);
         }
     }
 
@@ -657,16 +666,22 @@ impl App {
         }
     }
 
-    /// The SDC clock overlay, then the timing overlay, on a pane's schematic.
+    /// The SDC clock overlay, the VCD values, then the timing overlay, on a
+    /// pane's schematic: the layer order the number keys reach them in.
     fn schematic_overlays(&self, scene: &mut Scene, right: bool) -> Option<OverlaySummary> {
-        let sta = self.sta.as_ref().filter(|_| self.design.is_some())?;
+        let sta = self.sta.as_ref().filter(|_| self.design.is_some());
         let gate = self.is_gate_pane(right);
+        if let Some(sta) = sta
+            && let Some(sdc) = &sta.bundle.sdc
+        {
+            let (design, module) = self.design_of(gate);
+            apply_clocks_to_schematic(scene, design, module, sdc, sta.show_clocks);
+        }
+        self.schematic_vcd(scene, right);
+        let sta = sta?;
         let (design, module) = self.design_of(gate);
         let top = HierarchyPath::default();
         let path = if gate { &top } else { &self.path };
-        if let Some(sdc) = &sta.bundle.sdc {
-            apply_clocks_to_schematic(scene, design, module, sdc, sta.show_clocks);
-        }
         Some(apply_timing_to_schematic(
             scene,
             design,
@@ -701,8 +716,8 @@ impl App {
         ))
     }
 
-    /// Shows a schematic in a pane with its RC, STA, then cone overlays; the
-    /// main pane's timing summary is the one kept.
+    /// Shows a schematic in a pane with its RC, clock, VCD, timing, then cone
+    /// overlays; the main pane's timing summary is the one kept.
     fn put_schematic(&mut self, right: bool, mut scene: Scene) {
         self.schematic_rc(&mut scene, right);
         let summary = self.schematic_overlays(&mut scene, right);
@@ -850,6 +865,7 @@ impl App {
             }
             self.bump_inspector_overlay();
         }
+        self.sync_waveform_selection();
     }
 
     /// `Esc`: no selection, so no cone on either pane.
@@ -967,6 +983,10 @@ impl App {
                 Focus::Canvas => false,
                 Focus::RightCanvas | Focus::Layers => true,
                 Focus::Hierarchy | Focus::Inspector => self.last_canvas_right,
+                // The panel acts on the schematic of the design it lists.
+                Focus::Waveform => {
+                    self.vcd.as_ref().is_some_and(|v| v.active_is_gate) && self.is_gate_pane(true)
+                }
             }
     }
 
@@ -974,6 +994,7 @@ impl App {
         self.focus = focus;
         if matches!(focus, Focus::Canvas | Focus::RightCanvas) {
             self.last_canvas_right = focus == Focus::RightCanvas;
+            self.sync_vcd_side();
         }
     }
 
@@ -1398,6 +1419,7 @@ impl App {
         if !self.focus_order().contains(&self.focus) {
             self.set_focus(Focus::Canvas);
         }
+        self.sync_vcd_side();
         self.reset_history();
         // Fit and centre on the canvases of the new view, not the old one.
         self.layout_canvases();
@@ -1413,6 +1435,7 @@ impl App {
     /// Builds the current module's scenes in the current view; the layout is
     /// queried by [`App::requery`].
     fn show_module(&mut self) {
+        self.relink_vcd();
         match self.view_mode {
             ViewMode::Layout => {}
             ViewMode::Pnr => self.show_pnr(),
@@ -2727,5 +2750,53 @@ mod tests {
         let last = u32::try_from(nets - 1).unwrap();
         app.select_ref(Some(DesignRef::Net(top, NetId(last))), true);
         term.draw(|f| app.render(f)).unwrap();
+    }
+    #[test]
+    fn a_vcd_step_beside_a_still_layout_leaves_its_query_alone() {
+        use crate::vcd::{LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdSignal};
+        let levels = [(0, '0'), (5, '1'), (10, '0')];
+        let data = VcdData {
+            timescale_unit: "ns".into(),
+            timestamps: levels.iter().map(|l| l.0).collect(),
+            signals: vec![VcdSignal {
+                scope: vec!["counter".into()],
+                name: "clk".into(),
+                bit_range: None,
+                width: 1,
+                series: SignalSeriesId(0),
+            }],
+            series: vec![SignalSeries {
+                changes: levels
+                    .iter()
+                    .map(|&(t, b)| (t, LogicVal::scalar(b)))
+                    .collect(),
+                width: 1,
+            }],
+            ..VcdData::default()
+        };
+        let mut app = split();
+        app.set_vcd(data);
+        let (mut app, mut term) = drawn(app, 160, 50);
+        let has_wave = |app: &App, right: bool| {
+            (app.pane(right).scene.layers.iter()).any(|l| l.id == LayerId::WAVEFORM)
+        };
+        assert!(
+            has_wave(&app, false) && !has_wave(&app, true),
+            "values on the schematic only"
+        );
+        let key = app.layout.last_query.map(|q| q.0);
+        assert!(key.is_some());
+        let (queried, camera) = (app.right.scene_gen, app.right.camera);
+        for _ in 0..2 {
+            assert!(press(&mut app, ';'));
+            term.draw(|f| app.render(f)).unwrap();
+        }
+        assert_eq!(app.vcd().unwrap().cursor_idx, 2);
+        assert_eq!(
+            app.layout.last_query.map(|q| q.0),
+            key,
+            "the step keeps the layout query"
+        );
+        assert_eq!((app.right.scene_gen, app.right.camera), (queried, camera));
     }
 }

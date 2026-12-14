@@ -1,0 +1,194 @@
+$date
+   2026-12-15
+$end
+$version
+   sililand hand-written learning stimulus
+$end
+$comment
+   sililand learning fixture. Copyright (c) 2026 sililand contributors.
+   MIT License, see LICENSE.
+
+   Hand-written RTL stimulus for fixtures/verilog/02_alu_hier.v
+   (alu_core: y = op == 0 ? a + b : a ^ b; zero = y == 0; no reset port).
+   instr fields: alu_op = [31:28], rs1 = [27:23], rs2 = [22:18], rd = [17:13],
+   reg_we = [0]. clk has a 20 ns period: rising at 10, 30, ..., 150 and
+   falling at 20, 40, ..., 160. instr changes on the falling edge and u_rf
+   writes regs[rd] on the next rising edge.
+   At #10 the testbench tb_alu preloads the register file:
+   regs[0]=0x0, regs[1]=0x5, regs[2]=0x3, regs[3]=0x14, regs[4]=0x16.
+     #20  0x0088A001  ADD r5 = r1 + r2  = 0x5 + 0x3   = 0x8
+     #40  0x0084C001  ADD r6 = r1 + r1  = 0x5 + 0x5   = 0xA
+     #60  0x03040001  ADD r0 = r6 + r1  = 0xA + 0x5   = 0xF  (regs[0][0] 0->1 at #70)
+     #80  0x1008E001  XOR r7 = r0 ^ r2  = 0xF ^ 0x3   = 0xC
+     #100 0x33050001  XOR r8 = r6 ^ r1  = 0xA ^ 0x5   = 0xF  (alu_op 3: any op != 0 is XOR)
+     #120 0x13192001  XOR r9 = r6 ^ r6  = 0x0, zero_flag = 1
+     #140 0x01914001  ADD r10 = r3 + r4 = 0x14 + 0x16 = 0x2A
+   For fixtures/synopsys/alu_syn.vg the same dump also names the flattened
+   escaped register-bit nets \u_rf/regs[0][0] and \u_rf/regs[1][0].
+   Child scopes u_dec, u_rf and u_alu reuse the parent identifier codes, and
+   tb_alu repeats the four alu_top port codes.
+$end
+$timescale 1 ns $end
+$scope module tb_alu $end
+$var wire 1 ! clk $end
+$var wire 32 " instr [31:0] $end
+$var wire 32 # result_out [31:0] $end
+$var wire 1 $ zero_flag $end
+$scope module dut $end
+$var wire 1 ! clk $end
+$var wire 32 " instr [31:0] $end
+$var wire 32 # result_out [31:0] $end
+$var wire 1 $ zero_flag $end
+$var wire 4 % alu_op [3:0] $end
+$var wire 5 & rs1 [4:0] $end
+$var wire 5 ' rs2 [4:0] $end
+$var wire 5 ( rd [4:0] $end
+$var wire 1 ) reg_we $end
+$var wire 32 * op_a [31:0] $end
+$var wire 32 + op_b [31:0] $end
+$var wire 32 , alu_result [31:0] $end
+$var wire 1 - \u_rf/regs[0][0] $end
+$var wire 1 . \u_rf/regs[1][0] $end
+$scope module u_dec $end
+$var wire 32 " instr [31:0] $end
+$var wire 4 % alu_op [3:0] $end
+$var wire 5 & rs1 [4:0] $end
+$var wire 5 ' rs2 [4:0] $end
+$var wire 5 ( rd [4:0] $end
+$var wire 1 ) reg_we $end
+$upscope $end
+$scope module u_rf $end
+$var wire 1 ! clk $end
+$var wire 1 ) we $end
+$var wire 5 & rs1 [4:0] $end
+$var wire 5 ' rs2 [4:0] $end
+$var wire 5 ( rd [4:0] $end
+$var wire 32 , wdata [31:0] $end
+$var wire 32 * rdata1 [31:0] $end
+$var wire 32 + rdata2 [31:0] $end
+$upscope $end
+$scope module u_alu $end
+$var wire 4 % op [3:0] $end
+$var wire 32 * a [31:0] $end
+$var wire 32 + b [31:0] $end
+$var wire 32 , y [31:0] $end
+$var wire 1 $ zero $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+0!
+b0 "
+b0 %
+b0 &
+b0 '
+b0 (
+0)
+bx *
+bx +
+bx ,
+bx #
+x$
+x-
+x.
+$end
+#10
+1!
+b0 *
+b0 +
+b0 ,
+b0 #
+1$
+0-
+1.
+#20
+0!
+b100010001010000000000001 "
+b1 &
+b10 '
+b101 (
+1)
+b101 *
+b11 +
+b1000 ,
+b1000 #
+0$
+#30
+1!
+#40
+0!
+b100001001100000000000001 "
+b1 '
+b110 (
+b101 +
+b1010 ,
+b1010 #
+#50
+1!
+#60
+0!
+b11000001000000000000000001 "
+b110 &
+b0 (
+b1010 *
+b1111 ,
+b1111 #
+#70
+1!
+1-
+#80
+0!
+b10000000010001110000000000001 "
+b1 %
+b0 &
+b10 '
+b111 (
+b1111 *
+b11 +
+b1100 ,
+b1100 #
+#90
+1!
+#100
+0!
+b110011000001010000000000000001 "
+b11 %
+b110 &
+b1 '
+b1000 (
+b1010 *
+b101 +
+b1111 ,
+b1111 #
+#110
+1!
+#120
+0!
+b10011000110010010000000000001 "
+b1 %
+b110 '
+b1001 (
+b1010 +
+b0 ,
+b0 #
+1$
+#130
+1!
+#140
+0!
+b1100100010100000000000001 "
+b0 %
+b11 &
+b100 '
+b1010 (
+b10100 *
+b10110 +
+b101010 ,
+b101010 #
+0$
+#150
+1!
+#160
+0!

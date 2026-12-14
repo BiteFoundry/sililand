@@ -11,6 +11,7 @@ use crossterm::event::KeyCode;
 
 use super::app::{App, ViewMode};
 use super::flow_session::{FLOW_TICK_MS, FlowSession};
+use super::waveform::VCD_PLAY_MS;
 use crate::ir::{Design, ModuleId};
 use crate::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist};
 
@@ -127,9 +128,34 @@ impl App {
         self.pnr.as_ref().map(|s| s.cursor)
     }
 
-    /// Whether the event loop should wake without input: a flow runs or reads
-    /// a stage back, or the P&R view is receiving or playing frames.
+    /// Whether the event loop should wake without input: a flow, the P&R
+    /// view or VCD playback has work.
     pub fn needs_tick(&self) -> bool {
+        self.needs_pnr_flow_tick() || self.vcd_playing()
+    }
+
+    /// Time between [`App::tick`] calls: the sooner of the P&R/Flow and VCD
+    /// intervals of those running.
+    pub fn tick_interval(&self) -> Duration {
+        let vcd = Duration::from_millis(VCD_PLAY_MS);
+        match (self.needs_pnr_flow_tick(), self.vcd_playing()) {
+            (true, true) => self.pnr_flow_tick_interval().min(vcd),
+            (false, true) => vcd,
+            _ => self.pnr_flow_tick_interval(),
+        }
+    }
+
+    /// Steps the P&R/Flow view and VCD playback; whether anything on screen
+    /// changed.
+    pub fn tick(&mut self) -> bool {
+        let pnr = self.tick_pnr_flow();
+        let vcd = self.tick_vcd();
+        pnr | vcd
+    }
+
+    /// Whether a flow runs or reads a stage back, or the P&R view is
+    /// receiving or playing frames.
+    pub fn needs_pnr_flow_tick(&self) -> bool {
         self.flow.as_ref().is_some_and(FlowSession::busy)
             || (self.pnr_shown()
                 && self
@@ -138,8 +164,8 @@ impl App {
                     .is_some_and(|s| s.playing || s.streaming()))
     }
 
-    /// Time between [`App::tick`] calls: the playback speed while playing.
-    pub fn tick_interval(&self) -> Duration {
+    /// Time between P&R/Flow ticks: the playback speed while playing.
+    pub fn pnr_flow_tick_interval(&self) -> Duration {
         match &self.pnr {
             Some(s) if s.playing => Duration::from_millis(SPEEDS_MS[s.speed]),
             _ if self.flow.is_some() => Duration::from_millis(FLOW_TICK_MS),
@@ -150,7 +176,7 @@ impl App {
     /// Takes the frames received so far and shows the next one while playing,
     /// or the newest while following the run; returns whether anything on
     /// screen changed.
-    pub fn tick(&mut self) -> bool {
+    pub fn tick_pnr_flow(&mut self) -> bool {
         let flow = self.receive_flow();
         if !self.pnr_shown() {
             return flow;

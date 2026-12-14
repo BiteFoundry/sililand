@@ -11,6 +11,7 @@ mod ruler;
 mod search;
 mod sta_state;
 mod view;
+mod waveform;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,6 +34,7 @@ pub use pnr_session::{PnrSession, SPEEDS_MS};
 pub use ruler::Ruler;
 pub use search::{Search, SearchHit};
 pub use sta_state::StaState;
+pub use waveform::{VCD_PLAY_MS, VcdState, col_to_time, time_to_col};
 
 use crate::ir::{Design, Diagnostic, ModuleId};
 use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
@@ -40,6 +42,7 @@ use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
 use crate::sta::StaBundle;
+use crate::vcd::VcdData;
 use crate::verilog::{ParseOptions, parse_verilog_with_lib};
 use crate::yosys;
 
@@ -85,6 +88,8 @@ pub struct ViewerOptions {
     pub drc: Option<DrcReport>,
     /// Optional gate-level netlist and its top, shown beside the RTL in a Compare Split (`--compare`).
     pub compare: Option<(Design, ModuleId)>,
+    /// Optional VCD dump: its values over the schematics and the waveform panel (`--vcd`).
+    pub vcd: Option<VcdData>,
 }
 
 impl LoadConfig {
@@ -261,7 +266,11 @@ fn event_loop(
     reloads: Option<&Receiver<Result<Design>>>,
 ) -> Result<()> {
     terminal.draw(|frame| app.render(frame))?;
+    // P&R/Flow and VCD playback keep their own clocks, so neither paces the other.
     let mut last_tick = Instant::now();
+    let mut last_vcd_tick = Instant::now();
+    let vcd_interval = Duration::from_millis(VCD_PLAY_MS);
+    let work_cap = Duration::from_millis(33);
     // When a gliding camera last stepped; `None` while none glides.
     let mut last_anim: Option<Instant> = None;
     while !app.quit {
@@ -271,19 +280,25 @@ fn event_loop(
         let anim_wait = app.camera_animating().then(|| {
             last_anim.map_or(Duration::ZERO, |t| CAMERA_FRAME.saturating_sub(t.elapsed()))
         });
-        let work_wait = if app.needs_tick() {
-            let due = app.tick_interval().saturating_sub(last_tick.elapsed());
-            Some(due.min(Duration::from_millis(33)))
-        } else {
-            reloads.map(|_| Duration::from_millis(200))
-        };
-        let wait = match (anim_wait, work_wait) {
-            (Some(a), Some(w)) => Some(a.min(w)),
-            (a, w) => a.or(w),
-        };
+        let pnr_wait = app.needs_pnr_flow_tick().then(|| {
+            let due = app
+                .pnr_flow_tick_interval()
+                .saturating_sub(last_tick.elapsed());
+            due.min(work_cap)
+        });
+        let vcd_wait = app.vcd_playing().then(|| {
+            vcd_interval
+                .saturating_sub(last_vcd_tick.elapsed())
+                .min(work_cap)
+        });
+        let reload_wait = reloads.map(|_| Duration::from_millis(200));
+        let wait = [anim_wait, pnr_wait, vcd_wait, reload_wait]
+            .into_iter()
+            .flatten()
+            .min();
         // Input queued past the wake time waits for the next pass.
         let deadline = wait.map(|w| Instant::now() + w);
-        let before = playback(app);
+        let (before_pnr, before_vcd) = (playback(app), vcd_playback(app));
         if wait.map_or(Ok(true), event::poll)? {
             redraw = handle_events(app, event::read()?, || {
                 let due = deadline.is_some_and(|d| Instant::now() >= d);
@@ -313,18 +328,28 @@ fn event_loop(
         }
         // A replay or resume shows its first frame for a whole interval; due
         // ticks otherwise run during a stream of input too, such as a drag.
-        let restarted = restarted(before, playback(app));
-        if restarted {
-            redraw = true;
-        } else if app.needs_tick() && last_tick.elapsed() >= app.tick_interval() {
-            redraw |= app.tick();
+        let restarted_pnr = restarted(before_pnr, playback(app));
+        let restarted_vcd = restarted(before_vcd, vcd_playback(app));
+        redraw |= restarted_pnr || restarted_vcd;
+        if !restarted_pnr
+            && app.needs_pnr_flow_tick()
+            && last_tick.elapsed() >= app.pnr_flow_tick_interval()
+        {
+            redraw |= app.tick_pnr_flow();
             last_tick = Instant::now();
+        }
+        if !restarted_vcd && app.vcd_playing() && last_vcd_tick.elapsed() >= vcd_interval {
+            redraw |= app.tick_vcd();
+            last_vcd_tick = Instant::now();
         }
         if redraw {
             terminal.draw(|frame| app.render(frame))?;
         }
-        if restarted {
+        if restarted_pnr {
             last_tick = Instant::now();
+        }
+        if restarted_vcd {
+            last_vcd_tick = Instant::now();
         }
         if !app.camera_animating() {
             last_anim = None;
@@ -336,6 +361,11 @@ fn event_loop(
 /// The P&R playback cursor and whether it plays.
 fn playback(app: &App) -> Option<(usize, bool)> {
     app.pnr().map(|s| (s.cursor, s.playing))
+}
+
+/// The VCD cursor and whether it plays.
+fn vcd_playback(app: &App) -> Option<(usize, bool)> {
+    app.vcd().map(|v| (v.cursor_idx, v.playing))
 }
 
 /// Whether input started playback or sent it back: it plays now, and was
