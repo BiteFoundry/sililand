@@ -4,7 +4,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Sparkline};
 
-use super::app::{App, Focus, ViewMode};
+use super::app::{App, DieViewMode, Focus, ViewMode};
 use super::flow_session::FlowSession;
 use super::inspector::log_tail;
 use super::modals::{Modal, render_help};
@@ -12,6 +12,7 @@ use super::pnr_session::{PnrSession, SPEEDS_MS};
 use super::ruler::draw_ruler;
 use super::sta_state::verdict;
 use crate::ir::InstanceId;
+use crate::phys::die_blend;
 use crate::render::FrameContext;
 use crate::scene::{Aabb, Layer};
 
@@ -65,32 +66,36 @@ impl App {
             .as_ref()
             .filter(|_| self.layout.phys.is_none() && self.pane_view(split) == ViewMode::Layout);
         let modal = self.modal.is_some();
+        // By value, before the surfaces are borrowed to draw.
+        let frame_of = |right: bool| {
+            let ctx = FrameContext {
+                scene_gen: self.pane(right).scene_gen,
+                obscured: modal,
+                interactive: self.pane_animating(right),
+                die_view: self.pane_optical_active(right),
+            };
+            (self.render_camera(right), ctx)
+        };
+        let ((left_camera, left_ctx), (right_camera, right_ctx)) =
+            (frame_of(false), frame_of(true));
         if waiting.is_none() || split {
             self.left.surface.render(
                 &self.left.scene,
-                &self.left.camera,
+                &left_camera,
                 self.selected,
                 canvas,
                 frame.buffer_mut(),
-                FrameContext {
-                    scene_gen: self.left.scene_gen,
-                    obscured: modal,
-                    ..FrameContext::default()
-                },
+                left_ctx,
             );
         }
         if split && waiting.is_none() {
             self.right.surface.render(
                 &self.right.scene,
-                &self.right.camera,
+                &right_camera,
                 self.selected,
                 right_canvas,
                 frame.buffer_mut(),
-                FrameContext {
-                    scene_gen: self.right.scene_gen,
-                    obscured: modal,
-                    ..FrameContext::default()
-                },
+                right_ctx,
             );
         }
         if let Some(flow) = waiting {
@@ -106,7 +111,7 @@ impl App {
                 frame.buffer_mut(),
                 pane.canvas,
                 pane.surface.kind(),
-                &pane.camera,
+                &self.render_camera(ruler.right),
                 a,
                 b,
             );
@@ -199,6 +204,7 @@ impl App {
             frame.render_widget(block, map);
             // The active pane's overview; a layout shows the whole chip.
             let right = self.right_active();
+            let camera = self.render_camera(right);
             // Field borrows, so the minimap cache can be borrowed beside them.
             let pane = if right { &self.right } else { &self.left };
             let (scene, generation) = match (&self.layout.overview, self.pane_view(right)) {
@@ -208,7 +214,7 @@ impl App {
             self.minimap_cache.render(
                 generation,
                 scene,
-                &pane.camera,
+                &camera,
                 pane.canvas,
                 inner,
                 frame.buffer_mut(),
@@ -251,7 +257,7 @@ impl App {
             (None, Some(flow)) if self.design.is_none() => flow.tool.exe().to_string(),
             _ => self.breadcrumb(),
         };
-        let camera = &self.pane(self.right_active()).camera;
+        let camera = self.render_camera(self.right_active());
         let mut spans = vec![
             Span::styled(" sililand", Style::new().fg(ACCENT).bold()),
             Span::raw(match self.view_mode {
@@ -334,6 +340,17 @@ impl App {
                     }
                 };
                 spans.push(Span::styled(badge, Style::new().fg(color).bold()));
+            }
+            // After DRC, which a long name must not push off screen.
+            let layout_right = self.view_mode == ViewMode::Split;
+            let pane = self.pane(layout_right);
+            if self.layout.die_view == DieViewMode::Cad {
+                spans.push(Span::styled(" ─ [CAD]", Style::new().fg(MUTED)));
+            } else if let Some(die) = &pane.scene.die_map
+                && self.pane_optical_active(layout_right)
+                && die_blend(die.bounds, &self.render_camera(layout_right), pane.canvas) > 0.05
+            {
+                spans.push(Span::styled(" ─ [Die]", Style::new().fg(ACCENT)));
             }
         }
         spans.push(Span::raw(format!(

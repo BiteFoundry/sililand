@@ -16,7 +16,7 @@ pub enum Modal {
     Search(Search),
 }
 
-const HELP: [(&str, &str); 39] = [
+const HELP: [(&str, &str); 40] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -50,6 +50,7 @@ const HELP: [(&str, &str); 39] = [
     ("w", "Toggle SPEF parasitic RC heatmap"),
     ("V", "Layout: toggle DRC violation overlay"),
     ("( / )", "Layout: prev / next DRC violation"),
+    ("D", "Layout: toggle optical die / CAD view"),
     ("e", "Save view as <module>.svg"),
     ("Esc", "Close modal / clear selection"),
     ("q, Ctrl+C", "Quit"),

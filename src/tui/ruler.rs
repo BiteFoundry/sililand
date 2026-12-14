@@ -54,9 +54,9 @@ impl App {
     /// Enter while measuring: a ruler point at the centre of its pane.
     pub(super) fn ruler_at_center(&mut self) {
         let Some(mut ruler) = self.ruler else { return };
-        let pane = self.pane(ruler.right);
-        let (w, h) = pane.canvas_size();
-        ruler.click(pane.camera.screen_to_world(w / 2.0, h / 2.0));
+        let (w, h) = self.pane(ruler.right).canvas_size();
+        let camera = self.render_camera(ruler.right);
+        ruler.click(camera.screen_to_world(w / 2.0, h / 2.0));
         self.ruler = Some(ruler);
     }
 }

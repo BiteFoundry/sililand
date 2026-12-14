@@ -18,6 +18,8 @@ use crate::scene::{Layer, LayerId};
 pub(super) const PAN_X: f64 = 4.0;
 const PAN_Y: f64 = 2.0;
 const ZOOM_STEP: f64 = 1.25;
+/// Zoom of one wheel notch; two notches still zoom past one `+`.
+const WHEEL_ZOOM_STEP: f64 = 1.15;
 
 /// A left-button press on a canvas: its pane, the cell it was last at, and
 /// whether it has moved since the press.
@@ -128,11 +130,8 @@ impl App {
         match code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char(c @ ('+' | '=' | '-')) => {
-                self.pane_mut(right).record(false);
                 let factor = if c == '-' { 1.0 / ZOOM_STEP } else { ZOOM_STEP };
-                self.pane_mut(right)
-                    .camera
-                    .zoom_at(factor, w / 2.0, h / 2.0);
+                self.zoom_at(right, factor, w / 2.0, h / 2.0);
             }
             KeyCode::Char('f') => {
                 self.pane_mut(right).record(false);
@@ -208,6 +207,7 @@ impl App {
                     .map(|d| d + 1)
                     .filter(|&d| d < self.layout.phys_levels);
             }
+            KeyCode::Char('D') if self.layout_shown() => self.toggle_die_view(),
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
@@ -366,13 +366,15 @@ impl App {
                 if (x, y) == (mouse.column, mouse.row) {
                     return false;
                 }
+                // The world under the hand follows it from where it is drawn.
+                let base = self.render_camera(drag.right);
                 let pane = self.pane_mut(drag.right);
                 pane.record(true);
-                let camera = &mut pane.camera;
-                let z = camera.zoom;
                 let dx = f64::from(x) - f64::from(mouse.column);
                 let dy = f64::from(y) - f64::from(mouse.row);
-                camera.pan(dx / z, dy / z);
+                pane.camera = base;
+                pane.camera.pan(dx / base.zoom, dy / base.zoom);
+                pane.snap_display();
                 drag.at = (mouse.column, mouse.row);
                 drag.moved = true;
                 self.drag = Some(drag);
@@ -385,26 +387,38 @@ impl App {
                 if drag.moved || drag.right != right || !inside {
                     return false;
                 }
-                let pane = self.pane(right);
-                let world = pane.camera.screen_to_world(sx, sy);
-                let hit = pane.scene.hit_test(world, 0.75 / pane.camera.zoom);
+                let camera = self.render_camera(right);
+                let world = camera.screen_to_world(sx, sy);
+                let hit = self.pane(right).scene.hit_test(world, 0.75 / camera.zoom);
                 match &mut self.ruler {
                     Some(ruler) if ruler.right == right => ruler.click(world),
                     _ => self.selected = hit,
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if inside => {
-                self.pane_mut(right).record(false);
                 let factor = if mouse.kind == MouseEventKind::ScrollUp {
-                    ZOOM_STEP
+                    WHEEL_ZOOM_STEP
                 } else {
-                    1.0 / ZOOM_STEP
+                    1.0 / WHEEL_ZOOM_STEP
                 };
-                self.pane_mut(right).camera.zoom_at(factor, sx, sy);
+                self.zoom_at(right, factor, sx, sy);
             }
             _ => return false,
         }
         true
+    }
+
+    /// Zooms a pane's camera by `factor` about screen point `(sx, sy)`,
+    /// holding the world point drawn there: a zoom during a glide holds what
+    /// is under the cursor and drops the rest of the glide's pan.
+    fn zoom_at(&mut self, right: bool, factor: f64, sx: f64, sy: f64) {
+        let anchor = self.render_camera(right).screen_to_world(sx, sy);
+        let pane = self.pane_mut(right);
+        pane.record(false);
+        let camera = &mut pane.camera;
+        camera.zoom_at(factor, sx, sy);
+        camera.offset_x = anchor.x - sx / camera.zoom;
+        camera.offset_y = anchor.y - sy / camera.zoom;
     }
 
     /// A drag the event loop skips for a later one still moved the press.
@@ -468,7 +482,7 @@ impl App {
         let pane = self.pane(right);
         let (w, h) = pane.canvas_size();
         let scene = &pane.scene;
-        let view = pane.camera.viewport_aabb(w, h);
+        let view = self.render_camera(right).viewport_aabb(w, h);
         let mut seen = HashSet::new();
         let mut refs: Vec<DesignRef> = scene
             .items
