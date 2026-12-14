@@ -6,6 +6,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 
 ## Features
 
+- **Zero-Setup Built-In ASIC Learning Studio (`sililand lab`)**: Six curated lessons embedded purely in memory with zero temporary files or external `fixtures/` directory (`rtl-sim`, `compare`, `sta`, `rc`, `tapeout`, `full`) — launch immediately after `npm install -g sililand` or `cargo install`, switch lessons live inside the TUI with `M` (`Modal::LabPicker`), follow the compact Inspector **Lab Guide** card, and see active-feature keys in a dynamic context footer (wrapping cleanly to 2 lines in Lab mode when multiple overlays coexist).
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), interactive combinational **Fanin / Fanout Logic Cone** tracing (`B` / `F`, stopping cleanly at sequential `[FF]` boundaries without bridging power/clock rails), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, and live pin bit-slice values in the Inspector.
@@ -73,7 +74,22 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 ## Quickstart
 
-All commands below work directly with the bundled `fixtures/` directory:
+### Zero-Setup Built-In Learning Studio (`sililand lab`)
+
+Run immediately after `npm install -g sililand` or `cargo install` from **any working directory** — no git clone, external `fixtures/`, or temporary files required:
+
+```bash
+sililand lab         # Open Lesson 1 with the interactive 6-lesson picker (M inside TUI to switch anytime)
+sililand lab --list  # List all 6 built-in lessons (rtl-sim, compare, sta, rc, tapeout, full)
+sililand lab 1       # Jump straight to Lesson 1: RTL Schematic & Live VCD
+sililand lab full    # Jump straight to Lesson 6: Full-Stack ASIC Overlays (DEF + RTL + STA + RC + DRC + VCD)
+```
+
+> **Note**: Lesson 6 (`full`) opens a pre-loaded full-stack Split view with embedded DEF/RTL/STA/SPEF/DRC/VCD overlays for instant exploration; to run an external EDA tool (`librelane`, `openroad`, `fc_shell`, `icc2_shell`, `dc_shell`) live in the background, use `sililand flow` below.
+
+### Working with Local Files & Bundled `fixtures/`
+
+All commands below work directly with the repository's `fixtures/` directory:
 
 ```bash
 # 1. Verilog / SystemVerilog schematic viewer (pure Rust, no external tools)
@@ -242,6 +258,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
 | `z` / `Z` | Undo / redo a view change |
+| `M` | Lab: open lesson picker (available in `sililand lab`) |
 | `j k PgUp PgDn` | Scroll Inspector focus and the `?` help modal |
 | `W` | Toggle VCD waveform panel |
 | `,` / `;` | VCD: previous / next timestamp |
@@ -288,13 +305,14 @@ Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>()
 ## Architecture
 
 ```text
-Verilog/SV/VG + Liberty (.lib) ──┐
-Yosys JSON / --yosys           ──┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
-STA (.rpt/.sdc/.sdf) + SPEF    ──┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-VCD (.vcd streaming parser)    ──┘   │                                                │                  └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
-GDSII / OASIS / DEF+LEF + DRC  ──────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────┘
-                                           ▲  └─ CrossProbeMap ◀──▶ DesignRef
-                                           └── pnr::export_def / to_physical_layout
+Built-in lab/ (6 in-memory lessons) ───┐
+Verilog/SV/VG + Liberty (.lib) ────────┤
+Yosys JSON / --yosys           ────────┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
+STA (.rpt/.sdc/.sdf) + SPEF    ────────┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
+VCD (.vcd streaming parser)    ────────┘   │                                                │                  └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
+GDSII / OASIS / DEF+LEF + DRC  ────────────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────┘
+                                                  ▲  └─ CrossProbeMap ◀──▶ DesignRef
+                                                  └── pnr::export_def / to_physical_layout
 ```
 
 Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`.
