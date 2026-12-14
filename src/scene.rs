@@ -127,6 +127,7 @@ impl LayerId {
     // Analysis overlays (disjoint from schematic 0..=4, P&R 10..=18, physical 100+)
     pub const TIMING_PATH: LayerId = LayerId(5);
     pub const CLOCK_TREE: LayerId = LayerId(6);
+    pub const PARASITIC_RC: LayerId = LayerId(7);
 
     // P&R physical layout layers (disjoint from schematic IDs 0..=4)
     pub const DIE: LayerId = LayerId(10);
@@ -159,7 +160,7 @@ impl LayerId {
     }
 
     pub fn is_overlay(self) -> bool {
-        matches!(self.0, 5 | 6)
+        matches!(self.0, 5..=7)
     }
 }
 

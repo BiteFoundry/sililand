@@ -64,6 +64,16 @@ impl GdsSpec {
     }
 }
 
+/// Normalized layer specification shared by TOML, Synopsys `.tf`, and Milkyway `.map` loaders.
+#[derive(Debug, Clone)]
+pub(crate) struct LayerSpec {
+    pub name: SmolStr,
+    pub gds: Vec<(i16, i16)>,
+    pub z: i32,
+    pub color: Rgba,
+    pub aliases: Vec<SmolStr>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PdkStack {
     pub preset: PdkPreset,
@@ -86,30 +96,24 @@ impl PdkStack {
             .clone()
     }
 
-    /// A stack from a layer map in the presets' TOML format, labelled `preset`.
-    /// Every layer needs a GDS pair; a pair or a name (case-insensitive) that
-    /// two layers claim is an error naming both.
-    pub fn from_toml(text: &str, preset: PdkPreset) -> Result<Self> {
-        let file: PresetFile = toml::from_str(text)?;
-        if file.layers.is_empty() {
+    /// Builds a [`PdkStack`] from normalized [`LayerSpec`] records, checking
+    /// cross-layer GDS pair and case-insensitive name/alias collisions.
+    pub(crate) fn from_specs(specs: Vec<LayerSpec>, preset: PdkPreset) -> Result<Self> {
+        if specs.is_empty() {
             bail!("the layer map has no layers");
         }
         let mut stack = Self {
             preset,
-            layers: Vec::with_capacity(file.layers.len()),
+            layers: Vec::with_capacity(specs.len()),
             gds_map: HashMap::new(),
             def_map: HashMap::new(),
             def_exact: HashMap::new(),
             next_id: LayerId::PHYS_BASE.0,
             next_z: 0,
         };
-        for l in file.layers {
-            if l.gds.pairs().is_empty() {
-                bail!("layer `{}` has no GDS pair", l.name);
-            }
-            let [r, g, b] = l.color;
-            let id = stack.push_layer(SmolStr::new(&l.name), l.z, Rgba::rgb(r, g, b));
-            for &[layer, datatype] in l.gds.pairs() {
+        for l in specs {
+            let id = stack.push_layer(l.name.clone(), l.z, l.color);
+            for (layer, datatype) in l.gds {
                 if let Some(other) = stack.gds_map.insert((layer, datatype), id)
                     && other != id
                 {
@@ -132,6 +136,31 @@ impl PdkStack {
         Ok(stack)
     }
 
+    /// A stack from a layer map in the presets' TOML format, labelled `preset`.
+    /// Every layer needs a GDS pair; a pair or a name (case-insensitive) that
+    /// two layers claim is an error naming both.
+    pub fn from_toml(text: &str, preset: PdkPreset) -> Result<Self> {
+        let file: PresetFile = toml::from_str(text)?;
+        if file.layers.is_empty() {
+            bail!("the layer map has no layers");
+        }
+        let mut specs = Vec::with_capacity(file.layers.len());
+        for l in file.layers {
+            if l.gds.pairs().is_empty() {
+                bail!("layer `{}` has no GDS pair", l.name);
+            }
+            let [r, g, b] = l.color;
+            specs.push(LayerSpec {
+                name: SmolStr::new(&l.name),
+                gds: l.gds.pairs().iter().map(|&[la, dt]| (la, dt)).collect(),
+                z: l.z,
+                color: Rgba::rgb(r, g, b),
+                aliases: l.aliases.into_iter().map(SmolStr::from).collect(),
+            });
+        }
+        Self::from_specs(specs, preset)
+    }
+
     /// `from_toml` on a `--layer-map` file, labelled `Generic`: a user map
     /// stands for no built-in preset.
     pub fn from_toml_file(path: &Path) -> Result<Self> {
@@ -139,6 +168,23 @@ impl PdkStack {
             .with_context(|| format!("cannot read layer map {}", path.display()))?;
         Self::from_toml(&text, PdkPreset::Generic)
             .with_context(|| format!("invalid layer map {}", path.display()))
+    }
+
+    /// Loads a `--layer-map` file dispatching by extension (`.toml`, `.tf`, `.map`).
+    pub fn from_layer_map_file(path: &Path) -> Result<Self> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("toml") => Self::from_toml_file(path),
+            Some("tf") => super::techmap::from_tf_file(path),
+            Some("map") => super::techmap::from_map_file(path),
+            _ => bail!(
+                "unsupported layer map format for {} (supported extensions: .toml, .tf, .map)",
+                path.display()
+            ),
+        }
     }
 
     fn name(&self, id: LayerId) -> &str {
@@ -166,10 +212,31 @@ impl PdkStack {
             return id;
         }
         let key = name.to_ascii_lowercase();
+        if let Some(&id) = self.def_map.get(&key) {
+            self.def_exact.insert(name.to_string(), id);
+            return id;
+        }
+        let z = self.next_z;
+        let color = auto_color(&key);
+        self.resolve_def_with_default(name, z, color)
+    }
+
+    /// Resolves `name` in the DEF/LEF layer map, creating it with `(default_z, default_color)`
+    /// when absent (preserving any user-defined layer with the same name).
+    pub(crate) fn resolve_def_with_default(
+        &mut self,
+        name: &str,
+        default_z: i32,
+        default_color: Rgba,
+    ) -> LayerId {
+        if let Some(&id) = self.def_exact.get(name) {
+            return id;
+        }
+        let key = name.to_ascii_lowercase();
         let id = match self.def_map.get(&key) {
             Some(&id) => id,
             None => {
-                let id = self.push_layer(SmolStr::new(name), self.next_z, auto_color(&key));
+                let id = self.push_layer(SmolStr::new(name), default_z, default_color);
                 self.def_map.insert(key, id);
                 id
             }
@@ -230,7 +297,7 @@ impl UsedLayers {
 
 /// Stable colour derived from the layer name (FNV-1a), kept bright enough to
 /// read on the dark canvas.
-fn auto_color(name: &str) -> Rgba {
+pub(crate) fn auto_color(name: &str) -> Rgba {
     let h = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     });

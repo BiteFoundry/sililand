@@ -7,6 +7,8 @@ pub mod flow;
 pub mod gds;
 pub mod hier;
 pub mod pdk;
+pub mod spef;
+pub mod techmap;
 
 use smol_str::SmolStr;
 
@@ -23,6 +25,7 @@ pub use flow::{
 };
 pub use gds::{load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack};
 pub use pdk::{PdkPreset, PdkStack};
+pub use spef::{NetParasitics, SpefSummary, load_spef};
 
 /// Reference from a physical shape back to a DEF/GDS component or net.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
