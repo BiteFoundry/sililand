@@ -251,7 +251,7 @@ impl Raster<'_> {
     }
 
     /// One character per cell from the cell holding `pos`; characters
-    /// outside printable ASCII render as `?`. Each glyph dot covers the whole
+    /// outside printable ASCII, other than `★`, render as `?`. Each glyph dot covers the whole
     /// pixels tiny-skia's non-anti-aliased rect fill would.
     fn text(&mut self, pos: Point, text: &str, anchor: Anchor, c: Rgba) {
         let (sx, sy) = self.camera.world_to_screen(pos);
@@ -330,6 +330,10 @@ fn path(points: impl IntoIterator<Item = (f32, f32)>, close: bool) -> Option<Pat
 
 /// Column bitmaps (bit 0 = top row) of a 5×7 glyph.
 fn glyph(ch: char) -> &'static [u8; 5] {
+    // The overlay's max(Incr) star.
+    if ch == '★' {
+        return &[0x24, 0x1C, 0x0F, 0x1C, 0x24];
+    }
     let i = if (' '..='~').contains(&ch) {
         ch as usize - 32
     } else {

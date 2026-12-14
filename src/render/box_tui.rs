@@ -179,9 +179,10 @@ fn draw_items(
 ) {
     let mut prev_layer = None;
     for item in visible.iter().map(|&(_, idx)| &scene.items[idx]) {
-        if item.layer.is_layout() && prev_layer != Some(item.layer) && painter.wires_dirty {
+        let apart = item.layer.is_layout() || item.layer.is_overlay();
+        if apart && prev_layer != Some(item.layer) && painter.wires_dirty {
             // Keep metal layers independent so un-via'd M1/M2 crossings do not
-            // fuse into a junction glyph.
+            // fuse into a junction glyph, nor overlay lines with the wires below.
             painter.wires.fill(WireCell::default());
             painter.wires_dirty = false;
         }
