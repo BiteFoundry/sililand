@@ -79,12 +79,13 @@ fn draw_base(
         zoom,
     };
 
+    let mut scratch = PenScratch::default();
     let mut pen = Pen {
         canvas: dots,
         camera: &fit,
         sx: 2.0,
         sy: 4.0,
-        scratch: PenScratch::default(),
+        scratch: &mut scratch,
     };
     scene.visible_items_into(bounds, visible);
     for item in visible.iter().map(|&(_, idx)| &scene.items[idx]) {
@@ -124,12 +125,13 @@ fn draw_viewport(
         color: HIGHLIGHT_RGBA,
         bold: true,
     };
+    let mut scratch = PenScratch::default();
     Pen {
         canvas: dots,
         camera: fit,
         sx: 2.0,
         sy: 4.0,
-        scratch: PenScratch::default(),
+        scratch: &mut scratch,
     }
     .rect(
         Point::new(view.min_x, view.min_y),

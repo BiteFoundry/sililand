@@ -7,7 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use super::box_tui::rgb;
-use super::pixel::{BACKGROUND, Canvas, Ink, draw_scene, draw_texts};
+use super::pixel::{BACKGROUND, Canvas, Ink, PixelScratch, draw_scene, draw_texts};
 use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Rgba, Scene};
@@ -79,11 +79,11 @@ impl Canvas for Pixels {
     }
 }
 
-/// Keeps its pixels and visible-item list from frame to frame.
+/// Keeps its pixels and drawing buffers from frame to frame.
 #[derive(Debug, Default)]
 pub struct HalfBlockSurface {
     pixels: Pixels,
-    visible: Vec<(i32, usize)>,
+    scratch: PixelScratch,
 }
 
 impl RenderSurface for HalfBlockSurface {
@@ -109,7 +109,7 @@ impl RenderSurface for HalfBlockSurface {
             area,
             (1.0, 2.0),
             &mut self.pixels,
-            &mut self.visible,
+            &mut self.scratch,
         );
         for (row, pair) in self.pixels.px.chunks_exact(2 * w.max(1)).enumerate() {
             let (tops, bottoms) = pair.split_at(w);
