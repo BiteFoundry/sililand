@@ -1,0 +1,117 @@
+//! The viewer's STA state: the loaded report, constraints and delays, the
+//! timing path on screen, and which overlays show. It keeps names only, so
+//! a `--watch` reload binds the overlays to the new design.
+
+use super::app::App;
+use crate::sta::{OverlaySummary, SdcConstraints, StaBundle, TimingPath};
+
+#[derive(Debug, Clone)]
+pub struct StaState {
+    pub bundle: StaBundle,
+    /// Index of the timing path drawn and inspected (`{` / `}`).
+    pub active_path: usize,
+    /// Timing path / SDF overlay shown (`t`).
+    pub show_timing: bool,
+    /// SDC clock and I/O delay overlay shown (`x`).
+    pub show_clocks: bool,
+    /// What the overlays matched on the last schematic and layout scenes.
+    pub schematic_summary: Option<OverlaySummary>,
+    pub layout_summary: Option<OverlaySummary>,
+}
+
+impl StaState {
+    /// Both overlays start shown when there is something to draw.
+    pub fn from_bundle(bundle: StaBundle) -> Self {
+        Self {
+            show_timing: bundle.timing.is_some() || bundle.sdf.is_some(),
+            show_clocks: bundle
+                .sdc
+                .as_ref()
+                .is_some_and(SdcConstraints::has_clock_overlay),
+            bundle,
+            active_path: 0,
+            schematic_summary: None,
+            layout_summary: None,
+        }
+    }
+
+    /// A timing report or SDF delays, which `t` shows.
+    pub fn has_timing(&self) -> bool {
+        self.bundle.timing.is_some() || self.bundle.sdf.is_some()
+    }
+
+    /// Clocks or I/O delays, which `x` shows.
+    pub fn has_clocks(&self) -> bool {
+        self.bundle
+            .sdc
+            .as_ref()
+            .is_some_and(SdcConstraints::has_clock_overlay)
+    }
+
+    pub fn path_count(&self) -> usize {
+        self.bundle.timing.as_ref().map_or(0, |t| t.paths.len())
+    }
+
+    pub fn active_timing_path(&self) -> Option<&TimingPath> {
+        self.bundle.timing.as_ref()?.paths.get(self.active_path)
+    }
+
+    /// Steps `delta` paths, wrapping at either end.
+    pub fn cycle_path(&mut self, delta: isize) {
+        let n = self.path_count() as isize;
+        if n > 0 {
+            self.active_path = (self.active_path as isize + delta).rem_euclid(n) as usize;
+        }
+    }
+}
+
+impl App {
+    /// `t` and the TimingPath layer key: shows or hides the timing overlay.
+    pub(super) fn toggle_timing_overlay(&mut self) {
+        if let Some(sta) = &mut self.sta {
+            sta.show_timing = !sta.show_timing;
+            self.status = format!("Timing overlay: {}", shown(sta.show_timing));
+            self.refresh_overlays();
+        }
+    }
+
+    /// `x` and the ClockTree layer key: shows or hides the SDC clock overlay.
+    pub(super) fn toggle_clock_overlay(&mut self) {
+        if let Some(sta) = &mut self.sta {
+            sta.show_clocks = !sta.show_clocks;
+            self.status = format!("Clock overlay: {}", shown(sta.show_clocks));
+            self.refresh_overlays();
+        }
+    }
+
+    /// `{` / `}`: the previous or next timing path, shown.
+    pub(super) fn cycle_timing_path(&mut self, delta: isize) {
+        let Some(sta) = &mut self.sta else { return };
+        sta.cycle_path(delta);
+        sta.show_timing = true;
+        if let Some(p) = sta.active_timing_path() {
+            self.status = format!(
+                "Timing path {}/{}: {} → {}, slack {:.3} ns {}",
+                sta.active_path + 1,
+                sta.path_count(),
+                p.startpoint,
+                p.endpoint,
+                p.slack_ns,
+                verdict(p)
+            );
+        }
+        self.refresh_overlays();
+    }
+}
+
+pub(super) fn verdict(path: &TimingPath) -> &'static str {
+    if path.is_violated() {
+        "VIOLATED"
+    } else {
+        "MET"
+    }
+}
+
+fn shown(on: bool) -> &'static str {
+    if on { "shown" } else { "hidden" }
+}

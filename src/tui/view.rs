@@ -10,6 +10,7 @@ use super::inspector::log_tail;
 use super::modals::{Modal, render_help};
 use super::pnr_session::{PnrSession, SPEEDS_MS};
 use super::ruler::draw_ruler;
+use super::sta_state::verdict;
 use crate::ir::InstanceId;
 use crate::render::FrameContext;
 use crate::scene::{Aabb, Layer};
@@ -259,6 +260,29 @@ impl App {
             }),
             Span::styled(name, Style::new().bold()),
         ];
+        if let Some(sta) = &self.sta
+            && let Some(path) = sta.active_timing_path()
+        {
+            let color = if path.is_violated() {
+                Color::Red
+            } else {
+                Color::Green
+            };
+            // Before the name, which can be a long breadcrumb.
+            spans.insert(
+                2,
+                Span::styled(
+                    format!(
+                        "[STA: {}/{} slack {:.3} ns {}] ",
+                        sta.active_path + 1,
+                        sta.path_count(),
+                        path.slack_ns,
+                        verdict(path)
+                    ),
+                    Style::new().fg(color).bold(),
+                ),
+            );
+        }
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
                 (true, _) => ("Running", Color::Yellow),
@@ -426,6 +450,24 @@ impl App {
                 Style::new().fg(Color::Black).bg(Color::Yellow),
             ));
             spans.push(Span::raw(" "));
+        }
+        // STA keys go first, where narrow terminals still show them.
+        if let Some(sta) = self
+            .sta
+            .as_ref()
+            .filter(|_| self.view_mode != ViewMode::Pnr)
+        {
+            let hints = [
+                (sta.has_timing(), "t:Timing  "),
+                (sta.path_count() > 0, "{}:Path  "),
+                (sta.has_clocks(), "x:Clk  "),
+            ];
+            let hints: String = hints
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, h)| *h)
+                .collect();
+            spans.push(Span::styled(hints, Style::new().fg(ACCENT)));
         }
         let legend = match self.view_mode {
             ViewMode::Schematic => LEGEND,

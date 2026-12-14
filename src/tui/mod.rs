@@ -9,6 +9,7 @@ mod modals;
 mod pnr_session;
 mod ruler;
 mod search;
+mod sta_state;
 mod view;
 
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub use modals::Modal;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
 pub use ruler::Ruler;
 pub use search::{Search, SearchHit};
+pub use sta_state::StaState;
 
 use crate::ir::{Design, Diagnostic};
 use crate::phys::{CrossProbeMap, FlowConfig, FlowRun, PhysicalLayout};

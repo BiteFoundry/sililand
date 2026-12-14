@@ -12,7 +12,7 @@ use super::modals::Modal;
 use super::ruler::Ruler;
 use super::search::Search;
 use crate::ir::DesignRef;
-use crate::scene::Layer;
+use crate::scene::{Layer, LayerId};
 
 /// Keyboard pan step in screen cells; `H/J/K/L` pan three times as far.
 pub(super) const PAN_X: f64 = 4.0;
@@ -154,6 +154,17 @@ impl App {
             KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
             // Congestion is the third P&R layer, the same as key `3`.
             KeyCode::Char('t') if self.pane_view(right) == ViewMode::Pnr => self.toggle_layer(2),
+            KeyCode::Char('t') if self.sta.as_ref().is_some_and(|s| s.has_timing()) => {
+                self.toggle_timing_overlay();
+            }
+            KeyCode::Char(c @ ('{' | '}'))
+                if self.sta.as_ref().is_some_and(|s| s.path_count() > 0) =>
+            {
+                self.cycle_timing_path(if c == '}' { 1 } else { -1 });
+            }
+            KeyCode::Char('x') if self.sta.as_ref().is_some_and(|s| s.has_clocks()) => {
+                self.toggle_clock_overlay();
+            }
             KeyCode::Char('[' | ']')
                 if self.flow.is_some()
                     && matches!(self.view_mode, ViewMode::Layout | ViewMode::Split) =>
@@ -401,13 +412,18 @@ impl App {
         }
     }
 
-    /// Toggles the layer at `index` of the active pane.
+    /// Toggles the layer at `index` of the active pane; a schematic's STA
+    /// overlay layers follow their `t` / `x` setting.
     fn toggle_layer(&mut self, index: usize) {
         let right = self.right_active();
         let layers = match self.pane_view(right) {
             ViewMode::Layout => return self.edit_phys_layer(index, |l| l.visible = !l.visible),
             ViewMode::Pnr => &mut self.pnr_layers,
-            _ => &mut self.schematic_layers,
+            _ => match self.pane(right).scene.layers.get(index).map(|l| l.id) {
+                Some(LayerId::TIMING_PATH) => return self.toggle_timing_overlay(),
+                Some(LayerId::CLOCK_TREE) => return self.toggle_clock_overlay(),
+                _ => &mut self.schematic_layers,
+            },
         };
         if let Some(visible) = layers.get_mut(index) {
             *visible = !*visible;

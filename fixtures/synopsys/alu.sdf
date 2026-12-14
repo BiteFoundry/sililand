@@ -1,0 +1,177 @@
+// alu.sdf -- IEEE 1497 SDF 3.0 back-annotation for fixtures/synopsys/alu_syn.vg,
+// laid out the way Synopsys PrimeTime write_sdf writes a flattened design:
+// (DIVIDER /), one CELL per leaf instance, and the net delays as top-level
+// INTERCONNECT entries under an empty (INSTANCE).
+//
+// sililand learning fixture. Copyright (c) 2026 sililand contributors.
+// MIT License, see LICENSE. Delays are invented round numbers in the range of
+// the mini_stdcell.lib NLDM tables, not characterized silicon data.
+//
+// Names: alu_syn.vg flattens the hierarchy into escaped names such as
+// \u_rf/U_REG_0 , so a "/" inside a leaf name is escaped here (u_rf\/U_REG_0)
+// and only the last unescaped "/" separates the pin: u_rf\/U_REG_0/Q is pin Q
+// of instance u_rf/U_REG_0.
+//
+// Timing paths of alu_top annotated here (bit 0 of the datapath):
+//   Path 1  u_rf/U_REG_0/CK -> Q -> u_rf/U5 -> u_alu/u_add/0 (A -> S, the
+//           slowest arc) -> u_alu/U_MUX_0 -> u_alu/U5 -> u_rf/U3 -> U_REG_0/D
+//   Path 2  instr[28] -> u_dec/U0 -> u_alu/U_MUX_0 (S -> Y) -> u_alu/U5
+//           -> U_OBUF_0 -> result_out[0]
+//   Path 3  u_rf/U_REG_1/CK -> Q -> u_rf/U4 (A -> Y) -> U_REG_1/D, the short
+//           hold path
+// Values are (min:typ:max) ns; IOPATH and INTERCONNECT give rise then fall.
+
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "alu_top")
+  (DATE "Mon Dec 14 12:30:00 2026")
+  (VENDOR "sililand")
+  (PROGRAM "sililand learning fixture")
+  (VERSION "0.1.0")
+  (DIVIDER /)
+  (VOLTAGE 1.10:1.10:1.10)
+  (PROCESS "typical")
+  (TEMPERATURE 25.00:25.00:25.00)
+  (TIMESCALE 1ns)
+
+  (CELL
+    (CELLTYPE "alu_top")
+    (INSTANCE)
+    (DELAY
+      (ABSOLUTE
+        // Path 1: u_rf/regs[0][0], op_a[0], u_alu/sum[0], u_alu/n1,
+        // alu_result[0] and u_rf/n0
+        (INTERCONNECT u_rf\/U_REG_0/Q u_rf\/U5/A (0.010:0.012:0.015) (0.009:0.011:0.014))
+        (INTERCONNECT u_rf\/U5/Y u_alu\/u_add\/0/A (0.021:0.025:0.030) (0.019:0.023:0.028))
+        (INTERCONNECT u_alu\/u_add\/0/S u_alu\/U_MUX_0/A (0.008:0.010:0.012) (0.007:0.009:0.011))
+        (INTERCONNECT u_alu\/U_MUX_0/Y u_alu\/U5/A (0.007:0.009:0.011) (0.006:0.008:0.010))
+        (INTERCONNECT u_alu\/U5/Y u_rf\/U3/B (0.024:0.029:0.035) (0.022:0.027:0.032))
+        (INTERCONNECT u_rf\/U3/Y u_rf\/U_REG_0/D (0.006:0.008:0.010) (0.006:0.007:0.009))
+        // Path 2: instr[28], alu_op[0], alu_result[0] and result_out[0]
+        (INTERCONNECT instr[28] u_dec\/U0/A (0.004:0.005:0.006) (0.004:0.005:0.006))
+        (INTERCONNECT u_dec\/U0/Y u_alu\/U_MUX_0/S (0.026:0.031:0.037) (0.024:0.029:0.034))
+        (INTERCONNECT u_alu\/U5/Y U_OBUF_0/A (0.015:0.018:0.022) (0.014:0.017:0.020))
+        (INTERCONNECT U_OBUF_0/Y result_out[0] (0.012:0.014:0.017) (0.011:0.013:0.016))
+        // Path 3: u_rf/regs[1][0] and u_rf/n1, two short local wires
+        (INTERCONNECT u_rf\/U_REG_1/Q u_rf\/U4/A (0.003:0.004:0.005) (0.003:0.004:0.005))
+        (INTERCONNECT u_rf\/U4/Y u_rf\/U_REG_1/D (0.002:0.003:0.004) (0.002:0.003:0.004))
+      )
+    )
+  )
+
+  // ---- u_dec ------------------------------------------------------------
+  (CELL
+    (CELLTYPE "BUF_X1")
+    (INSTANCE u_dec\/U0)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.028:0.032:0.038) (0.024:0.028:0.033))
+      )
+    )
+  )
+
+  // ---- u_rf -------------------------------------------------------------
+  (CELL
+    (CELLTYPE "DFFR_X1")
+    (INSTANCE u_rf\/U_REG_0)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH (posedge CK) Q (0.098:0.112:0.131) (0.089:0.101:0.118))
+      )
+    )
+    (TIMINGCHECK
+      (SETUP D (posedge CK) (0.041:0.047:0.055))
+      (HOLD D (posedge CK) (0.009:0.011:0.014))
+    )
+  )
+  (CELL
+    (CELLTYPE "DFFR_X1")
+    (INSTANCE u_rf\/U_REG_1)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH (posedge CK) Q (0.081:0.093:0.109) (0.073:0.084:0.098))
+      )
+    )
+    (TIMINGCHECK
+      (SETUP D (posedge CK) (0.041:0.047:0.055))
+      (HOLD D (posedge CK) (0.009:0.011:0.014))
+    )
+  )
+  (CELL
+    (CELLTYPE "MUX2_X1")
+    (INSTANCE u_rf\/U5)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.061:0.070:0.082) (0.052:0.060:0.071))
+        (IOPATH B Y (0.063:0.072:0.084) (0.054:0.062:0.073))
+        (IOPATH S Y (0.070:0.080:0.094) (0.060:0.069:0.081))
+      )
+    )
+  )
+  (CELL
+    (CELLTYPE "MUX2_X1")
+    (INSTANCE u_rf\/U3)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.055:0.063:0.074) (0.047:0.054:0.063))
+        (IOPATH B Y (0.057:0.065:0.076) (0.049:0.056:0.065))
+        (IOPATH S Y (0.064:0.073:0.085) (0.055:0.063:0.074))
+      )
+    )
+  )
+  (CELL
+    (CELLTYPE "MUX2_X1")
+    (INSTANCE u_rf\/U4)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.048:0.055:0.064) (0.041:0.047:0.055))
+        (IOPATH B Y (0.050:0.057:0.067) (0.043:0.049:0.057))
+        (IOPATH S Y (0.057:0.065:0.076) (0.049:0.056:0.065))
+      )
+    )
+  )
+
+  // ---- u_alu ------------------------------------------------------------
+  (CELL
+    (CELLTYPE "FA_X1")
+    (INSTANCE u_alu\/u_add\/0)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A S (0.162:0.186:0.218) (0.138:0.158:0.185))
+        (IOPATH B S (0.158:0.181:0.212) (0.134:0.154:0.180))
+        (IOPATH CI S (0.120:0.138:0.161) (0.102:0.117:0.137))
+      )
+    )
+  )
+  (CELL
+    (CELLTYPE "MUX2_X1")
+    (INSTANCE u_alu\/U_MUX_0)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.059:0.068:0.080) (0.050:0.058:0.068))
+        (IOPATH S Y (0.068:0.078:0.091) (0.058:0.067:0.078))
+      )
+    )
+  )
+  (CELL
+    (CELLTYPE "MUX2_X1")
+    (INSTANCE u_alu\/U5)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.066:0.076:0.089) (0.056:0.065:0.076))
+        (IOPATH S Y (0.075:0.086:0.101) (0.064:0.073:0.086))
+      )
+    )
+  )
+
+  // ---- outputs ----------------------------------------------------------
+  (CELL
+    (CELLTYPE "BUF_X1")
+    (INSTANCE U_OBUF_0)
+    (DELAY
+      (ABSOLUTE
+        (IOPATH A Y (0.041:0.047:0.055) (0.036:0.041:0.048))
+      )
+    )
+  )
+)

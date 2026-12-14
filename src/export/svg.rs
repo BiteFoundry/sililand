@@ -69,8 +69,9 @@ pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::R
     if theme == SvgTheme::Plotter {
         for item in scene.items.iter().filter(|i| groups.shows(i.layer)) {
             match &item.primitive {
+                // Overlay highlights frame blocks; they cut and hide nothing.
                 Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. }
-                    if !item.layer.is_layout() =>
+                    if !item.layer.is_layout() && !item.layer.is_overlay() =>
                 {
                     masks.push(bbox(*min, *max));
                 }
@@ -89,9 +90,12 @@ pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::R
     }
     for (layer, items) in groups.iter() {
         open_group(&mut w, layer, theme)?;
-        let layer_masks: &[[f64; 4]] = if layer.id.is_layout() { &[] } else { &masks };
+        // Overlay path lines run unbroken across the blocks they connect.
+        let uncut = layer.id.is_layout() || layer.id.is_overlay();
+        let layer_masks: &[[f64; 4]] = if uncut { &[] } else { &masks };
+        let hatched = theme == SvgTheme::Plotter && !layer.id.is_overlay();
         for item in items {
-            primitive(&mut w, &item.primitive, theme, layer_masks, &text)?;
+            primitive(&mut w, &item.primitive, theme, hatched, layer_masks, &text)?;
         }
         w.write_all(b"  </g>\n")?;
     }
@@ -159,11 +163,12 @@ fn open_group(w: &mut impl io::Write, layer: &Layer, theme: SvgTheme) -> io::Res
 }
 
 /// Writes one item as an indented line; items with nothing to draw write
-/// nothing.
+/// nothing. `hatched` hatches a Plotter box.
 fn primitive(
     w: &mut impl io::Write,
     p: &Primitive,
     theme: SvgTheme,
+    hatched: bool,
     masks: &[[f64; 4]],
     text: &[[f64; 4]],
 ) -> io::Result<()> {
@@ -191,7 +196,7 @@ fn primitive(
                     stroke,
                 )?;
             }
-            if theme == SvgTheme::Plotter {
+            if hatched {
                 let (gap, dirs): (f64, &[f64]) = if *double_border {
                     (HATCH_DENSE, &[1.0, -1.0])
                 } else {
@@ -831,8 +836,16 @@ fn phys_primitive(
     sw: f64,
     via_r: f64,
 ) -> io::Result<()> {
+    let inset = sw * 3.0;
     let sw = Num3(sw);
     let at = |p: &Point| (p.x * scale, p.y * scale);
+    let double = matches!(
+        p,
+        Primitive::Rect {
+            double_border: true,
+            ..
+        }
+    );
     match p {
         Primitive::Rect {
             min,
@@ -862,6 +875,17 @@ fn phys_primitive(
                 Fill(*fill, theme),
                 Hex(ink(*stroke, theme)),
             )?;
+            if double && rw > 4.0 * inset && rh > 4.0 * inset {
+                write!(
+                    w,
+                    r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{}" stroke-width="{sw}"/>"#,
+                    Num3(x0 + inset),
+                    Num3(y0 + inset),
+                    Num3(rw - 2.0 * inset),
+                    Num3(rh - 2.0 * inset),
+                    Hex(ink(*stroke, theme)),
+                )?;
+            }
         }
         Primitive::Polygon {
             points,

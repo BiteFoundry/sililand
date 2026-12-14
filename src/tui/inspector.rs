@@ -10,14 +10,20 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use smol_str::SmolStr;
+
 use super::app::{App, Focus};
 use super::flow_session::FlowSession;
+use super::sta_state::{StaState, verdict};
 use super::view::{MUTED, field, heading, um_size};
 use crate::ir::{
-    BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleKind, NetKind,
-    PortConn, PortDir, SourceSpan,
+    BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
+    ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
 use crate::phys::PhysicalLayout;
+use crate::sta::{
+    EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
+};
 
 /// Log lines under the flow's stages in the Inspector.
 const INSPECTOR_LOG_LINES: usize = 8;
@@ -53,7 +59,9 @@ impl App {
         if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
             // A new item shows from its top.
             self.inspector_scroll.at = 0;
-            self.inspector_cache = Some((key, self.item_lines()));
+            let mut lines = self.item_lines();
+            lines.extend(self.sta_lines());
+            self.inspector_cache = Some((key, lines));
         }
         let mut out = self
             .inspector_cache
@@ -230,6 +238,345 @@ impl App {
         }
         out
     }
+}
+
+/// The selected item by the names STA files give it.
+struct StaTarget {
+    /// Instance path and name, `/`-separated.
+    name: String,
+    /// Direction of a top port, which `all_inputs` / `all_outputs` reach.
+    dir: Option<PortDir>,
+    /// An instance or placed cell, whose SDF IOPATHs apply; else a net or port.
+    cell: bool,
+    /// `(instance, pin)` ends of a net, `("PIN", port)` for a top port.
+    pins: Vec<(SmolStr, SmolStr)>,
+}
+
+impl App {
+    /// The active timing path, then the SDC constraints and SDF delays of
+    /// the selected item, after any item lines, early returns included.
+    fn sta_lines(&self) -> Vec<Line<'static>> {
+        let Some(sta) = &self.sta else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(path) = sta.active_timing_path() {
+            out.extend(path_lines(sta, path));
+        }
+        let target = self.sta_target();
+        if let Some(sdc) = &sta.bundle.sdc {
+            out.extend(sdc_lines(sdc, target.as_ref()));
+        }
+        if let (Some(sdf), Some(target)) = (&sta.bundle.sdf, &target) {
+            out.extend(sdf_lines(sdf, target));
+        }
+        out
+    }
+
+    fn sta_target(&self) -> Option<StaTarget> {
+        let target = |name, dir, cell, pins| StaTarget {
+            name,
+            dir,
+            cell,
+            pins,
+        };
+        Some(match self.selected? {
+            DesignRef::PhysicalCell(id) => {
+                let c = self.layout.phys.as_ref()?.component(id)?;
+                target(c.inst_name.to_string(), None, true, Vec::new())
+            }
+            DesignRef::PhysicalNet(id) => {
+                let n = self.layout.phys.as_ref()?.net(id)?;
+                target(n.net_name.to_string(), None, false, n.pins.clone())
+            }
+            DesignRef::Instance(m, id) => {
+                let name = &self.rtl().module(m).instance(id).name;
+                target(self.hier_name(m, name), None, true, Vec::new())
+            }
+            DesignRef::Port(m, id) => {
+                let module = self.rtl().module(m);
+                let port = module.port(id);
+                let pins =
+                    (module.find_net(&port.name)).map_or_else(Vec::new, |n| self.net_pins(m, n));
+                let dir = (m == self.top).then_some(port.dir);
+                target(self.hier_name(m, &port.name), dir, false, pins)
+            }
+            DesignRef::Net(m, id) => {
+                let module = self.rtl().module(m);
+                let net = module.net(id);
+                let dir = (m == self.top && net.is_port)
+                    .then(|| module.find_port(&net.name))
+                    .flatten()
+                    .map(|p| module.port(p).dir);
+                target(
+                    self.hier_name(m, &net.name),
+                    dir,
+                    false,
+                    self.net_pins(m, id),
+                )
+            }
+            DesignRef::Module(_) => return None,
+        })
+    }
+
+    /// The instance path to items of module `m`: the path on screen when `m`
+    /// is the module shown below the top, else none, as a layout click in
+    /// Split selects items of the top at any level.
+    fn hier_prefix(&self, m: ModuleId) -> Option<String> {
+        (m == self.module_id() && !self.path.0.is_empty()).then(|| {
+            let names = (1..=self.path.0.len()).filter_map(|n| {
+                self.instance_at(&self.path.0[..n])
+                    .map(|i| i.name.to_string())
+            });
+            names.collect::<Vec<_>>().join("/")
+        })
+    }
+
+    fn hier_name(&self, m: ModuleId, name: &str) -> String {
+        self.hier_prefix(m)
+            .map_or_else(|| name.to_string(), |p| format!("{p}/{name}"))
+    }
+
+    /// The `(instance, pin)` ends of net `id` of module `m`, as SDF
+    /// INTERCONNECTs name them.
+    fn net_pins(&self, m: ModuleId, id: NetId) -> Vec<(SmolStr, SmolStr)> {
+        let module = self.rtl().module(m);
+        let mut pins = Vec::new();
+        for inst in &module.instances {
+            let child = self.rtl().module(inst.module_id);
+            let name = SmolStr::from(self.hier_name(m, &inst.name));
+            for conn in inst.connections.iter().filter(|c| c.net_ids.contains(&id)) {
+                pins.push((name.clone(), SmolStr::from(conn_label(child, conn))));
+            }
+        }
+        let net = module.net(id);
+        if net.is_port {
+            let owner = self
+                .hier_prefix(m)
+                .map_or_else(|| "PIN".into(), SmolStr::from);
+            pins.push((owner, net.name.clone()));
+        }
+        pins
+    }
+}
+
+/// The active path: its ends, check and slack, the stage with the largest
+/// delay increment, and every data stage.
+fn path_lines(sta: &StaState, p: &TimingPath) -> Vec<Line<'static>> {
+    let check = match p.check_kind.to_ascii_lowercase().as_str() {
+        "setup" => "Setup".to_string(),
+        "hold" => "Hold".to_string(),
+        _ => p.check_kind.to_string(),
+    };
+    let color = if p.is_violated() {
+        Color::Red
+    } else {
+        Color::Green
+    };
+    let n = format!("{}/{}", sta.active_path + 1, sta.path_count());
+    let mut out = vec![
+        Line::default(),
+        heading("Timing Path", &n),
+        Line::from(format!("{} → {}", p.startpoint, p.endpoint)),
+        field("Group", p.path_group.as_deref().unwrap_or("-").to_string()),
+        field("Check", format!("{check} ({:?})", p.path_type)),
+        Line::from(vec![
+            Span::styled(format!("{:<10}", "Slack"), Style::new().fg(MUTED)),
+            Span::styled(
+                format!("{:.3} ns {}", p.slack_ns, verdict(p)),
+                Style::new().fg(color).bold(),
+            ),
+        ]),
+        field("Arrival", format!("{:.3} ns", p.data_arrival_ns)),
+        field("Required", format!("{:.3} ns", p.data_required_ns)),
+    ];
+    let star = p.max_incr_stage();
+    if let Some((_, pt)) = star {
+        out.push(Line::from(vec![
+            Span::styled("★ Max Incr ", Style::new().fg(Color::Yellow)),
+            Span::raw(format!("{} ns at {}", ns(pt.incr_ns), pt.point)),
+        ]));
+    }
+    if let Some((cell, net)) = p.cell_vs_net_totals() {
+        out.push(field("Cell/Net", format!("{cell:.3} / {net:.3} ns")));
+    }
+    let matched: Vec<String> = [
+        ("schematic", &sta.schematic_summary),
+        ("layout", &sta.layout_summary),
+    ]
+    .into_iter()
+    .filter_map(|(pane, s)| {
+        let s = s.as_ref()?;
+        Some(format!("{pane} {}/{}", s.matched_stages, s.total_stages))
+    })
+    .collect();
+    if !matched.is_empty() {
+        out.push(field("Matched", matched.join(", ")));
+    }
+    out.push(Line::from(format!("Stages ({})", p.data_points.len())).bold());
+    out.push(Line::from("    Incr    Path  Point").fg(MUTED));
+    for (i, pt) in p.data_points.iter().enumerate() {
+        let mark = if star.is_some_and(|(s, _)| s == i) {
+            "★"
+        } else {
+            " "
+        };
+        let what = match (&pt.cell_type, pt.is_net) {
+            (_, true) => " (net)".to_string(),
+            (Some(cell), false) => format!(" ({cell})"),
+            (None, false) => String::new(),
+        };
+        let edge = match pt.edge {
+            Some(EdgeDir::Rise) => " r",
+            Some(EdgeDir::Fall) => " f",
+            None => "",
+        };
+        out.push(Line::from(format!(
+            "{mark}{:>7} {:>7}  {}{what}{edge}",
+            ns(pt.incr_ns),
+            ns(pt.path_ns),
+            pt.point
+        )));
+    }
+    out
+}
+
+/// The SDC clocks, I/O delays and exceptions naming the selected item, or a
+/// summary of the file with nothing selected.
+fn sdc_lines(sdc: &SdcConstraints, target: Option<&StaTarget>) -> Vec<Line<'static>> {
+    let mut out = vec![Line::default()];
+    let Some(t) = target else {
+        out.push(heading("SDC", &sdc.source));
+        out.extend(
+            sdc.clocks
+                .iter()
+                .map(|c| field("Clock", format!("{} {:.3} ns", c.name, c.period_ns))),
+        );
+        out.push(field("I/O Delays", sdc.io_delays.len().to_string()));
+        out.push(field("Exceptions", sdc.exceptions.len().to_string()));
+        if sdc.ignored_commands > 0 {
+            out.push(field(
+                "Skipped",
+                format!("{} commands", sdc.ignored_commands),
+            ));
+        }
+        return out;
+    };
+    out.push(heading("SDC", &t.name));
+    let hits = |x: &SdcTarget| x.matches_port(&t.name, t.dir) || x.matches_name(&t.name);
+    for c in sdc.clocks.iter().filter(|c| c.targets.iter().any(hits)) {
+        out.push(field("Clock", format!("{} {:.3} ns", c.name, c.period_ns)));
+    }
+    for g in &sdc.generated_clocks {
+        if g.targets.iter().chain(&g.source).any(hits) {
+            let period = g
+                .derived_period_ns
+                .map_or_else(String::new, |p| format!(" {p:.3} ns"));
+            out.push(field(
+                "Gen Clock",
+                format!("{} from {}{period}", g.name, targets(&g.source)),
+            ));
+        }
+    }
+    for d in sdc.io_delays.iter().filter(|d| d.targets.iter().any(hits)) {
+        let kind = match d.kind {
+            IoDelayKind::Input => "In Delay",
+            IoDelayKind::Output => "Out Delay",
+        };
+        let bound = match (d.is_min, d.is_max) {
+            (true, false) => " min",
+            (false, true) => " max",
+            _ => "",
+        };
+        out.push(field(
+            kind,
+            format!("{:.3} ns @{}{bound}", d.delay_ns, d.clock),
+        ));
+    }
+    for e in sdc.exceptions_for(&t.name) {
+        let kind = match e.kind {
+            TimingExceptionKind::FalsePath => "False Path".to_string(),
+            TimingExceptionKind::MulticyclePath {
+                cycles,
+                is_setup,
+                is_hold,
+            } => {
+                let check = match (is_setup, is_hold) {
+                    (true, false) => " setup",
+                    (false, true) => " hold",
+                    _ => "",
+                };
+                format!("Multicycle {cycles}{check}")
+            }
+        };
+        let through = if e.through.is_empty() {
+            String::new()
+        } else {
+            format!(" via {}", targets(&e.through))
+        };
+        out.push(field(
+            &kind,
+            format!("{} → {}{through}", targets(&e.from), targets(&e.to)),
+        ));
+    }
+    if out.len() == 2 {
+        out.push(Line::from("No constraints name it").fg(MUTED));
+    }
+    out
+}
+
+/// SDF delays of the selected item: a cell's IOPATHs against the wire
+/// delays at its pins, or a net's INTERCONNECTs.
+fn sdf_lines(sdf: &SdfData, t: &StaTarget) -> Vec<Line<'static>> {
+    let mut out = vec![Line::default(), heading("SDF", &t.name)];
+    if t.cell {
+        let (cell, wire) = sdf.cell_vs_wire_ns(&t.name);
+        out.push(field("Cell", format!("{} ns", ns(cell))));
+        out.push(field("Wire", format!("{} ns", ns(wire))));
+        for io in sdf.cell_delays_for(&t.name) {
+            let cond = io
+                .cond
+                .as_ref()
+                .map_or_else(String::new, |c| format!(" if {c}"));
+            out.push(Line::from(format!(
+                " {} → {}  rise {} fall {}{cond}",
+                io.from_pin,
+                io.to_pin,
+                ns(io.rise.representative()),
+                ns(io.fall.and_then(|f| f.representative())),
+            )));
+        }
+    } else {
+        for ic in sdf.interconnects_matching_pins(&t.pins) {
+            out.push(Line::from(format!(
+                " {} → {}  {} ns",
+                ic.from_pin,
+                ic.to_pin,
+                ns(ic.worst_ns())
+            )));
+        }
+    }
+    if out.len() == 2 {
+        out.push(Line::from("No SDF delays on it").fg(MUTED));
+    }
+    out
+}
+
+/// A delay in ns, `-` where the file gives none.
+fn ns(v: Option<f64>) -> String {
+    v.map_or_else(|| "-".to_string(), |v| format!("{v:.3}"))
+}
+
+fn targets(list: &[SdcTarget]) -> String {
+    if list.is_empty() {
+        return "*".to_string();
+    }
+    let name = |t: &SdcTarget| match t {
+        SdcTarget::AllInputs => "all_inputs".to_string(),
+        SdcTarget::AllOutputs => "all_outputs".to_string(),
+        t => t.name().unwrap_or_default().to_string(),
+    };
+    list.iter().map(name).collect::<Vec<_>>().join(" ")
 }
 
 /// Inspector section of a flow run: its stages with the one on screen
