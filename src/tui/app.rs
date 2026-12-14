@@ -14,6 +14,7 @@ use super::inspector::InspectorKey;
 use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
+use super::sta_state::StaState;
 use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
@@ -26,6 +27,10 @@ use crate::render::{
 };
 use crate::scene::{Aabb, Camera, Layer, Point, Scene};
 use crate::schematic::layout_module_with_pg;
+use crate::sta::{
+    OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
+    apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
+};
 
 /// Steps of `z` kept per pane.
 const HISTORY_CAP: usize = 64;
@@ -198,6 +203,8 @@ pub struct App {
     /// Generation shared across STA / SPEF / DRC overlays to invalidate layout
     /// viewport queries and Inspector caches cleanly without separate counters.
     pub(super) overlay_gen: u64,
+    /// The timing report, SDC and SDF drawn over both panes; `None` without any.
+    pub sta: Option<StaState>,
 }
 
 impl App {
@@ -305,6 +312,7 @@ impl App {
             help_scroll: Scroll::default(),
             inspector_cache: None,
             overlay_gen: 0,
+            sta: None,
         }
     }
 
@@ -325,9 +333,76 @@ impl App {
         }
     }
 
-    /// Attaches an STA bundle (`--timing` / `--sdc` / `--sdf`) to the viewer.
-    pub fn set_sta(&mut self, _sta: crate::sta::StaBundle) {
+    /// Attaches an STA bundle (`--timing` / `--sdc` / `--sdf`) to the viewer
+    /// and draws its overlays on the panes on screen, from the first frame.
+    pub fn set_sta(&mut self, sta: StaBundle) {
+        self.sta = (!sta.is_empty()).then(|| StaState::from_bundle(sta));
+        self.refresh_overlays();
+    }
+
+    /// After the STA state changed: a new overlay generation, the schematic
+    /// on screen with its overlays again, and the layout queried again.
+    pub(super) fn refresh_overlays(&mut self) {
         self.bump_overlay();
+        if self.design.is_some() && self.pane_view(false) == ViewMode::Schematic {
+            let mut scene = std::mem::replace(&mut self.left.scene, Scene::new(ModuleId(0), ""));
+            strip_sta_overlays(&mut scene);
+            self.put_schematic(scene);
+        }
+        self.requery();
+    }
+
+    /// The SDC clock overlay, then the timing overlay, on a schematic of the
+    /// current module.
+    fn schematic_overlays(&self, scene: &mut Scene) -> Option<OverlaySummary> {
+        let (Some(sta), Some(design)) = (&self.sta, &self.design) else {
+            return None;
+        };
+        let module = self.module_id();
+        if let Some(sdc) = &sta.bundle.sdc {
+            apply_clocks_to_schematic(scene, design, module, sdc, sta.show_clocks);
+        }
+        Some(apply_timing_to_schematic(
+            scene,
+            design,
+            module,
+            &self.path,
+            sta.bundle.timing.as_ref(),
+            sta.active_path,
+            sta.bundle.sdf.as_ref(),
+            sta.show_timing,
+        ))
+    }
+
+    /// The SDC clock overlay, then the timing overlay, on a layout scene.
+    fn layout_overlays(&self, scene: &mut Scene) -> Option<OverlaySummary> {
+        let (Some(sta), Some(phys)) = (&self.sta, &self.layout.phys) else {
+            return None;
+        };
+        let rtl = (self.design.as_ref())
+            .zip(self.layout.xprobe.as_ref())
+            .map(|(design, xprobe)| (design, self.top, xprobe));
+        if let Some(sdc) = &sta.bundle.sdc {
+            apply_clocks_to_layout(scene, phys, rtl, sdc, sta.show_clocks);
+        }
+        Some(apply_timing_to_layout(
+            scene,
+            phys,
+            rtl,
+            sta.bundle.timing.as_ref(),
+            sta.active_path,
+            sta.bundle.sdf.as_ref(),
+            sta.show_timing,
+        ))
+    }
+
+    /// Shows a schematic of the current module with its STA overlays.
+    fn put_schematic(&mut self, mut scene: Scene) {
+        let summary = self.schematic_overlays(&mut scene);
+        if let Some(sta) = &mut self.sta {
+            sta.schematic_summary = summary;
+        }
+        self.put_scene(false, scene);
     }
 
     /// Gives a pane's scene a new generation after it changed.
@@ -535,12 +610,20 @@ impl App {
             view.max_x + mx,
             view.max_y + my,
         );
-        let scene = phys.query_viewport(
+        let mut scene = phys.query_viewport(
             area,
             camera.zoom,
             self.layout.max_depth,
             self.layout.xprobe.as_ref(),
         );
+        let summary = self.layout_overlays(&mut scene);
+        // What the overlay matched depends on the area queried.
+        if let Some(sta) = &mut self.sta
+            && sta.layout_summary != summary
+        {
+            sta.layout_summary = summary;
+            self.inspector_cache = None;
+        }
         self.put_scene(right, scene);
         self.layout.last_query = Some((key, area));
     }
@@ -694,14 +777,15 @@ impl App {
             self.modal = None;
         }
         self.path = HierarchyPath(found.clone().unwrap_or_default());
-        self.relayout();
         // The layout's items carry RTL ids of the old design: match the new
-        // one and query the layout pane again, even with the same camera.
+        // one before either pane is drawn again, so the overlays bind to it,
+        // and query the layout pane again, even with the same camera.
         if let Some(phys) = &self.layout.phys {
             self.layout.xprobe = Some(CrossProbeMap::build(self.rtl(), self.top, phys));
             self.layout.last_query = None;
-            self.requery();
         }
+        self.relayout();
+        self.requery();
         self.status = if found.is_some() {
             "Reloaded".to_string()
         } else {
@@ -748,13 +832,13 @@ impl App {
     }
 
     /// Lays the current module's schematic out again into the left pane with
-    /// the kept layer visibility and PG setting; the camera stays.
+    /// the kept layer visibility, PG setting and STA overlays; the camera stays.
     pub(super) fn rebuild_schematic(&mut self) {
         let mut scene = layout_module_with_pg(self.rtl(), self.module_id(), self.show_pg);
         for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
             layer.visible = visible;
         }
-        self.put_scene(false, scene);
+        self.put_schematic(scene);
     }
 
     /// Shows or hides Liberty PG pins. A schematic on screen is laid out
@@ -860,13 +944,16 @@ impl App {
         }
     }
 
-    /// Saves the active pane as SVG: a layout as its whole top cell.
+    /// Saves the active pane as SVG: a layout as its whole top cell on the
+    /// visible layers, with the STA overlays.
     pub(super) fn export(&mut self) {
         let right = self.right_active();
         let whole;
         let scene = match (&self.layout.phys, self.pane_view(right)) {
             (Some(phys), ViewMode::Layout) => {
-                whole = phys.export_scene(None).expect("no layer filter to reject");
+                let mut scene = phys.export_scene(None).expect("no layer filter to reject");
+                self.layout_overlays(&mut scene);
+                whole = scene;
                 &whole
             }
             _ => &self.pane(right).scene,
