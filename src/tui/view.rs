@@ -73,6 +73,7 @@ impl App {
                 obscured: modal,
                 interactive: self.pane_animating(right),
                 die_view: self.pane_optical_active(right),
+                ..FrameContext::default()
             };
             (self.render_camera(right), ctx)
         };

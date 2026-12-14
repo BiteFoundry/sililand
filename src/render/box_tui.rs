@@ -2,6 +2,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
+use super::FrameContext;
+use super::labels::{LabelPlacer, PlacedLabel};
 use super::pixel::BACKGROUND;
 use crate::ir::DesignRef;
 use crate::scene::{Anchor, Camera, LayerLookup, MarkerKind, Point, Primitive, Rgba, Scene};
@@ -132,7 +134,7 @@ pub fn render_box(
     area: Rect,
     buf: &mut Buffer,
 ) {
-    BoxScratch::default().render(scene, camera, highlight, area, buf);
+    BoxScratch::default().render(scene, camera, highlight, area, buf, FrameContext::default());
 }
 
 /// What [`render_box`] needs besides the buffer, kept by the Box surface
@@ -141,6 +143,7 @@ pub fn render_box(
 pub(super) struct BoxScratch {
     wires: Vec<WireCell>,
     visible: Vec<(i32, usize)>,
+    placer: LabelPlacer,
 }
 
 impl BoxScratch {
@@ -151,6 +154,7 @@ impl BoxScratch {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
+        ctx: FrameContext,
     ) {
         let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
         self.wires.clear();
@@ -158,6 +162,7 @@ impl BoxScratch {
             usize::from(area.width) * usize::from(area.height),
             WireCell::default(),
         );
+        self.placer.reset(area, false);
         let layers = scene.visible_items_into(view, &mut self.visible);
         let mut painter = Painter {
             camera,
@@ -166,7 +171,18 @@ impl BoxScratch {
             wires: &mut self.wires,
             wires_dirty: false,
         };
-        draw_items(scene, &self.visible, &layers, highlight, &mut painter);
+        draw_items(
+            scene,
+            &self.visible,
+            &layers,
+            highlight,
+            &mut painter,
+            &mut self.placer,
+        );
+        let placed = self.placer.place(scene, &layers, camera, highlight, ctx);
+        for p in placed {
+            draw_placed_label(area, buf, p, p.text(scene));
+        }
     }
 }
 
@@ -176,6 +192,7 @@ fn draw_items(
     layers: &LayerLookup,
     highlight: Option<DesignRef>,
     painter: &mut Painter,
+    placer: &mut LabelPlacer,
 ) {
     let mut prev_layer = None;
     for item in visible.iter().map(|&(_, idx)| &scene.items[idx]) {
@@ -236,12 +253,7 @@ fn draw_items(
                 let (x, y) = painter.cell(*pos);
                 painter.put(x, y, marker_glyph(*kind), tone.style(apply_op(*color)));
             }
-            Primitive::Label {
-                pos,
-                text,
-                anchor,
-                color,
-            } => painter.label(*pos, text, *anchor, tone.style(apply_op(*color))),
+            Primitive::Label { .. } => {}
             Primitive::Symbol(sym) => {
                 let mut style = tone.style(apply_op(sym.stroke));
                 if let Some(fill) = sym.fill {
@@ -259,16 +271,51 @@ fn draw_items(
                     .take(inner as usize)
                     .collect();
                 let start = x0 + 1 + (inner - text.len() as i32) / 2;
+                let row = (y0 + y1) / 2;
                 let mut utf8 = [0u8; 4];
                 for (i, ch) in text.iter().enumerate() {
-                    painter.put(
-                        start + i as i32,
-                        (y0 + y1) / 2,
-                        ch.encode_utf8(&mut utf8),
-                        style,
+                    painter.put(start + i as i32, row, ch.encode_utf8(&mut utf8), style);
+                }
+                if !text.is_empty() {
+                    let local_start = start - i32::from(painter.area.x);
+                    let local_row = row - i32::from(painter.area.y);
+                    placer.reserve_symbol_text(
+                        local_start,
+                        local_start + text.len() as i32,
+                        local_row,
                     );
                 }
             }
+        }
+    }
+}
+
+/// Writes one placed label into `buf`, clipped to `area`.
+pub(super) fn draw_placed_label(area: Rect, buf: &mut Buffer, placed: &PlacedLabel, text: &str) {
+    let y = i32::from(area.y) + placed.row;
+    if y < i32::from(area.top()) || y >= i32::from(area.bottom()) {
+        return;
+    }
+    let style = if placed.bold {
+        Style::new()
+            .fg(rgb(placed.color))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+            .fg(rgb(placed.color))
+            .remove_modifier(Modifier::BOLD)
+    };
+    let left = i32::from(area.left());
+    let right = i32::from(area.right());
+    let start = i32::from(area.x) + placed.col;
+    let mut utf8 = [0u8; 4];
+    for (i, ch) in text.chars().enumerate() {
+        let x = start + i as i32;
+        if x >= left
+            && x < right
+            && let Some(cell) = buf.cell_mut((x as u16, y as u16))
+        {
+            cell.set_symbol(ch.encode_utf8(&mut utf8)).set_style(style);
         }
     }
 }

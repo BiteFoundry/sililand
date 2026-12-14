@@ -3,6 +3,7 @@ pub mod braille;
 pub(crate) mod geom;
 pub mod gfx;
 pub mod halfblock;
+mod labels;
 pub mod minimap;
 mod pixel;
 pub mod raster;
@@ -16,6 +17,7 @@ use ratatui_image::picker::{Capability, Picker};
 pub use braille::BrailleSurface;
 pub use gfx::GfxSurface;
 pub use halfblock::HalfBlockSurface;
+pub use labels::LabelMode;
 pub use minimap::{MinimapCache, render_minimap};
 pub use raster::{rasterize_scene, rasterize_scene_with_context};
 
@@ -69,6 +71,8 @@ pub struct FrameContext {
     pub interactive: bool,
     /// Whether zoomed-out optical silicon die view is allowed for this frame.
     pub die_view: bool,
+    /// Screen-space label placement policy (`Auto`, `All`, or `Off`).
+    pub label_mode: LabelMode,
 }
 
 pub trait RenderSurface {
@@ -107,9 +111,10 @@ impl RenderSurface for BoxSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
-        _ctx: FrameContext,
+        ctx: FrameContext,
     ) {
-        self.scratch.render(scene, camera, highlight, area, buf);
+        self.scratch
+            .render(scene, camera, highlight, area, buf, ctx);
     }
 }
 

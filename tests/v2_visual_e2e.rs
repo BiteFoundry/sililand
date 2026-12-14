@@ -395,6 +395,7 @@ fn layer_filter_opacity_depth_surface_and_d_toggle_on_icc2_def() {
         obscured: false,
         interactive: false,
         die_view: true,
+        ..FrameContext::default()
     };
     let cad_ctx = FrameContext {
         die_view: false,
@@ -484,6 +485,7 @@ fn sta_spef_drc_overlays_stay_bright_under_auto_and_cad_and_drc_jump_glides() {
             obscured: false,
             interactive: false,
             die_view,
+            ..FrameContext::default()
         };
         let img =
             rasterize_scene_with_context(&app.right.scene, &cam, highlight, area, (6, 12), ctx)
