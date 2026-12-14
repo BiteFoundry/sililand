@@ -371,6 +371,7 @@ fn parse_def(
         nets: b.nets,
         divider_char,
         bus_bit_chars,
+        die_map: None,
     })
 }
 

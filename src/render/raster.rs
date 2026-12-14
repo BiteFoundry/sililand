@@ -7,6 +7,7 @@ use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
 };
 
+use super::FrameContext;
 use super::box_tui::Tone;
 use super::geom::{gate_outline, lead_ins, marker_outline};
 use super::pixel::BACKGROUND;
@@ -16,12 +17,38 @@ use crate::scene::{Anchor, Camera, Point, Primitive, Rgba, Scene};
 /// Renders the items visible through `camera` on a canvas of `area`'s size
 /// in cells, `font_size` = (width, height) pixels per cell. Labels take one
 /// cell per character, as on the Box surface.
+///
+/// Direct 5-argument calls default to `die_view: true` (Auto optical die view
+/// when `scene.die_map` is present); [`FrameContext::default`] sets `die_view: false`.
 pub fn rasterize_scene(
     scene: &Scene,
     camera: &Camera,
     highlight: Option<DesignRef>,
     area: Rect,
     font_size: (u16, u16),
+) -> DynamicImage {
+    rasterize_scene_with_context(
+        scene,
+        camera,
+        highlight,
+        area,
+        font_size,
+        FrameContext {
+            die_view: true,
+            ..FrameContext::default()
+        },
+    )
+}
+
+/// [`rasterize_scene`] parameterized by per-frame [`FrameContext`] options
+/// (such as optical die-view toggling).
+pub fn rasterize_scene_with_context(
+    scene: &Scene,
+    camera: &Camera,
+    highlight: Option<DesignRef>,
+    area: Rect,
+    font_size: (u16, u16),
+    _ctx: FrameContext,
 ) -> DynamicImage {
     let mut visible = Vec::new();
     rasterize_scene_with_visible(scene, camera, highlight, area, font_size, &mut visible)

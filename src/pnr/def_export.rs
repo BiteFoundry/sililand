@@ -227,6 +227,7 @@ pub fn to_physical_layout(
             .collect(),
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
+        die_map: None,
     }
 }
 

@@ -225,6 +225,7 @@ pub(crate) fn build_physical_layout(
         nets: Vec::new(),
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
+        die_map: None,
     })
 }
 

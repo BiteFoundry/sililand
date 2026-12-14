@@ -3,6 +3,7 @@
 
 pub mod cross_probe;
 pub mod def_lef;
+pub mod die_map;
 pub mod drc;
 pub mod flow;
 pub mod gds;
@@ -11,6 +12,8 @@ pub mod oasis;
 pub mod pdk;
 pub mod spef;
 pub mod techmap;
+
+use std::sync::Arc;
 
 use smol_str::SmolStr;
 
@@ -21,6 +24,7 @@ pub use def_lef::{
     LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
     load_lef,
 };
+pub use die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, die_blend};
 pub use drc::{DrcGeom, DrcReport, DrcRule, DrcViolation, load_drc, parse_drc};
 pub use flow::{
     FlowConfig, FlowEvent, FlowHandle, FlowLog, FlowRun, FlowSnapshot, FlowStage, FlowTool,
@@ -474,9 +478,16 @@ pub struct PhysicalLayout {
     pub divider_char: char,
     /// Bus bit brackets of net names (DEF `BUSBITCHARS`, `[]`).
     pub bus_bit_chars: (char, char),
+    /// Fixed-resolution optical density & diffraction map for zoomed-out die view.
+    pub die_map: Option<Arc<DieMap>>,
 }
 
 impl PhysicalLayout {
+    /// Builds and caches `die_map` from this layout's hierarchy and layers.
+    pub fn build_die_map(&mut self) {
+        self.die_map = DieMap::build(self).map(Arc::new);
+    }
+
     /// Component `id`: its index when ids are dense, a search when they are not.
     pub fn component(&self, id: u32) -> Option<&PhysComponentMeta> {
         self.components

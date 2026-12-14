@@ -1,6 +1,9 @@
+use std::sync::Arc;
+
 use smol_str::SmolStr;
 
 use crate::ir::{DesignRef, GateKind, ModuleId};
+use crate::phys::DieMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
@@ -543,6 +546,8 @@ pub struct Scene {
     /// When true (GDSII/DEF physical layouts), SVG export uses isotropic 1:1 μm
     /// scaling without schematic 10×20 cell distortion or half-cell offset.
     pub isotropic_svg: bool,
+    /// Shared optical die map for zoomed-out physical chip rendering (`None` on schematics/P&R).
+    pub die_map: Option<Arc<DieMap>>,
 }
 
 impl Scene {
@@ -554,6 +559,7 @@ impl Scene {
             items: Vec::new(),
             bounds: Aabb::new(0.0, 0.0, 0.0, 0.0),
             isotropic_svg: false,
+            die_map: None,
         }
     }
 

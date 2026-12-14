@@ -711,8 +711,8 @@ fn fixture_designs() -> [Design; 10] {
 /// (updated for `DesignRef::Instance(ModuleId, InstanceId)`, then for wires
 /// joined at their corners: same segments and markers per net, fewer items;
 /// then for constant pin labels, 32-character assign titles, gate widths
-/// that clear the centred symbol, registers after their loop, and
-/// `Primitive::Symbol(Box<SymbolData>)` Debug formatting).
+/// that clear the centred symbol, registers after their loop,
+/// `Primitive::Symbol(Box<SymbolData>)`, and `Scene.die_map` Debug formatting).
 #[test]
 fn fixture_scenes_match_pinned_digests() {
     let digests: Vec<String> = fixture_designs()
@@ -722,16 +722,16 @@ fn fixture_scenes_match_pinned_digests() {
     assert_eq!(
         digests,
         [
-            "d2e37d9f9387c463",
-            "820c091bfdea2b35",
-            "9fe043899ac38889",
-            "527dad7d8c8f5d7d",
-            "9b6fe6a7eb7251c5",
-            "6a0dec4ed93026d1",
-            "b9760426d55bb080",
-            "e7696c0ffc750d71",
-            "150a0a1c02700346",
-            "c80cd08e0c523db3",
+            "9fbe8375bbc60ec0",
+            "1ccd960911589657",
+            "5aeb94a1521731e3",
+            "2cdc8d16637f202a",
+            "e3e511391681e5c2",
+            "f9d4ff1a7dc89f66",
+            "1813ccc1814a22e4",
+            "c90840b0ae218a13",
+            "5589a501005abcdf",
+            "314ab478b740ae50",
         ]
     );
 }

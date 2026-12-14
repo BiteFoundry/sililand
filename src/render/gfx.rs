@@ -270,11 +270,13 @@ mod tests {
             scene_gen: 1,
             obscured: false,
             interactive: true,
+            ..FrameContext::default()
         };
         let settled = FrameContext {
             scene_gen: 1,
             obscured: false,
             interactive: false,
+            ..FrameContext::default()
         };
         let sent = first_cell(&mut kitty, &scene, &still, moving);
         assert!(

@@ -17,7 +17,7 @@ pub use braille::BrailleSurface;
 pub use gfx::GfxSurface;
 pub use halfblock::HalfBlockSurface;
 pub use minimap::{MinimapCache, render_minimap};
-pub use raster::rasterize_scene;
+pub use raster::{rasterize_scene, rasterize_scene_with_context};
 
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
@@ -67,6 +67,8 @@ pub struct FrameContext {
     /// Whether this pane is mid-interaction (smooth pan/zoom animation); surfaces
     /// may choose lower-latency lossless transmission without changing pixels.
     pub interactive: bool,
+    /// Whether zoomed-out optical silicon die view is allowed for this frame.
+    pub die_view: bool,
 }
 
 pub trait RenderSurface {
