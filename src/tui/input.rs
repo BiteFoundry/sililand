@@ -208,6 +208,7 @@ impl App {
                     .filter(|&d| d < self.layout.phys_levels);
             }
             KeyCode::Char('D') if self.layout_shown() => self.toggle_die_view(),
+            KeyCode::Char('T') => self.cycle_label_mode(),
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,

@@ -16,7 +16,7 @@ pub enum Modal {
     Search(Search),
 }
 
-const HELP: [(&str, &str); 40] = [
+const HELP: [(&str, &str); 41] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -51,6 +51,7 @@ const HELP: [(&str, &str); 40] = [
     ("V", "Layout: toggle DRC violation overlay"),
     ("( / )", "Layout: prev / next DRC violation"),
     ("D", "Layout: toggle optical die / CAD view"),
+    ("T", "Cycle label visibility (Auto / All / Off)"),
     ("e", "Save view as <module>.svg"),
     ("Esc", "Close modal / clear selection"),
     ("q, Ctrl+C", "Quit"),
@@ -105,7 +106,7 @@ impl App {
 }
 
 pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll) {
-    let area = centered(frame.area(), 60, HELP.len() as u16 + 2);
+    let area = centered(frame.area(), 66, HELP.len() as u16 + 2);
     scroll.fit(HELP.len(), area.height.saturating_sub(2));
     let lines: Vec<Line> = HELP
         .iter()
