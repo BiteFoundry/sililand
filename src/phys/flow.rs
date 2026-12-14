@@ -967,30 +967,67 @@ fn step_stage(step: &str) -> Option<FlowStage> {
 /// The files a Tcl script (OpenROAD or a Synopsys shell) publishes into
 /// `SILILAND_RUN_DIR` by renaming them into place; `*.tmp` files are still
 /// being written. The newest GDS or OASIS is the last stage.
+///
+/// Uses a single `read_dir` scan and, when a later stage is observed, checks
+/// earlier empty DEF slots once so an in-order publisher's earlier stages are
+/// never missed behind a newly renamed later stage.
 fn tcl_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
-    let mut found: Vec<(FlowStage, PathBuf)> = [
+    const DEFS: [(FlowStage, &str); 4] = [
         (FlowStage::Floorplan, "floorplan.def"),
         (FlowStage::Place, "place.def"),
         (FlowStage::Cts, "cts.def"),
         (FlowStage::Route, "route.def"),
-    ]
-    .into_iter()
-    .map(|(stage, name)| (stage, dir.join(name)))
-    .filter(|(_, path)| path.is_file())
-    .collect();
-    let gds = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            matches!(
-                extension(p).as_str(),
-                "gds" | "gds2" | "gdsii" | "oas" | "oasis"
-            ) && p.is_file()
-        })
-        .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
-    found.extend(gds.map(|p| (FlowStage::Gds, p)));
+    ];
+    let mut defs: [Option<PathBuf>; 4] = [None, None, None, None];
+    let mut newest_gds: Option<(Option<SystemTime>, PathBuf)> = None;
+
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some(slot) = DEFS.iter().position(|(_, expected)| *expected == name)
+        {
+            defs[slot] = Some(path);
+            continue;
+        }
+        if matches!(
+            extension(&path).as_str(),
+            "gds" | "gds2" | "gdsii" | "oas" | "oasis"
+        ) {
+            let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if newest_gds.as_ref().is_none_or(|(best, _)| mtime >= *best) {
+                newest_gds = Some((mtime, path));
+            }
+        }
+    }
+
+    let highest = if newest_gds.is_some() {
+        Some(4)
+    } else {
+        defs.iter().rposition(Option::is_some)
+    };
+    if let Some(hi) = highest {
+        for slot in 0..hi.min(DEFS.len()) {
+            if defs[slot].is_none() {
+                let candidate = dir.join(DEFS[slot].1);
+                if candidate.is_file() {
+                    defs[slot] = Some(candidate);
+                }
+            }
+        }
+    }
+
+    let mut found = Vec::with_capacity(5);
+    for (slot, (stage, _)) in DEFS.iter().enumerate() {
+        if let Some(path) = defs[slot].take() {
+            found.push((*stage, path));
+        }
+    }
+    if let Some((_, path)) = newest_gds {
+        found.push((FlowStage::Gds, path));
+    }
     found
 }
 

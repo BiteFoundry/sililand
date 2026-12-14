@@ -213,7 +213,10 @@ fn draw_items(
                 c
             }
         };
-        let tone = Tone::of(item.design_ref, highlight);
+        let tone = match Tone::of(item.design_ref, highlight) {
+            Tone::Dim if item.layer.is_overlay() => Tone::Normal,
+            t => t,
+        };
         match &item.primitive {
             Primitive::Rect {
                 min,

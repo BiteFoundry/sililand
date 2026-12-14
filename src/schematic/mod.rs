@@ -8,7 +8,12 @@
 //! enter a channel from opposite sides never share a row. A pin connected to
 //! several nets takes one row per net.
 
+pub mod compare;
+pub mod cone;
 mod route;
+
+pub use compare::{CompareMap, CompareSummary, append_compare_highlights};
+pub use cone::{ConeDir, ConeResult, apply_cone_overlay, compute_cone, strip_cone_overlay};
 
 use std::collections::{BTreeSet, HashMap};
 use std::iter;
