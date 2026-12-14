@@ -4,11 +4,11 @@
   "description": "Terminal EDA schematic, mini P&R, and physical IC layout (GDSII/DEF/LEF) viewer in pure Rust",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shinick-dev/sililand.git"
+    "url": "git+https://github.com/BiteFoundry/sililand.git"
   },
-  "homepage": "https://github.com/shinick-dev/sililand#readme",
+  "homepage": "https://github.com/BiteFoundry/sililand#readme",
   "bugs": {
-    "url": "https://github.com/shinick-dev/sililand/issues"
+    "url": "https://github.com/BiteFoundry/sililand/issues"
   },
   "license": "MIT",
   "bin": {

@@ -4,7 +4,7 @@
   "description": "Prebuilt sililand binary for Windows arm64",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shinick-dev/sililand.git",
+    "url": "git+https://github.com/BiteFoundry/sililand.git",
     "directory": "npm/sililand-win32-arm64"
   },
   "license": "MIT",

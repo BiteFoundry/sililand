@@ -4,7 +4,7 @@
   "description": "Prebuilt static sililand binary for Linux arm64",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shinick-dev/sililand.git",
+    "url": "git+https://github.com/BiteFoundry/sililand.git",
     "directory": "npm/sililand-linux-arm64"
   },
   "license": "MIT",
