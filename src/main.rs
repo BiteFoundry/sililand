@@ -12,7 +12,8 @@ use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
     load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_gds,
-    load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
+    load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef, load_spef,
+    spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
@@ -58,6 +59,10 @@ struct ViewArgs {
 
     #[command(flatten)]
     sta: StaArgs,
+
+    /// StarRC / IEEE 1481 SPEF parasitic RC file for RC heatmap & Inspector readout
+    #[arg(long, value_name = "FILE")]
+    spef: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -94,6 +99,9 @@ enum Command {
         show_pg: bool,
         #[command(flatten)]
         sta: StaArgs,
+        /// StarRC / IEEE 1481 SPEF parasitic RC file for RC heatmap overlay
+        #[arg(long, value_name = "FILE")]
+        spef: Option<PathBuf>,
     },
 }
 
@@ -115,6 +123,10 @@ struct LayoutArgs {
 
     #[command(flatten)]
     sta: StaArgs,
+
+    /// StarRC / IEEE 1481 SPEF parasitic RC file for RC heatmap & Inspector readout
+    #[arg(long, value_name = "FILE")]
+    spef: Option<PathBuf>,
 
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
@@ -259,7 +271,7 @@ struct PdkArgs {
     #[arg(long, value_enum)]
     pdk: Option<PdkArg>,
 
-    /// Custom TOML layer map (overrides --pdk colors/mappings)
+    /// Custom layer map (.toml, .tf, or .map; overrides --pdk colors/mappings)
     #[arg(long, value_name = "FILE")]
     layer_map: Option<PathBuf>,
 }
@@ -272,7 +284,7 @@ impl PdkArgs {
     fn layer_stack(&self) -> Result<Option<PdkStack>> {
         self.layer_map
             .as_deref()
-            .map(PdkStack::from_toml_file)
+            .map(PdkStack::from_layer_map_file)
             .transpose()
     }
 }
@@ -353,6 +365,7 @@ fn main() -> Result<()> {
             layers,
             show_pg,
             sta,
+            spef,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             let layout = layout_file(&load);
@@ -381,10 +394,11 @@ fn main() -> Result<()> {
                         bail!("exporting to .def requires --mode pnr");
                     }
                     if matches!(mode, ModeArg::Pnr) {
+                        let analysis = sta.given().into_iter().chain([("--spef", spef.is_some())]);
                         if def_out {
-                            reject(sta.given(), "to DEF output (-o *.def)")?;
+                            reject(analysis, "to DEF output (-o *.def)")?;
                         } else {
-                            reject(sta.given(), "with --mode pnr")?;
+                            reject(analysis, "with --mode pnr")?;
                         }
                         if show_pg {
                             reject([("--show-pg", true)], "with --mode pnr")?;
@@ -395,9 +409,13 @@ fn main() -> Result<()> {
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
                 let sta_bundle = sta.load()?;
+                let spef_summary = spef.as_deref().map(load_spef).transpose()?;
                 let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 let mut scene = phys.export_scene(filter)?;
+                if let Some(spef) = &spef_summary {
+                    apply_layout_rc_overlay(&mut scene, &phys, None, spef);
+                }
                 if let Some(sta) = &sta_bundle {
                     if let Some(sdc) = &sta.sdc {
                         apply_clocks_to_layout(&mut scene, &phys, None, sdc, true);
@@ -417,6 +435,7 @@ fn main() -> Result<()> {
                 (scene, String::new())
             } else {
                 let sta_bundle = sta.load()?;
+                let spef_summary = spef.as_deref().map(load_spef).transpose()?;
                 let design = load_design(&load)?;
                 let top = design
                     .primary_top()
@@ -424,6 +443,9 @@ fn main() -> Result<()> {
                 match mode {
                     ModeArg::Schematic => {
                         let mut scene = schematic::layout_module_with_pg(&design, top, show_pg);
+                        if let Some(spef) = &spef_summary {
+                            apply_schematic_rc_overlay(&mut scene, &design, top, "", spef);
+                        }
                         if let Some(sta) = &sta_bundle {
                             if let Some(sdc) = &sta.sdc {
                                 apply_clocks_to_schematic(&mut scene, &design, top, sdc, true);
@@ -515,6 +537,7 @@ fn open(view: ViewArgs) -> Result<()> {
             not_verilog(file),
         )?;
         let sta = view.sta.load()?;
+        let spef = view.spef.as_deref().map(load_spef).transpose()?;
         let phys = load_layout(file, &PdkArgs::default(), view.load.top.as_deref(), true)?;
         return tui::run_layout_with_options(
             phys,
@@ -523,11 +546,12 @@ fn open(view: ViewArgs) -> Result<()> {
             ViewerOptions {
                 show_pg: false,
                 sta,
-                ..ViewerOptions::default()
+                spef,
             },
         );
     }
     let sta = view.sta.load()?;
+    let spef = view.spef.as_deref().map(load_spef).transpose()?;
     let design = load_design(&view.load)?;
     tui::run_with_options(
         design,
@@ -537,7 +561,7 @@ fn open(view: ViewArgs) -> Result<()> {
         ViewerOptions {
             show_pg: view.show_pg,
             sta,
-            ..ViewerOptions::default()
+            spef,
         },
     )
 }
@@ -549,6 +573,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         top,
         pdk,
         sta,
+        spef,
         surface,
     } = args;
     if !is_layout(&file) {
@@ -565,6 +590,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     }
     let show_pg = rtl.show_pg;
     let sta = sta.load()?;
+    let spef = spef.as_deref().map(load_spef).transpose()?;
     let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
     let rtl = if rtl.rtl.is_empty() {
         None
@@ -576,16 +602,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout_with_options(
-        phys,
-        rtl,
-        surface,
-        ViewerOptions {
-            show_pg,
-            sta,
-            ..ViewerOptions::default()
-        },
-    )
+    tui::run_layout_with_options(phys, rtl, surface, ViewerOptions { show_pg, sta, spef })
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given

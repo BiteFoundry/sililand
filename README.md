@@ -10,7 +10,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse and graphics lifecycle cleanup), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
-- **High-Speed Physical Layout Viewer (`GDSII` / `DEF` / `LEF`)**: Pure-Rust streaming GDSII reader (`.gds`, `.gds2`, `.gdsii`) and zero-copy LEF/DEF parser (all 8 orientations), lazy hierarchical `SREF`/`AREF` traversal with per-layer `FlatBvh` spatial index and LOD, built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom TOML `--layer-map`, layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
+- **High-Speed Physical Layout Viewer (`GDSII` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF`)**: Pure-Rust streaming GDSII reader (`.gds`, `.gds2`, `.gdsii`), zero-copy LEF/DEF 5.8 parser (`VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations), lazy hierarchical `SREF`/`AREF` traversal with per-layer `FlatBvh` spatial index and LOD, built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
 - **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout` and `Schematic | P&R` views (`v`) with shared selection, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
 - **Background LibreLane & OpenROAD Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots into the TUI live (`sililand flow`, including Verilog directory inputs) with `[`/`]` stage stepping, bounded stage memory with async reload, and clean process-group / Windows job-tree teardown on exit.
 
@@ -96,10 +96,12 @@ sililand layout fixtures/layout/alu_sky130.def \
   --pdk sky130 \
   --layer-map custom_layers.toml
 
-# 5. Unified Split View (Schematic | Physical Layout) with bidirectional cross-probing
-sililand layout fixtures/layout/alu_sky130.def \
+# 5. Unified Split View (Schematic | Physical Layout) with Synopsys `.tf` PDK & StarRC SPEF RC heatmap
+sililand layout fixtures/synopsys/alu_icc2.def \
   --lef fixtures/layout/alu_sky130.lef \
-  --rtl fixtures/verilog/02_alu_hier.v --rtl-top alu_top
+  --layer-map fixtures/synopsys/mini_pdk.tf \
+  --rtl fixtures/verilog/02_alu_hier.v --rtl-top alu_top \
+  --spef fixtures/synopsys/alu.spef
 
 # 6. Layered SVG, Plotter SVG, and Mini P&R DEF 5.8 export
 sililand export fixtures/verilog/04_rv32i_mini --top cpu_core -o rv32i.svg
@@ -182,6 +184,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `t` | Schematic/Layout: toggle timing path overlay (P&R: congestion heatmap) |
 | `{` / `}` | STA: previous / next timing path |
 | `x` | STA: toggle SDC clock domain overlay |
+| `w` | Toggle SPEF parasitic RC heatmap |
 | `e` | Save current view as `<module>.svg` |
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
