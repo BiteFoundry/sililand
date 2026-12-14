@@ -480,3 +480,176 @@ fn export_pnr_to_def_writes_valid_def_and_roundtrips_through_load_def() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+const MINI_LIB: &str = "fixtures/synopsys/mini_stdcell.lib";
+const ALU_VG: &str = "fixtures/synopsys/alu_syn.vg";
+
+#[test]
+fn liberty_and_show_pg_help_counts_and_flag_placement() {
+    for (args, expected_lib, expected_pg) in [
+        (&["--help"][..], 1usize, 1usize),
+        (&["schematic", "--help"], 1, 1),
+        (&["pnr", "--help"], 1, 0),
+        (&["layout", "--help"], 1, 1),
+        (&["flow", "--help"], 1, 1),
+        (&["export", "--help"], 1, 1),
+    ] {
+        let out = sililand(args, None);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let help = String::from_utf8_lossy(&out.stdout);
+        let lib_count = help
+            .lines()
+            .filter(|l| l.trim_start().starts_with("--lib "))
+            .count();
+        let pg_count = help
+            .lines()
+            .filter(|l| l.trim_start().starts_with("--show-pg"))
+            .count();
+        assert_eq!(lib_count, expected_lib, "{args:?}: {help}");
+        assert_eq!(pg_count, expected_pg, "{args:?}: {help}");
+    }
+
+    // Single-value repeatable `--lib` before positional path does not swallow the netlist.
+    reaches_the_viewer(&["--lib", MINI_LIB, ALU_VG], None);
+    reaches_the_viewer(&["--lib", MINI_LIB, "--show-pg", ALU_VG], None);
+    reaches_the_viewer(
+        &[
+            "layout",
+            DEF,
+            "--lef",
+            LEF,
+            "--rtl",
+            ALU_VG,
+            "--lib",
+            MINI_LIB,
+            "--show-pg",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn liberty_and_show_pg_refusal_matrix_and_export_roundtrips() {
+    let dir = tmp("s1_cli");
+
+    // Standalone physical inputs refuse --lib and --show-pg across default, schematic, pnr, layout, export.
+    for (args, flag) in [
+        (vec![GDS, "--lib", MINI_LIB], "--lib"),
+        (vec![GDS, "--show-pg"], "--show-pg"),
+        (vec!["schematic", DEF, "--lib", MINI_LIB], "--lib"),
+        (vec!["schematic", DEF, "--show-pg"], "--show-pg"),
+        (vec!["pnr", GDS, "--lib", MINI_LIB], "--lib"),
+        (vec!["layout", GDS, "--lib", MINI_LIB], "--lib"),
+        (vec!["layout", DEF, "--show-pg"], "--show-pg"),
+    ] {
+        let err = refused(&args, None);
+        assert!(err.contains(flag), "{args:?}: {err}");
+    }
+
+    // Export refusals must neither create new files nor overwrite existing ones.
+    for (args, name, flag) in [
+        (vec![GDS, "--lib", MINI_LIB], "gds_lib", "--lib"),
+        (vec![DEF, "--show-pg"], "def_pg", "--show-pg"),
+        (
+            vec![ALU_VG, "--lib", MINI_LIB, "--mode", "pnr", "--show-pg"],
+            "pnr_svg_pg",
+            "--show-pg",
+        ),
+    ] {
+        let err = export_refused(&args, &dir, name);
+        assert!(err.contains(flag), "{args:?}: {err}");
+    }
+
+    // Also verify `export --mode pnr --show-pg -o *.def` refuses before touching existing .def.
+    let kept_def = dir.join("kept.def");
+    fs::write(&kept_def, "KEEP_DEF").unwrap();
+    let err = refused(
+        &[
+            "export",
+            ALU_VG,
+            "--lib",
+            MINI_LIB,
+            "--mode",
+            "pnr",
+            "--show-pg",
+            "-o",
+            s(&kept_def),
+        ],
+        None,
+    );
+    assert!(err.contains("--show-pg"), "{err}");
+    assert_eq!(fs::read_to_string(&kept_def).unwrap(), "KEEP_DEF");
+
+    // Script-only `flow chip.tcl --lib/--show-pg` refuses before creating `--run-dir`.
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "# empty").unwrap();
+    let run_dir = dir.join("should_not_exist");
+    for flag_args in [vec!["--lib", MINI_LIB], vec!["--show-pg"]] {
+        let mut args = vec!["flow", s(&tcl), "--run-dir", s(&run_dir)];
+        args.extend(flag_args);
+        let err = refused(&args, None);
+        assert!(err.contains("without --rtl"), "{args:?}: {err}");
+        assert!(
+            !run_dir.exists(),
+            "refused flow created {}",
+            run_dir.display()
+        );
+    }
+
+    // Valid exports: schematic SVG with/without --show-pg, and `--mode pnr --lib -o *.def`.
+    let svg_no_pg = dir.join("alu_no_pg.svg");
+    let svg_pg = dir.join("alu_pg.svg");
+    for (out_path, extra) in [(&svg_no_pg, &[][..]), (&svg_pg, &["--show-pg"][..])] {
+        let mut args = vec!["export", ALU_VG, "--lib", MINI_LIB, "-o", s(out_path)];
+        args.extend_from_slice(extra);
+        let out = sililand(&args, None);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let no_pg_text = fs::read_to_string(&svg_no_pg).unwrap();
+    let pg_text = fs::read_to_string(&svg_pg).unwrap();
+    assert!(no_pg_text.starts_with("<svg") && pg_text.starts_with("<svg"));
+    assert!(
+        pg_text.len() > no_pg_text.len(),
+        "expected --show-pg SVG to contain extra PG pins/wires"
+    );
+
+    let out_def = dir.join("alu_syn.def");
+    let out = sililand(
+        &[
+            "export",
+            ALU_VG,
+            "--lib",
+            MINI_LIB,
+            "--mode",
+            "pnr",
+            "-o",
+            s(&out_def),
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let loaded = load_def(&out_def, None, PdkPreset::Sky130).unwrap();
+    assert_eq!(loaded.title.as_str(), "alu_top");
+    assert!(!loaded.components.is_empty());
+    assert!(
+        !loaded
+            .nets
+            .iter()
+            .any(|n| n.net_name == "VDD" || n.net_name == "VSS"),
+        "P&R DEF export should exclude supply nets"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}

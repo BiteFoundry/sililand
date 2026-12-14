@@ -17,7 +17,7 @@ use sililand::phys::{
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
 use sililand::schematic;
-use sililand::tui::{self, LoadConfig, parse_define};
+use sililand::tui::{self, LoadConfig, ViewerOptions, parse_define};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -47,6 +47,10 @@ struct ViewArgs {
     /// Reload the schematic when the input files change
     #[arg(long)]
     watch: bool,
+
+    /// Show standard-cell power/ground (pg_pin) pins and wires in Schematic view
+    #[arg(long)]
+    show_pg: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -78,6 +82,9 @@ enum Command {
         /// Layers of a GDSII/DEF layout to export (all by default)
         #[arg(long, value_name = "L1,L2,...", value_delimiter = ',')]
         layers: Vec<String>,
+        /// Show standard-cell power/ground (pg_pin) pins and wires in Schematic view
+        #[arg(long)]
+        show_pg: bool,
     },
 }
 
@@ -104,7 +111,7 @@ struct LayoutArgs {
 
 #[derive(Debug, Args)]
 struct FlowArgs {
-    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv files or directories), or one OpenROAD .tcl script
+    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv, .vg files or directories), or one OpenROAD .tcl script
     #[arg(value_name = "INPUT", required = true)]
     inputs: Vec<PathBuf>,
 
@@ -157,16 +164,26 @@ struct RtlArgs {
     /// Top module of the Split view's RTL
     #[arg(long, value_name = "MOD")]
     rtl_top: Option<String>,
+
+    /// Standard-cell Liberty (`.lib`) library files for the Split view's RTL (repeatable)
+    #[arg(long, value_name = "FILE")]
+    lib: Vec<PathBuf>,
+
+    /// Show standard-cell power/ground (pg_pin) pins and wires in the Split view's Schematic
+    #[arg(long)]
+    show_pg: bool,
 }
 
 impl RtlArgs {
     /// The options that only the RTL reads, and whether each was given.
-    fn given(&self) -> [(&'static str, bool); 4] {
+    fn given(&self) -> [(&'static str, bool); 6] {
         [
             ("-I", !self.include_dirs.is_empty()),
             ("-D", !self.defines.is_empty()),
             ("--yosys", self.yosys),
             ("--rtl-top", self.rtl_top.is_some()),
+            ("--lib", !self.lib.is_empty()),
+            ("--show-pg", self.show_pg),
         ]
     }
 
@@ -178,7 +195,7 @@ impl RtlArgs {
             include_dirs: self.include_dirs.clone(),
             defines: self.defines.clone(),
             yosys: self.yosys,
-            lib: Vec::new(),
+            lib: self.lib.clone(),
         })
     }
 }
@@ -286,6 +303,7 @@ fn main() -> Result<()> {
             seed,
             pdk,
             layers,
+            show_pg,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             let layout = layout_file(&load);
@@ -295,6 +313,7 @@ fn main() -> Result<()> {
             match layout {
                 Some(file) => reject(
                     verilog_options(&load).into_iter().chain([
+                        ("--show-pg", show_pg),
                         ("--mode pnr", matches!(mode, ModeArg::Pnr)),
                         ("DEF output (-o *.def)", def_out),
                     ]),
@@ -309,6 +328,9 @@ fn main() -> Result<()> {
                         ],
                         "to Verilog or Yosys JSON input, only to a GDSII/DEF layout",
                     )?;
+                    if matches!(mode, ModeArg::Pnr) && show_pg {
+                        reject([("--show-pg", true)], "with --mode pnr")?;
+                    }
                     if def_out && !matches!(mode, ModeArg::Pnr) {
                         bail!("exporting to .def requires --mode pnr");
                     }
@@ -325,7 +347,10 @@ fn main() -> Result<()> {
                     .primary_top()
                     .context("the design has no module to export")?;
                 match mode {
-                    ModeArg::Schematic => (schematic::layout_module(&design, top), String::new()),
+                    ModeArg::Schematic => (
+                        schematic::layout_module_with_pg(&design, top, show_pg),
+                        String::new(),
+                    ),
                     ModeArg::Pnr => {
                         let cfg = PnrConfig {
                             seed,
@@ -374,6 +399,14 @@ fn main() -> Result<()> {
         Some(Command::Layout(args)) => open_layout(args),
         Some(Command::Flow(args)) => open_flow(args),
         Some(Command::Pnr(args)) => {
+            if let Some(file) = layout_file(&args.load) {
+                reject(
+                    verilog_options(&args.load)
+                        .into_iter()
+                        .chain([("sililand pnr", true)]),
+                    not_verilog(file),
+                )?;
+            }
             let design = load_design(&args.load)?;
             tui::run_pnr(design, args.surface, args.seed, args.animate)
         }
@@ -383,16 +416,25 @@ fn main() -> Result<()> {
 
 fn open(view: ViewArgs) -> Result<()> {
     if let Some(file) = layout_file(&view.load) {
-        let watch = ("--watch", view.watch);
         reject(
-            verilog_options(&view.load).into_iter().chain([watch]),
+            verilog_options(&view.load)
+                .into_iter()
+                .chain([("--show-pg", view.show_pg), ("--watch", view.watch)]),
             not_verilog(file),
         )?;
         let phys = load_layout(file, &PdkArgs::default(), view.load.top.as_deref(), true)?;
         return tui::run_layout(phys, None, view.surface);
     }
     let design = load_design(&view.load)?;
-    tui::run(design, &view.load, view.surface, view.watch)
+    tui::run_with_options(
+        design,
+        &view.load,
+        view.surface,
+        view.watch,
+        ViewerOptions {
+            show_pg: view.show_pg,
+        },
+    )
 }
 
 fn open_layout(args: LayoutArgs) -> Result<()> {
@@ -415,6 +457,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
             "without --rtl naming the RTL to show beside the layout",
         )?;
     }
+    let show_pg = rtl.show_pg;
     let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
     let rtl = if rtl.rtl.is_empty() {
         None
@@ -426,15 +469,16 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout(phys, rtl, surface)
+    tui::run_layout_with_options(phys, rtl, surface, ViewerOptions { show_pg })
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
 /// as the Verilog inputs.
 fn open_flow(args: FlowArgs) -> Result<()> {
     let surface = args.surface;
+    let show_pg = args.rtl.show_pg;
     let (config, design) = flow_setup(args)?;
-    tui::run_flow(config, design, surface)
+    tui::run_flow_with_options(config, design, surface, ViewerOptions { show_pg })
 }
 
 /// The flow's config and the design shown beside it. Verilog inputs, each
@@ -536,11 +580,12 @@ fn reject<'a>(options: impl IntoIterator<Item = (&'a str, bool)>, why: impl Disp
 }
 
 /// The options of `load` that only Verilog reads, and whether each was given.
-fn verilog_options(load: &LoadConfig) -> [(&'static str, bool); 3] {
+fn verilog_options(load: &LoadConfig) -> [(&'static str, bool); 4] {
     [
         ("-I", !load.include_dirs.is_empty()),
         ("-D", !load.defines.is_empty()),
         ("--yosys", load.yosys),
+        ("--lib", !load.lib.is_empty()),
     ]
 }
 
