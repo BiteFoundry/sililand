@@ -20,8 +20,9 @@ pub struct CrossProbeMap {
 
 impl CrossProbeMap {
     /// Matches the components and nets of `layout` to the instances and nets of
-    /// `module_id` by name, without touching the layout. Names split at the
-    /// layout's unescaped `divider_char`; escapes are dropped per segment.
+    /// `module_id` by name, without touching the layout. DEF names split at the
+    /// layout's unescaped `divider_char` first, then each segment's escapes are
+    /// read once ([`unescape_def`]); RTL names are matched as the reader wrote them.
     ///
     /// A component matches its exact name, else the instance owning its first
     /// segment (`u_alu/_0042_` -> `u_alu`), else an instance no component
@@ -49,9 +50,9 @@ impl CrossProbeMap {
         let mut by_suffix: HashMap<InstanceId, Vec<u32>> = HashMap::new();
         for comp in &layout.components {
             let name = comp.inst_name.trim();
-            let owner = top.insts.get(&plain(name)).or_else(|| {
+            let owner = top.insts.get(&*unescape_def(name)).or_else(|| {
                 let cut = cuts(name, divider).next()?;
-                top.insts.get(&plain(&name[..cut]))
+                top.insts.get(&*unescape_def(&name[..cut]))
             });
             if let Some(&id) = owner {
                 map.insert_phys(
@@ -60,8 +61,8 @@ impl CrossProbeMap {
                 );
                 continue;
             }
-            let mut hits =
-                cuts(name, divider).filter_map(|i| top.insts.get(&plain(&name[i + step..])));
+            let mut hits = cuts(name, divider)
+                .filter_map(|i| top.insts.get(&*unescape_def(&name[i + step..])));
             if let (Some(&id), None) = (hits.next(), hits.next()) {
                 by_suffix.entry(id).or_default().push(comp.id);
             }
@@ -84,12 +85,14 @@ impl CrossProbeMap {
             let name = net.net_name.trim();
             let found = scopes[&module_id]
                 .nets
-                .get(&plain(name))
+                .get(&*unescape_def(name))
                 .copied()
                 .or_else(|| {
                     let (mut module, mut start) = (module_id, 0);
                     for cut in cuts(name, divider) {
-                        let inst = *scopes[&module].insts.get(&plain(&name[start..cut]))?;
+                        let inst = *scopes[&module]
+                            .insts
+                            .get(&*unescape_def(&name[start..cut]))?;
                         module = design.module(module).instance(inst).module_id;
                         if uses[module.index()] != 1 {
                             return None;
@@ -99,7 +102,7 @@ impl CrossProbeMap {
                             .or_insert_with(|| Scope::new(design, module));
                         start = cut + step;
                     }
-                    scopes[&module].bus(&plain(&name[start..]), layout.bus_bit_chars)
+                    scopes[&module].bus(&unescape_def(&name[start..]), layout.bus_bit_chars)
                 });
             let Some((rtl, port)) = found else {
                 continue;
@@ -167,11 +170,11 @@ impl CrossProbeMap {
     }
 }
 
-/// Names of one module's instances and nets, without escapes.
+/// Names of one module's instances and nets, as the RTL reader wrote them.
 struct Scope<'d> {
-    insts: HashMap<Cow<'d, str>, InstanceId>,
+    insts: HashMap<&'d str, InstanceId>,
     /// Each net, or port without a net of its name, with the port of a port net.
-    nets: HashMap<Cow<'d, str>, (DesignRef, Option<DesignRef>)>,
+    nets: HashMap<&'d str, (DesignRef, Option<DesignRef>)>,
 }
 
 impl<'d> Scope<'d> {
@@ -180,17 +183,17 @@ impl<'d> Scope<'d> {
         let insts = module
             .instances
             .iter()
-            .map(|i| (plain(&i.name), i.id))
+            .map(|i| (i.name.as_str(), i.id))
             .collect();
         // Ports go in first so a net of the same name replaces them; a port's
         // net keeps the port it replaced.
         let mut nets = HashMap::with_capacity(module.ports.len() + module.nets.len());
         for p in &module.ports {
-            nets.insert(plain(&p.name), (DesignRef::Port(id, p.id), None));
+            nets.insert(p.name.as_str(), (DesignRef::Port(id, p.id), None));
         }
         for n in &module.nets {
-            let name = plain(&n.name);
-            let port = match nets.get(&name) {
+            let name = n.name.as_str();
+            let port = match nets.get(name) {
                 Some(&(port @ DesignRef::Port(..), _)) if n.is_port => Some(port),
                 _ => None,
             };
@@ -232,6 +235,20 @@ pub(crate) fn cuts(name: &str, divider: char) -> impl Iterator<Item = usize> + '
         escaped = c == '\\' && !escaped;
         cut.then_some(i)
     })
+}
+
+/// DEF name with each `\c` escape read once as `c`, so `\\` stays one `\`
+/// (`u_dec\/x` is `u_dec/x`, `y\[0\]` is `y[0]`).
+pub(crate) fn unescape_def(s: &str) -> Cow<'_, str> {
+    if !s.contains('\\') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    Cow::Owned(out)
 }
 
 /// Name with DEF/Verilog escapes removed (`\\u_alu`, `alu_result\\[0\\]`).

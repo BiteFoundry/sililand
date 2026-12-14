@@ -283,6 +283,16 @@ impl App {
                 ),
             );
         }
+        if self.spef.is_some() {
+            let (badge, color) = if self.show_rc_heatmap {
+                ("[RC: ON] ", ACCENT)
+            } else {
+                ("[RC: OFF] ", MUTED)
+            };
+            // Before the name too, after any STA badge.
+            let at = spans.len() - 1;
+            spans.insert(at, Span::styled(badge, Style::new().fg(color).bold()));
+        }
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
                 (true, _) => ("Running", Color::Yellow),
@@ -451,7 +461,10 @@ impl App {
             ));
             spans.push(Span::raw(" "));
         }
-        // STA keys go first, where narrow terminals still show them.
+        // Analysis keys go first, where narrow terminals still show them.
+        if self.spef.is_some() && self.view_mode != ViewMode::Pnr {
+            spans.push(Span::styled("w:RC  ", Style::new().fg(ACCENT)));
+        }
         if let Some(sta) = self
             .sta
             .as_ref()

@@ -281,6 +281,7 @@ fn options_show_the_overlays_on_the_first_frame_and_set_sta_redraws_at_once() {
     app.apply_options(ViewerOptions {
         show_pg: false,
         sta: Some(full()),
+        ..ViewerOptions::default()
     });
     let screen = draw(&mut app, &mut term(160, 50));
     assert_eq!(
@@ -325,6 +326,7 @@ fn a_layout_opened_with_sta_has_its_overlays_and_t_toggles_them() {
     app.apply_options(ViewerOptions {
         show_pg: false,
         sta: Some(full()),
+        ..ViewerOptions::default()
     });
     let mut t = term(160, 50);
     draw(&mut app, &mut t);

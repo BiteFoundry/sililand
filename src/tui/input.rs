@@ -165,6 +165,7 @@ impl App {
             KeyCode::Char('x') if self.sta.as_ref().is_some_and(|s| s.has_clocks()) => {
                 self.toggle_clock_overlay();
             }
+            KeyCode::Char('w') if self.spef.is_some() => self.toggle_rc_heatmap(),
             KeyCode::Char('[' | ']')
                 if self.flow.is_some()
                     && matches!(self.view_mode, ViewMode::Layout | ViewMode::Split) =>
@@ -413,16 +414,23 @@ impl App {
     }
 
     /// Toggles the layer at `index` of the active pane; a schematic's STA
-    /// overlay layers follow their `t` / `x` setting.
+    /// and RC overlay layers follow their `t` / `x` / `w` setting, and the
+    /// RC heatmap follows the Buses and Wires it covers.
     fn toggle_layer(&mut self, index: usize) {
         let right = self.right_active();
+        let mut resync = false;
         let layers = match self.pane_view(right) {
             ViewMode::Layout => return self.edit_phys_layer(index, |l| l.visible = !l.visible),
             ViewMode::Pnr => &mut self.pnr_layers,
             _ => match self.pane(right).scene.layers.get(index).map(|l| l.id) {
                 Some(LayerId::TIMING_PATH) => return self.toggle_timing_overlay(),
                 Some(LayerId::CLOCK_TREE) => return self.toggle_clock_overlay(),
-                _ => &mut self.schematic_layers,
+                Some(LayerId::PARASITIC_RC) => return self.toggle_rc_heatmap(),
+                id => {
+                    resync =
+                        self.show_rc_heatmap && matches!(id, Some(LayerId::BUSES | LayerId::WIRES));
+                    &mut self.schematic_layers
+                }
             },
         };
         if let Some(visible) = layers.get_mut(index) {
@@ -430,6 +438,9 @@ impl App {
         }
         self.pane_mut(right).scene.toggle_layer(index);
         self.touch(right);
+        if resync {
+            self.reapply_schematic_overlays();
+        }
     }
 
     fn tree_key(&mut self, code: KeyCode) -> bool {

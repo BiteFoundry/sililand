@@ -1,0 +1,214 @@
+// alu.spef -- IEEE 1481 SPEF parasitics for alu_top
+// (fixtures/verilog/02_alu_hier.v, placed as fixtures/layout/alu_sky130.def),
+// written the way Synopsys StarRC writes a detailed extraction: a *NAME_MAP,
+// one *D_NET per net with *CONN pins, *CAP grounded and coupling caps, and
+// *RES segments between internal nodes *<net>:<n>.
+//
+// sililand learning fixture. Copyright (c) 2026 sililand contributors.
+// MIT License, see LICENSE. Values are invented round numbers in a 130 nm
+// range, not extracted silicon data.
+//
+// What to look at: alu_result[0] is the long feedback route from u_alu/y
+// back to u_rf/wdata over met3 (alu_sky130.def):
+//   C = 0.185 PF = 185 fF,  R = 0.56 + 0.56 KOHM = 1120 ohm
+//   wire 0.5*R*C = 0.5 * 1120 * 185 * 1e-3 = 103.6 ps   (rank 100 %)
+// while short local nets such as rs1[0] (8 fF, 18 ohm) and zero_flag
+// (7.8 fF, 17.5 ohm) stay below 0.1 ps.
+
+*SPEF "IEEE 1481-1998"
+*DESIGN "alu_top"
+*DATE "Mon Dec 14 09:00:00 2026"
+*VENDOR "sililand learning fixture"
+*PROGRAM "hand-written, StarRC style"
+*VERSION "1.0"
+*DESIGN_FLOW "EXTERNAL_LOADS" "EXTERNAL_SLEWS" "MISSING_NETS"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER []
+*T_UNIT 1 NS
+*C_UNIT 1 PF
+*R_UNIT 1 KOHM
+*L_UNIT 1 HENRY
+
+/* Name map: every net and instance below is written as *<id>.
+   Node *10:1 is internal node 1 of net *10 (alu_result[0]); pin
+   *22:y is pin y of instance *22 (u_alu). */
+*NAME_MAP
+*1 clk
+*2 instr[0]
+*3 alu_op[0]
+*4 rs1[0]
+*5 rs2[0]
+*6 rd[0]
+*7 reg_we
+*8 op_a[0]
+*9 op_b[0]
+*10 alu_result[0]
+*11 result_out[0]
+*12 zero_flag
+*20 u_dec
+*21 u_rf
+*22 u_alu
+
+*PORTS
+*1 I *C 0.000 10.000
+*2 I *C 0.000 22.000
+*11 O *C 80.000 22.000
+*12 O *C 80.000 25.500
+
+// ---------------------------------------------------------------- clock
+*D_NET *1 0.042
+*CONN
+*P *1 I *C 0.000 10.000
+*I *21:clk I *C 28.000 17.500 *L 0.0021 *D regfile
+*CAP
+1 *1 0.006
+2 *1:1 0.014
+3 *1:2 0.012
+4 *21:clk 0.010
+*RES
+1 *1 *1:1 0.12   // met1, port to x = 14 um
+2 *1:1 *1:2 0.09 // met1, to the via at x = 28 um
+3 *1:2 *21:clk 0.07 // met2 up to the regfile pin
+*END
+
+// ------------------------------------------------------------ decoder in
+*D_NET *2 0.021
+*CONN
+*P *2 I *C 0.000 22.000
+*I *20:instr I *C 6.000 22.000 *L 0.0012 *D decoder
+*CAP
+1 *2 0.009
+2 *20:instr 0.012
+*RES
+1 *2 *2:1 0.065 2 *2:1 *20:instr 0.040   // two met1 segments on one line
+*END
+
+// alu_op[0] detours over met3 around the regfile (via2 at x = 22 and 52 um).
+*D_NET *3 0.058:0.064:0.071
+*CONN
+*I *20:alu_op[0] O *C 18.000 19.500 *D decoder
+*I *22:op[0] I *C 56.000 18.500 *L 0.0014 *D alu_core
+*CAP
+1 *20:alu_op[0] 0.008
+2 *3:1 0.018
+3 *3:2 0.022
+4 *22:op[0] 0.009
+5 *3:2 *10:1 0.007 // coupling to alu_result[0] on met3
+*RES
+1 *20:alu_op[0] *3:1 0.21
+2 *3:1 *3:2 0.18 // met3 run
+3 *3:2 *22:op[0] 0.11
+*END
+
+// ------------------------------------------------------ short local nets
+*D_NET *4 0.008
+*CONN
+*I *20:rs1[0] O *C 18.000 21.500 *D decoder
+*I *21:rs1[0] I *C 28.000 21.500 *L 0.0011 *D regfile
+*CAP
+1 *20:rs1[0] 0.003
+2 *21:rs1[0] 0.005
+*RES
+1 *20:rs1[0] *21:rs1[0] 0.018
+*END
+
+*D_NET *5 0.0095
+*CONN
+*I *20:rs2[0] O *C 18.000 23.500 *D decoder
+*I *21:rs2[0] I *C 28.000 23.500 *L 0.0011 *D regfile
+*CAP
+1 *20:rs2[0] 0.004
+2 *21:rs2[0] 0.0055
+*RES
+1 *20:rs2[0] *21:rs2[0] 0.021
+*END
+
+*D_NET *6 0.011
+*CONN
+*I *20:rd[0] O *C 18.000 25.000 *D decoder
+*I *21:rd[0] I *C 28.000 25.000 *L 0.0011 *D regfile
+*CAP
+1 *20:rd[0] 0.005
+2 *21:rd[0] 0.006
+*RES
+1 *20:rd[0] *21:rd[0] 0.026
+*END
+
+*D_NET *7 0.0135
+*CONN
+*I *20:reg_we O *C 18.000 26.500 *D decoder
+*I *21:we I *C 28.000 26.500 *L 0.0010 *D regfile
+*CAP
+1 *20:reg_we 0.006
+2 *7:1 0.003  // *7:1 is a node of reg_we, not a name map entry
+3 *21:we 0.0045
+*RES
+1 *20:reg_we *7:1 0.019
+2 *7:1 *21:we 0.015
+*END
+
+// ------------------------------------------------------- regfile -> alu
+*D_NET *8 0.026
+*CONN
+*I *21:rdata1[0] O *C 44.000 20.000 *D regfile
+*I *22:a[0] I *C 56.000 20.000 *L 0.0013 *D alu_core
+*CAP
+1 *21:rdata1[0] 0.011
+2 *22:a[0] 0.015
+*RES
+1 *21:rdata1[0] *22:a[0] 0.072
+*END
+
+*D_NET *9 0.029
+*CONN
+*I *21:rdata2[0] O *C 44.000 24.000 *D regfile
+*I *22:b[0] I *C 56.000 24.000 *L 0.0013 *D alu_core
+*CAP
+1 *21:rdata2[0] 0.012
+2 *22:b[0] 0.017
+*RES
+1 *21:rdata2[0] *22:b[0] 0.081
+*END
+
+// ------------------------------------------ the long feedback (worst net)
+*D_NET *10 0.170:0.185:0.201
+*CONN
+*I *22:y[0] O *C 70.000 22.000 *D alu_core
+*I *21:wdata[0] I *C 36.000 28.000 *L 0.0013 *D regfile
+*P *11 O *C 80.000 22.000
+*CAP
+1 *22:y[0] 0.012
+2 *10:1 0.124 // met2/met3 corner at (72, 36) um, most of the route
+3 *21:wdata[0] 0.042
+4 *10:1 *3:2 0.007 // coupling to alu_op[0] on met3
+*RES
+1 *22:y[0] *10:1 0.52:0.56:0.61 // met2 up to y = 36 um
+2 *10:1
+  *21:wdata[0]
+  0.52:0.56:0.61                 /* met3 back over the
+                                    regfile: one record, three lines */
+*END
+
+// ------------------------------------------------------------ alu out
+*D_NET *11 0.017
+*CONN
+*P *11 O *C 80.000 22.000
+*I *22:y[0] O *C 70.000 22.000 *D alu_core
+*CAP
+1 *11 0.008
+2 *22:y[0] 0.009
+*RES
+1 *22:y[0] *11 0.045
+*END
+
+*D_NET *12 0.0078
+*CONN
+*I *22:zero O *C 70.000 25.500 *D alu_core
+*P *12 O *C 80.000 25.500
+*CAP
+1 *22:zero 0.0038
+2 *12 0.0040
+*RES
+1 *22:zero *12 0.0175
+*END
