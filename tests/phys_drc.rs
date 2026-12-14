@@ -230,9 +230,10 @@ fn rve_cn_maps_cell_coordinates_into_the_top_cell() {
     let r = drc("top 1000\nR\n1 1 0\nCN child c 1 0 0 1 1000 0\ne 1 1\n0 0 1000 0\n");
     assert_eq!(edges(&r.violations[0].geom), [(pt(1.0, 0.0), pt(2.0, 0.0))]);
 
-    // Rotation by 90 degrees, (x, y) -> (-y, x), then (5, 1) um; the CN line
-    // may also follow the result header, as KLayout writes it.
-    let r = drc("top 1000\nR\n1 1 0\np 1 4\nCN child c 0 -1 1 0 5000 1000\n\
+    // Rotation by 90 degrees CCW, (x, y) -> (-y, x), then (5, 1) um; Calibre RVE
+    // writes column-major `m11 m21 m12 m22` = `0 1 -1 0`, and CN may also follow
+    // the result header, as KLayout writes it.
+    let r = drc("top 1000\nR\n1 1 0\np 1 4\nCN child c 0 1 -1 0 5000 1000\n\
          0 0\n2000 0\n2000 1000\n0 1000\n");
     assert_eq!(
         r.violations[0].geom,

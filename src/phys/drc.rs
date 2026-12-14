@@ -225,7 +225,8 @@ impl<'a> Src<'a> {
     }
 
     /// The next RVE result line, skipping `PV` properties and applying
-    /// `CN <cell> [c] [<m11> <m12> <m21> <m22> <dx> <dy>]` on the way: with `c`
+    /// `CN <cell> [c] [<m11> <m21> <m12> <m22> <dx> <dy>]` on the way (column-major
+    /// order, matching Calibre RVE / KLayout `rdbRVEReader.cc`): with `c`
     /// the following coordinates are in that cell and the matrix maps them
     /// into the top cell; without it they are top-cell coordinates already.
     fn entry(&mut self, cn: &mut [f64; 6]) -> Result<Option<&'a str>> {
@@ -271,16 +272,17 @@ impl<'a> Src<'a> {
     }
 }
 
-/// The identity `CN` transform `[m11, m12, m21, m22, dx, dy]`.
+/// The identity `CN` transform `[m11, m21, m12, m22, dx, dy]`.
 const TOP: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// Calibre RVE-compatible ASCII subset after the `<cell> <precision>` header:
 /// per rule `<name>`, `<count> <orig_count> <comment_lines> [...]`, exactly
 /// `<comment_lines>` description lines, then `<count>` `p` / `e` results.
 fn rve(src: &mut Src, cell: &str, precision: f64) -> Result<DrcReport> {
+    // Calibre RVE writes the 2x2 matrix column-major (`m11 m21 m12 m22 dx dy`):
     // x' = (m11 x + m12 y + dx) / precision, y' = (m21 x + m22 y + dy) / precision
     let top = |m: [f64; 6], x: f64, y: f64| {
-        let [m11, m12, m21, m22, dx, dy] = m;
+        let [m11, m21, m12, m22, dx, dy] = m;
         Point::new(
             (m11 * x + m12 * y + dx) / precision,
             (m21 * x + m22 * y + dy) / precision,

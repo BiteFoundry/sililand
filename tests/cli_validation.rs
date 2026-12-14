@@ -762,3 +762,183 @@ fn sta_export_refuses_pnr_mode_and_invalid_inputs_before_writing() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+const ALU_OAS: &str = "fixtures/synopsys/alu_top.oas";
+const ALU_DRC: &str = "fixtures/synopsys/alu_drc.rve";
+const MINI_MAP: &str = "fixtures/synopsys/mini_pdk.map";
+const FC_TCL: &str = "fixtures/synopsys/fc_flow.tcl";
+
+#[test]
+fn oasis_opens_exports_and_protects_source_from_overwrite() {
+    let dir = tmp("s4_oasis_cli");
+
+    // Default open, `layout`, and `export` auto-detect both `.oas` and `.OASIS`.
+    let upper = dir.join("chip.OASIS");
+    fs::copy(root().join(ALU_OAS), &upper).unwrap();
+    for path in [ALU_OAS, s(&upper)] {
+        reaches_the_viewer(&[path], None);
+        reaches_the_viewer(&["layout", path, "--layer-map", MINI_MAP], None);
+    }
+
+    let svg = dir.join("alu_oasis.svg");
+    let out = sililand(
+        &["export", s(&upper), "--layer-map", MINI_MAP, "-o", s(&svg)],
+        None,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.starts_with("Exported alu_top to "), "{stdout}");
+    assert!(fs::read_to_string(&svg).unwrap().starts_with("<svg"));
+
+    // `-o *.oas` / `-o *.OASIS` MUST be refused before File::create so source OASIS is untouched.
+    let kept_bytes = fs::read(&upper).unwrap();
+    let new_oas = dir.join("should_not_exist.oas");
+    for out_path in [&upper, &new_oas] {
+        let err = refused(&["export", s(&upper), "-o", s(out_path)], None);
+        assert!(err.contains("exporting to OASIS"), "{err}");
+    }
+    assert!(!new_oas.exists());
+    assert_eq!(fs::read(&upper).unwrap(), kept_bytes);
+
+    // Verilog-only flags are rejected on `.oas` just like `.gds`/`.def`.
+    for (args, flag) in [
+        (vec![ALU_OAS, "--lib", MINI_LIB], "--lib"),
+        (vec![ALU_OAS, "--show-pg"], "--show-pg"),
+        (vec![ALU_OAS, "--watch"], "--watch"),
+        (vec!["pnr", ALU_OAS], "sililand pnr"),
+    ] {
+        let err = refused(&args, None);
+        assert!(
+            err.contains(flag) && err.contains("GDSII/DEF/OASIS"),
+            "{err}"
+        );
+    }
+    let err = export_refused(&[ALU_OAS, "--mode", "pnr"], &dir, "oas_pnr");
+    assert!(
+        err.contains("--mode pnr") && err.contains("GDSII/DEF/OASIS"),
+        "{err}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn drc_flag_help_placement_and_refusals() {
+    for (args, expected) in [
+        (&["--help"][..], 0usize),
+        (&["schematic", "--help"], 0),
+        (&["pnr", "--help"], 0),
+        (&["flow", "--help"], 0),
+        (&["layout", "--help"], 1),
+        (&["export", "--help"], 1),
+    ] {
+        let out = sililand(args, None);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let help = String::from_utf8_lossy(&out.stdout);
+        let count = help
+            .lines()
+            .filter(|l| l.trim_start().starts_with("--drc "))
+            .count();
+        assert_eq!(count, expected, "{args:?}: {help}");
+    }
+
+    let dir = tmp("s4_drc_cli");
+
+    // Valid `--drc` works on `layout` (DEF and OASIS) and `export`.
+    reaches_the_viewer(
+        &["layout", ALU_OAS, "--layer-map", MINI_MAP, "--drc", ALU_DRC],
+        None,
+    );
+    reaches_the_viewer(&["layout", DEF, "--lef", LEF, "--drc", ALU_DRC], None);
+
+    let svg = dir.join("alu_drc.svg");
+    let out = sililand(
+        &[
+            "export",
+            ALU_OAS,
+            "--layer-map",
+            MINI_MAP,
+            "--drc",
+            ALU_DRC,
+            "-o",
+            s(&svg),
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg_text = fs::read_to_string(&svg).unwrap();
+    assert!(svg_text.contains("id=\"layer-drc\""), "missing DRC group");
+    assert!(
+        svg_text.contains("200.000,-240.000 260.000,-240.000")
+            && svg_text.contains("260.000,-241.000 200.000,-241.000"),
+        "expected M1.S.1 edge marker coordinates in SVG"
+    );
+
+    // RTL / Yosys JSON `--drc` and malformed `--drc` are refused before File::create.
+    let err = export_refused(&[ALU_VG, "--drc", ALU_DRC], &dir, "rtl_drc");
+    assert!(
+        err.contains("--drc does not apply to Verilog or Yosys JSON input"),
+        "{err}"
+    );
+    let err = export_refused(&[YOSYS_ALU, "--drc", ALU_DRC], &dir, "json_drc");
+    assert!(
+        err.contains("--drc does not apply to Verilog or Yosys JSON input"),
+        "{err}"
+    );
+    let bad_drc = dir.join("broken.rve");
+    fs::write(&bad_drc, "alu_top 1000\nM1.S.1\n1 1 0\ne 1 2\n100 200\n").unwrap();
+    let err = export_refused(&[ALU_OAS, "--drc", s(&bad_drc)], &dir, "bad_drc");
+    assert!(err.contains("broken.rve"), "{err}");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn synopsys_flow_tool_aliases_and_refusals() {
+    let dir = tmp("s4_flow_cli");
+    let empty_bin = dir.join("empty_bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+
+    for (flag_val, expected_exe) in [
+        ("fc_shell", "fc_shell"),
+        ("fc-shell", "fc_shell"),
+        ("synopsys", "fc_shell"),
+        ("icc2_shell", "icc2_shell"),
+        ("icc2-shell", "icc2_shell"),
+        ("dc_shell", "dc_shell"),
+        ("dc-shell", "dc_shell"),
+    ] {
+        let run = dir.join(format!("run_{flag_val}"));
+        let err = refused(
+            &["flow", "--tool", flag_val, FC_TCL, "--run-dir", s(&run)],
+            Some(&empty_bin),
+        );
+        assert!(
+            err.contains(&format!("`{expected_exe}` was not found on PATH")),
+            "{flag_val}: {err}"
+        );
+    }
+
+    // Non-.tcl input with Synopsys tool is refused before creating --run-dir.
+    let run = dir.join("run_bad_input");
+    let err = refused(
+        &["flow", "--tool", "fc_shell", ALU, "--run-dir", s(&run)],
+        Some(&empty_bin),
+    );
+    assert!(err.contains("fc_shell cannot run"), "{err}");
+    assert!(!run.exists());
+
+    fs::remove_dir_all(&dir).unwrap();
+}

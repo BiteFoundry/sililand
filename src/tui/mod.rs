@@ -35,7 +35,7 @@ pub use search::{Search, SearchHit};
 pub use sta_state::StaState;
 
 use crate::ir::{Design, Diagnostic};
-use crate::phys::{CrossProbeMap, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
+use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
@@ -81,6 +81,8 @@ pub struct ViewerOptions {
     pub sta: Option<StaBundle>,
     /// Optional per-net SPEF parasitics, drawn as the RC heatmap (`w`).
     pub spef: Option<SpefSummary>,
+    /// Optional ASCII DRC violation report, drawn on `LayerId::DRC_MARKERS` (`V`, `(` / `)`).
+    pub drc: Option<DrcReport>,
 }
 
 impl LoadConfig {

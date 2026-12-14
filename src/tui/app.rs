@@ -347,6 +347,9 @@ impl App {
         if let Some(spef) = opts.spef {
             self.set_spef(spef);
         }
+        if let Some(drc) = opts.drc {
+            self.set_drc(drc);
+        }
     }
 
     /// Attaches a SPEF summary (`--spef`) to the viewer and shows its RC

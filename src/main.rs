@@ -11,8 +11,9 @@ use sililand::ir::{Design, HierarchyPath};
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
-    load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_gds,
-    load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef, load_spef,
+    load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc, load_gds,
+    load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef, load_oasis,
+    load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack, load_spef,
     spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
@@ -71,11 +72,11 @@ enum Command {
     Schematic(ViewArgs),
     /// Place and route the top module and watch it live
     Pnr(PnrArgs),
-    /// Open a GDSII or DEF/LEF layout, alone or beside its RTL in a Split view
+    /// Open a GDSII, OASIS or DEF/LEF layout, alone or beside its RTL in a Split view
     Layout(LayoutArgs),
-    /// Run LibreLane or OpenROAD in the background and watch each stage's layout live
+    /// Run LibreLane, OpenROAD or a Synopsys Tcl shell in the background and watch each stage's layout live
     Flow(FlowArgs),
-    /// Export the schematic, the P&R layout (SVG or `.def`) or a GDSII/DEF layout to SVG
+    /// Export the schematic, the P&R layout (SVG or `.def`) or a GDSII/DEF/OASIS layout to SVG
     Export {
         #[command(flatten)]
         load: LoadConfig,
@@ -91,7 +92,7 @@ enum Command {
         seed: u64,
         #[command(flatten)]
         pdk: PdkArgs,
-        /// Layers of a GDSII/DEF layout to export (all by default)
+        /// Layers of a GDSII/DEF/OASIS layout to export (all by default)
         #[arg(long, value_name = "L1,L2,...", value_delimiter = ',')]
         layers: Vec<String>,
         /// Show standard-cell power/ground (pg_pin) pins and wires in Schematic view
@@ -102,19 +103,22 @@ enum Command {
         /// StarRC / IEEE 1481 SPEF parasitic RC file for RC heatmap overlay
         #[arg(long, value_name = "FILE")]
         spef: Option<PathBuf>,
+        /// ASCII DRC violation report (Calibre RVE subset or rule-box text) for physical SVG overlay
+        #[arg(long, value_name = "FILE")]
+        drc: Option<PathBuf>,
     },
 }
 
 #[derive(Debug, Args)]
 struct LayoutArgs {
-    /// GDSII (.gds, .gds2, .gdsii) or DEF layout
+    /// GDSII (.gds, .gds2, .gdsii), OASIS (.oas, .oasis) or DEF layout
     #[arg(value_name = "FILE")]
     file: PathBuf,
 
     #[command(flatten)]
     rtl: RtlArgs,
 
-    /// Top cell of a GDSII layout
+    /// Top cell of a GDSII/OASIS layout
     #[arg(long, value_name = "CELL")]
     top: Option<String>,
 
@@ -128,6 +132,10 @@ struct LayoutArgs {
     #[arg(long, value_name = "FILE")]
     spef: Option<PathBuf>,
 
+    /// ASCII DRC violation report (Calibre RVE subset or rule-box text) for DRC overlay
+    #[arg(long, value_name = "FILE")]
+    drc: Option<PathBuf>,
+
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
     surface: SurfaceArg,
@@ -135,7 +143,7 @@ struct LayoutArgs {
 
 #[derive(Debug, Args)]
 struct FlowArgs {
-    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv, .vg files or directories), or one OpenROAD .tcl script
+    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv, .vg files or directories), or one Tcl script (.tcl)
     #[arg(value_name = "INPUT", required = true)]
     inputs: Vec<PathBuf>,
 
@@ -143,7 +151,7 @@ struct FlowArgs {
     #[arg(long, value_enum, default_value_t = ToolArg::Auto)]
     tool: ToolArg,
 
-    /// New or empty directory for the run (OpenROAD scripts see it as $SILILAND_RUN_DIR)
+    /// New or empty directory for the run (Tcl scripts see it as $SILILAND_RUN_DIR)
     #[arg(long, value_name = "DIR")]
     run_dir: Option<PathBuf>,
 
@@ -161,7 +169,7 @@ struct FlowArgs {
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
     surface: SurfaceArg,
 
-    /// Extra arguments forwarded to LibreLane after `--` (e.g. `-- --dockerized --pdk sky130B`)
+    /// Extra arguments forwarded to LibreLane or Synopsys shells after `--` (e.g. `-- --dockerized --pdk sky130B`)
     #[arg(last = true, value_name = "ARG")]
     extra_args: Vec<String>,
 }
@@ -294,6 +302,12 @@ enum ToolArg {
     Auto,
     Librelane,
     Openroad,
+    #[value(name = "fc_shell", alias = "fc-shell", alias = "synopsys")]
+    FcShell,
+    #[value(name = "icc2_shell", alias = "icc2-shell")]
+    Icc2Shell,
+    #[value(name = "dc_shell", alias = "dc-shell")]
+    DcShell,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -366,8 +380,18 @@ fn main() -> Result<()> {
             show_pg,
             sta,
             spef,
+            drc,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
+            let oasis_out = output
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"));
+            if oasis_out {
+                bail!(
+                    "exporting to OASIS (-o {}) is not supported; sililand exports physical layouts to SVG (use -o <file>.svg)",
+                    output.display()
+                );
+            }
             let layout = layout_file(&load);
             let def_out = output
                 .extension()
@@ -387,8 +411,9 @@ fn main() -> Result<()> {
                             ("--layers", !layers.is_empty()),
                             ("--lef", !pdk.lef.is_empty()),
                             ("--layer-map", pdk.layer_map.is_some()),
+                            ("--drc", drc.is_some()),
                         ],
-                        "to Verilog or Yosys JSON input, only to a GDSII/DEF layout",
+                        "to Verilog or Yosys JSON input, only to a GDSII/DEF/OASIS layout",
                     )?;
                     if def_out && !matches!(mode, ModeArg::Pnr) {
                         bail!("exporting to .def requires --mode pnr");
@@ -410,6 +435,7 @@ fn main() -> Result<()> {
                 // Export walks every shape, so it skips the viewport spatial indices.
                 let sta_bundle = sta.load()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
+                let drc_report = drc.as_deref().map(load_drc).transpose()?;
                 let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 let mut scene = phys.export_scene(filter)?;
@@ -431,6 +457,9 @@ fn main() -> Result<()> {
                             true,
                         );
                     }
+                }
+                if let Some(drc) = &drc_report {
+                    drc.append_to_scene(&mut scene, None, None);
                 }
                 (scene, String::new())
             } else {
@@ -547,6 +576,7 @@ fn open(view: ViewArgs) -> Result<()> {
                 show_pg: false,
                 sta,
                 spef,
+                drc: None,
             },
         );
     }
@@ -562,6 +592,7 @@ fn open(view: ViewArgs) -> Result<()> {
             show_pg: view.show_pg,
             sta,
             spef,
+            drc: None,
         },
     )
 }
@@ -574,11 +605,12 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         pdk,
         sta,
         spef,
+        drc,
         surface,
     } = args;
     if !is_layout(&file) {
         bail!(
-            "{0} is not a layout: `sililand layout` opens GDSII (.gds, .gds2, .gdsii) or DEF (.def) files; open Verilog or a Yosys netlist with `sililand {0}`",
+            "{0} is not a layout: `sililand layout` opens GDSII (.gds, .gds2, .gdsii), OASIS (.oas, .oasis) or DEF (.def) files; open Verilog or a Yosys netlist with `sililand {0}`",
             file.display()
         );
     }
@@ -591,6 +623,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     let show_pg = rtl.show_pg;
     let sta = sta.load()?;
     let spef = spef.as_deref().map(load_spef).transpose()?;
+    let drc = drc.as_deref().map(load_drc).transpose()?;
     let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
     let rtl = if rtl.rtl.is_empty() {
         None
@@ -602,7 +635,17 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout_with_options(phys, rtl, surface, ViewerOptions { show_pg, sta, spef })
+    tui::run_layout_with_options(
+        phys,
+        rtl,
+        surface,
+        ViewerOptions {
+            show_pg,
+            sta,
+            spef,
+            drc,
+        },
+    )
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
@@ -641,6 +684,9 @@ fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
         ToolArg::Auto => input.tool(),
         ToolArg::Librelane => FlowTool::LibreLane,
         ToolArg::Openroad => FlowTool::OpenRoad,
+        ToolArg::FcShell => FlowTool::FcShell,
+        ToolArg::Icc2Shell => FlowTool::Icc2Shell,
+        ToolArg::DcShell => FlowTool::DcShell,
     };
     let sources = match input {
         FlowInput::Rtl(files) => Some(files),
@@ -732,21 +778,21 @@ fn verilog_options(load: &LoadConfig) -> [(&'static str, bool); 4] {
 
 fn not_verilog(file: &Path) -> String {
     format!(
-        "to the layout {}, which is read as GDSII/DEF, not Verilog",
+        "to the layout {}, which is read as GDSII/DEF/OASIS, not Verilog",
         file.display()
     )
 }
 
-/// A GDSII (`.gds`, `.gds2`, `.gdsii`) or DEF file, by its extension in any case.
+/// A GDSII (`.gds`, `.gds2`, `.gdsii`), OASIS (`.oas`, `.oasis`) or DEF file, by extension in any case.
 fn is_layout(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        ["gds", "gds2", "gdsii", "def"]
+        ["gds", "gds2", "gdsii", "oas", "oasis", "def"]
             .iter()
             .any(|x| e.eq_ignore_ascii_case(x))
     })
 }
 
-/// The single GDSII or DEF input, opened as a physical layout.
+/// The single GDSII, OASIS or DEF input, opened as a physical layout.
 fn layout_file(load: &LoadConfig) -> Option<&Path> {
     match load.paths.as_slice() {
         [path] if is_layout(path) => Some(path),
@@ -754,8 +800,8 @@ fn layout_file(load: &LoadConfig) -> Option<&Path> {
     }
 }
 
-/// Reads a DEF layout with its LEF libraries, or a GDSII layout; `index`
-/// builds the spatial indices that viewport queries need.
+/// Reads a DEF layout with its LEF libraries, an OASIS layout, or a GDSII layout;
+/// `index` builds the spatial indices that viewport queries need.
 fn load_layout(
     file: &Path,
     pdk: &PdkArgs,
@@ -779,6 +825,16 @@ fn load_layout(
             (Some(s), false) => load_def_unindexed_with_stack(file, lib.as_ref(), s),
             (None, true) => load_def(file, lib.as_ref(), pdk),
             (None, false) => load_def_unindexed(file, lib.as_ref(), pdk),
+        }
+    } else if file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"))
+    {
+        match (stack.as_ref(), index) {
+            (Some(s), true) => load_oasis_with_stack(file, top, s),
+            (Some(s), false) => load_oasis_unindexed_with_stack(file, top, s),
+            (None, true) => load_oasis(file, top, pdk),
+            (None, false) => load_oasis_unindexed(file, top, pdk),
         }
     } else {
         match (stack.as_ref(), index) {

@@ -1,6 +1,6 @@
 # sililand
 
-**Silicon + Land** — a terminal EDA schematic, built-in mini P&R, and physical IC layout (`GDSII` / `DEF` / `LEF`) viewer in pure Rust (`unsafe_code = "forbid"`).
+**Silicon + Land** — a terminal EDA schematic, built-in mini P&R, and physical IC layout (`GDSII` / `OASIS` / `DEF` / `LEF`) viewer in pure Rust (`unsafe_code = "forbid"` in `sililand`; OASIS `C-BLOCK` DEFLATE uses `flate2`'s pure-Rust `miniz_oxide` backend for static `musl` / AlmaLinux 8 builds).
 
 Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand` renders schematics, gate netlists, live place-and-route runs, and 100k+ polygon physical layouts through one layered 2D `Scene` pipeline onto Box-Drawing, Braille, Half-Block, Kitty/Sixel terminal graphics, layered/plotter SVG, and DEF 5.8.
 
@@ -10,9 +10,9 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse and graphics lifecycle cleanup), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
-- **High-Speed Physical Layout Viewer (`GDSII` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF`)**: Pure-Rust streaming GDSII reader (`.gds`, `.gds2`, `.gdsii`), zero-copy LEF/DEF 5.8 parser (`VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations), lazy hierarchical `SREF`/`AREF` traversal with per-layer `FlatBvh` spatial index and LOD, built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
+- **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`) and SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25) readers, zero-copy LEF/DEF 5.8 parser (`VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations), lazy hierarchical `SREF`/`AREF` traversal with per-layer `FlatBvh` spatial index and LOD, built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
 - **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout` and `Schematic | P&R` views (`v`) with shared selection, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
-- **Background LibreLane & OpenROAD Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots into the TUI live (`sililand flow`, including Verilog directory inputs) with `[`/`]` stage stepping, bounded stage memory with async reload, and clean process-group / Windows job-tree teardown on exit.
+- **Background LibreLane, OpenROAD & Synopsys Tcl Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots (`.def`, `.gds`/`.gds2`/`.gdsii`, `.oas`/`.oasis`) into the TUI live (`sililand flow --tool auto|librelane|openroad|fc_shell|icc2_shell|dc_shell`, including Verilog directory inputs) with `[`/`]` stage stepping, bounded stage memory with async reload, and clean process-group / Windows job-tree teardown on exit.
 
 ## Previews
 
@@ -89,8 +89,9 @@ sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcel
 # 3. Built-in mini P&R with live placement & 3-layer A* routing animation
 sililand pnr fixtures/verilog/02_alu_hier.v --animate --seed 42
 
-# 4. Physical GDSII (.gds / .gds2 / .gdsii) or DEF+LEF layout viewer
+# 4. Physical GDSII (.gds / .gds2 / .gdsii), OASIS (.oas / .oasis) or DEF+LEF layout viewer
 sililand fixtures/layout/sample_chip.gds
+sililand fixtures/synopsys/alu_top.oas
 sililand layout fixtures/layout/alu_sky130.def \
   --lef fixtures/layout/alu_sky130.lef \
   --pdk sky130 \
@@ -109,13 +110,50 @@ sililand export fixtures/yosys/01_alu_gates.json --theme plotter -o alu_plotter.
 sililand export fixtures/verilog/02_alu_hier.v --mode pnr -o alu_pnr.svg
 sililand export fixtures/verilog/02_alu_hier.v --mode pnr -o alu_pnr.def
 sililand export fixtures/layout/sample_chip.gds --layers met1,via -o chip_m1.svg
+sililand export fixtures/synopsys/alu_top.oas --layer-map fixtures/synopsys/mini_pdk.map \
+  --drc fixtures/synopsys/alu_drc.rve -o alu_tapeout_drc.svg
 ```
 
-Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF file, `--layers`/`--lef`/`--layer-map` on RTL export, `--timing`/`--sdc`/`--sdf`/`--show-pg` on `export --mode pnr`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf` auxiliary files.
+Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--show-pg` on `export --mode pnr`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.rve` auxiliary files.
+
+### ASIC Learning Lab (`fixtures/synopsys/`)
+
+`fixtures/synopsys/` bundles a complete 12-file educational ASIC flow around `alu_top` (sharing `fixtures/layout/alu_sky130.lef`) so learners can trace **Synthesis → STA → Parasitic RC → P&R → OASIS Tapeout → DRC** side by side with zero external tools:
+
+| Stage | Bundled Files |
+|---|---|
+| Synthesis & Liberty (S1) | `mini_stdcell.lib`, `alu_syn.vg` |
+| Timing & Constraints (S2) | `alu.sdc`, `alu_timing.rpt`, `alu.sdf` |
+| Physical PDK, DEF & RC (S3) | `mini_pdk.tf`, `mini_pdk.map`, `alu_icc2.def`, `alu.spef` (+ `fixtures/layout/alu_sky130.lef`) |
+| Tapeout, DRC & Tcl Flow (S4) | `alu_top.oas`, `alu_drc.rve`, `fc_flow.tcl` |
+
+```bash
+# A. Full-stack Split View: gate netlist + Liberty PG + STA/SDC/SDF + SPEF RC + DEF/TF + DRC
+sililand layout fixtures/synopsys/alu_icc2.def \
+  --lef fixtures/layout/alu_sky130.lef \
+  --layer-map fixtures/synopsys/mini_pdk.tf \
+  --rtl fixtures/synopsys/alu_syn.vg \
+  --lib fixtures/synopsys/mini_stdcell.lib --show-pg \
+  --timing fixtures/synopsys/alu_timing.rpt \
+  --sdc fixtures/synopsys/alu.sdc \
+  --sdf fixtures/synopsys/alu.sdf \
+  --spef fixtures/synopsys/alu.spef \
+  --drc fixtures/synopsys/alu_drc.rve
+
+# B. Tapeout OASIS + Milkyway `.map` + Calibre RVE ASCII DRC (interactive & SVG export)
+sililand layout fixtures/synopsys/alu_top.oas \
+  --layer-map fixtures/synopsys/mini_pdk.map \
+  --drc fixtures/synopsys/alu_drc.rve
+sililand export fixtures/synopsys/alu_top.oas \
+  --layer-map fixtures/synopsys/mini_pdk.map \
+  --drc fixtures/synopsys/alu_drc.rve -o alu_top_drc.svg
+```
+
+Inside the viewer, toggle PG pins (`P`), cycle STA critical paths (`t`, `{`/`}`), overlay SDC clocks (`x`), toggle SPEF RC heatmaps (`w`), and step through DRC violations (`V`, `(`/`)` — pressing `)` in Split view shifts focus to the physical pane, centers the violation while keeping zoom, and lets `z` undo or `e` export the physical SVG).
 
 ### Background Flow Runner (`sililand flow`)
 
-When `librelane` or `openroad` is installed on `PATH`, `sililand flow` runs it in the background and streams completed stages (`Floorplan → Place → CTS → Route → GDS`) into the viewer:
+When `librelane`, `openroad`, or a licensed Synopsys Tcl shell (`fc_shell`, `icc2_shell`, `dc_shell`) is installed on `PATH`, `sililand flow` runs it in the background and streams completed stages (`Floorplan → Place → CTS → Route → GDS`) into the viewer:
 
 ```bash
 # LibreLane from an existing config (unique run tag; never overwrites prior runs)
@@ -127,13 +165,19 @@ sililand flow fixtures/verilog/03_uart_multi -I fixtures/verilog/03_uart_multi/i
 
 # OpenROAD Tcl script (preserves caller working directory; passes $SILILAND_RUN_DIR)
 sililand flow scripts/pnr.tcl --run-dir ./or_run --lef cells.lef --rtl rtl/*.v --rtl-top alu_top
+
+# Synopsys Fusion Compiler / ICC2 / Design Compiler Tcl shell (requires licensed shell + NDM libs)
+sililand flow --tool fc_shell fixtures/synopsys/fc_flow.tcl --layer-map fixtures/synopsys/mini_pdk.map
+sililand flow --tool icc2_shell fixtures/synopsys/fc_flow.tcl -- -output_log_file alu.log
 ```
 
 Notes:
-- `--pdk` selects `sililand`'s display palette (`sky130` by default, `sg13g2`, `generic`). When explicitly passed to `sililand flow` for LibreLane, `--pdk sky130` also forwards `--pdk sky130A` and `--pdk sg13g2` forwards `--pdk ihp-sg13g2`; when omitted, LibreLane's PDK comes from the design config, trailing `-- <args>`, or environment. Use `--layer-map <file.toml>` to override display colors and GDS/DEF layer mappings.
+- `--pdk` selects `sililand`'s display palette (`sky130` by default, `sg13g2`, `generic`). When explicitly passed to `sililand flow` for LibreLane, `--pdk sky130` also forwards `--pdk sky130A` and `--pdk sg13g2` forwards `--pdk ihp-sg13g2`; when omitted, LibreLane's PDK comes from the design config, trailing `-- <args>`, or environment. Use `--layer-map <file.toml|.tf|.map>` to override display colors and GDS/OASIS/DEF layer mappings.
+- `--tool` accepts `auto` (`.tcl` → `openroad`, else `librelane`), `librelane`, `openroad`, `fc_shell` (aliases `fc-shell`, `synopsys`), `icc2_shell` (`icc2-shell`), and `dc_shell` (`dc-shell`). Synopsys shells run `[extra_args..., "-f", script]` with `$SILILAND_RUN_DIR`; LibreLane-only flags/container diagnostics never interfere with Synopsys extra args.
+- `fixtures/synopsys/fc_flow.tcl` is an educational reference template illustrating `$::env(SILILAND_RUN_DIR)` and atomic `.tmp` → `file rename -force` publishing; running it live requires an installed, licensed Synopsys shell and site NDM cell libraries.
 - `--rtl`, `-I`, `-D`, `--yosys`, and `--rtl-top` configure the Split view's RTL (in `flow`, Verilog inputs double as the Split view's RTL unless `--rtl` is given; `--top` sets LibreLane's `DESIGN_NAME` for Verilog inputs).
 - `--run-dir` must be a new or empty directory so earlier results are never deleted or mixed into a new run.
-- For OpenROAD Tcl scripts, publish each stage atomically into `$::env(SILILAND_RUN_DIR)` as `floorplan.def`, `place.def`, `cts.def`, `route.def` (or `*.gds` / `*.gds2` / `*.gdsii`) so `sililand` only loads completed files:
+- For OpenROAD and Synopsys Tcl scripts, publish each stage atomically into `$::env(SILILAND_RUN_DIR)` as `floorplan.def`, `place.def`, `cts.def`, `route.def`, and `*.gds` / `*.gds2` / `*.gdsii` / `*.oas` / `*.oasis` (both GDSII and OASIS stream-outs occupy the final `GDS` slot — check the Inspector panel for the exact loaded file name/extension):
 
 ```tcl
 proc publish_stage {name} {
@@ -185,6 +229,8 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `{` / `}` | STA: previous / next timing path |
 | `x` | STA: toggle SDC clock domain overlay |
 | `w` | Toggle SPEF parasitic RC heatmap |
+| `V` | Layout: toggle DRC violation overlay |
+| `( / )` | Layout: prev / next DRC violation |
 | `e` | Save current view as `<module>.svg` |
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
@@ -231,15 +277,15 @@ Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>()
 ## Architecture
 
 ```text
-Verilog/SV (sv-parser) ──┐
-Yosys JSON / --yosys  ───┼──▶ ir::Design ──┬──▶ schematic/ ──┐
-                         │                 └──▶ pnr/ ────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-GDSII (pure-Rust) /   ───┴──▶ phys/ (FlatBvh + LOD + flow) ──┘                 └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
-DEF+LEF (zero-copy)           ▲  └─ CrossProbeMap ◀──▶ DesignRef
-                              └── pnr::export_def / to_physical_layout
+Verilog/SV/VG + Liberty (.lib) ──┐
+Yosys JSON / --yosys           ──┼──▶ ir::Design ──┬──▶ schematic/ ──┐
+STA (.rpt/.sdc/.sdf) + SPEF    ──┤                 └──▶ pnr/ ────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
+GDSII / OASIS / DEF+LEF + DRC  ──┴──▶ phys/ (FlatBvh + LOD + flow) ──┘                 └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
+                                       ▲  └─ CrossProbeMap ◀──▶ DesignRef
+                                       └── pnr::export_def / to_physical_layout
 ```
 
-Rust library + binary crate (`sililand`, 19 integration test targets + 1 Criterion benchmark suite), `unsafe_code = "forbid"`, verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`.
+Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`.
 
 > **Library API note**: `RenderSurface::render` now takes an explicit `FrameContext { scene_gen, obscured }` (replacing `set_scene_generation`/`set_overlay_obscured`), and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`).
 

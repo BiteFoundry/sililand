@@ -154,12 +154,12 @@ struct Src<R> {
 
 impl<R: Read> Src<R> {
     fn byte(&mut self) -> Result<u8> {
-        if let Some((bytes, at, _)) = &mut self.block {
+        if let Some((bytes, at, start)) = &mut self.block {
             if let Some(&b) = bytes.get(*at) {
                 *at += 1;
                 return Ok(b);
             }
-            self.block = None;
+            bail!("truncated record at end of C-BLOCK at byte {start}");
         }
         let mut b = [0];
         self.file.read_exact(&mut b).map_err(|e| match e.kind() {
