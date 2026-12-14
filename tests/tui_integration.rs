@@ -117,12 +117,13 @@ impl Harness {
         let r = DesignRef::Instance(self.app.module_id(), inst.id);
         let item = self
             .app
+            .left
             .scene
             .items
             .iter()
             .find(|i| i.design_ref == Some(r) && i.layer == LayerId::BLOCKS)
             .unwrap();
-        let (sx, sy) = self.app.camera.world_to_screen(item.bounds().center());
+        let (sx, sy) = self.app.left.camera.world_to_screen(item.bounds().center());
         let canvas = self.app.canvas();
         self.mouse(
             MouseEventKind::Down(MouseButton::Left),
@@ -258,7 +259,7 @@ fn rv32i_mini_phase1_dod() {
         "{screen}"
     );
     assert!(screen.contains("Module rv32i_top"), "{screen}");
-    let fitted = h.app.camera;
+    let fitted = h.app.left.camera;
 
     // BlackBox instances do not open.
     h.click_instance("u_imem");
@@ -296,7 +297,7 @@ fn rv32i_mini_phase1_dod() {
     h.key(KeyCode::Backspace);
     assert_eq!(h.app.breadcrumb(), "rv32i_top");
     assert_eq!(h.app.selected, Some(u_core));
-    assert_eq!(h.app.camera, fitted);
+    assert_eq!(h.app.left.camera, fitted);
 
     // 3. Search a net by name; it is selected and drawn highlighted.
     h.key(KeyCode::Esc);
@@ -335,49 +336,49 @@ fn rv32i_mini_phase1_dod() {
     assert!(h.highlighted_cells() > 0);
     h.key(KeyCode::Char('u'));
     h.key(KeyCode::Char('f'));
-    assert_eq!(h.app.camera, fitted);
+    assert_eq!(h.app.left.camera, fitted);
 
     // 4. Pan, zoom, fit, layers, help, export, quit.
-    let before = h.app.camera;
+    let before = h.app.left.camera;
     h.key(KeyCode::Char('k'));
-    let up = before.offset_y - h.app.camera.offset_y;
+    let up = before.offset_y - h.app.left.camera.offset_y;
     assert!(
-        up > 0.0 && h.app.camera.offset_x == before.offset_x,
+        up > 0.0 && h.app.left.camera.offset_x == before.offset_x,
         "k pans up"
     );
     h.key(KeyCode::Char('j'));
-    assert_eq!(h.app.camera, before);
+    assert_eq!(h.app.left.camera, before);
     h.key(KeyCode::Char('h'));
-    assert!(h.app.camera.offset_x < before.offset_x);
+    assert!(h.app.left.camera.offset_x < before.offset_x);
     h.key(KeyCode::Char('l'));
     h.key(KeyCode::Char('K'));
-    assert!((before.offset_y - h.app.camera.offset_y - 3.0 * up).abs() < 1e-9);
+    assert!((before.offset_y - h.app.left.camera.offset_y - 3.0 * up).abs() < 1e-9);
     h.key(KeyCode::Up);
-    assert!((before.offset_y - h.app.camera.offset_y - 4.0 * up).abs() < 1e-9);
+    assert!((before.offset_y - h.app.left.camera.offset_y - 4.0 * up).abs() < 1e-9);
 
-    let z = h.app.camera.zoom;
+    let z = h.app.left.camera.zoom;
     h.key(KeyCode::Char('+'));
-    assert!(h.app.camera.zoom > z);
+    assert!(h.app.left.camera.zoom > z);
     h.key(KeyCode::Char('-'));
     h.key(KeyCode::Char('-'));
-    assert!(h.app.camera.zoom < z);
+    assert!(h.app.left.camera.zoom < z);
     let canvas = h.app.canvas();
     h.mouse(MouseEventKind::ScrollUp, canvas.x + 5, canvas.y + 5);
     h.mouse(MouseEventKind::ScrollUp, canvas.x + 5, canvas.y + 5);
-    assert!(h.app.camera.zoom > z);
+    assert!(h.app.left.camera.zoom > z);
     h.mouse(
         MouseEventKind::Down(MouseButton::Left),
         canvas.x + 1,
         canvas.y + 1,
     );
-    let dragged_from = h.app.camera;
+    let dragged_from = h.app.left.camera;
     h.mouse(
         MouseEventKind::Drag(MouseButton::Left),
         canvas.x + 11,
         canvas.y + 1,
     );
     assert!(
-        h.app.camera.offset_x < dragged_from.offset_x,
+        h.app.left.camera.offset_x < dragged_from.offset_x,
         "dragging right pans left"
     );
     h.mouse(
@@ -386,16 +387,16 @@ fn rv32i_mini_phase1_dod() {
         canvas.y + 1,
     );
     let screen = h.key(KeyCode::Char('f'));
-    assert_eq!(h.app.camera, fitted);
+    assert_eq!(h.app.left.camera, fitted);
     assert!(screen.contains(&format!("Zoom: {:.0}%", fitted.zoom * 100.0)));
 
     let with_blocks = h.canvas_text();
     let screen = h.key(KeyCode::Char('1'));
-    assert!(!h.app.scene.layers[0].visible);
+    assert!(!h.app.left.scene.layers[0].visible);
     assert!(screen.contains("[1]□ Blocks"), "{screen}");
     assert_ne!(h.canvas_text(), with_blocks);
     h.key(KeyCode::Char('1'));
-    assert!(h.app.scene.layers[0].visible);
+    assert!(h.app.left.scene.layers[0].visible);
     assert_eq!(h.canvas_text(), with_blocks);
 
     let screen = h.key(KeyCode::Char('?'));
@@ -589,7 +590,7 @@ fn reloading_an_empty_design_keeps_the_view() {
     h.click_instance("u_core");
     h.key(KeyCode::Enter);
     let u_ex = h.click_instance("u_ex");
-    let (camera, canvas) = (h.app.camera, h.canvas_text());
+    let (camera, canvas) = (h.app.left.camera, h.canvas_text());
     h.app.reload(Ok(Design::default()));
     let screen = h.draw();
     assert!(
@@ -598,7 +599,7 @@ fn reloading_an_empty_design_keeps_the_view() {
     );
     assert_eq!(h.app.breadcrumb(), "rv32i_top > u_core");
     assert_eq!(h.app.selected, Some(u_ex));
-    assert_eq!(h.app.camera, camera);
+    assert_eq!(h.app.left.camera, camera);
     assert_eq!(h.canvas_text(), canvas);
 }
 
@@ -614,12 +615,12 @@ fn narrow_terminals_fold_the_side_columns_until_tab_reaches_them() {
     let mut h = Harness::new(parse("04_rv32i_mini", None));
     h.draw();
     let (zoom, centre) = (
-        h.app.camera.zoom,
-        view_centre(&h.app.camera, h.app.canvas()),
+        h.app.left.camera.zoom,
+        view_centre(&h.app.left.camera, h.app.canvas()),
     );
     let same_view = |h: &Harness| {
-        let (x, y) = view_centre(&h.app.camera, h.app.canvas());
-        h.app.camera.zoom == zoom && (x - centre.0).abs() < 1e-6 && (y - centre.1).abs() < 1e-6
+        let (x, y) = view_centre(&h.app.left.camera, h.app.canvas());
+        h.app.left.camera.zoom == zoom && (x - centre.0).abs() < 1e-6 && (y - centre.1).abs() < 1e-6
     };
     // Below 110 columns the side columns narrow; below 80 they fold away.
     h.term = Terminal::new(TestBackend::new(100, 30)).unwrap();

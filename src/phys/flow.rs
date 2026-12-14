@@ -24,7 +24,7 @@ use super::{
     LefLibrary, PdkPreset, PdkStack, PhysicalLayout, load_def, load_def_with_stack, load_gds,
     load_gds_with_stack, load_lef,
 };
-use crate::verilog::{ParseOptions, parse_verilog};
+use crate::verilog::{ParseOptions, collect_files, parse_verilog};
 
 /// How often the run directory is scanned when the watcher reports nothing.
 const FALLBACK_SCAN: Duration = Duration::from_secs(2);
@@ -57,10 +57,7 @@ impl FlowTool {
 
     /// OpenROAD for one `.tcl` script; LibreLane for a config file or Verilog sources.
     pub fn detect(inputs: &[PathBuf]) -> Result<Self> {
-        Ok(match Input::classify(inputs)? {
-            Input::Tcl(_) => FlowTool::OpenRoad,
-            Input::Config(_) | Input::Rtl(_) => FlowTool::LibreLane,
-        })
+        Ok(FlowInput::classify(inputs)?.tool())
     }
 }
 
@@ -90,7 +87,7 @@ impl FlowStage {
 #[derive(Debug, Clone)]
 pub struct FlowConfig {
     pub tool: FlowTool,
-    /// One `.tcl` script, one LibreLane config, or Verilog sources.
+    /// One `.tcl` script, one LibreLane config, or Verilog files or directories.
     pub inputs: Vec<PathBuf>,
     /// `DESIGN_NAME` for Verilog inputs; the parser's top module when `None`.
     pub top: Option<String>,
@@ -172,24 +169,44 @@ impl Drop for FlowHandle {
     }
 }
 
-enum Input {
+/// What a flow runs, from its inputs.
+pub enum FlowInput {
     Tcl(PathBuf),
     Config(PathBuf),
+    /// Verilog sources, each directory replaced by the sorted `.v`/`.sv`
+    /// files under it: the files LibreLane builds and the Split view shows.
     Rtl(Vec<PathBuf>),
 }
 
-impl Input {
-    fn classify(inputs: &[PathBuf]) -> Result<Self> {
+impl FlowInput {
+    /// Only directories are read, so inputs expanded once pass through as
+    /// they are.
+    pub fn classify(inputs: &[PathBuf]) -> Result<Self> {
         let all = |exts: &[&str]| inputs.iter().all(|p| exts.contains(&extension(p).as_str()));
+        let rtl = |p: &PathBuf| p.is_dir() || matches!(extension(p).as_str(), "v" | "sv");
         Ok(match inputs {
-            [one] if all(&["tcl"]) => Input::Tcl(one.clone()),
-            [one] if all(&["json", "yaml", "yml"]) => Input::Config(one.clone()),
-            [_, ..] if all(&["v", "sv"]) => Input::Rtl(inputs.to_vec()),
+            [one] if all(&["tcl"]) => FlowInput::Tcl(one.clone()),
+            [one] if all(&["json", "yaml", "yml"]) => FlowInput::Config(one.clone()),
+            [_, ..] if inputs.iter().all(rtl) => {
+                let files = collect_files(inputs)?;
+                if files.is_empty() {
+                    bail!("no Verilog sources (.v, .sv) in {}", names(inputs));
+                }
+                FlowInput::Rtl(files)
+            }
             _ => bail!(
-                "cannot run {}: flow takes one OpenROAD .tcl script, one LibreLane config (.json, .yaml, .yml) or Verilog sources (.v, .sv)",
+                "cannot run {}: flow takes one OpenROAD .tcl script, one LibreLane config (.json, .yaml, .yml) or Verilog sources (.v, .sv files or directories)",
                 names(inputs)
             ),
         })
+    }
+
+    /// OpenROAD for a script; LibreLane for a config file or Verilog sources.
+    pub fn tool(&self) -> FlowTool {
+        match self {
+            FlowInput::Tcl(_) => FlowTool::OpenRoad,
+            FlowInput::Config(_) | FlowInput::Rtl(_) => FlowTool::LibreLane,
+        }
     }
 }
 
@@ -198,12 +215,12 @@ impl FlowRun {
     /// both pipes drained on threads; a missing executable fails here, before
     /// any terminal setup.
     pub fn start(config: FlowConfig) -> Result<Self> {
-        let input = Input::classify(&config.inputs)?;
+        let input = FlowInput::classify(&config.inputs)?;
         let tool = config.tool;
         if matches!(
             (tool, &input),
-            (FlowTool::OpenRoad, Input::Config(_) | Input::Rtl(_))
-                | (FlowTool::LibreLane, Input::Tcl(_))
+            (FlowTool::OpenRoad, FlowInput::Config(_) | FlowInput::Rtl(_))
+                | (FlowTool::LibreLane, FlowInput::Tcl(_))
         ) {
             bail!(
                 "{} cannot run {}: OpenROAD runs one .tcl script, LibreLane a config file or Verilog sources",
@@ -226,7 +243,7 @@ impl FlowRun {
         let temp = std::env::temp_dir().join(format!("sililand-flow-{tag}"));
         let fresh_dir = || empty_dir(config.run_dir.as_deref().unwrap_or(&temp));
 
-        let rtl = matches!(input, Input::Rtl(_));
+        let rtl = matches!(input, FlowInput::Rtl(_));
         let mut cmd = Command::new(tool.exe());
         let mut generated = None;
         // The run folder and the input, last on the command line, and the
@@ -234,14 +251,14 @@ impl FlowRun {
         let mut tail: Vec<OsString> = Vec::new();
         let mut mounts = Vec::new();
         let run_dir = match input {
-            Input::Tcl(script) => {
+            FlowInput::Tcl(script) => {
                 let script = absolute(&script)?;
                 let dir = fresh_dir()?;
                 cmd.env("SILILAND_RUN_DIR", strip_verbatim(&dir));
                 tail.extend(["-exit".into(), strip_verbatim(&script).into()]);
                 dir
             }
-            Input::Config(file) => {
+            FlowInput::Config(file) => {
                 let file = absolute(&file)?;
                 let parent = file.parent().expect("an absolute file has a parent");
                 let dir = match &config.run_dir {
@@ -260,7 +277,7 @@ impl FlowRun {
                 tail.push(strip_verbatim(&file).into());
                 dir
             }
-            Input::Rtl(files) => {
+            FlowInput::Rtl(files) => {
                 let files = files
                     .iter()
                     .map(|f| absolute(f))
@@ -520,7 +537,9 @@ impl Watch {
         // folder; not its own reads, `.tmp` files or logs.
         let read = move |p: &Path| match tool {
             FlowTool::LibreLane => p.ends_with("state_out.json"),
-            FlowTool::OpenRoad => matches!(extension(p).as_str(), "def" | "gds" | "gds2"),
+            FlowTool::OpenRoad => {
+                matches!(extension(p).as_str(), "def" | "gds" | "gds2" | "gdsii")
+            }
         };
         let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             if let Ok(event) = event
@@ -937,7 +956,7 @@ fn openroad_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| matches!(extension(p).as_str(), "gds" | "gds2") && p.is_file())
+        .filter(|p| matches!(extension(p).as_str(), "gds" | "gds2" | "gdsii") && p.is_file())
         .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     found.extend(gds.map(|p| (FlowStage::Gds, p)));
     found
@@ -1196,6 +1215,15 @@ mod tests {
         fs::write(&gds, "").unwrap();
         set_modified(&gds, UNIX_EPOCH + Duration::from_secs(1_000_000));
         fs::create_dir(dir.join("later.gds")).unwrap();
+        assert_eq!(openroad_outputs(&dir), [(FlowStage::Gds, gds)]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn openroad_outputs_take_a_gdsii_in_any_case() {
+        let dir = temp("gdsii");
+        let gds = dir.join("chip.GDSII");
+        fs::write(&gds, "").unwrap();
         assert_eq!(openroad_outputs(&dir), [(FlowStage::Gds, gds)]);
         fs::remove_dir_all(&dir).unwrap();
     }

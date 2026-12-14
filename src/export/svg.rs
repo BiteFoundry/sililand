@@ -2,6 +2,7 @@ use std::fmt::{self, Display};
 use std::io;
 
 use crate::ir::GateKind;
+use crate::render::geom::{GateBox, marker_shape};
 use crate::scene::{Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -21,10 +22,8 @@ const CELL_H: f64 = 20.0;
 /// Margin around the scene bounds, in world units.
 const PAD: f64 = 2.0;
 
-const RIGHT_TRIANGLE: [(f64, f64); 3] = [(-5.0, -5.0), (5.0, 0.0), (-5.0, 5.0)];
-const LEFT_TRIANGLE: [(f64, f64); 3] = [(5.0, -5.0), (-5.0, 0.0), (5.0, 5.0)];
-const DIAMOND: [(f64, f64); 4] = [(0.0, -5.0), (5.0, 0.0), (0.0, 5.0), (-5.0, 0.0)];
-const SQUARE: [(f64, f64); 4] = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)];
+/// Half-size of a marker, in pixels.
+const MARKER: f64 = 5.0;
 
 /// Share of a curved gate's width taken by the pin leads on each side.
 const LEAD: f64 = 0.2;
@@ -210,9 +209,9 @@ fn primitive(
             stroke,
             fill,
         } => {
-            let g = Gate::new(*kind, bbox(*min, *max));
-            let [x0, y0, x1, y1] = g.b;
-            let (bx0, cy, hh) = (g.bx0, g.cy, g.hh);
+            let b @ [x0, y0, x1, y1] = bbox(*min, *max);
+            let g = Gate::new(*kind, b);
+            let (bx0, Point { x: tx, y: cy }, hh) = (g.0.x0(), g.0.center(), g.0.h() * 0.5);
             let stroke = Hex(ink(*stroke, theme));
             let line_paint = LinePaint(stroke);
             w.write_all(b"    ")?;
@@ -243,7 +242,7 @@ fn primitive(
                 )?,
                 GateKind::Not => {
                     let r = g.bubble();
-                    let cx = g.bx1 - r;
+                    let cx = g.0.x1() - r;
                     write!(
                         w,
                         r#"<circle cx="{}" cy="{}" r="{}" {line_paint}/>"#,
@@ -269,7 +268,6 @@ fn primitive(
                 kind,
                 GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not
             ) {
-                let tx = (bx0 + g.bx1) * 0.5;
                 let half = kind.symbol_text().chars().count() as f64 * CELL_W * 0.5;
                 holes.push([
                     tx - half - HATCH_INSET,
@@ -287,8 +285,8 @@ fn primitive(
                 )?;
             }
             if theme == SvgTheme::Plotter {
-                holes.extend(near(text, g.b));
-                hatch(w, g.b, Some(&g), HATCH_WIDE, &[-1.0], stroke, &holes)?;
+                holes.extend(near(text, b));
+                hatch(w, b, Some(&g), HATCH_WIDE, &[-1.0], stroke, &holes)?;
             }
         }
         Primitive::Polygon {
@@ -335,14 +333,7 @@ fn primitive(
         Primitive::Marker { pos, kind, color } => {
             let (x, y) = px(*pos);
             let c = Hex(ink(*color, theme));
-            let (shape, filled): (&[(f64, f64)], bool) = match kind {
-                MarkerKind::Junction => (&[], true),
-                MarkerKind::ArrowRight | MarkerKind::PortOut => (&RIGHT_TRIANGLE, true),
-                MarkerKind::PortIn => (&RIGHT_TRIANGLE, false),
-                MarkerKind::ArrowLeft => (&LEFT_TRIANGLE, true),
-                MarkerKind::PortInOut => (&DIAMOND, true),
-                MarkerKind::Via => (&SQUARE, true),
-            };
+            let (shape, filled) = marker_shape(*kind);
             let paint = MarkerPaint(c, filled && theme != SvgTheme::Plotter);
             if *kind == MarkerKind::Junction {
                 write!(
@@ -353,7 +344,10 @@ fn primitive(
                 )?;
             } else {
                 w.write_all(b"    <polygon points=\"")?;
-                write_points(w, shape.iter().map(|(dx, dy)| (x + dx, y + dy)), Num1)?;
+                let corners = shape
+                    .iter()
+                    .map(|(dx, dy)| (x + dx * MARKER, y + dy * MARKER));
+                write_points(w, corners, Num1)?;
                 write!(w, r#"" {paint}/>"#)?;
             }
         }
@@ -485,64 +479,38 @@ fn line(
     )
 }
 
-/// Pixel geometry of a gate symbol inside its bounding box `b`.
-struct Gate {
-    kind: GateKind,
-    b: [f64; 4],
-    /// Body left and right; curved gates leave room for pin leads.
-    bx0: f64,
-    bx1: f64,
-    /// Left of the OR-style body; XOR leaves a gap for its back arc.
-    ox: f64,
-    cy: f64,
-    hh: f64,
-}
+/// Pixel geometry of a gate symbol: the shared body, which leaves room
+/// for pin leads only on the curved gates and the MUX.
+struct Gate(GateBox);
 
 impl Gate {
-    fn new(kind: GateKind, b: [f64; 4]) -> Self {
-        let [x0, y0, x1, y1] = b;
+    fn new(kind: GateKind, [x0, y0, x1, y1]: [f64; 4]) -> Self {
         let lead = match kind {
-            GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not | GateKind::Mux => {
-                (x1 - x0) * LEAD
-            }
+            GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not | GateKind::Mux => LEAD,
             _ => 0.0,
         };
-        let (bx0, bx1) = (x0 + lead, x1 - lead);
-        let ox = if kind == GateKind::Xor {
-            bx0 + (bx1 - bx0) * 0.15
-        } else {
-            bx0
-        };
-        Self {
+        Self(GateBox::new(
             kind,
-            b,
-            bx0,
-            bx1,
-            ox,
-            cy: (y0 + y1) * 0.5,
-            hh: (y1 - y0) * 0.5,
-        }
+            Point::new(x0, y0),
+            Point::new(x1, y1),
+            lead,
+        ))
     }
 
     /// How far the OR back curves into the body.
     fn depth(&self) -> f64 {
-        (self.bx1 - self.ox) * 0.25
+        (self.0.x1() - self.0.or_x0()) * 0.25
     }
 
     /// Radius of the NOT output bubble.
     fn bubble(&self) -> f64 {
-        (self.bx1 - self.bx0) * 0.1
+        self.0.w() * 0.1
     }
 
     /// Horizontal radius of the two OR arcs that meet at the tip. Each arc is
     /// centred on the opposite corner of the body, so the tip is pointed.
     fn or_rx(&self) -> f64 {
-        (self.bx1 - self.ox) / 0.75_f64.sqrt()
-    }
-
-    /// Vertical inset of the MUX's narrow right side.
-    fn taper(&self) -> f64 {
-        self.hh * 0.4
+        (self.0.x1() - self.0.or_x0()) / 0.75_f64.sqrt()
     }
 
     fn outline(&self) -> Outline<'_> {
@@ -551,23 +519,23 @@ impl Gate {
 
     /// Horizontal extent `(left, right)` of the gate body at pixel row `y`.
     fn span(&self, y: f64) -> (f64, f64) {
-        let [x0, y0, x1, y1] = self.b;
-        let (bx0, bx1, hh) = (self.bx0, self.bx1, self.hh);
+        let g = &self.0;
+        let (bx0, bx1, y0, y1, hh) = (g.x0(), g.x1(), g.min.y, g.max.y, g.h() * 0.5);
         if hh <= 0.0 {
             // A flat gate has no curve to follow.
             return (bx0, bx1);
         }
-        let dy = y - self.cy;
+        let dy = y - g.center().y;
         let round = (1.0 - (dy / hh).powi(2)).max(0.0).sqrt();
-        match self.kind {
+        match g.kind {
             GateKind::And => {
-                let rx = (bx1 - bx0) * 0.5;
+                let rx = g.w() * 0.5;
                 (bx0, bx1 - rx + rx * round)
             }
             GateKind::Or | GateKind::Xor => {
                 let u = (y1 - y).max(y - y0) / (2.0 * hh);
-                let right = self.ox + self.or_rx() * (1.0 - u * u).max(0.0).sqrt();
-                (self.ox + self.depth() * round, right)
+                let right = g.or_x0() + self.or_rx() * (1.0 - u * u).max(0.0).sqrt();
+                (g.or_x0() + self.depth() * round, right)
             }
             GateKind::Not => {
                 let r = self.bubble();
@@ -579,10 +547,10 @@ impl Gate {
                 }
             }
             GateKind::Mux => {
-                let t = ((y - y0).min(y1 - y) / self.taper()).min(1.0);
-                (bx0, bx0 + (bx1 - bx0) * t)
+                let t = ((y - y0).min(y1 - y) / g.mux_taper()).min(1.0);
+                (bx0, bx0 + g.w() * t)
             }
-            _ => (x0, x1),
+            _ => (g.min.x, g.max.x),
         }
     }
 
@@ -593,7 +561,7 @@ impl Gate {
         if right {
             r
         } else {
-            left - (self.ox - self.bx0)
+            left - (self.0.or_x0() - self.0.x0())
         }
     }
 }
@@ -604,11 +572,13 @@ struct Outline<'a>(&'a Gate);
 impl Display for Outline<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let g = self.0;
-        let [x0, y0, x1, y1] = g.b;
-        let (bx0, bx1, ox, cy, hh) = (g.bx0, g.bx1, g.ox, g.cy, g.hh);
-        match g.kind {
+        let b = &g.0;
+        let (x0, y0, x1, y1) = (b.min.x, b.min.y, b.max.x, b.max.y);
+        let (bx0, bx1, ox) = (b.x0(), b.x1(), b.or_x0());
+        let (cy, hh) = (b.center().y, b.h() * 0.5);
+        match b.kind {
             GateKind::And => {
-                let rx = (bx1 - bx0) * 0.5;
+                let rx = b.w() * 0.5;
                 write!(
                     f,
                     "M{} H{} A{} 0 0 1 {} H{} Z",
@@ -636,7 +606,7 @@ impl Display for Outline<'_> {
                 write!(f, "M{} L{} L{} Z", Pt(bx0, y0), Pt(tip, cy), Pt(bx0, y1))
             }
             GateKind::Mux => {
-                let q = g.taper();
+                let q = b.mux_taper();
                 write!(
                     f,
                     "M{} L{} L{} L{} Z",
