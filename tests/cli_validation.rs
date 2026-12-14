@@ -1,0 +1,418 @@
+//! Command lines whose options do not fit their input are refused before
+//! anything is read or written, with the options named; the valid ones next
+//! to them still load their inputs and stop only at `--surface kitty`,
+//! which a piped terminal never reports.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use sililand::phys::flow::FlowInput;
+use sililand::tui::LoadConfig;
+
+const GDS: &str = "fixtures/layout/sample_chip.gds";
+const DEF: &str = "fixtures/layout/alu_sky130.def";
+const LEF: &str = "fixtures/layout/alu_sky130.lef";
+const ALU: &str = "fixtures/verilog/02_alu_hier.v";
+const UART: &str = "fixtures/verilog/03_uart_multi";
+const UART_INC: &str = "fixtures/verilog/03_uart_multi/inc";
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// A new, empty directory for one test.
+fn tmp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("sililand_cli_{}_{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+/// `sililand args` from the crate root, with `PATH` set to `path` when given.
+fn sililand(args: &[&str], path: Option<&Path>) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sililand"));
+    cmd.args(args).current_dir(root()).env_remove("TMUX");
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    cmd.output().unwrap()
+}
+
+/// stderr of `args`, which must fail without drawing anything.
+fn refused(args: &[&str], path: Option<&Path>) -> String {
+    let out = sililand(args, path);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{args:?} succeeded: {err}");
+    assert!(out.stdout.is_empty(), "{args:?} wrote to stdout");
+    err
+}
+
+/// Asserts that `args` passed every check and loaded its inputs: it fails
+/// only at the Kitty surface, before the TUI.
+fn reaches_the_viewer(args: &[&str], path: Option<&Path>) {
+    let args = [args, &["--surface", "kitty"]].concat();
+    let out = sililand(&args, path);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{args:?}");
+    assert!(
+        err.contains("did not report Kitty graphics support"),
+        "{args:?}: {err}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("\x1b[?1049h"));
+}
+
+/// Runs the refused `export args -o` to a new file, which stays missing, and
+/// over an existing one, which keeps its contents; the error of the second.
+fn export_refused(args: &[&str], dir: &Path, name: &str) -> String {
+    let new = dir.join(format!("{name}.svg"));
+    let kept = dir.join(format!("{name}_kept.svg"));
+    fs::write(&kept, "keep").unwrap();
+    let mut err = String::new();
+    for out in [&new, &kept] {
+        err = refused(&[&["export"], args, &["-o", s(out)]].concat(), None);
+    }
+    assert!(!new.exists(), "{args:?} created {}", new.display());
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "keep", "{args:?}");
+    err
+}
+
+/// `path` canonical as the tool is given it: without the `\\?\` prefix.
+fn plain(path: &Path) -> String {
+    let path = path.canonicalize().unwrap().display().to_string();
+    path.strip_prefix(r"\\?\")
+        .map_or(path.clone(), str::to_string)
+}
+
+#[test]
+fn help_lists_each_option_once() {
+    let shared = [
+        "--lef",
+        "--pdk",
+        "--layer-map",
+        "--top",
+        "-I",
+        "-D",
+        "--yosys",
+    ];
+    for (cmd, own, absent) in [
+        (
+            "export",
+            &["--layers", "--mode", "--seed"][..],
+            &["--rtl", "--watch"][..],
+        ),
+        (
+            "layout",
+            &["--rtl", "--rtl-top", "--surface"],
+            &["--layers", "--watch"],
+        ),
+        (
+            "flow",
+            &["--rtl", "--rtl-top", "--tool", "--run-dir"],
+            &["--layers", "--watch"],
+        ),
+    ] {
+        let out = sililand(&[cmd, "--help"], None);
+        let help = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{cmd}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for flag in shared.iter().chain(own) {
+            assert!(help.contains(flag), "{cmd} lacks {flag}: {help}");
+        }
+        for flag in absent {
+            assert!(!help.contains(flag), "{cmd} has {flag}: {help}");
+        }
+    }
+}
+
+#[test]
+fn a_layout_file_refuses_the_verilog_options() {
+    for (args, flag) in [
+        (vec![GDS, "--watch"], "--watch"),
+        (vec!["schematic", GDS, "-I", UART_INC], "-I"),
+        (vec![DEF, "-D", "USE_PARITY"], "-D"),
+        (vec!["schematic", DEF, "--yosys"], "--yosys"),
+    ] {
+        let err = refused(&args, None);
+        assert!(
+            err.contains(&format!("{flag} does not apply to the layout")),
+            "{args:?}: {err}"
+        );
+    }
+    let dir = tmp("export_layout");
+    for (args, flag) in [
+        (vec![GDS, "-I", UART_INC], "-I"),
+        (vec![DEF, "--lef", LEF, "-D", "X"], "-D"),
+        (vec![GDS, "--yosys"], "--yosys"),
+        (vec![GDS, "--mode", "pnr"], "--mode pnr"),
+        (vec![DEF, "--mode", "pnr"], "--mode pnr"),
+    ] {
+        let err = export_refused(&args, &dir, &flag.replace(' ', "_"));
+        assert!(err.contains(flag) && err.contains("GDSII/DEF"), "{err}");
+    }
+
+    // The default schematic mode still exports a layout, and the layout opens.
+    let svg = dir.join("chip.svg");
+    let out = sililand(&["export", GDS, "-o", s(&svg)], None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fs::read_to_string(&svg).unwrap().starts_with("<svg"));
+    reaches_the_viewer(&[GDS], None);
+    // -I reads --rtl beside a layout.
+    reaches_the_viewer(&["layout", GDS, "--rtl", UART, "-I", UART_INC], None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn export_of_rtl_refuses_the_layout_options() {
+    let dir = tmp("export_rtl");
+    for (args, flag) in [
+        (vec![ALU, "--layers", "met1"], "--layers"),
+        (vec![ALU, "--mode", "pnr", "--lef", LEF], "--lef"),
+        (
+            vec![
+                "fixtures/yosys/01_alu_gates.json",
+                "--layer-map",
+                "src/phys/presets/sg13g2.toml",
+            ],
+            "--layer-map",
+        ),
+    ] {
+        let err = export_refused(&args, &dir, &flag[2..]);
+        assert!(
+            err.contains(&format!(
+                "{flag} does not apply to Verilog or Yosys JSON input"
+            )),
+            "{err}"
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn layout_takes_rtl_options_only_with_rtl_and_only_layout_files() {
+    for (extra, flag) in [
+        (&["-I", UART_INC][..], "-I"),
+        (&["-D", "USE_PARITY"], "-D"),
+        (&["--yosys"], "--yosys"),
+        (&["--rtl-top", "alu_top"], "--rtl-top"),
+    ] {
+        let err = refused(&[&["layout", DEF], extra].concat(), None);
+        assert!(
+            err.contains(&format!("{flag} does not apply without --rtl")),
+            "{err}"
+        );
+    }
+    // A Verilog file is named as such, not read as GDSII.
+    let err = refused(&["layout", "fixtures/verilog/01_counter.v"], None);
+    assert!(
+        err.contains("01_counter.v is not a layout")
+            && err.contains(".gdsii")
+            && !err.contains("RecordLen"),
+        "{err}"
+    );
+    reaches_the_viewer(
+        &[
+            "layout",
+            DEF,
+            "--lef",
+            LEF,
+            "--rtl",
+            ALU,
+            "--rtl-top",
+            "alu_top",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn gdsii_opens_in_any_case() {
+    let dir = tmp("gdsii");
+    let chip = dir.join("chip.GDSII");
+    fs::copy(root().join(GDS), &chip).unwrap();
+    let svg = dir.join("chip.svg");
+    let out = sililand(&["export", s(&chip), "-o", s(&svg)], None);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.starts_with("Exported top_chip to "), "{stdout}");
+    reaches_the_viewer(&[s(&chip)], None);
+    reaches_the_viewer(&["layout", s(&chip)], None);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn flow_beside_a_config_or_script_takes_rtl_options_only_with_rtl() {
+    let dir = tmp("flow_config");
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "exit\n").unwrap();
+    let json = dir.join("config.json");
+    fs::write(&json, "{}").unwrap();
+    for (n, (input, extra, flag)) in [
+        (&tcl, &["--top", "alu_top"][..], "--top"),
+        (&json, &["-I", UART_INC], "-I"),
+        (&tcl, &["-D", "USE_PARITY"], "-D"),
+        (&json, &["--yosys"], "--yosys"),
+        (&tcl, &["--rtl-top", "alu_top"], "--rtl-top"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = dir.join(format!("run{n}"));
+        let args = [&["flow", s(input), "--run-dir", s(&run)], extra].concat();
+        let err = refused(&args, Some(&bin));
+        assert!(
+            err.contains(&format!("{flag} does not apply to")) && err.contains("without --rtl"),
+            "{err}"
+        );
+        assert!(!run.exists(), "{args:?} prepared its run");
+    }
+
+    // With --rtl, --top picks the Split view's top: shown, then the tool is looked up.
+    let run = dir.join("run_rtl");
+    let err = refused(
+        &[
+            "flow",
+            s(&tcl),
+            "--rtl",
+            ALU,
+            "--top",
+            "alu_core",
+            "--run-dir",
+            s(&run),
+        ],
+        Some(&bin),
+    );
+    assert!(err.contains("`openroad` was not found on PATH"), "{err}");
+    let err = refused(
+        &["flow", s(&json), "--rtl", ALU, "--top", "no_such_module"],
+        Some(&bin),
+    );
+    assert!(
+        err.contains("no_such_module") && !err.contains("does not apply"),
+        "{err}"
+    );
+    // ...unless --rtl-top names another one.
+    let run = dir.join("run_both");
+    let err = refused(
+        &[
+            "flow",
+            s(&tcl),
+            "--rtl",
+            ALU,
+            "--top",
+            "alu_core",
+            "--rtl-top",
+            "alu_top",
+            "--run-dir",
+            s(&run),
+        ],
+        Some(&bin),
+    );
+    assert!(
+        err.contains("--top alu_core and --rtl-top alu_top"),
+        "{err}"
+    );
+    assert!(!run.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn flow_refuses_a_directory_without_verilog() {
+    let dir = tmp("flow_empty");
+    let empty = dir.join("rtl");
+    fs::create_dir_all(empty.join("sub")).unwrap();
+    fs::write(empty.join("notes.txt"), "no sources").unwrap();
+    let run = dir.join("run");
+    let err = refused(&["flow", s(&empty), "--run-dir", s(&run)], None);
+    assert!(
+        err.contains(&format!(
+            "no Verilog sources (.v, .sv) in {}",
+            empty.display()
+        )),
+        "{err}"
+    );
+    assert!(!run.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn flow_directory_gives_librelane_the_sources_the_split_view_shows() {
+    let dir = tmp("flow_dir");
+    // Any program named librelane starts the run; this copy exits at once on
+    // its arguments, and sililand stops at the surface, keeping the config.
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = format!("librelane{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(env!("CARGO_BIN_EXE_sililand"), bin.join(exe)).unwrap();
+    let config = |run: &Path| -> serde_json::Value {
+        let file = run.join("sililand_config.json");
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    };
+
+    let run = dir.join("run");
+    let args = [
+        "flow",
+        UART,
+        "-I",
+        UART_INC,
+        "-D",
+        "USE_PARITY",
+        "--run-dir",
+        s(&run),
+    ];
+    reaches_the_viewer(&args, Some(&bin));
+    let cfg = config(&run);
+
+    // The Split view parses the same expanded list with the same options.
+    let FlowInput::Rtl(files) = FlowInput::classify(&[root().join(UART)]).unwrap() else {
+        panic!("not Verilog sources");
+    };
+    let names: Vec<_> = files.iter().map(|f| f.file_name().unwrap()).collect();
+    assert_eq!(names, ["uart_rx.v", "uart_top.v", "uart_tx.v"]);
+    let design = LoadConfig {
+        paths: files.clone(),
+        include_dirs: vec![root().join(UART_INC)],
+        defines: vec![("USE_PARITY".into(), None)],
+        ..Default::default()
+    }
+    .load()
+    .unwrap();
+    let top = &design.module(design.primary_top().unwrap()).name;
+    let sources: Vec<String> = files.iter().map(|f| plain(f)).collect();
+    assert_eq!(cfg["VERILOG_FILES"], serde_json::json!(sources));
+    assert_eq!(
+        cfg["VERILOG_INCLUDE_DIRS"],
+        serde_json::json!([plain(&root().join(UART_INC))])
+    );
+    assert_eq!(cfg["VERILOG_DEFINES"], serde_json::json!(["USE_PARITY"]));
+    assert_eq!(
+        (cfg["DESIGN_NAME"].as_str(), top.as_str()),
+        (Some("uart_top"), "uart_top")
+    );
+
+    // --rtl-top changes only the Split view; LibreLane keeps the inferred top.
+    let run = dir.join("run_rtl_top");
+    reaches_the_viewer(
+        &["flow", ALU, "--rtl-top", "alu_core", "--run-dir", s(&run)],
+        Some(&bin),
+    );
+    assert_eq!(config(&run)["DESIGN_NAME"], "alu_top");
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,11 +1,14 @@
+use std::fmt::Display;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::iter::once;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
 use sililand::ir::Design;
+use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
     load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_gds,
@@ -70,15 +73,8 @@ enum Command {
         /// P&R placement seed
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        /// LEF libraries for a DEF layout
-        #[arg(long, value_name = "FILE", num_args = 1..)]
-        lef: Vec<PathBuf>,
-        /// PDK layer preset of a GDSII/DEF layout
-        #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
-        pdk: PdkArg,
-        /// Custom TOML layer map for a GDSII/DEF layout (overrides --pdk colors/mappings)
-        #[arg(long, value_name = "FILE")]
-        layer_map: Option<PathBuf>,
+        #[command(flatten)]
+        pdk: PdkArgs,
         /// Layers of a GDSII/DEF layout to export (all by default)
         #[arg(long, value_name = "L1,L2,...", value_delimiter = ',')]
         layers: Vec<String>,
@@ -87,45 +83,19 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct LayoutArgs {
-    /// GDSII (.gds, .gds2) or DEF layout
+    /// GDSII (.gds, .gds2, .gdsii) or DEF layout
     #[arg(value_name = "FILE")]
     file: PathBuf,
 
-    /// LEF libraries for a DEF layout
-    #[arg(long, value_name = "FILE", num_args = 1..)]
-    lef: Vec<PathBuf>,
-
-    /// Verilog files or directories, or one Yosys JSON netlist, to cross-probe in a Split view
-    #[arg(long, value_name = "PATH", num_args = 1..)]
-    rtl: Vec<PathBuf>,
-
-    /// Include search directories for --rtl
-    #[arg(short = 'I', value_name = "DIR")]
-    include_dirs: Vec<PathBuf>,
-
-    /// Preprocessor macro definitions for --rtl (NAME or NAME=VALUE)
-    #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
-    defines: Vec<(String, Option<String>)>,
-
-    /// Synthesize --rtl with the installed `yosys`
-    #[arg(long)]
-    yosys: bool,
+    #[command(flatten)]
+    rtl: RtlArgs,
 
     /// Top cell of a GDSII layout
     #[arg(long, value_name = "CELL")]
     top: Option<String>,
 
-    /// Top module of --rtl
-    #[arg(long, value_name = "MOD")]
-    rtl_top: Option<String>,
-
-    /// PDK layer preset
-    #[arg(long, value_enum, default_value_t = PdkArg::Sky130)]
-    pdk: PdkArg,
-
-    /// Custom TOML layer map (overrides --pdk colors/mappings)
-    #[arg(long, value_name = "FILE")]
-    layer_map: Option<PathBuf>,
+    #[command(flatten)]
+    pdk: PdkArgs,
 
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
@@ -134,7 +104,7 @@ struct LayoutArgs {
 
 #[derive(Debug, Args)]
 struct FlowArgs {
-    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv), or one OpenROAD .tcl script
+    /// A LibreLane config (.json, .yaml, .yml), Verilog sources (.v, .sv files or directories), or one OpenROAD .tcl script
     #[arg(value_name = "INPUT", required = true)]
     inputs: Vec<PathBuf>,
 
@@ -146,11 +116,29 @@ struct FlowArgs {
     #[arg(long, value_name = "DIR")]
     run_dir: Option<PathBuf>,
 
-    /// LEF libraries for the stage DEFs
-    #[arg(long, value_name = "FILE", num_args = 1..)]
-    lef: Vec<PathBuf>,
+    /// Top module: LibreLane's DESIGN_NAME for Verilog inputs, and the Split view's top unless --rtl-top or --rtl picks another
+    #[arg(long, value_name = "MOD")]
+    top: Option<String>,
 
-    /// Verilog files or directories, or one Yosys JSON netlist, to cross-probe in a Split view; Verilog inputs by default
+    #[command(flatten)]
+    rtl: RtlArgs,
+
+    #[command(flatten)]
+    pdk: PdkArgs,
+
+    /// Canvas drawing surface; `auto` falls back to halfblock
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
+    surface: SurfaceArg,
+
+    /// Extra arguments forwarded to LibreLane after `--` (e.g. `-- --dockerized --pdk sky130B`)
+    #[arg(last = true, value_name = "ARG")]
+    extra_args: Vec<String>,
+}
+
+/// The RTL of a Split view, for `layout` and `flow`.
+#[derive(Debug, Args)]
+struct RtlArgs {
+    /// RTL to cross-probe in a Split view: Verilog files or directories, or one Yosys JSON netlist (`flow` shows its Verilog inputs by default)
     #[arg(long, value_name = "PATH", num_args = 1..)]
     rtl: Vec<PathBuf>,
 
@@ -162,25 +150,65 @@ struct FlowArgs {
     #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
     defines: Vec<(String, Option<String>)>,
 
-    /// Top module: LibreLane's DESIGN_NAME for Verilog inputs and the Split view's top
-    #[arg(long, value_name = "MOD")]
-    top: Option<String>,
+    /// Synthesize the Split view's Verilog with the installed `yosys`
+    #[arg(long)]
+    yosys: bool,
 
-    /// PDK layer preset; when given for LibreLane, also forwards `--pdk sky130A|ihp-sg13g2`
+    /// Top module of the Split view's RTL
+    #[arg(long, value_name = "MOD")]
+    rtl_top: Option<String>,
+}
+
+impl RtlArgs {
+    /// The options that only the RTL reads, and whether each was given.
+    fn given(&self) -> [(&'static str, bool); 4] {
+        [
+            ("-I", !self.include_dirs.is_empty()),
+            ("-D", !self.defines.is_empty()),
+            ("--yosys", self.yosys),
+            ("--rtl-top", self.rtl_top.is_some()),
+        ]
+    }
+
+    /// The Split view's design: `paths` read with these options for `top`.
+    fn load(&self, paths: Vec<PathBuf>, top: Option<String>) -> Result<Design> {
+        load_design(&LoadConfig {
+            paths,
+            top,
+            include_dirs: self.include_dirs.clone(),
+            defines: self.defines.clone(),
+            yosys: self.yosys,
+        })
+    }
+}
+
+/// The libraries and layers of a GDSII/DEF layout, for `layout`, `flow` and `export`.
+#[derive(Debug, Default, Args)]
+struct PdkArgs {
+    /// LEF libraries for DEF layouts
+    #[arg(long, value_name = "FILE", num_args = 1..)]
+    lef: Vec<PathBuf>,
+
+    /// PDK layer preset, sky130 when omitted; given to `flow` for LibreLane, also forwards `--pdk sky130A|ihp-sg13g2`
     #[arg(long, value_enum)]
     pdk: Option<PdkArg>,
 
-    /// Custom TOML layer map for stage layouts (overrides --pdk display colors/mappings)
+    /// Custom TOML layer map (overrides --pdk colors/mappings)
     #[arg(long, value_name = "FILE")]
     layer_map: Option<PathBuf>,
+}
 
-    /// Canvas drawing surface; `auto` falls back to halfblock
-    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
-    surface: SurfaceArg,
+impl PdkArgs {
+    fn preset(&self) -> PdkPreset {
+        self.pdk.unwrap_or(PdkArg::Sky130).preset()
+    }
 
-    /// Extra arguments forwarded to LibreLane after `--` (e.g. `-- --dockerized --pdk sky130B`)
-    #[arg(last = true, value_name = "ARG")]
-    extra_args: Vec<String>,
+    fn layer_stack(&self) -> Result<Option<PdkStack>> {
+        self.layer_map
+            .as_deref()
+            .map(PdkStack::from_toml_file)
+            .transpose()
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -255,26 +283,37 @@ fn main() -> Result<()> {
             theme,
             mode,
             seed,
-            lef,
             pdk,
-            layer_map,
             layers,
         }) => {
-            let (scene, routed) = if let Some(file) = layout_file(&load) {
+            // Checked before anything is read, so a refused export leaves `output` as it was.
+            let layout = layout_file(&load);
+            match layout {
+                Some(file) => reject(
+                    verilog_options(&load)
+                        .into_iter()
+                        .chain([("--mode pnr", matches!(mode, ModeArg::Pnr))]),
+                    not_verilog(file),
+                )?,
+                None => reject(
+                    [
+                        ("--layers", !layers.is_empty()),
+                        ("--lef", !pdk.lef.is_empty()),
+                        ("--layer-map", pdk.layer_map.is_some()),
+                    ],
+                    "to Verilog or Yosys JSON input, only to a GDSII/DEF layout",
+                )?,
+            }
+            let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
-                let phys = load_layout(
-                    file,
-                    &lef,
-                    load.top.as_deref(),
-                    pdk,
-                    layer_map.as_deref(),
-                    false,
-                )?;
+                let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 (phys.export_scene(filter)?, String::new())
             } else {
                 let design = load_design(&load)?;
-                let top = design.primary_top().expect("a parsed design has a module");
+                let top = design
+                    .primary_top()
+                    .context("the design has no module to export")?;
                 match mode {
                     ModeArg::Schematic => (schematic::layout_module(&design, top), String::new()),
                     ModeArg::Pnr => {
@@ -319,14 +358,12 @@ fn main() -> Result<()> {
 
 fn open(view: ViewArgs) -> Result<()> {
     if let Some(file) = layout_file(&view.load) {
-        let phys = load_layout(
-            file,
-            &[],
-            view.load.top.as_deref(),
-            PdkArg::Sky130,
-            None,
-            true,
+        let watch = ("--watch", view.watch);
+        reject(
+            verilog_options(&view.load).into_iter().chain([watch]),
+            not_verilog(file),
         )?;
+        let phys = load_layout(file, &PdkArgs::default(), view.load.top.as_deref(), true)?;
         return tui::run_layout(phys, None, view.surface);
     }
     let design = load_design(&view.load)?;
@@ -334,29 +371,37 @@ fn open(view: ViewArgs) -> Result<()> {
 }
 
 fn open_layout(args: LayoutArgs) -> Result<()> {
-    let phys = load_layout(
-        &args.file,
-        &args.lef,
-        args.top.as_deref(),
-        args.pdk,
-        args.layer_map.as_deref(),
-        true,
-    )?;
-    let rtl = if args.rtl.is_empty() {
+    let LayoutArgs {
+        file,
+        rtl,
+        top,
+        pdk,
+        surface,
+    } = args;
+    if !is_layout(&file) {
+        bail!(
+            "{0} is not a layout: `sililand layout` opens GDSII (.gds, .gds2, .gdsii) or DEF (.def) files; open Verilog or a Yosys netlist with `sililand {0}`",
+            file.display()
+        );
+    }
+    if rtl.rtl.is_empty() {
+        reject(
+            rtl.given(),
+            "without --rtl naming the RTL to show beside the layout",
+        )?;
+    }
+    let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
+    let rtl = if rtl.rtl.is_empty() {
         None
     } else {
-        let design = load_design(&LoadConfig {
-            paths: args.rtl,
-            top: args.rtl_top,
-            include_dirs: args.include_dirs,
-            defines: args.defines,
-            yosys: args.yosys,
-        })?;
-        let top = design.primary_top().expect("a parsed design has a module");
+        let design = rtl.load(rtl.rtl.clone(), rtl.rtl_top.clone())?;
+        let top = design
+            .primary_top()
+            .context("the RTL has no module to cross-probe")?;
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout(phys, rtl, args.surface)
+    tui::run_layout(phys, rtl, surface)
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
@@ -367,80 +412,133 @@ fn open_flow(args: FlowArgs) -> Result<()> {
     tui::run_flow(config, design, surface)
 }
 
-/// The flow's config and the design shown beside it. Verilog inputs shown
-/// without `--rtl` also give LibreLane its `DESIGN_NAME`, so they are parsed once.
+/// The flow's config and the design shown beside it. Verilog inputs, each
+/// directory expanded once, are LibreLane's sources and, without `--rtl`, the
+/// Split view's; parsed for the tool's top, they also give its `DESIGN_NAME`.
 fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
-    let tool = match args.tool {
-        ToolArg::Auto => FlowTool::detect(&args.inputs)?,
+    let FlowArgs {
+        inputs,
+        tool,
+        run_dir,
+        top,
+        rtl,
+        pdk,
+        surface: _,
+        extra_args,
+    } = args;
+    let input = FlowInput::classify(&inputs)?;
+    let tool = match tool {
+        ToolArg::Auto => input.tool(),
         ToolArg::Librelane => FlowTool::LibreLane,
         ToolArg::Openroad => FlowTool::OpenRoad,
     };
-    let verilog = |p: &PathBuf| {
-        p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("v") || e.eq_ignore_ascii_case("sv"))
+    let sources = match input {
+        FlowInput::Rtl(files) => Some(files),
+        FlowInput::Tcl(_) | FlowInput::Config(_) => None,
     };
-    let rtl_is_input = args.rtl.is_empty() && args.inputs.iter().all(verilog);
-    let rtl = if rtl_is_input {
-        args.inputs.clone()
-    } else {
-        args.rtl
+    let shows_sources = sources.is_some() && rtl.rtl.is_empty();
+    let split_top = match (sources.is_some(), rtl.rtl.is_empty()) {
+        (true, true) => rtl.rtl_top.clone().or_else(|| top.clone()),
+        (true, false) => rtl.rtl_top.clone(),
+        // A config or script names the tool's own design, so `--top` picks
+        // only the Split view's.
+        (false, true) => {
+            reject(
+                once(("--top", top.is_some())).chain(rtl.given()),
+                format_args!(
+                    "to {} without --rtl: the config or script names its own design and sources",
+                    inputs[0].display()
+                ),
+            )?;
+            None
+        }
+        (false, false) => match (&top, &rtl.rtl_top) {
+            (Some(a), Some(b)) if a != b => bail!(
+                "--top {a} and --rtl-top {b} both pick the Split view's top module, as {} names the tool's own; give one of them",
+                inputs[0].display()
+            ),
+            _ => rtl.rtl_top.clone().or_else(|| top.clone()),
+        },
     };
-    let design = (!rtl.is_empty())
-        .then(|| {
-            load_design(&LoadConfig {
-                paths: rtl,
-                top: args.top.clone(),
-                include_dirs: args.include_dirs.clone(),
-                defines: args.defines.clone(),
-                yosys: false,
-            })
-        })
+    let shown = match &sources {
+        Some(files) if shows_sources => files.clone(),
+        _ => rtl.rtl.clone(),
+    };
+    let design = (!shown.is_empty())
+        .then(|| rtl.load(shown, split_top))
         .transpose()?;
-    let top = args.top.or_else(|| {
-        let d = design.as_ref().filter(|_| rtl_is_input)?;
-        Some(d.module(d.primary_top()?).name.to_string())
-    });
-    let layer_stack = args
-        .layer_map
-        .as_deref()
-        .map(PdkStack::from_toml_file)
-        .transpose()?;
+    let tool_top = match &sources {
+        Some(_) => top.or_else(|| {
+            let d = design
+                .as_ref()
+                .filter(|_| shows_sources && rtl.rtl_top.is_none())?;
+            Some(d.module(d.primary_top()?).name.to_string())
+        }),
+        None => None,
+    };
     let librelane_pdk = (tool == FlowTool::LibreLane)
-        .then(|| {
-            args.pdk
-                .and_then(PdkArg::librelane_name)
-                .map(str::to_string)
-        })
+        .then(|| pdk.pdk.and_then(PdkArg::librelane_name).map(str::to_string))
         .flatten();
     let config = FlowConfig {
         tool,
-        inputs: args.inputs,
-        top,
-        include_dirs: args.include_dirs,
-        defines: args.defines,
-        run_dir: args.run_dir,
-        lef: args.lef,
-        pdk: args.pdk.unwrap_or(PdkArg::Sky130).preset(),
+        inputs: sources.unwrap_or(inputs),
+        top: tool_top,
+        include_dirs: rtl.include_dirs,
+        defines: rtl.defines,
+        run_dir,
+        layer_stack: pdk.layer_stack()?,
+        pdk: pdk.preset(),
         librelane_pdk,
-        extra_args: args.extra_args,
-        layer_stack,
+        lef: pdk.lef,
+        extra_args,
         path_env: None,
     };
     Ok((config, design))
 }
 
-/// The single `.gds`, `.gds2` or `.def` input, opened as a physical layout.
+/// Fails on the given `options` (name, given), saying they do not apply
+/// `why`; checked before anything is read or written.
+fn reject<'a>(options: impl IntoIterator<Item = (&'a str, bool)>, why: impl Display) -> Result<()> {
+    let given: Vec<&str> = options
+        .into_iter()
+        .filter_map(|(name, on)| on.then_some(name))
+        .collect();
+    match given.as_slice() {
+        [] => Ok(()),
+        [one] => bail!("{one} does not apply {why}"),
+        many => bail!("{} do not apply {why}", many.join(", ")),
+    }
+}
+
+/// The options of `load` that only Verilog reads, and whether each was given.
+fn verilog_options(load: &LoadConfig) -> [(&'static str, bool); 3] {
+    [
+        ("-I", !load.include_dirs.is_empty()),
+        ("-D", !load.defines.is_empty()),
+        ("--yosys", load.yosys),
+    ]
+}
+
+fn not_verilog(file: &Path) -> String {
+    format!(
+        "to the layout {}, which is read as GDSII/DEF, not Verilog",
+        file.display()
+    )
+}
+
+/// A GDSII (`.gds`, `.gds2`, `.gdsii`) or DEF file, by its extension in any case.
+fn is_layout(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["gds", "gds2", "gdsii", "def"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
+/// The single GDSII or DEF input, opened as a physical layout.
 fn layout_file(load: &LoadConfig) -> Option<&Path> {
     match load.paths.as_slice() {
-        [path] if !load.yosys => path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                ["gds", "gds2", "def"]
-                    .iter()
-                    .any(|x| e.eq_ignore_ascii_case(x))
-            })
-            .then_some(path.as_path()),
+        [path] if is_layout(path) => Some(path),
         _ => None,
     }
 }
@@ -449,13 +547,12 @@ fn layout_file(load: &LoadConfig) -> Option<&Path> {
 /// builds the spatial indices that viewport queries need.
 fn load_layout(
     file: &Path,
-    lef: &[PathBuf],
+    pdk: &PdkArgs,
     top: Option<&str>,
-    pdk: PdkArg,
-    layer_map: Option<&Path>,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let stack = layer_map.map(PdkStack::from_toml_file).transpose()?;
+    let stack = pdk.layer_stack()?;
+    let lef = &pdk.lef;
     let pdk = pdk.preset();
     if file
         .extension()
@@ -569,5 +666,89 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.extra_args, ["--dockerized", "--pdk", "sky130B"]);
         assert_eq!(cfg.librelane_pdk, None);
+    }
+
+    #[test]
+    fn flow_directory_expands_once_for_the_tool_and_the_split_view() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/verilog/03_uart_multi");
+        let inc = dir.join("inc");
+        let (s, i) = (dir.to_str().unwrap(), inc.to_str().unwrap());
+        let (config, design) = flow_setup(flow_args(&[
+            "sililand",
+            "flow",
+            s,
+            "-I",
+            i,
+            "-D",
+            "USE_PARITY",
+        ]))
+        .unwrap();
+        let files: Vec<PathBuf> = ["uart_rx.v", "uart_top.v", "uart_tx.v"]
+            .iter()
+            .map(|f| dir.join(f))
+            .collect();
+        assert_eq!(config.inputs, files);
+        assert_eq!(config.include_dirs, [inc]);
+        assert_eq!(config.defines, [("USE_PARITY".to_string(), None)]);
+        let design = design.unwrap();
+        let mut shown: Vec<PathBuf> = design
+            .modules
+            .iter()
+            .filter_map(|m| Some(m.source_span.as_ref()?.file.to_path_buf()))
+            .collect();
+        shown.sort();
+        shown.dedup();
+        assert_eq!(shown, files);
+        let top = &design.module(design.primary_top().unwrap()).name;
+        assert_eq!(
+            (config.top.as_deref(), top.as_str()),
+            (Some("uart_top"), "uart_top")
+        );
+    }
+
+    #[test]
+    fn flow_rtl_top_and_a_config_top_pick_only_the_split_view() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let v = format!("{root}/fixtures/verilog/02_alu_hier.v");
+        let cfg = format!("{root}/missing-config.json");
+        let top_of = |d: Option<Design>| {
+            let d = d.unwrap();
+            d.module(d.primary_top().unwrap()).name.to_string()
+        };
+
+        // --rtl-top alone leaves LibreLane its own top (alu_top, inferred at start).
+        let (config, design) = flow_setup(flow_args(&[
+            "sililand",
+            "flow",
+            &v,
+            "--rtl-top",
+            "alu_core",
+        ]))
+        .unwrap();
+        assert_eq!((config.top, top_of(design).as_str()), (None, "alu_core"));
+
+        // Beside a config, --top shows that module; the config names the tool's.
+        let (config, design) = flow_setup(flow_args(&[
+            "sililand", "flow", &cfg, "--rtl", &v, "--top", "alu_core",
+        ]))
+        .unwrap();
+        assert_eq!((config.top, top_of(design).as_str()), (None, "alu_core"));
+        let err = flow_setup(flow_args(&[
+            "sililand",
+            "flow",
+            &cfg,
+            "--rtl",
+            &v,
+            "--top",
+            "alu_core",
+            "--rtl-top",
+            "alu_top",
+        ]))
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--top alu_core and --rtl-top alu_top"),
+            "{err}"
+        );
     }
 }
