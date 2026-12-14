@@ -98,7 +98,7 @@ impl RenderSurface for HalfBlockSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
-        _ctx: FrameContext,
+        ctx: FrameContext,
     ) {
         let w = usize::from(area.width);
         self.pixels.reset(area);
@@ -106,8 +106,8 @@ impl RenderSurface for HalfBlockSurface {
             scene,
             camera,
             highlight,
-            area,
-            (1.0, 2.0),
+            (area, (1.0, 2.0)),
+            ctx,
             &mut self.pixels,
             &mut self.scratch,
         );
