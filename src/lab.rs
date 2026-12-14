@@ -6,15 +6,36 @@
 //! memory with zero temporary files or external `fixtures/` directory.
 
 use std::fmt::Write;
+use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
-use crate::ir::Design;
-use crate::phys::{CrossProbeMap, PhysicalLayout};
+use crate::ir::{Design, ModuleId};
+use crate::liberty::parse_liberty_str;
+use crate::phys::techmap::{from_map, from_tf};
+use crate::phys::{
+    CrossProbeMap, PhysicalLayout, parse_def_with_stack, parse_drc, parse_lef_str,
+    parse_oasis_with_stack, parse_spef,
+};
+use crate::sta::{StaBundle, parse_sdc, parse_sdf, parse_timing};
 use crate::tui::ViewerOptions;
+use crate::vcd::{VcdData, parse_vcd};
 use crate::verilog::parse_verilog_str;
 
 const ALU_RTL_V: &str = include_str!("../fixtures/verilog/02_alu_hier.v");
+const ALU_SYN_VG: &str = include_str!("../fixtures/synopsys/alu_syn.vg");
+const MINI_STDCELL_LIB: &str = include_str!("../fixtures/synopsys/mini_stdcell.lib");
+const ALU_SIM_VCD: &str = include_str!("../fixtures/synopsys/alu_sim.vcd");
+const ALU_TIMING_RPT: &str = include_str!("../fixtures/synopsys/alu_timing.rpt");
+const ALU_SDC: &str = include_str!("../fixtures/synopsys/alu.sdc");
+const ALU_SDF: &str = include_str!("../fixtures/synopsys/alu.sdf");
+const ALU_SPEF: &str = include_str!("../fixtures/synopsys/alu.spef");
+const ALU_ICC2_DEF: &str = include_str!("../fixtures/synopsys/alu_icc2.def");
+const ALU_SKY130_LEF: &str = include_str!("../fixtures/layout/alu_sky130.lef");
+const MINI_PDK_TF: &str = include_str!("../fixtures/synopsys/mini_pdk.tf");
+const MINI_PDK_MAP: &str = include_str!("../fixtures/synopsys/mini_pdk.map");
+const ALU_TOP_OAS: &[u8] = include_bytes!("../fixtures/synopsys/alu_top.oas");
+const ALU_DRC_RVE: &str = include_str!("../fixtures/synopsys/alu_drc.rve");
 
 /// Compact teaching card shown at the top of the Inspector during a lab session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,20 +211,128 @@ pub fn format_lesson_list() -> String {
 }
 
 /// Loads one built-in lesson purely in memory by 1-based ID (`1..=6`).
-///
-/// L3.0 contract stub: returns the requested lesson's catalog entry backed by
-/// the embedded RTL schematic until Track L3-A wires all 6 full lesson loaders.
 pub fn load_lesson(id: u8) -> Result<LoadedLesson> {
-    let Some(lesson) = LAB_LESSONS.iter().find(|l| l.guide.id == id) else {
-        bail!(
+    let (payload, options) = match id {
+        1 => (
+            LessonPayload::Schematic(alu_rtl()?),
+            ViewerOptions {
+                vcd: Some(alu_vcd()?),
+                ..ViewerOptions::default()
+            },
+        ),
+        2 => {
+            let rtl = alu_rtl()?;
+            let gate = alu_gate()?;
+            let gate_top = compare_top(&rtl, &gate)?;
+            (
+                LessonPayload::Schematic(rtl),
+                ViewerOptions {
+                    compare: Some((gate, gate_top)),
+                    ..ViewerOptions::default()
+                },
+            )
+        }
+        3 => (
+            LessonPayload::Schematic(alu_gate()?),
+            ViewerOptions {
+                sta: Some(alu_sta()?),
+                ..ViewerOptions::default()
+            },
+        ),
+        4 => {
+            let (phys, design, xprobe) = alu_def_split()?;
+            (
+                LessonPayload::Layout {
+                    phys: Box::new(phys),
+                    rtl: Some((design, xprobe)),
+                },
+                ViewerOptions {
+                    spef: Some(parse_spef(ALU_SPEF.as_bytes())?),
+                    ..ViewerOptions::default()
+                },
+            )
+        }
+        5 => {
+            let stack = from_map(MINI_PDK_MAP)?;
+            let phys = parse_oasis_with_stack(ALU_TOP_OAS, "alu_top.oas", None, &stack)?;
+            (
+                LessonPayload::Layout {
+                    phys: Box::new(phys),
+                    rtl: None,
+                },
+                ViewerOptions {
+                    drc: Some(parse_drc(ALU_DRC_RVE)?),
+                    ..ViewerOptions::default()
+                },
+            )
+        }
+        6 => {
+            let (phys, design, xprobe) = alu_def_split()?;
+            (
+                LessonPayload::Layout {
+                    phys: Box::new(phys),
+                    rtl: Some((design, xprobe)),
+                },
+                ViewerOptions {
+                    show_pg: false,
+                    sta: Some(alu_sta()?),
+                    spef: Some(parse_spef(ALU_SPEF.as_bytes())?),
+                    drc: Some(parse_drc(ALU_DRC_RVE)?),
+                    vcd: Some(alu_vcd()?),
+                    ..ViewerOptions::default()
+                },
+            )
+        }
+        _ => bail!(
             "invalid lab lesson id {id}: expected 1..={}",
             LAB_LESSONS.len()
-        );
+        ),
     };
-    let design = parse_verilog_str(ALU_RTL_V, "02_alu_hier.v", None)?;
     Ok(LoadedLesson {
-        lesson,
-        payload: LessonPayload::Schematic(design),
-        options: ViewerOptions::default(),
+        lesson: &LAB_LESSONS[usize::from(id - 1)],
+        payload,
+        options,
     })
+}
+
+fn alu_rtl() -> Result<Design> {
+    parse_verilog_str(ALU_RTL_V, "02_alu_hier.v", None)
+}
+
+fn alu_gate() -> Result<Design> {
+    let lib = Arc::new(parse_liberty_str(MINI_STDCELL_LIB, "mini_stdcell.lib")?);
+    parse_verilog_str(ALU_SYN_VG, "alu_syn.vg", Some(lib))
+}
+
+/// The gate module named like the RTL top, else the gate's first top (as `--compare`).
+fn compare_top(rtl: &Design, gate: &Design) -> Result<ModuleId> {
+    let rtl_top = rtl.primary_top().map(|m| &rtl.module(m).name);
+    (gate.modules.iter())
+        .find(|m| !m.kind.is_leaf() && Some(&m.name) == rtl_top)
+        .map(|m| m.id)
+        .or_else(|| gate.primary_top())
+        .context("alu_syn.vg has no module")
+}
+
+fn alu_sta() -> Result<StaBundle> {
+    Ok(StaBundle {
+        timing: Some(parse_timing(ALU_TIMING_RPT, "alu_timing.rpt")?),
+        sdc: Some(parse_sdc(ALU_SDC, "alu.sdc")?),
+        sdf: Some(parse_sdf(ALU_SDF, "alu.sdf")?),
+    })
+}
+
+/// The ICC2 DEF on its LEF and tech file, beside the gate netlist it cross-probes.
+fn alu_def_split() -> Result<(PhysicalLayout, Design, CrossProbeMap)> {
+    let stack = from_tf(MINI_PDK_TF)?;
+    let lef = parse_lef_str(ALU_SKY130_LEF)?;
+    let phys = parse_def_with_stack(ALU_ICC2_DEF, "alu_icc2", Some(&lef), &stack)?;
+    let design = alu_gate()?;
+    let top = design.primary_top().context("alu_syn.vg has no top")?;
+    let xprobe = CrossProbeMap::build(&design, top, &phys);
+    Ok((phys, design, xprobe))
+}
+
+fn alu_vcd() -> Result<VcdData> {
+    parse_vcd(ALU_SIM_VCD.as_bytes())
 }

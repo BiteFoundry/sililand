@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Sparkline};
 use super::app::{App, DieViewMode, Focus, ViewMode};
 use super::flow_session::FlowSession;
 use super::inspector::log_tail;
-use super::modals::{Modal, render_help};
+use super::modals::{Modal, render_help, render_lab_picker};
 use super::pnr_session::{PnrSession, SPEEDS_MS};
 use super::ruler::draw_ruler;
 use super::sta_state::verdict;
@@ -19,11 +19,15 @@ use crate::schematic::ConeDir;
 
 pub(super) const ACCENT: Color = Color::Cyan;
 pub(super) const MUTED: Color = Color::DarkGray;
-const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
+// Each legend is a head, the view's own key hints, then a tail.
+const NAV_HEAD: &str = "hjkl:Pan  +/-:Zoom  f:Fit  ";
+const PANE_HEAD: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  ";
+const FLOW_HEAD: &str = "[/]:Stage  Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  ";
+const LEGEND_TAIL: &str = "Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit";
 const PNR_LEGEND: &str = "Space:Play  .:Step  [/]:Speed  r:Replay  t:Heatmap  v:Schematic  hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  1-9:Layers  e:SVG  ?:Help  q:Quit";
-const LAYOUT_LEGEND: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
-const FLOW_LEGEND: &str = "[/]:Stage  Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
-const COMPARE_LEGEND: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Match  B/F:Cone  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:Split/Gate/RTL  e:SVG  ?:Help  q:Quit";
+const LAYOUT_TAIL: &str =
+    "c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
+const COMPARE_TAIL: &str = "c:Match  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:Split/Gate/RTL  e:SVG  ?:Help  q:Quit";
 /// P&R HUD: seven text rows and a three-row HPWL sparkline inside a border.
 const HUD_HEIGHT: u16 = 12;
 /// Height of the minimap pane, and the right column height it needs.
@@ -138,10 +142,15 @@ impl App {
         if !info.is_empty() {
             self.render_info(frame, info);
         }
-        frame.render_widget(Paragraph::new(self.status_line()), bottom);
+        frame.render_widget(Paragraph::new(self.footer_lines(bottom.width)), bottom);
         match &self.modal {
-            Some(Modal::Help) => render_help(frame, &mut self.help_scroll),
+            Some(Modal::Help) => {
+                render_help(frame, &mut self.help_scroll, self.lab_guide.is_some());
+            }
             Some(Modal::Search(search)) => self.render_search(frame, search),
+            Some(Modal::LabPicker { cursor }) => {
+                render_lab_picker(frame, *cursor, self.lab_guide.map(|g| g.id));
+            }
             None => {}
         }
     }
@@ -166,7 +175,7 @@ impl App {
         let [top, body, bottom] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(1),
+            Constraint::Length(self.footer_height(area.width)),
         ])
         .areas(area);
         let (mut side_w, mut info_w) = match area.width {
@@ -372,6 +381,13 @@ impl App {
             let badge = format!("[VCD: {}] ", vcd.data.format_time(vcd.cursor_time()));
             spans.insert(2, Span::styled(badge, Style::new().fg(Color::Cyan).bold()));
         }
+        if let Some(g) = self.lab_guide {
+            let badge = format!("[Lab {}/{}] ", g.id, crate::lab::LAB_LESSONS.len());
+            spans.insert(
+                2,
+                Span::styled(badge, Style::new().fg(Color::Yellow).bold()),
+            );
+        }
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
                 (true, _) => ("Running", Color::Yellow),
@@ -573,48 +589,111 @@ impl App {
         format!("{}{marker} {name}{current}", "  ".repeat(path.len()))
     }
 
-    fn status_line(&self) -> Line<'static> {
-        let mut spans = Vec::new();
+    /// Rows of the footer: one, or two in the lab when its key hints are
+    /// wider than `width`. Transient status messages never change it.
+    pub(super) fn footer_height(&self, width: u16) -> u16 {
+        if self.lab_guide.is_none() {
+            return 1;
+        }
+        let (prefix, head, view, _) = self.footer_parts();
+        let hints: usize = prefix.iter().chain(&view).map(Span::width).sum();
+        if hints + head.len() > usize::from(width) {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// The status message, then the key hints and legend; two rows put the
+    /// analysis hints alone on the first.
+    fn footer_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let (prefix, head, view, tail) = self.footer_parts();
+        let mut badge = Vec::new();
         if !self.status.is_empty() {
-            spans.push(Span::styled(
+            badge.push(Span::styled(
                 format!(" {} ", self.status),
                 Style::new().fg(Color::Black).bg(Color::Yellow),
             ));
-            spans.push(Span::raw(" "));
+            badge.push(Span::raw(" "));
+        }
+        let (head, tail) = (
+            Span::styled(head, Style::new().fg(MUTED)),
+            Span::styled(tail, Style::new().fg(MUTED)),
+        );
+        if self.footer_height(width) == 2 {
+            vec![
+                Line::from(prefix),
+                Line::from([badge, view, vec![head, tail]].concat()),
+            ]
+        } else {
+            vec![Line::from(
+                [badge, prefix, vec![head], view, vec![tail]].concat(),
+            )]
+        }
+    }
+
+    /// The analysis key hints of what is loaded and shown, the legend's
+    /// head, the hints of the panes on screen, and the legend's tail.
+    fn footer_parts(
+        &self,
+    ) -> (
+        Vec<Span<'static>>,
+        &'static str,
+        Vec<Span<'static>>,
+        &'static str,
+    ) {
+        let accent = |hint: &'static str| Span::styled(hint, Style::new().fg(ACCENT));
+        let analysis = self.view_mode != ViewMode::Pnr;
+        let mut prefix = Vec::new();
+        if self.lab_guide.is_some() {
+            prefix.push(Span::styled(
+                "M:Lab  ",
+                Style::new().fg(Color::Yellow).bold(),
+            ));
         }
         // Analysis keys go first, where narrow terminals still show them.
-        if self.spef.is_some() && self.view_mode != ViewMode::Pnr {
-            spans.push(Span::styled("w:RC  ", Style::new().fg(ACCENT)));
+        if self.spef.is_some() && analysis {
+            prefix.push(accent("w:RC  "));
         }
-        if let Some(sta) = self
-            .sta
-            .as_ref()
-            .filter(|_| self.view_mode != ViewMode::Pnr)
-        {
+        if let Some(sta) = self.sta.as_ref().filter(|_| analysis) {
             let hints = [
                 (sta.has_timing(), "t:Timing  "),
                 (sta.path_count() > 0, "{}:Path  "),
                 (sta.has_clocks(), "x:Clk  "),
             ];
-            let hints: String = hints
-                .iter()
-                .filter(|(on, _)| *on)
-                .map(|(_, h)| *h)
-                .collect();
-            spans.push(Span::styled(hints, Style::new().fg(ACCENT)));
+            prefix.extend(hints.iter().filter(|(on, _)| *on).map(|(_, h)| accent(h)));
         }
-        if self.vcd.is_some() && self.view_mode != ViewMode::Pnr {
-            spans.push(Span::styled("W:Wave  ,;:Step  ", Style::new().fg(ACCENT)));
+        if let Some(drc) = &self.layout.drc
+            && self.layout_shown()
+        {
+            prefix.push(accent("V:DRC  "));
+            if !drc.violations.is_empty() {
+                prefix.push(accent("():Jump  "));
+            }
         }
-        let legend = match self.view_mode {
-            _ if self.compare.is_some() => COMPARE_LEGEND,
-            ViewMode::Schematic => LEGEND,
-            ViewMode::Pnr => PNR_LEGEND,
-            ViewMode::Layout | ViewMode::Split if self.flow.is_some() => FLOW_LEGEND,
-            ViewMode::Layout | ViewMode::Split => LAYOUT_LEGEND,
+        if self.vcd.is_some() && analysis {
+            prefix.push(accent("W:Wave  ,;:Step  "));
+        }
+        if self.has_visible_pg_library() {
+            prefix.push(accent("P:PG  "));
+        }
+        let (head, tail) = match self.view_mode {
+            ViewMode::Pnr => ("", PNR_LEGEND),
+            ViewMode::Split if self.compare.is_some() => (PANE_HEAD, COMPARE_TAIL),
+            _ if self.compare.is_some() => (NAV_HEAD, COMPARE_TAIL),
+            ViewMode::Schematic => (NAV_HEAD, LEGEND_TAIL),
+            ViewMode::Layout | ViewMode::Split if self.flow.is_some() => (FLOW_HEAD, LAYOUT_TAIL),
+            ViewMode::Layout | ViewMode::Split => (PANE_HEAD, LAYOUT_TAIL),
         };
-        spans.push(Span::styled(legend, Style::new().fg(MUTED)));
-        Line::from(spans)
+        // After the head, so the existing legends still start with it.
+        let mut view = Vec::new();
+        if self.any_schematic_shown() {
+            view.push(accent("B/F:Cone  "));
+        }
+        if self.layout_shown() && self.layout_has_die_map() {
+            view.push(accent("D:Die  "));
+        }
+        (prefix, head, view, tail)
     }
 }
 

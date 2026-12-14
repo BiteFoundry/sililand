@@ -85,6 +85,28 @@ impl App {
                 self.search_key(key.code);
                 return true;
             }
+            // The picker takes every key, so none reaches the panes behind it.
+            Some(Modal::LabPicker { ref mut cursor }) => {
+                let id = match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *cursor = cursor.saturating_sub(1);
+                        return true;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *cursor = (*cursor + 1).min(crate::lab::LAB_LESSONS.len() - 1);
+                        return true;
+                    }
+                    KeyCode::Char(c @ '1'..='6') => (c as u8) - b'0',
+                    KeyCode::Enter => (*cursor as u8) + 1,
+                    KeyCode::Esc | KeyCode::Char('M' | 'q') => {
+                        self.modal = None;
+                        return true;
+                    }
+                    _ => return cleared,
+                };
+                self.switch_lab_lesson(id);
+                return true;
+            }
             None => {}
         }
         if self.focus == Focus::Inspector && self.inspector_scroll.key(key.code) {
@@ -236,6 +258,7 @@ impl App {
                 self.help_scroll = Scroll::default();
                 self.modal = Some(Modal::Help);
             }
+            KeyCode::Char('M') if self.lab_guide.is_some() => self.open_lab_picker(),
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
             KeyCode::Esc => self.clear_selection_and_cones(),
             _ => return false,
