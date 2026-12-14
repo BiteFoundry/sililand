@@ -11,9 +11,9 @@ use super::modals::{Modal, render_help};
 use super::pnr_session::{PnrSession, SPEEDS_MS};
 use super::ruler::draw_ruler;
 use super::sta_state::verdict;
-use crate::ir::InstanceId;
+use crate::ir::{DesignRef, InstanceId};
 use crate::phys::die_blend;
-use crate::render::FrameContext;
+use crate::render::{FrameContext, LabelMode};
 use crate::scene::{Aabb, Layer};
 
 pub(super) const ACCENT: Color = Color::Cyan;
@@ -73,17 +73,17 @@ impl App {
                 obscured: modal,
                 interactive: self.pane_animating(right),
                 die_view: self.pane_optical_active(right),
-                ..FrameContext::default()
+                label_mode: self.label_mode,
             };
-            (self.render_camera(right), ctx)
+            (self.render_camera(right), ctx, self.pane_highlight(right))
         };
-        let ((left_camera, left_ctx), (right_camera, right_ctx)) =
+        let ((left_camera, left_ctx, left_highlight), (right_camera, right_ctx, right_highlight)) =
             (frame_of(false), frame_of(true));
         if waiting.is_none() || split {
             self.left.surface.render(
                 &self.left.scene,
                 &left_camera,
-                self.selected,
+                left_highlight,
                 canvas,
                 frame.buffer_mut(),
                 left_ctx,
@@ -93,7 +93,7 @@ impl App {
             self.right.surface.render(
                 &self.right.scene,
                 &right_camera,
-                self.selected,
+                right_highlight,
                 right_canvas,
                 frame.buffer_mut(),
                 right_ctx,
@@ -131,6 +131,19 @@ impl App {
             Some(Modal::Search(search)) => self.render_search(frame, search),
             None => {}
         }
+    }
+
+    /// The selection a pane highlights: on a layout, a schematic port's net.
+    fn pane_highlight(&self, right: bool) -> Option<DesignRef> {
+        let sel = self.selected?;
+        if self.pane_view(right) == ViewMode::Layout
+            && matches!(sel, DesignRef::Port(..))
+            && let Some(xprobe) = self.layout.xprobe.as_ref()
+            && let Some(&phys) = xprobe.rtl_to_phys.get(&sel).and_then(|v| v.first())
+        {
+            return Some(xprobe.resolve(phys));
+        }
+        Some(sel)
     }
 
     /// Lays a frame out. Below 110 columns the side columns narrow; below 80
@@ -353,6 +366,14 @@ impl App {
             {
                 spans.push(Span::styled(" ─ [Die]", Style::new().fg(ACCENT)));
             }
+        }
+        match self.label_mode {
+            LabelMode::Auto => {}
+            LabelMode::All => spans.push(Span::styled(
+                " ─ Labels: All",
+                Style::new().fg(Color::Yellow).bold(),
+            )),
+            LabelMode::Off => spans.push(Span::styled(" ─ Labels: Off", Style::new().fg(MUTED))),
         }
         spans.push(Span::raw(format!(
             " ─ Surface: {}",

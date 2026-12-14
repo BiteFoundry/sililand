@@ -6,6 +6,7 @@
 //! intersect it, and instances that are too small on screen collapse to a
 //! single bounding box.
 
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
 
 use anyhow::{Result, bail};
@@ -155,6 +156,8 @@ struct Walk<'a> {
     items: &'a mut Vec<SceneItem>,
     /// `cell_draws` of cells without `has_geometry`, sized on first use.
     draws_cache: Vec<Option<bool>>,
+    /// DEF ports already named: a port on several layers is named once.
+    named_ports: HashSet<u32>,
 }
 
 impl<'a> Walk<'a> {
@@ -184,6 +187,7 @@ impl<'a> Walk<'a> {
             max_depth: None,
             items,
             draws_cache: Vec::new(),
+            named_ports: HashSet::new(),
         }
     }
 
@@ -313,6 +317,12 @@ impl<'a> Walk<'a> {
             if hidden {
                 return;
             }
+        }
+        if let PhysGeom::Label(l) = &s.geom
+            && let Some(id) = l.port_id
+            && !self.named_ports.insert(id)
+        {
+            return;
         }
         let to_world = |p: Point| chip_to_world(if identity { p } else { xform.apply(p) });
         let fill = Some(color.with_opacity(FILL_ALPHA));

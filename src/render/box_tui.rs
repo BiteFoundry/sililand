@@ -6,7 +6,7 @@ use super::FrameContext;
 use super::labels::{LabelPlacer, PlacedLabel};
 use super::pixel::BACKGROUND;
 use crate::ir::DesignRef;
-use crate::scene::{Anchor, Camera, LayerLookup, MarkerKind, Point, Primitive, Rgba, Scene};
+use crate::scene::{Camera, LayerLookup, MarkerKind, Point, Primitive, Rgba, Scene, SymbolData};
 
 pub(super) const HIGHLIGHT_RGBA: Rgba = Rgba::rgb(255, 214, 0);
 const HIGHLIGHT: Color = Color::Rgb(HIGHLIGHT_RGBA.r, HIGHLIGHT_RGBA.g, HIGHLIGHT_RGBA.b);
@@ -181,7 +181,7 @@ impl BoxScratch {
         );
         let placed = self.placer.place(scene, &layers, camera, highlight, ctx);
         for p in placed {
-            draw_placed_label(area, buf, p, p.text(scene));
+            draw_placed_label(area, buf, p, p.text(scene), None);
         }
     }
 }
@@ -260,54 +260,72 @@ fn draw_items(
                     style = style.bg(tone.fill(apply_op(fill)));
                 }
                 painter.rect(sym.min, sym.max, sym.fill.is_some(), false, style);
-                // Centre the gate text between the borders, cut to fit, so a
-                // narrow or zoomed-out symbol does not spill over its neighbours.
-                let ((x0, y0), (x1, y1)) = (painter.cell(sym.min), painter.cell(sym.max));
-                let inner = (x1 - x0 - 1).max(0);
-                let text: Vec<char> = sym
-                    .kind
-                    .symbol_text()
-                    .chars()
-                    .take(inner as usize)
-                    .collect();
-                let start = x0 + 1 + (inner - text.len() as i32) / 2;
-                let row = (y0 + y1) / 2;
-                let mut utf8 = [0u8; 4];
-                for (i, ch) in text.iter().enumerate() {
-                    painter.put(start + i as i32, row, ch.encode_utf8(&mut utf8), style);
-                }
+                let (col, row, text) = symbol_text(painter.camera, sym);
+                put_text(painter.area, painter.buf, (col, row), text, style);
                 if !text.is_empty() {
-                    let local_start = start - i32::from(painter.area.x);
-                    let local_row = row - i32::from(painter.area.y);
-                    placer.reserve_symbol_text(
-                        local_start,
-                        local_start + text.len() as i32,
-                        local_row,
-                    );
+                    placer.reserve_symbol_text(col, col + text.chars().count() as i32, row);
                 }
             }
         }
     }
 }
 
-/// Writes one placed label into `buf`, clipped to `area`.
-pub(super) fn draw_placed_label(area: Rect, buf: &mut Buffer, placed: &PlacedLabel, text: &str) {
-    let y = i32::from(area.y) + placed.row;
+/// The gate text of `sym` cut to the cells between its borders, centred
+/// there, with its first cell `(col, row)` in area-local coordinates.
+pub(super) fn symbol_text(camera: &Camera, sym: &SymbolData) -> (i32, i32, &'static str) {
+    let cell = |p: Point| {
+        let (x, y) = camera.world_to_screen(p);
+        (x.floor() as i32, y.floor() as i32)
+    };
+    let ((x0, y0), (x1, y1)) = (cell(sym.min), cell(sym.max));
+    let inner = (x1 - x0 - 1).max(0);
+    let text = sym.kind.symbol_text();
+    let end = text
+        .char_indices()
+        .nth(inner as usize)
+        .map_or(text.len(), |(i, _)| i);
+    let text = &text[..end];
+    let start = x0 + 1 + (inner - text.chars().count() as i32) / 2;
+    (start, (y0 + y1) / 2, text)
+}
+
+/// Writes one placed label into `buf`, clipped to `area`. A `backdrop`
+/// becomes the background of its cells unless the text is only whitespace.
+pub(super) fn draw_placed_label(
+    area: Rect,
+    buf: &mut Buffer,
+    placed: &PlacedLabel,
+    text: &str,
+    backdrop: Option<Rgba>,
+) {
+    let mut style = Style::new().fg(rgb(placed.color));
+    style = if placed.bold {
+        style.add_modifier(Modifier::BOLD)
+    } else {
+        style.remove_modifier(Modifier::BOLD)
+    };
+    if let Some(bg) = backdrop.filter(|_| !text.trim().is_empty()) {
+        style = style.bg(rgb(bg));
+    }
+    put_text(area, buf, (placed.col, placed.row), text, style);
+}
+
+/// Writes `text` one char per cell from the area-local cell `(col, row)`,
+/// clipped to `area`.
+pub(super) fn put_text(
+    area: Rect,
+    buf: &mut Buffer,
+    (col, row): (i32, i32),
+    text: &str,
+    style: Style,
+) {
+    let y = i32::from(area.y) + row;
     if y < i32::from(area.top()) || y >= i32::from(area.bottom()) {
         return;
     }
-    let style = if placed.bold {
-        Style::new()
-            .fg(rgb(placed.color))
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::new()
-            .fg(rgb(placed.color))
-            .remove_modifier(Modifier::BOLD)
-    };
     let left = i32::from(area.left());
     let right = i32::from(area.right());
-    let start = i32::from(area.x) + placed.col;
+    let start = i32::from(area.x) + col;
     let mut utf8 = [0u8; 4];
     for (i, ch) in text.chars().enumerate() {
         let x = start + i as i32;
@@ -320,32 +338,11 @@ pub(super) fn draw_placed_label(area: Rect, buf: &mut Buffer, placed: &PlacedLab
     }
 }
 
-/// Writes `text` one char per cell from the cell holding `pos`, clipped to
-/// `area`, exactly as the Box surface places labels.
-pub(super) fn draw_label(
-    camera: &Camera,
-    area: Rect,
-    buf: &mut Buffer,
-    pos: Point,
-    text: &str,
-    anchor: Anchor,
-    style: Style,
-) {
-    Painter {
-        camera,
-        area,
-        buf,
-        wires: &mut [],
-        wires_dirty: false,
-    }
-    .label(pos, text, anchor, style);
-}
-
 struct Painter<'a> {
     camera: &'a Camera,
     area: Rect,
     buf: &'a mut Buffer,
-    /// One cell per area cell, row-major; empty when only labels are drawn.
+    /// One cell per area cell, row-major.
     wires: &'a mut [WireCell],
     /// Whether a wire has been drawn into `wires` since they were cleared.
     wires_dirty: bool,
@@ -462,20 +459,6 @@ impl Painter<'_> {
             }
             let glyph = cell.glyph();
             self.put(x, y, glyph, style);
-        }
-    }
-
-    fn label(&mut self, pos: Point, text: &str, anchor: Anchor, style: Style) {
-        let (x, y) = self.cell(pos);
-        let len = text.chars().count() as i32;
-        let start = match anchor {
-            Anchor::Left => x,
-            Anchor::Center => x - len / 2,
-            Anchor::Right => x - len,
-        };
-        let mut utf8 = [0u8; 4];
-        for (i, ch) in text.chars().enumerate() {
-            self.put(start + i as i32, y, ch.encode_utf8(&mut utf8), style);
         }
     }
 }

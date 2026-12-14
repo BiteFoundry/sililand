@@ -8,11 +8,12 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use super::FrameContext;
-use super::box_tui::{Tone, draw_label};
+use super::box_tui::{Tone, put_text, symbol_text};
 use super::geom::{gate_outline, lead_ins, marker_outline};
+use super::labels::LabelPlacer;
 use crate::ir::DesignRef;
 use crate::phys::{DieMap, die_blend};
-use crate::scene::{Anchor, Camera, Point, Primitive, Rgba, Scene, SceneItem};
+use crate::scene::{Camera, LayerLookup, Point, Primitive, Rgba, Scene, SceneItem};
 
 /// Background behind the opaque pixel surfaces (Half-block, graphics).
 pub(super) const BACKGROUND: Rgba = Rgba::rgb(14, 16, 22);
@@ -158,11 +159,32 @@ pub(super) struct Pen<'a, C> {
     pub scratch: &'a mut PenScratch,
 }
 
+/// A gate's text, cut to fit between its borders, at its first area-local
+/// cell; drawn on the cell layer after the dots.
+#[derive(Debug)]
+pub(super) struct SymbolText {
+    col: i32,
+    row: i32,
+    text: &'static str,
+    style: Style,
+}
+
 /// Buffers a pixel surface keeps from frame to frame for [`draw_scene`].
 #[derive(Debug, Default)]
 pub(super) struct PixelScratch {
     pub visible: Vec<(i32, usize)>,
     pub pen: PenScratch,
+    pub placer: LabelPlacer,
+    pub symbols: Vec<SymbolText>,
+}
+
+impl PixelScratch {
+    /// Writes the gate texts of the last [`draw_scene`] into `buf`.
+    pub(super) fn draw_symbol_texts(&self, area: Rect, buf: &mut Buffer) {
+        for s in &self.symbols {
+            put_text(area, buf, (s.col, s.row), s.text, s.style);
+        }
+    }
 }
 
 impl<C: Canvas> Pen<'_, C> {
@@ -412,31 +434,25 @@ fn clip_segment(
     Some(((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy)))
 }
 
-/// Text drawn on the cell layer after the dots, so it stays legible.
-pub(super) struct Text<'a> {
-    pos: Point,
-    text: &'a str,
-    anchor: Anchor,
-    style: Style,
-}
-
-/// Draws the visible items of `scene` as dots into `canvas`, `sx × sy` dots
-/// per cell of `area`, and returns the labels and gate texts to overlay with
-/// [`draw_texts`]. `scratch` holds the visible item list and the fill
-/// buffers.
+/// Draws the visible items of `scene` but labels as dots into `canvas`,
+/// `sx × sy` dots per cell of `area`, keeps the gate texts in
+/// `scratch.symbols` and reserves their cells in `scratch.placer`, then
+/// returns the layer lookup to place the labels with. `scratch` also holds
+/// the visible item list and the fill buffers.
 ///
-/// Canvases that fill (Half-block) also draw the optical die view and fade
-/// out the outline of small physical shapes; a thin one whose fill hits no
-/// dot centre leaves a one-dot trace instead.
-pub(super) fn draw_scene<'s, C: Canvas>(
-    scene: &'s Scene,
+/// Canvases that fill (Half-block) also draw the optical die view, so their
+/// labels are placed as on an optical surface, and fade out the outline of
+/// small physical shapes; a thin one whose fill hits no dot centre leaves a
+/// one-dot trace instead.
+pub(super) fn draw_scene<C: Canvas>(
+    scene: &Scene,
     camera: &Camera,
     highlight: Option<DesignRef>,
     (area, (sx, sy)): (Rect, (f64, f64)),
     ctx: FrameContext,
     canvas: &mut C,
     scratch: &mut PixelScratch,
-) -> Vec<Text<'s>> {
+) -> LayerLookup {
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     let mut pen = Pen {
         canvas,
@@ -459,7 +475,8 @@ pub(super) fn draw_scene<'s, C: Canvas>(
             pen.canvas.plot(x, y, Ink { color, bold: false });
         });
     }
-    let mut texts = Vec::new();
+    scratch.placer.reset(area, C::FILLS);
+    scratch.symbols.clear();
     let layers = scene.visible_items_into(view, &mut scratch.visible);
     for &(_, idx) in &scratch.visible {
         let item = &scene.items[idx];
@@ -553,25 +570,7 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 }
                 pen.polyline(&outline, false, ink(*color));
             }
-            Primitive::Label {
-                pos,
-                text,
-                anchor,
-                color,
-            } => {
-                let c = color.with_opacity(layer_op);
-                let c = if c.a < 255 {
-                    c.blend_over(BACKGROUND)
-                } else {
-                    c
-                };
-                texts.push(Text {
-                    pos: *pos,
-                    text,
-                    anchor: *anchor,
-                    style: tone.style(c),
-                });
-            }
+            Primitive::Label { .. } => {}
             Primitive::Symbol(sym) => {
                 let outline = gate_outline(sym.kind, sym.min, sym.max);
                 if let Some(fill) = sym.fill.filter(|_| C::FILLS) {
@@ -595,22 +594,22 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 } else {
                     sc
                 };
-                texts.push(Text {
-                    pos: Point::new((sym.min.x + sym.max.x) * 0.5, (sym.min.y + sym.max.y) * 0.5),
-                    text: sym.kind.symbol_text(),
-                    anchor: Anchor::Center,
-                    style: tone.style(sc),
-                });
+                let (col, row, text) = symbol_text(camera, sym);
+                if !text.is_empty() {
+                    scratch
+                        .placer
+                        .reserve_symbol_text(col, col + text.chars().count() as i32, row);
+                    scratch.symbols.push(SymbolText {
+                        col,
+                        row,
+                        text,
+                        style: tone.style(sc),
+                    });
+                }
             }
         }
     }
-    texts
-}
-
-pub(super) fn draw_texts(camera: &Camera, area: Rect, buf: &mut Buffer, texts: &[Text]) {
-    for t in texts {
-        draw_label(camera, area, buf, t.pos, t.text, t.anchor, t.style);
-    }
+    layers
 }
 
 #[cfg(test)]
@@ -711,7 +710,7 @@ mod tests {
                 &mut grid,
                 &mut scratch,
             );
-            let PixelScratch { visible, pen } = &scratch;
+            let PixelScratch { visible, pen, .. } = &scratch;
             // The fill ran: both buffers hold an allocation to keep.
             assert!(!pen.dots.is_empty() && pen.crossings.capacity() > 0);
             (

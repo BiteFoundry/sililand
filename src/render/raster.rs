@@ -8,12 +8,29 @@ use tiny_skia::{
 };
 
 use super::FrameContext;
-use super::box_tui::Tone;
+use super::box_tui::{Tone, symbol_text};
 use super::geom::{gate_outline, lead_ins, marker_outline};
+use super::labels::LabelPlacer;
 use super::pixel::{BACKGROUND, TRACE_ALPHA, die_dots, die_mix, faded, item_style};
 use crate::ir::{DesignRef, GateKind};
 use crate::phys::DieMap;
-use crate::scene::{Anchor, Camera, LayerId, Point, Primitive, Rgba, Scene};
+use crate::scene::{Camera, LayerId, Point, Primitive, Rgba, Scene};
+
+/// The dark translucent pill under each label's cells, so text stays
+/// legible over bright metal and the optical die.
+const LABEL_PILL_BG: Rgba = Rgba {
+    r: 10,
+    g: 12,
+    b: 18,
+    a: 185,
+};
+
+/// What [`rasterize_scene_into`] reuses from frame to frame.
+#[derive(Debug, Default)]
+pub(super) struct RasterScratch {
+    pub visible: Vec<(i32, usize)>,
+    pub placer: LabelPlacer,
+}
 
 /// Renders the items visible through `camera` on a canvas of `area`'s size
 /// in cells, `font_size` = (width, height) pixels per cell. Labels take one
@@ -51,32 +68,34 @@ pub fn rasterize_scene_with_context(
     font_size: (u16, u16),
     ctx: FrameContext,
 ) -> DynamicImage {
-    rasterize_scene_with_visible(
+    rasterize_scene_into(
         scene,
         camera,
         highlight,
         area,
         font_size,
         ctx,
-        &mut Vec::new(),
+        &mut RasterScratch::default(),
     )
 }
 
-/// [`rasterize_scene_with_context`] with `visible` as scratch space for the
-/// visible item list, so a surface can keep it from frame to frame.
+/// [`rasterize_scene_with_context`] with `scratch` holding the visible item
+/// list and the label placer, so a surface can keep them from frame to frame.
+/// Labels go on last, each over a [`LABEL_PILL_BG`] pill confined to its
+/// cells.
 ///
 /// Physical filled shapes under 2 px across drop their outline, fading it
 /// back in up to 6 px; a thin one whose fill would round away leaves a
 /// one-pixel trace instead. Schematic buses, wires and gate outlines thicken
 /// with the zoom above 1 and thin below it.
-pub(super) fn rasterize_scene_with_visible(
+pub(super) fn rasterize_scene_into(
     scene: &Scene,
     camera: &Camera,
     highlight: Option<DesignRef>,
     area: Rect,
     font_size: (u16, u16),
     ctx: FrameContext,
-    visible: &mut Vec<(i32, usize)>,
+    scratch: &mut RasterScratch,
 ) -> DynamicImage {
     let (fw, fh) = (f64::from(font_size.0), f64::from(font_size.1));
     let width = (u32::from(area.width) * u32::from(font_size.0)).max(1);
@@ -98,8 +117,9 @@ pub(super) fn rasterize_scene_with_visible(
     let zoom = camera.zoom as f32;
     let zoom_scale = zoom.sqrt().clamp(0.55, 2.2);
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
-    let layers = scene.visible_items_into(view, visible);
-    for &(_, idx) in visible.iter() {
+    scratch.placer.reset(area, true);
+    let layers = scene.visible_items_into(view, &mut scratch.visible);
+    for &(_, idx) in &scratch.visible {
         let item = &scene.items[idx];
         let (tone, layer_op) = item_style(item, highlight, layers.opacity(item.layer), die_mix);
         let cad = item.layer.is_physical() && tone != Tone::Bright;
@@ -213,12 +233,7 @@ pub(super) fn rasterize_scene_with_visible(
                 }
                 r.stroke(&p, HAIRLINE, c);
             }
-            Primitive::Label {
-                pos,
-                text,
-                anchor,
-                color,
-            } => r.text(*pos, text, *anchor, tone.rgba(color.with_opacity(layer_op))),
+            Primitive::Label { .. } => {}
             Primitive::Symbol(sym) => {
                 let stroke = tone.rgba(sym.stroke.with_opacity(layer_op));
                 let outline = gate_outline(sym.kind, sym.min, sym.max);
@@ -244,12 +259,25 @@ pub(super) fn rasterize_scene_with_visible(
                     sym.kind,
                     GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not
                 ) {
-                    let mid =
-                        Point::new((sym.min.x + sym.max.x) * 0.5, (sym.min.y + sym.max.y) * 0.5);
-                    r.text(mid, sym.kind.symbol_text(), Anchor::Center, stroke);
+                    let (col, row, text) = symbol_text(camera, sym);
+                    let len = text.chars().count() as i32;
+                    r.text((col, row), text, stroke);
+                    if len > 0 {
+                        scratch.placer.reserve_symbol_text(col, col + len, row);
+                    }
                 }
             }
         }
+    }
+    for p in scratch.placer.place(scene, &layers, camera, highlight, ctx) {
+        let text = p.text(scene);
+        if !text.trim().is_empty() {
+            let len = text.chars().count() as i32;
+            let (x0, y0) = (f64::from(p.col) * fw, f64::from(p.row) * fh);
+            let (x1, y1) = (f64::from(p.col + len) * fw, f64::from(p.row + 1) * fh);
+            r.blend_box(x0 as f32, y0 as f32, x1 as f32, y1 as f32, LABEL_PILL_BG);
+        }
+        r.text((p.col, p.row), text, p.color);
     }
     let (w, h) = (r.pixmap.width(), r.pixmap.height());
     // Every pixel is opaque (the background is), so premultiplied RGBA is
@@ -399,18 +427,11 @@ impl Raster<'_> {
         }
     }
 
-    /// One character per cell from the cell holding `pos`; characters
-    /// outside printable ASCII, other than `★`, render as `?`. Each glyph dot covers the whole
-    /// pixels tiny-skia's non-anti-aliased rect fill would.
-    fn text(&mut self, pos: Point, text: &str, anchor: Anchor, c: Rgba) {
-        let (sx, sy) = self.camera.world_to_screen(pos);
-        let (x, y) = (sx.floor() as i32, sy.floor() as i32);
-        let len = text.chars().count() as i32;
-        let start = match anchor {
-            Anchor::Left => x,
-            Anchor::Center => x - len / 2,
-            Anchor::Right => x - len,
-        };
+    /// One character per cell from the cell `(start, y)`; characters
+    /// outside printable ASCII, other than `★` and `…`, render as `?`.
+    /// Each glyph dot covers the whole pixels tiny-skia's non-anti-aliased
+    /// rect fill would.
+    fn text(&mut self, (start, y): (i32, i32), text: &str, c: Rgba) {
         // Integer scale keeps the 5×7 glyph crisp inside the cell.
         let (dx, dy) = (
             (self.fw / 6.0).floor().max(1.0),
@@ -482,6 +503,10 @@ fn glyph(ch: char) -> &'static [u8; 5] {
     // The overlay's max(Incr) star.
     if ch == '★' {
         return &[0x24, 0x1C, 0x0F, 0x1C, 0x24];
+    }
+    // The ellipsis of a label cut to fit: three dots on the bottom row.
+    if ch == '…' {
+        return &[0x40, 0x00, 0x40, 0x00, 0x40];
     }
     let i = if (' '..='~').contains(&ch) {
         ch as usize - 32

@@ -14,8 +14,8 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::sixel::Sixel;
 
-use super::raster::rasterize_scene_with_visible;
-use super::{FrameContext, RenderSurface, SurfaceKind};
+use super::raster::{RasterScratch, rasterize_scene_into};
+use super::{FrameContext, LabelMode, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
 
@@ -23,7 +23,8 @@ use crate::scene::{Camera, Scene};
 /// image instead of piling new ones up in the terminal.
 const KITTY_IMAGE_ID: u32 = 0x0053_494C;
 
-/// Everything a frame's image depends on.
+/// Everything a frame's image depends on. `interactive` only picks the
+/// transmission's compression, so it is not part of the key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GfxFrameKey {
     scene_gen: u64,
@@ -32,6 +33,7 @@ struct GfxFrameKey {
     area: Rect,
     font_size: (u16, u16),
     die_view: bool,
+    label_mode: LabelMode,
 }
 
 /// Not `Clone`: it alone deletes the Kitty images it put in the terminal.
@@ -54,8 +56,9 @@ pub struct GfxSurface {
     shown_id: Option<u32>,
     /// Replaced ids whose delete has not yet gone out in an unobscured frame.
     stale_ids: Vec<u32>,
-    /// The rasterizer's visible-item list, kept from frame to frame.
-    visible: Vec<(i32, usize)>,
+    /// The rasterizer's visible-item list and label placer, kept from frame
+    /// to frame.
+    scratch: RasterScratch,
 }
 
 impl std::fmt::Debug for GfxSurface {
@@ -96,7 +99,7 @@ impl GfxSurface {
             last: None,
             shown_id: None,
             stale_ids: Vec::new(),
-            visible: Vec::new(),
+            scratch: RasterScratch::default(),
         }
     }
 
@@ -136,6 +139,7 @@ impl RenderSurface for GfxSurface {
             area,
             font_size: self.font_size,
             die_view: ctx.die_view,
+            label_mode: ctx.label_mode,
         };
         if std::mem::replace(&mut self.was_obscured, ctx.obscured) && !ctx.obscured {
             self.origin_mark = !self.origin_mark;
@@ -148,14 +152,14 @@ impl RenderSurface for GfxSurface {
             }
             _ => {
                 self.last = None;
-                let image = rasterize_scene_with_visible(
+                let image = rasterize_scene_into(
                     scene,
                     camera,
                     highlight,
                     area,
                     self.font_size,
                     ctx,
-                    &mut self.visible,
+                    &mut self.scratch,
                 );
                 let size = Size::new(area.width, area.height);
                 let kitty_id = KITTY_IMAGE_ID ^ ((u32::from(area.x) << 16) | u32::from(area.y));
@@ -291,14 +295,23 @@ mod tests {
             sent.contains("a=T") && !sent.contains("o=z,"),
             "{sent:.120}"
         );
-        let visible = (kitty.visible.as_ptr(), kitty.visible.capacity());
+        let visible = (
+            kitty.scratch.visible.as_ptr(),
+            kitty.scratch.visible.capacity(),
+        );
         // Settling on the same frame is a cache hit: nothing is sent again.
         let hit = first_cell(&mut kitty, &scene, &still, settled);
         assert!(!hit.contains("a=T"), "{hit:.120}");
         // The next settled miss is compressed again.
         let sent = first_cell(&mut kitty, &scene, &panned, settled);
         assert!(sent.contains("a=T") && sent.contains("o=z,"), "{sent:.120}");
-        assert_eq!((kitty.visible.as_ptr(), kitty.visible.capacity()), visible);
+        assert_eq!(
+            (
+                kitty.scratch.visible.as_ptr(),
+                kitty.scratch.visible.capacity()
+            ),
+            visible
+        );
         // Over SSH an interactive miss stays compressed.
         kitty.remote = true;
         let sent = first_cell(&mut kitty, &scene, &still, moving);

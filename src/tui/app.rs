@@ -24,8 +24,8 @@ use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, str
 use crate::phys::{CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
 use crate::render::{
-    BoxSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceKind, TerminalCaps,
-    available_surfaces, create_surface,
+    BoxSurface, HalfBlockSurface, LabelMode, MinimapCache, RenderSurface, SurfaceKind,
+    TerminalCaps, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, Point, Scene};
 use crate::schematic::layout_module_with_pg;
@@ -244,6 +244,8 @@ pub struct App {
     pub show_rc_heatmap: bool,
     /// Whether panes glide to camera changes, stepped by [`App::advance_camera`].
     smooth_camera: bool,
+    /// Label visibility of both panes (`T`).
+    pub label_mode: LabelMode,
 }
 
 impl App {
@@ -355,6 +357,7 @@ impl App {
             spef: None,
             show_rc_heatmap: false,
             smooth_camera: false,
+            label_mode: LabelMode::Auto,
         }
     }
 
@@ -441,6 +444,12 @@ impl App {
             (DieViewMode::Auto, false) => "Die view: Auto (CAD active)",
         }
         .to_string();
+    }
+
+    /// `T`: cycles the labels of both panes through Auto, All and Off.
+    pub(crate) fn cycle_label_mode(&mut self) {
+        self.label_mode = self.label_mode.next();
+        self.status = format!("Labels: {}", self.label_mode.label());
     }
 
     /// Advances the shared analysis-overlay generation and invalidates the
@@ -1462,7 +1471,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use crate::phys::{CellRef, DieMap, DieTile, PdkPreset, load_gds};
+    use crate::phys::{CellRef, DieMap, DieTile, PdkPreset, load_def, load_gds, load_lef};
     use crate::render::FrameContext;
     use crate::tui::input::PAN_X;
     use crate::verilog::{ParseOptions, parse_verilog};
@@ -1559,6 +1568,37 @@ mod tests {
         ) {
             self.1.borrow_mut().push(ctx);
         }
+    }
+
+    type CtxFrames = Rc<RefCell<Vec<(FrameContext, Option<DesignRef>)>>>;
+
+    /// Keeps the context and highlight of each frame drawn.
+    struct CtxSpy(CtxFrames);
+
+    impl RenderSurface for CtxSpy {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::Box
+        }
+
+        fn render(
+            &mut self,
+            _: &Scene,
+            _: &Camera,
+            highlight: Option<DesignRef>,
+            _: Rect,
+            _: &mut Buffer,
+            ctx: FrameContext,
+        ) {
+            self.0.borrow_mut().push((ctx, highlight));
+        }
+    }
+
+    /// Puts a `CtxSpy` on both panes; returns their frames.
+    fn spy_panes(app: &mut App) -> (CtxFrames, CtxFrames) {
+        let (left, right): (CtxFrames, CtxFrames) = (Rc::default(), Rc::default());
+        app.left.surface = Box::new(CtxSpy(Rc::clone(&left)));
+        app.right.surface = Box::new(CtxSpy(Rc::clone(&right)));
+        (left, right)
     }
 
     const FRAME: Duration = Duration::from_millis(16);
@@ -2030,6 +2070,57 @@ mod tests {
         assert_eq!((*left.borrow(), *right.borrow()), (0, 1));
         press(&mut app, 'g');
         assert_eq!((*left.borrow(), *right.borrow()), (1, 2));
+    }
+
+    #[test]
+    fn t_cycles_the_labels_of_both_split_panes_on_the_same_scenes() {
+        let (mut app, mut term) = drawn(split(), 160, 50);
+        let (left, right) = spy_panes(&mut app);
+        let mut draw = |app: &mut App| {
+            term.draw(|f| app.render(f)).unwrap();
+            let last = |frames: &CtxFrames| frames.borrow().last().unwrap().0;
+            (last(&left), last(&right))
+        };
+        let (l0, r0) = draw(&mut app);
+        assert_eq!(
+            (l0.label_mode, r0.label_mode),
+            (LabelMode::Auto, LabelMode::Auto)
+        );
+        for mode in [LabelMode::All, LabelMode::Off, LabelMode::Auto] {
+            assert!(press(&mut app, 'T'));
+            assert_eq!(app.status, format!("Labels: {}", mode.label()));
+            let (l, r) = draw(&mut app);
+            assert_eq!((l.label_mode, r.label_mode), (mode, mode));
+            assert_eq!((l.scene_gen, r.scene_gen), (l0.scene_gen, r0.scene_gen));
+        }
+    }
+
+    #[test]
+    fn a_layout_pane_highlights_the_net_of_a_selected_schematic_port() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout");
+        let lef = load_lef(&[dir.join("alu_sky130.lef")]).unwrap();
+        let phys = load_def(&dir.join("alu_sky130.def"), Some(&lef), PdkPreset::Sky130).unwrap();
+        let design = rtl("02_alu_hier.v");
+        let top = design.primary_top().unwrap();
+        let xprobe = CrossProbeMap::build(&design, top, &phys);
+        let (mut app, mut term) = drawn(App::new_layout(phys, Some((design, xprobe))), 160, 50);
+        let (left, right) = spy_panes(&mut app);
+        let mut draw = |app: &mut App| {
+            term.draw(|f| app.render(f)).unwrap();
+            let last = |frames: &CtxFrames| frames.borrow().last().unwrap().1;
+            (last(&left), last(&right))
+        };
+        let module = app.rtl().module(top);
+        let port = DesignRef::Port(top, module.find_port("zero_flag").unwrap());
+        let net = DesignRef::Net(top, module.find_net("zero_flag").unwrap());
+
+        app.selected = Some(port);
+        assert_eq!(draw(&mut app), (Some(port), Some(net)));
+        app.selected = Some(net);
+        assert_eq!(draw(&mut app), (Some(net), Some(net)));
+        app.selected = Some(port);
+        app.set_view(ViewMode::Layout);
+        assert_eq!(draw(&mut app).0, Some(net), "the Layout view");
     }
 
     #[test]
