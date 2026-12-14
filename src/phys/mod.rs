@@ -22,7 +22,7 @@ use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
 pub use cross_probe::CrossProbeMap;
 pub use def_lef::{
     LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
-    load_lef,
+    load_lef, parse_def_with_stack, parse_lef_str,
 };
 pub use die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, die_blend};
 pub use drc::{DrcGeom, DrcReport, DrcRule, DrcViolation, load_drc, parse_drc};
@@ -33,9 +33,10 @@ pub use flow::{
 pub use gds::{load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack};
 pub use oasis::{
     load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
+    parse_oasis_with_stack,
 };
 pub use pdk::{PdkPreset, PdkStack};
-pub use spef::{NetParasitics, SpefSummary, load_spef};
+pub use spef::{NetParasitics, SpefSummary, load_spef, parse_spef};
 
 /// Reference from a physical shape back to a DEF/GDS component or net.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -55,6 +55,13 @@ pub fn load_lef(paths: &[PathBuf]) -> Result<LefLibrary> {
     Ok(lib)
 }
 
+/// `load_lef` on one in-memory LEF text.
+pub fn parse_lef_str(text: &str) -> Result<LefLibrary> {
+    let mut lib = LefLibrary::default();
+    parse_lef(text, &mut lib)?;
+    Ok(lib)
+}
+
 fn parse_lef(text: &str, lib: &mut LefLibrary) -> Result<()> {
     let mut t = Lexer::new(text);
     while let Some(tok) = t.next() {
@@ -233,6 +240,24 @@ pub fn load_def_unindexed_with_stack(
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
     read_def(path, lef, stack.clone(), false)
+}
+
+/// `load_def_with_stack` on an in-memory DEF text, titled `stem` when it
+/// names no `DESIGN`.
+pub fn parse_def_with_stack(
+    text: &str,
+    stem: &str,
+    lef: Option<&LefLibrary>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    let mut layout = parse_def(text.as_bytes(), stem, lef, stack.clone()).map_err(|e| match e {
+        DefError::Read(e) | DefError::Syntax(e) => e,
+    })?;
+    for c in &mut layout.cells {
+        c.build_index();
+    }
+    layout.build_die_map();
+    Ok(layout)
 }
 
 fn read_def(

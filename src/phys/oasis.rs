@@ -49,6 +49,19 @@ pub fn load_oasis_unindexed_with_stack(
     read_oasis(path, top, stack.clone(), false)
 }
 
+/// `load_oasis_with_stack` on in-memory OASIS bytes, with `name` standing in
+/// for the file path.
+pub fn parse_oasis_with_stack(
+    bytes: &[u8],
+    name: &str,
+    top: Option<&str>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    let mut stack = stack.clone();
+    let raw = Reader::new(bytes, &mut stack).read()?;
+    build_physical_layout(raw, Path::new(name), top, stack, true, "OASIS")
+}
+
 fn read_oasis(
     path: &Path,
     top: Option<&str>,
