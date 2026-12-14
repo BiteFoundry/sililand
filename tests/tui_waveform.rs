@@ -799,8 +799,11 @@ fn the_inspector_reads_pin_bits_escaped_nets_and_dumped_pins_and_keeps_its_scrol
     let row = row_of(&rtl, "instr");
     h.click((h.vcd().area.x + 2, h.vcd().track_area.y + row as u16));
     let rows = h.inspector();
-    let value = line(&rows, "Value @ 200 ns");
-    assert!(value.contains("0x10000001 (32'b0001"), "{value}");
+    let joined = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+    assert!(
+        joined.contains("Value @ 200 ns: 0x10000001 (32'b0001"),
+        "{joined}"
+    );
 
     // A pin dumped in its instance's own scope wins over the parent's net.
     let mut sigs = alu_signals();

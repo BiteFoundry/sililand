@@ -8,6 +8,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), interactive combinational **Fanin / Fanout Logic Cone** tracing (`B` / `F`, stopping cleanly at sequential `[FF]` boundaries without bridging power/clock rails), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
+- **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, and live pin bit-slice values in the Inspector.
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
 - **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
@@ -79,9 +80,11 @@ All commands below work directly with the bundled `fixtures/` directory:
 sililand fixtures/verilog/04_rv32i_mini/
 sililand schematic fixtures/verilog/03_uart_multi/ -I fixtures/verilog/03_uart_multi/inc -D BAUD_DIV=16 --watch
 
-# 2. Yosys JSON, Synopsys gate-level netlist (`--lib` / STA), or RTL vs. Gate-Level Compare Split (`--compare`)
+# 2. Yosys JSON, Synopsys gate-level netlist (`--lib` / STA), RTL vs. Gate-Level Compare (`--compare`), or VCD live waveforms (`--vcd`)
 sililand fixtures/yosys/01_alu_gates.json --surface braille
-sililand fixtures/verilog/02_alu_hier.v --compare fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib
+sililand fixtures/verilog/02_alu_hier.v --vcd fixtures/synopsys/alu_sim.vcd
+sililand fixtures/verilog/02_alu_hier.v --compare fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib --vcd fixtures/synopsys/alu_sim.vcd
+sililand export fixtures/verilog/02_alu_hier.v --vcd fixtures/synopsys/alu_sim.vcd --vcd-time 130 -o alu_t130.svg
 sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
   --timing fixtures/synopsys/alu_timing.rpt --sdc fixtures/synopsys/alu.sdc --sdf fixtures/synopsys/alu.sdf
 sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
@@ -240,6 +243,10 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
 | `z` / `Z` | Undo / redo a view change |
 | `j k PgUp PgDn` | Scroll Inspector focus and the `?` help modal |
+| `W` | Toggle VCD waveform panel |
+| `,` / `;` | VCD: previous / next timestamp |
+| Waveform focus | `h`/`l` step, `j`/`k` signal, `+`/`-` zoom, `Space` play/pause, `f` fit, `r` rewind |
+| `/` on a layout | Search its cells and nets |
 
 ## Benchmarks
 
@@ -282,11 +289,12 @@ Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>()
 
 ```text
 Verilog/SV/VG + Liberty (.lib) ──┐
-Yosys JSON / --yosys           ──┼──▶ ir::Design ──┬──▶ schematic/ ──┐
-STA (.rpt/.sdc/.sdf) + SPEF    ──┤                 └──▶ pnr/ ────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-GDSII / OASIS / DEF+LEF + DRC  ──┴──▶ phys/ (FlatBvh + LOD + flow) ──┘                 └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
-                                       ▲  └─ CrossProbeMap ◀──▶ DesignRef
-                                       └── pnr::export_def / to_physical_layout
+Yosys JSON / --yosys           ──┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
+STA (.rpt/.sdc/.sdf) + SPEF    ──┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
+VCD (.vcd streaming parser)    ──┘   │                                                │                  └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
+GDSII / OASIS / DEF+LEF + DRC  ──────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────┘
+                                           ▲  └─ CrossProbeMap ◀──▶ DesignRef
+                                           └── pnr::export_def / to_physical_layout
 ```
 
 Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`.

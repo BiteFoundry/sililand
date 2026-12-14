@@ -942,3 +942,130 @@ fn synopsys_flow_tool_aliases_and_refusals() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+const ALU_VCD: &str = "fixtures/synopsys/alu_sim.vcd";
+
+#[test]
+fn vcd_flags_help_placement_refusals_and_export() {
+    for (args, expected_vcd, expected_time) in [
+        (&["--help"][..], 1usize, 0usize),
+        (&["schematic", "--help"], 1, 0),
+        (&["layout", "--help"], 1, 0),
+        (&["export", "--help"], 1, 1),
+        (&["pnr", "--help"], 0, 0),
+        (&["flow", "--help"], 0, 0),
+    ] {
+        let out = sililand(args, None);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let help = String::from_utf8_lossy(&out.stdout);
+        for (flag, expected) in [("--vcd ", expected_vcd), ("--vcd-time ", expected_time)] {
+            let count = help
+                .lines()
+                .filter(|l| l.trim_start().starts_with(flag))
+                .count();
+            assert_eq!(count, expected, "{args:?} {flag}: {help}");
+        }
+    }
+
+    reaches_the_viewer(&[ALU, "--vcd", ALU_VCD], None);
+    reaches_the_viewer(
+        &["schematic", ALU_VG, "--lib", MINI_LIB, "--vcd", ALU_VCD],
+        None,
+    );
+    reaches_the_viewer(
+        &[
+            "layout", DEF, "--lef", LEF, "--rtl", ALU_VG, "--lib", MINI_LIB, "--vcd", ALU_VCD,
+        ],
+        None,
+    );
+
+    let dir = tmp("l2_vcd_cli");
+
+    // Refusals across default, layout, and export (never touch `-o` output).
+    for (args, expected) in [
+        (
+            vec!["layout", DEF, "--lef", LEF, "--vcd", ALU_VCD],
+            "without --rtl",
+        ),
+        (vec![GDS, "--vcd", ALU_VCD], "GDSII/DEF/OASIS"),
+        (vec![ALU_OAS, "--vcd", ALU_VCD], "GDSII/DEF/OASIS"),
+    ] {
+        let err = refused(&args, None);
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+
+    for (args, name, expected) in [
+        (
+            vec![ALU, "--vcd-time", "10"],
+            "time_no_vcd",
+            "--vcd-time requires --vcd",
+        ),
+        (
+            vec![ALU, "--mode", "pnr", "--vcd", ALU_VCD],
+            "pnr_vcd",
+            "--mode pnr",
+        ),
+        (
+            vec![GDS, "--vcd", ALU_VCD],
+            "gds_vcd",
+            "--vcd does not apply",
+        ),
+    ] {
+        let err = export_refused(&args, &dir, name);
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+
+    let kept_def = dir.join("kept_vcd.def");
+    fs::write(&kept_def, "KEEP_DEF").unwrap();
+    let err = refused(
+        &[
+            "export",
+            ALU,
+            "--mode",
+            "pnr",
+            "--vcd",
+            ALU_VCD,
+            "-o",
+            s(&kept_def),
+        ],
+        None,
+    );
+    assert!(err.contains("--vcd"), "{err}");
+    assert_eq!(fs::read_to_string(&kept_def).unwrap(), "KEEP_DEF");
+
+    // Valid SVG export with `--vcd` + `--vcd-time 150`.
+    let out_svg = dir.join("alu_vcd_150.svg");
+    let out = sililand(
+        &[
+            "export",
+            ALU,
+            "--vcd",
+            ALU_VCD,
+            "--vcd-time",
+            "150",
+            "-o",
+            s(&out_svg),
+        ],
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let svg = fs::read_to_string(&out_svg).unwrap();
+    assert!(
+        svg.contains("id=\"layer-waveform\""),
+        "missing waveform layer"
+    );
+    assert!(
+        svg.contains("=0x2A"),
+        "expected #150 result_out=0x2A in SVG"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}

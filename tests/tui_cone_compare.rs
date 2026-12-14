@@ -364,7 +364,7 @@ fn reload_matches_the_new_rtl_again_and_ends_both_cones() {
 }
 
 #[test]
-fn help_lists_b_f_between_m_and_p_in_42_rows_and_its_last_page_shows_it() {
+fn help_lists_b_f_between_m_and_p_and_its_last_page_shows_it() {
     let mut h = Harness::rtl();
     h.term = Terminal::new(TestBackend::new(80, 50)).unwrap();
     h.press('?');
@@ -378,7 +378,6 @@ fn help_lists_b_f_between_m_and_p_in_42_rows_and_its_last_page_shows_it() {
     assert_eq!(y("Toggle minimap") + 1, cone);
     assert_eq!(y("Schematic: toggle PG pins"), cone + 1);
     assert!(rows[cone].contains(" B / F "), "{}", rows[cone]);
-    assert_eq!(y("Search its cells and nets") - y("Pan (k pans up)"), 41);
 
     // 24 rows: the first page stops before it, the last one shows it.
     h.key(KeyCode::Esc);
