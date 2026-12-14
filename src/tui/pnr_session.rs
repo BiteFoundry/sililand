@@ -232,7 +232,8 @@ impl App {
         self.view_mode == ViewMode::Pnr
             || (self.view_mode == ViewMode::Split
                 && self.layout.phys.is_none()
-                && self.flow.is_none())
+                && self.flow.is_none()
+                && self.compare.is_none())
     }
 
     /// Draws the frame at the playback cursor with the P&R layer visibility

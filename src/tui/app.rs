@@ -28,7 +28,10 @@ use crate::render::{
     TerminalCaps, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, Point, Scene};
-use crate::schematic::layout_module_with_pg;
+use crate::schematic::{
+    CompareMap, ConeDir, ConeResult, append_compare_highlights, apply_cone_overlay, compute_cone,
+    layout_module_with_pg, strip_cone_overlay,
+};
 use crate::sta::{
     OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
     apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
@@ -146,6 +149,20 @@ pub struct LayoutState {
     pub die_view: DieViewMode,
 }
 
+/// The gate-level netlist of `--compare` and how it matches the RTL top.
+#[derive(Debug)]
+pub struct CompareState {
+    pub design: Design,
+    pub top: ModuleId,
+    pub map: CompareMap,
+    /// `true` when `App::selected` refers to `design` (Gate pane).
+    pub selected_is_gate: bool,
+    /// `true` during the middle step of `v` cycling (`Split -> Gate -> RTL -> Split`).
+    pub solo_gate: bool,
+    /// Active logic cone for the Gate schematic (`None` == `ConeDir::Off`).
+    pub cone: Option<ConeResult>,
+}
+
 /// A scrolled panel as of the last frame: the first line shown, its largest
 /// value, and the rows on screen.
 #[derive(Debug, Default, Clone, Copy)]
@@ -246,6 +263,10 @@ pub struct App {
     smooth_camera: bool,
     /// Label visibility of both panes (`T`).
     pub label_mode: LabelMode,
+    /// Active logic cone for the RTL schematic (`None` == `ConeDir::Off`).
+    pub cone: Option<ConeResult>,
+    /// The `--compare` netlist shown beside the RTL.
+    pub compare: Option<CompareState>,
 }
 
 impl App {
@@ -358,6 +379,8 @@ impl App {
             show_rc_heatmap: false,
             smooth_camera: false,
             label_mode: LabelMode::Auto,
+            cone: None,
+            compare: None,
         }
     }
 
@@ -459,10 +482,22 @@ impl App {
         self.layout.last_query = None;
     }
 
+    /// A new overlay generation for the Inspector alone: the layout's last
+    /// query still serves, as selections and cones do not change it.
+    pub(super) fn bump_inspector_overlay(&mut self) {
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
+        if let Some((key, _)) = &mut self.layout.last_query {
+            key.4 = self.overlay_gen;
+        }
+    }
+
     /// Applies startup [`ViewerOptions`] identically for CLI and headless tests.
     pub fn apply_options(&mut self, opts: ViewerOptions) {
         if opts.show_pg {
             self.set_show_pg(true);
+        }
+        if let Some((gate, top)) = opts.compare {
+            self.set_compare(gate, top);
         }
         if let Some(sta) = opts.sta {
             self.set_sta(sta);
@@ -584,21 +619,29 @@ impl App {
         self.requery();
     }
 
-    /// The schematic on screen with its RC, clock and timing overlays again.
+    /// The schematics on screen with their RC, clock and timing overlays again.
     pub(super) fn reapply_schematic_overlays(&mut self) {
-        if self.design.is_some() && self.pane_view(false) == ViewMode::Schematic {
-            let mut scene = std::mem::replace(&mut self.left.scene, Scene::empty());
-            strip_sta_overlays(&mut scene);
-            self.put_schematic(scene);
+        for right in [false, true] {
+            if self.schematic_shown(right) {
+                let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
+                strip_sta_overlays(&mut scene);
+                self.put_schematic(right, scene);
+            }
         }
     }
 
-    /// The RC heatmap on a schematic of the current module while it shows.
-    fn schematic_rc(&self, scene: &mut Scene) {
-        match (&self.spef, &self.design) {
-            (Some(spef), Some(design)) if self.show_rc_heatmap => {
-                let prefix = self.path_names(spef.divider);
-                apply_schematic_rc_overlay(scene, design, self.module_id(), &prefix, spef);
+    /// The RC heatmap on a pane's schematic while it shows.
+    fn schematic_rc(&self, scene: &mut Scene, right: bool) {
+        match &self.spef {
+            Some(spef) if self.show_rc_heatmap && self.design.is_some() => {
+                let gate = self.is_gate_pane(right);
+                let (design, module) = self.design_of(gate);
+                let prefix = if gate {
+                    String::new()
+                } else {
+                    self.path_names(spef.divider)
+                };
+                apply_schematic_rc_overlay(scene, design, module, &prefix, spef);
             }
             _ => strip_rc_overlay(scene),
         }
@@ -614,13 +657,13 @@ impl App {
         }
     }
 
-    /// The SDC clock overlay, then the timing overlay, on a schematic of the
-    /// current module.
-    fn schematic_overlays(&self, scene: &mut Scene) -> Option<OverlaySummary> {
-        let (Some(sta), Some(design)) = (&self.sta, &self.design) else {
-            return None;
-        };
-        let module = self.module_id();
+    /// The SDC clock overlay, then the timing overlay, on a pane's schematic.
+    fn schematic_overlays(&self, scene: &mut Scene, right: bool) -> Option<OverlaySummary> {
+        let sta = self.sta.as_ref().filter(|_| self.design.is_some())?;
+        let gate = self.is_gate_pane(right);
+        let (design, module) = self.design_of(gate);
+        let top = HierarchyPath::default();
+        let path = if gate { &top } else { &self.path };
         if let Some(sdc) = &sta.bundle.sdc {
             apply_clocks_to_schematic(scene, design, module, sdc, sta.show_clocks);
         }
@@ -628,7 +671,7 @@ impl App {
             scene,
             design,
             module,
-            &self.path,
+            path,
             sta.bundle.timing.as_ref(),
             sta.active_path,
             sta.bundle.sdf.as_ref(),
@@ -658,14 +701,236 @@ impl App {
         ))
     }
 
-    /// Shows a schematic of the current module with its RC, then STA overlays.
-    fn put_schematic(&mut self, mut scene: Scene) {
-        self.schematic_rc(&mut scene);
-        let summary = self.schematic_overlays(&mut scene);
-        if let Some(sta) = &mut self.sta {
+    /// Shows a schematic in a pane with its RC, STA, then cone overlays; the
+    /// main pane's timing summary is the one kept.
+    fn put_schematic(&mut self, right: bool, mut scene: Scene) {
+        self.schematic_rc(&mut scene, right);
+        let summary = self.schematic_overlays(&mut scene, right);
+        if !right && let Some(sta) = &mut self.sta {
             sta.schematic_summary = summary;
         }
-        self.put_scene(false, scene);
+        self.cone_overlay(right, &mut scene);
+        self.put_scene(right, scene);
+    }
+
+    /// A pane's `LayerId::LOGIC_CONE` items: its design's cone, then the
+    /// frames of an RTL selection that matches several gates.
+    fn cone_overlay(&self, right: bool, scene: &mut Scene) {
+        let gate = self.is_gate_pane(right);
+        match self.cone_of(gate) {
+            Some(cone) => apply_cone_overlay(scene, cone),
+            None => strip_cone_overlay(scene),
+        }
+        if gate
+            && let (Some(cmp), Some(sel)) = (&self.compare, self.selected)
+            && !cmp.selected_is_gate
+        {
+            let matches = cmp.map.gate_matches(sel);
+            if matches.len() >= 2 {
+                append_compare_highlights(scene, matches);
+            }
+        }
+    }
+
+    /// Draws a pane's cone layer again, and the pane with it.
+    pub(super) fn sync_cone_layer(&mut self, right: bool) {
+        let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
+        self.cone_overlay(right, &mut scene);
+        self.pane_mut(right).scene = scene;
+        self.touch(right);
+    }
+
+    /// Direction of the RTL schematic's logic cone, or of the Gate one.
+    pub fn cone_dir(&self, is_gate: bool) -> ConeDir {
+        self.cone_of(is_gate).map_or(ConeDir::Off, |c| c.dir)
+    }
+
+    pub(super) fn cone_of(&self, gate: bool) -> Option<&ConeResult> {
+        if gate {
+            self.compare.as_ref()?.cone.as_ref()
+        } else {
+            self.cone.as_ref()
+        }
+    }
+
+    pub(super) fn cone_slot(&mut self, gate: bool) -> &mut Option<ConeResult> {
+        match &mut self.compare {
+            Some(cmp) if gate => &mut cmp.cone,
+            _ => &mut self.cone,
+        }
+    }
+
+    /// The design and module a schematic shows: the Gate netlist's top, or
+    /// the RTL module at the current path.
+    pub(super) fn design_of(&self, gate: bool) -> (&Design, ModuleId) {
+        match &self.compare {
+            Some(cmp) if gate => (&cmp.design, cmp.top),
+            _ => (self.rtl(), self.module_id()),
+        }
+    }
+
+    /// Whether a pane shows the Gate netlist: Compare's right pane, or the
+    /// main pane while the Gate shows alone.
+    pub(super) fn is_gate_pane(&self, right: bool) -> bool {
+        let Some(cmp) = &self.compare else {
+            return false;
+        };
+        match self.view_mode {
+            ViewMode::Split => right && self.layout.phys.is_none() && self.flow.is_none(),
+            ViewMode::Schematic => !right && cmp.solo_gate,
+            _ => false,
+        }
+    }
+
+    /// Whether a pane on screen shows a schematic.
+    pub(super) fn schematic_shown(&self, right: bool) -> bool {
+        self.design.is_some()
+            && (!right || self.view_mode == ViewMode::Split)
+            && self.pane_view(right) == ViewMode::Schematic
+    }
+
+    /// What the selection stands for in the design of a pane: itself in its
+    /// own design, its RTL owner, or every gate it matches.
+    pub(super) fn pane_targets(&self, gate: bool) -> Vec<DesignRef> {
+        let Some(sel) = self.selected else {
+            return Vec::new();
+        };
+        match &self.compare {
+            Some(cmp) if gate != cmp.selected_is_gate => {
+                if gate {
+                    cmp.map.gate_matches(sel).to_vec()
+                } else {
+                    cmp.map.rtl_owner(sel).into_iter().collect()
+                }
+            }
+            _ => vec![sel],
+        }
+    }
+
+    /// The one item the selection stands for in a pane's design, if one.
+    pub(super) fn pane_selection(&self, gate: bool) -> Option<DesignRef> {
+        match self.pane_targets(gate).as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// A pane's selection when it is an instance, port or net of the module shown.
+    fn cone_seed(&self, gate: bool) -> Option<DesignRef> {
+        let seed = self.pane_selection(gate)?;
+        let (_, module) = self.design_of(gate);
+        matches!(seed, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if m == module)
+            .then_some(seed)
+    }
+
+    fn pane_cone(&self, gate: bool, seed: DesignRef, dir: ConeDir) -> ConeResult {
+        let (design, module) = self.design_of(gate);
+        compute_cone(design, module, seed, dir, self.show_pg)
+    }
+
+    /// Selects `target`, an item of the Gate netlist when `is_gate`. Each
+    /// active cone follows it as its seed, and ends where there is none.
+    pub(super) fn select_ref(&mut self, target: Option<DesignRef>, is_gate: bool) {
+        self.selected = target;
+        let mut redraw = (self.compare.as_mut())
+            .map(|c| c.selected_is_gate = is_gate)
+            .is_some();
+        for gate in [false, true] {
+            if let Some(dir) = self.cone_of(gate).map(|c| c.dir) {
+                let cone = (self.cone_seed(gate)).map(|seed| self.pane_cone(gate, seed, dir));
+                *self.cone_slot(gate) = cone;
+                redraw = true;
+            }
+        }
+        if redraw {
+            for right in [false, true] {
+                if self.schematic_shown(right) {
+                    self.sync_cone_layer(right);
+                }
+            }
+            self.bump_inspector_overlay();
+        }
+    }
+
+    /// `Esc`: no selection, so no cone on either pane.
+    pub(super) fn clear_selection_and_cones(&mut self) {
+        self.select_ref(None, false);
+    }
+
+    /// `B` / `F`: turns the fanin or fanout side of a schematic pane's
+    /// logic cone on or off, from the pane's selection.
+    pub(super) fn toggle_cone(&mut self, right: bool, fanin: bool) {
+        let gate = self.is_gate_pane(right);
+        let cur = self.cone_dir(gate);
+        let next = match self.cone_seed(gate) {
+            Some(seed) => {
+                let dir = if fanin {
+                    cur.toggle_fanin()
+                } else {
+                    cur.toggle_fanout()
+                };
+                dir.is_active().then(|| self.pane_cone(gate, seed, dir))
+            }
+            None if cur.is_active() => None,
+            None => {
+                self.status = "Select an instance, port, or net first".to_string();
+                return;
+            }
+        };
+        self.status = match &next {
+            None => "Logic cone: off".to_string(),
+            Some(c) if c.dir == ConeDir::Fanin => format!(
+                "Logic cone: Fanin ({} cells, depth {})",
+                c.fanin_instances.len(),
+                c.fanin_depth
+            ),
+            Some(c) if c.dir == ConeDir::Fanout => format!(
+                "Logic cone: Fanout ({} cells, depth {})",
+                c.fanout_instances.len(),
+                c.fanout_depth
+            ),
+            Some(c) => format!(
+                "Logic cone: In {} / Out {} cells",
+                c.fanin_instances.len(),
+                c.fanout_instances.len()
+            ),
+        };
+        *self.cone_slot(gate) = next;
+        self.sync_cone_layer(right);
+        self.bump_inspector_overlay();
+    }
+
+    /// Shows the gate-level netlist `gate` beside the RTL in a Compare
+    /// Split, its `gate_top` matched to the RTL top.
+    pub fn set_compare(&mut self, gate: Design, gate_top: ModuleId) {
+        let map = CompareMap::build(self.rtl(), self.top, &gate, gate_top);
+        self.compare = Some(CompareState {
+            design: gate,
+            top: gate_top,
+            map,
+            selected_is_gate: false,
+            solo_gate: false,
+            cone: None,
+        });
+        self.set_view(ViewMode::Split);
+    }
+
+    /// `c` in Compare's Split: centres the other pane on what the selection
+    /// stands for there, the RTL back at its top for an owner there.
+    pub(super) fn center_opposite(&mut self, right: bool) {
+        let other = !right;
+        let gate = self.is_gate_pane(other);
+        let targets = self.pane_targets(gate);
+        let top = self.top;
+        let at_top = |r: &DesignRef| matches!(r, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if *m == top);
+        if !gate && !self.path.0.is_empty() && targets.iter().any(at_top) {
+            self.path = HierarchyPath::default();
+            self.cone = None;
+            self.relayout();
+        }
+        if !self.center_pane_on(other, &targets) {
+            self.status = "No match in opposite pane".to_string();
+        }
     }
 
     /// Gives a pane's scene a new generation after it changed.
@@ -719,6 +984,7 @@ impl App {
             (ViewMode::Split, true) if self.layout.phys.is_some() || self.flow.is_some() => {
                 ViewMode::Layout
             }
+            (ViewMode::Split, true) if self.compare.is_some() => ViewMode::Schematic,
             (ViewMode::Split, true) => ViewMode::Pnr,
             (mode, _) => mode,
         }
@@ -993,8 +1259,18 @@ impl App {
     }
 
     /// Shows the module at `path` (fitted, when the level changes) and selects
-    /// `target` in it, centred on screen.
+    /// `target` in it, centred on screen. Search and the hierarchy find RTL
+    /// items, so the Gate shown alone gives way to Compare's Split.
     pub fn goto(&mut self, path: HierarchyPath, target: Option<DesignRef>) {
+        self.open_level(path, target, true);
+    }
+
+    /// [`Self::goto`], centred on `target` only when `centre`.
+    fn open_level(&mut self, path: HierarchyPath, target: Option<DesignRef>, centre: bool) {
+        if (self.compare.as_mut()).is_some_and(|c| std::mem::take(&mut c.solo_gate)) {
+            self.set_focus(Focus::Canvas);
+            self.set_view(ViewMode::Split);
+        }
         let level = path != self.path;
         if level {
             self.path = path;
@@ -1002,8 +1278,8 @@ impl App {
             self.relayout();
             self.fit();
         }
-        self.selected = target;
-        if let Some(target) = target {
+        self.select_ref(target, false);
+        if centre && let Some(target) = target {
             self.center_pane(false, target);
         }
         // Another level shows where it ends up, without a glide.
@@ -1062,6 +1338,12 @@ impl App {
             })
             .collect();
 
+        if let Some(cmp) = &mut self.compare {
+            cmp.map = CompareMap::build(&design, top, &cmp.design, cmp.top);
+            cmp.selected_is_gate = false;
+            cmp.cone = None;
+        }
+        self.cone = None;
         self.top = top;
         self.design = Some(design);
         let mut module = self.top;
@@ -1121,9 +1403,9 @@ impl App {
         self.layout_canvases();
         self.show_module();
         self.fit();
-        if let Some(target) = self.selected {
-            self.center_pane(false, target);
-        }
+        // What the selection stands for in the design now shown.
+        let targets = self.pane_targets(self.is_gate_pane(false));
+        self.center_pane_on(false, &targets);
         self.snap_displays();
         self.requery();
     }
@@ -1143,21 +1425,34 @@ impl App {
         }
     }
 
-    /// Lays the current module's schematic out again into the left pane with
-    /// the kept layer visibility, PG setting and STA overlays; the camera stays.
+    /// Lays the left pane's schematic out again, and Compare's Gate pane,
+    /// with the kept layer visibility, PG setting and overlays; the cameras stay.
     pub(super) fn rebuild_schematic(&mut self) {
-        let mut scene = layout_module_with_pg(self.rtl(), self.module_id(), self.show_pg);
-        for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
-            layer.visible = visible;
+        for right in [false, true] {
+            if right && !self.schematic_shown(true) {
+                continue;
+            }
+            let (design, module) = self.design_of(self.is_gate_pane(right));
+            let mut scene = layout_module_with_pg(design, module, self.show_pg);
+            for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
+                layer.visible = visible;
+            }
+            self.put_schematic(right, scene);
         }
-        self.put_schematic(scene);
     }
 
-    /// Shows or hides Liberty PG pins. A schematic on screen is laid out
-    /// again; other views take the setting when the schematic next shows.
+    /// Shows or hides Liberty PG pins, which cones follow. A schematic on
+    /// screen is laid out again; other views take the setting when the
+    /// schematic next shows.
     pub fn set_show_pg(&mut self, show: bool) {
         self.show_pg = show;
-        if self.design.is_some() && self.pane_view(false) == ViewMode::Schematic {
+        for gate in [false, true] {
+            if let Some(c) = self.cone_of(gate) {
+                let cone = self.pane_cone(gate, c.seed, c.dir);
+                *self.cone_slot(gate) = Some(cone);
+            }
+        }
+        if self.schematic_shown(false) {
             self.rebuild_schematic();
         }
     }
@@ -1192,54 +1487,67 @@ impl App {
     /// Centres one pane on `target`: a layout on the target's whole extent,
     /// on screen or not; other views on its items in their scene.
     pub(super) fn center_pane(&mut self, right: bool, target: DesignRef) {
+        self.center_pane_on(right, &[target]);
+    }
+
+    /// [`Self::center_pane`] on the union of `targets`; `false` when none
+    /// of them shows there.
+    pub(super) fn center_pane_on(&mut self, right: bool, targets: &[DesignRef]) -> bool {
         let bounds = match (&self.layout.phys, self.pane_view(right)) {
-            (Some(phys), ViewMode::Layout) => phys.bounds_of(target, self.layout.xprobe.as_ref()),
+            (Some(phys), ViewMode::Layout) => (targets.iter())
+                .filter_map(|t| phys.bounds_of(*t, self.layout.xprobe.as_ref()))
+                .reduce(Aabb::union),
             _ => self
                 .pane(right)
                 .scene
                 .items
                 .iter()
-                .filter(|i| i.design_ref == Some(target))
+                .filter(|i| i.design_ref.is_some_and(|r| targets.contains(&r)))
                 .filter_map(|i| i.try_bounds())
                 .reduce(Aabb::union),
         };
-        let Some(b) = bounds else { return };
+        let Some(b) = bounds else { return false };
         let pane = self.pane_mut(right);
         pane.record(false);
         pane.place((b.center(), pane.camera.zoom));
         self.requery();
+        true
     }
 
     pub(super) fn drill_down(&mut self) {
         let Some(DesignRef::Instance(mod_id, id)) = self.selected else {
             return;
         };
+        let gate = self.compare.as_ref().is_some_and(|c| c.selected_is_gate);
+        let (design, module) = self.design_of(gate);
         // An instance of another level, selected on the layout of Split.
-        if mod_id != self.module_id() {
+        if mod_id != module {
             return;
         }
-        let inst = self.module().instance(id);
-        match self.rtl().module(inst.module_id).kind {
-            ModuleKind::BlackBox => {
-                self.status = format!("{} is a BlackBox", inst.name);
-                return;
+        let inst = design.module(mod_id).instance(id);
+        self.status = match design.module(inst.module_id).kind {
+            ModuleKind::BlackBox => format!("{} is a BlackBox", inst.name),
+            ModuleKind::PrimitiveGate(_) => format!("{} is a primitive gate", inst.name),
+            ModuleKind::UserModule if gate => {
+                format!(
+                    "{} is a gate-level module; the Gate pane shows its top",
+                    inst.name
+                )
             }
-            ModuleKind::PrimitiveGate(_) => {
-                self.status = format!("{} is a primitive gate", inst.name);
-                return;
+            ModuleKind::UserModule => {
+                let mut path = self.path.clone();
+                path.push(id);
+                return self.goto(path, None);
             }
-            ModuleKind::UserModule => {}
-        }
-        let mut path = self.path.clone();
-        path.push(id);
-        self.goto(path, None);
+        };
     }
 
     pub(super) fn go_up(&mut self) {
         let mut path = self.path.clone();
         if let Some(id) = path.pop() {
-            self.goto(path, None);
-            self.selected = Some(DesignRef::Instance(self.module_id(), id));
+            // The parent stays fitted, its cone following the instance left.
+            let parent = DesignRef::Instance(self.module_at(&path.0), id);
+            self.open_level(path, Some(parent), false);
         }
     }
 
@@ -1272,9 +1580,15 @@ impl App {
             }
             _ => &self.pane(right).scene,
         };
+        // Compare's panes have one title, so each names its design.
+        let side = match &self.compare {
+            Some(_) if self.is_gate_pane(right) => ".gate",
+            Some(_) => ".rtl",
+            None => "",
+        };
         let path = self
             .export_dir
-            .join(format!("{}.svg", file_stem(&scene.title)));
+            .join(format!("{}{side}.svg", file_stem(&scene.title)));
         self.status = match fs::write(&path, export_svg(scene, SvgTheme::Dark)) {
             Ok(()) => format!("Saved {}", path.display()),
             Err(err) => format!("Export failed: {}: {err}", path.display()),
@@ -1471,8 +1785,10 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use crate::ir::NetId;
     use crate::phys::{CellRef, DieMap, DieTile, PdkPreset, load_def, load_gds, load_lef};
     use crate::render::FrameContext;
+    use crate::scene::LayerId;
     use crate::tui::input::PAN_X;
     use crate::verilog::{ParseOptions, parse_verilog};
 
@@ -2262,5 +2578,154 @@ mod tests {
         app.left.scene.layers.clear();
         app.edit_phys_layer(0, |l| l.opacity = 128);
         assert_eq!(phys_layers(&app)[0].opacity, 128);
+    }
+
+    fn alu_load(paths: &[&str], lib: &[&str]) -> Design {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        crate::tui::LoadConfig {
+            paths: paths.iter().map(|p| root.join(p)).collect(),
+            lib: lib.iter().map(|p| root.join(p)).collect(),
+            ..Default::default()
+        }
+        .load()
+        .unwrap()
+    }
+
+    fn named(design: &Design, m: ModuleId, name: &str) -> DesignRef {
+        let inst = (design.module(m).instances.iter())
+            .find(|i| i.name == name)
+            .unwrap();
+        DesignRef::Instance(m, inst.id)
+    }
+
+    /// The RTL ALU in a Compare Split beside its gate-level netlist.
+    fn compare_alu() -> App {
+        let gate = alu_load(
+            &["fixtures/synopsys/alu_syn.vg"],
+            &["fixtures/synopsys/mini_stdcell.lib"],
+        );
+        let top = gate.primary_top().unwrap();
+        let mut app = App::new(alu_load(&["fixtures/verilog/02_alu_hier.v"], &[]));
+        app.set_compare(gate, top);
+        app
+    }
+
+    #[test]
+    fn compare_panes_highlight_the_one_item_the_selection_stands_for() {
+        let (mut app, mut term) = drawn(compare_alu(), 200, 60);
+        let (left, right) = spy_panes(&mut app);
+        let rtl = |name| named(app.rtl(), app.top, name);
+        let (u_alu, u_rf, u_dec) = (rtl("u_alu"), rtl("u_rf"), rtl("u_dec"));
+        let cmp = app.compare.as_ref().unwrap();
+        let gate = |name| named(&cmp.design, cmp.top, name);
+        let (alu, obuf) = (gate("u_alu/U5"), gate("U_OBUF_0"));
+        let rf = [gate("u_rf/U5"), gate("u_rf/U6")];
+        let dec = [gate("u_dec/U0"), gate("u_dec/U1")];
+        let map = &mut app.compare.as_mut().unwrap().map;
+        for (r, gates) in [(u_alu, &[alu][..]), (u_rf, &rf), (u_dec, &dec)] {
+            map.rtl_to_gate.insert(r, gates.to_vec());
+            for &g in gates {
+                map.gate_to_rtl.insert(g, r);
+            }
+        }
+        // Each pane's highlight and scene generation in a new frame.
+        let mut frame = |app: &mut App, sel: DesignRef, is_gate: bool| {
+            app.select_ref(Some(sel), is_gate);
+            term.draw(|f| app.render(f)).unwrap();
+            let last = |f: &CtxFrames| f.borrow().last().map(|(c, h)| (*h, c.scene_gen));
+            (last(&left).unwrap(), last(&right).unwrap())
+        };
+        let ((l, _), (r, _)) = frame(&mut app, u_alu, false);
+        assert_eq!((l, r), (Some(u_alu), Some(alu)), "1:1");
+        let ((l, _), (r, rf_gen)) = frame(&mut app, u_rf, false);
+        assert_eq!((l, r), (Some(u_rf), None), "1:N highlights no one gate");
+        let (_, (r, dec_gen)) = frame(&mut app, u_dec, false);
+        assert_eq!(r, None);
+        assert_ne!(dec_gen, rf_gen, "another 1:N draws the Gate pane again");
+        let ((l, _), (r, _)) = frame(&mut app, rf[1], true);
+        assert_eq!(
+            (l, r),
+            (Some(u_rf), Some(rf[1])),
+            "a gate shows its RTL owner"
+        );
+        let ((l, _), (r, _)) = frame(&mut app, obuf, true);
+        assert_eq!((l, r), (None, Some(obuf)), "an unmatched gate");
+        assert!(
+            app.pnr.is_none() && !app.pnr_shown(),
+            "no P&R beside the RTL"
+        );
+    }
+
+    #[test]
+    fn selections_and_cones_leave_the_layout_query_alone() {
+        let (mut app, mut term) = drawn(split(), 160, 50);
+        let port = (app.left.scene.items.iter())
+            .find_map(|i| i.design_ref.filter(|r| matches!(r, DesignRef::Port(..))))
+            .unwrap();
+        assert!(app.layout.last_query.is_some());
+        let (queried, overlays) = (app.right.scene_gen, app.overlay_gen);
+        app.select_ref(Some(port), false);
+        assert!(press(&mut app, 'B'));
+        assert_eq!(app.cone_dir(false), ConeDir::Fanin);
+        assert!(app.layout.last_query.is_some());
+        assert_ne!(app.overlay_gen, overlays, "the Inspector shows the cone");
+        key(
+            &mut app,
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        );
+        assert_eq!((app.selected, app.cone_dir(false)), (None, ConeDir::Off));
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(app.layout.last_query.is_some());
+        assert_eq!(
+            app.right.scene_gen, queried,
+            "the layout is not queried again"
+        );
+    }
+
+    #[test]
+    fn the_gate_netlist_alone_takes_its_own_sta_and_spef_overlays() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/synopsys");
+        let sta = StaBundle::load(
+            Some(&dir.join("alu_timing.rpt")),
+            Some(&dir.join("alu.sdc")),
+            Some(&dir.join("alu.sdf")),
+        )
+        .unwrap();
+        let spef = crate::phys::load_spef(&dir.join("alu.spef")).unwrap();
+        let mut app = compare_alu();
+        app.apply_options(ViewerOptions {
+            sta: Some(sta),
+            spef: Some(spef),
+            ..ViewerOptions::default()
+        });
+        let (mut app, mut term) = drawn(app, 200, 60);
+        let rc = |app: &App, right: bool| {
+            (app.pane(right).scene.items.iter())
+                .filter(|i| i.layer == LayerId::PARASITIC_RC)
+                .count()
+        };
+        assert!(
+            rc(&app, true) > 0,
+            "the Gate pane's nets carry their SPEF RC"
+        );
+        press(&mut app, 'v');
+        assert!(app.is_gate_pane(false));
+        assert!(rc(&app, false) > 0);
+        // RC, timing, clocks, paths and PG pins, each on the gate netlist.
+        for c in ['w', 'w', 't', 't', 'x', 'x', '}', '{', 'P', 'P'] {
+            press(&mut app, c);
+            term.draw(|f| app.render(f)).unwrap();
+        }
+        // A gate net past the RTL top's last one, in the Inspector.
+        let (top, nets) = {
+            let cmp = app.compare.as_ref().unwrap();
+            (cmp.top, cmp.design.module(cmp.top).nets.len())
+        };
+        assert!(nets > app.rtl().module(app.top).nets.len());
+        let last = u32::try_from(nets - 1).unwrap();
+        app.select_ref(Some(DesignRef::Net(top, NetId(last))), true);
+        term.draw(|f| app.render(f)).unwrap();
     }
 }

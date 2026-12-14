@@ -15,6 +15,7 @@ use crate::ir::{DesignRef, InstanceId};
 use crate::phys::die_blend;
 use crate::render::{FrameContext, LabelMode};
 use crate::scene::{Aabb, Layer};
+use crate::schematic::ConeDir;
 
 pub(super) const ACCENT: Color = Color::Cyan;
 pub(super) const MUTED: Color = Color::DarkGray;
@@ -22,6 +23,7 @@ const LEGEND: &str = "hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:N
 const PNR_LEGEND: &str = "Space:Play  .:Step  [/]:Speed  r:Replay  t:Heatmap  v:Schematic  hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  1-9:Layers  e:SVG  ?:Help  q:Quit";
 const LAYOUT_LEGEND: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
 const FLOW_LEGEND: &str = "[/]:Stage  Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Center  d:Ruler  </>:Depth  o/O:Opacity  1-9:Layers  v:View  e:SVG  ?:Help  q:Quit";
+const COMPARE_LEGEND: &str = "Tab:Pane  hjkl:Pan  +/-:Zoom  f:Fit  c:Match  B/F:Cone  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:Split/Gate/RTL  e:SVG  ?:Help  q:Quit";
 /// P&R HUD: seven text rows and a three-row HPWL sparkline inside a border.
 const HUD_HEIGHT: u16 = 12;
 /// Height of the minimap pane, and the right column height it needs.
@@ -133,9 +135,10 @@ impl App {
         }
     }
 
-    /// The selection a pane highlights: on a layout, a schematic port's net.
-    fn pane_highlight(&self, right: bool) -> Option<DesignRef> {
-        let sel = self.selected?;
+    /// The selection a pane highlights: on a layout, a schematic port's net;
+    /// in Compare, the one item it stands for in the pane's design.
+    pub(super) fn pane_highlight(&self, right: bool) -> Option<DesignRef> {
+        let sel = self.pane_selection(self.is_gate_pane(right))?;
         if self.pane_view(right) == ViewMode::Layout
             && matches!(sel, DesignRef::Port(..))
             && let Some(xprobe) = self.layout.xprobe.as_ref()
@@ -251,7 +254,13 @@ impl App {
         } else {
             Focus::Canvas
         };
-        let block = self.pane_block(focus, format!(" {} ", self.pane(right).scene.title));
+        let title = &self.pane(right).scene.title;
+        let title = match &self.compare {
+            Some(_) if self.is_gate_pane(right) => format!(" {title} [Gate] "),
+            Some(_) => format!(" {title} [RTL] "),
+            None => format!(" {title} "),
+        };
+        let block = self.pane_block(focus, title);
         match self.ruler.filter(|r| r.right == right) {
             Some(ruler) => {
                 let unit = if self.pane_view(right) == ViewMode::Layout {
@@ -266,19 +275,24 @@ impl App {
     }
 
     fn top_line(&self) -> Line<'static> {
-        let name = match (&self.layout.phys, &self.flow) {
-            (Some(phys), _) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
-            (None, Some(flow)) if self.design.is_none() => flow.tool.exe().to_string(),
+        let solo_gate = (self.compare.as_ref()).filter(|_| self.is_gate_pane(false));
+        let name = match (&self.layout.phys, &self.flow, solo_gate) {
+            (Some(phys), _, _) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
+            (None, Some(flow), _) if self.design.is_none() => flow.tool.exe().to_string(),
+            (_, _, Some(cmp)) => cmp.design.module(cmp.top).name.to_string(),
             _ => self.breadcrumb(),
         };
-        let camera = self.render_camera(self.right_active());
+        let right = self.right_active();
+        let camera = self.render_camera(right);
         let mut spans = vec![
             Span::styled(" sililand", Style::new().fg(ACCENT).bold()),
-            Span::raw(match self.view_mode {
-                ViewMode::Schematic => " ─ [Schematic] ",
-                ViewMode::Pnr => " ─ [P&R] ",
-                ViewMode::Layout => " ─ [Layout] ",
-                ViewMode::Split => " ─ [Split] ",
+            Span::raw(match (self.view_mode, &self.compare) {
+                (ViewMode::Split, Some(_)) => " ─ [Compare] ",
+                (ViewMode::Schematic, _) if solo_gate.is_some() => " ─ [Gate] ",
+                (ViewMode::Schematic, _) => " ─ [Schematic] ",
+                (ViewMode::Pnr, _) => " ─ [P&R] ",
+                (ViewMode::Layout, _) => " ─ [Layout] ",
+                (ViewMode::Split, None) => " ─ [Split] ",
             }),
             Span::styled(name, Style::new().bold()),
         ];
@@ -337,6 +351,18 @@ impl App {
         }
         if self.show_pg {
             spans.push(Span::raw(" ─ [PG]"));
+        }
+        let cone = self.cone_dir(self.is_gate_pane(right));
+        if let Some(badge) = cone.badge() {
+            let color = match cone {
+                ConeDir::Fanin => Color::Cyan,
+                ConeDir::Fanout => Color::Yellow,
+                _ => Color::Magenta,
+            };
+            spans.push(Span::styled(
+                format!(" ─ {badge}"),
+                Style::new().fg(color).bold(),
+            ));
         }
         spans.push(Span::raw(format!(" ─ Zoom: {:.0}%", camera.zoom * 100.0)));
         if self.layout_shown() {
@@ -535,6 +561,7 @@ impl App {
             spans.push(Span::styled(hints, Style::new().fg(ACCENT)));
         }
         let legend = match self.view_mode {
+            _ if self.compare.is_some() => COMPARE_LEGEND,
             ViewMode::Schematic => LEGEND,
             ViewMode::Pnr => PNR_LEGEND,
             ViewMode::Layout | ViewMode::Split if self.flow.is_some() => FLOW_LEGEND,

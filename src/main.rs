@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
-use sililand::ir::{Design, HierarchyPath};
+use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
@@ -64,6 +64,14 @@ struct ViewArgs {
     /// StarRC / IEEE 1481 SPEF parasitic RC file for RC heatmap & Inspector readout
     #[arg(long, value_name = "FILE")]
     spef: Option<PathBuf>,
+
+    /// Synthesized gate-level netlist (Verilog files or one Yosys JSON) shown beside the RTL in a Compare Split
+    #[arg(long, value_name = "PATH", num_args = 1..)]
+    compare: Vec<PathBuf>,
+
+    /// Top module of the --compare netlist (default: the module named like the RTL top)
+    #[arg(long, value_name = "MOD")]
+    compare_top: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -560,9 +568,12 @@ fn main() -> Result<()> {
 fn open(view: ViewArgs) -> Result<()> {
     if let Some(file) = layout_file(&view.load) {
         reject(
-            verilog_options(&view.load)
-                .into_iter()
-                .chain([("--show-pg", view.show_pg), ("--watch", view.watch)]),
+            verilog_options(&view.load).into_iter().chain([
+                ("--show-pg", view.show_pg),
+                ("--watch", view.watch),
+                ("--compare", !view.compare.is_empty()),
+                ("--compare-top", view.compare_top.is_some()),
+            ]),
             not_verilog(file),
         )?;
         let sta = view.sta.load()?;
@@ -573,16 +584,38 @@ fn open(view: ViewArgs) -> Result<()> {
             None,
             view.surface,
             ViewerOptions {
-                show_pg: false,
                 sta,
                 spef,
-                drc: None,
+                ..ViewerOptions::default()
             },
         );
+    }
+    if view.compare.is_empty() {
+        reject(
+            [("--compare-top", view.compare_top.is_some())],
+            "without --compare naming the gate-level netlist",
+        )?;
+    }
+    if view.compare.iter().any(|p| is_layout(p)) {
+        bail!(
+            "--compare takes a Verilog or Yosys JSON netlist, not a physical layout (use `sililand layout <FILE> --rtl <RTL>`)"
+        );
+    }
+    let json = |p: &PathBuf| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    };
+    if view.compare.len() > 1 && view.compare.iter().any(json) {
+        bail!("--compare accepts a single Yosys JSON netlist file (cannot mix with other files)");
     }
     let sta = view.sta.load()?;
     let spef = view.spef.as_deref().map(load_spef).transpose()?;
     let design = load_design(&view.load)?;
+    let compare = if view.compare.is_empty() {
+        None
+    } else {
+        Some(load_compare(&view, &design)?)
+    };
     tui::run_with_options(
         design,
         &view.load,
@@ -592,9 +625,41 @@ fn open(view: ViewArgs) -> Result<()> {
             show_pg: view.show_pg,
             sta,
             spef,
-            drc: None,
+            compare,
+            ..ViewerOptions::default()
         },
     )
+}
+
+/// The `--compare` netlist, read with the RTL's `-I`, `-D` and `--lib`,
+/// and its top: `--compare-top`, else its design module named like the RTL
+/// top, else its first top. Any parse diagnostic fails it.
+fn load_compare(view: &ViewArgs, rtl: &Design) -> Result<(Design, ModuleId)> {
+    let gate = LoadConfig {
+        paths: view.compare.clone(),
+        top: view.compare_top.clone(),
+        include_dirs: view.load.include_dirs.clone(),
+        defines: view.load.defines.clone(),
+        yosys: false,
+        lib: view.load.lib.clone(),
+    }
+    .load()?;
+    if let Some(d) = gate.diagnostics.first() {
+        bail!(
+            "--compare netlist has {} parse diagnostics: {}",
+            gate.diagnostics.len(),
+            tui::describe(d)
+        );
+    }
+    let rtl_top = rtl.primary_top().map(|m| &rtl.module(m).name);
+    let named = (gate.modules.iter())
+        .find(|m| !m.kind.is_leaf() && Some(&m.name) == rtl_top)
+        .map(|m| m.id)
+        .filter(|_| view.compare_top.is_none());
+    let top = named
+        .or_else(|| gate.primary_top())
+        .context("the --compare netlist has no module")?;
+    Ok((gate, top))
 }
 
 fn open_layout(args: LayoutArgs) -> Result<()> {
@@ -644,6 +709,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
             sta,
             spef,
             drc,
+            ..ViewerOptions::default()
         },
     )
 }

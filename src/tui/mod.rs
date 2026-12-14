@@ -26,7 +26,7 @@ use crossterm::execute;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 
-pub use app::{App, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
+pub use app::{App, CompareState, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
 pub use flow_session::{FlowSession, FlowStageEntry};
 pub use modals::Modal;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
@@ -34,7 +34,7 @@ pub use ruler::Ruler;
 pub use search::{Search, SearchHit};
 pub use sta_state::StaState;
 
-use crate::ir::{Design, Diagnostic};
+use crate::ir::{Design, Diagnostic, ModuleId};
 use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
@@ -83,6 +83,8 @@ pub struct ViewerOptions {
     pub spef: Option<SpefSummary>,
     /// Optional ASCII DRC violation report, drawn on `LayerId::DRC_MARKERS` (`V`, `(` / `)`).
     pub drc: Option<DrcReport>,
+    /// Optional gate-level netlist and its top, shown beside the RTL in a Compare Split (`--compare`).
+    pub compare: Option<(Design, ModuleId)>,
 }
 
 impl LoadConfig {

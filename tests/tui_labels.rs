@@ -140,7 +140,7 @@ fn help_lists_t_between_d_and_e_in_41_rows_and_scrolls_to_the_end() {
     assert_eq!(y("Layout: toggle optical die / CAD view") + 1, t);
     assert_eq!(y("Save view as <module>.svg"), t + 1);
     assert!(rows[t].contains(" T "), "{}", rows[t]);
-    assert_eq!(y("Search its cells and nets") - y("Pan (k pans up)"), 40);
+    assert_eq!(y("Search its cells and nets") - y("Pan (k pans up)"), 41);
     // 80 columns show the longest descriptions whole.
     y("Cycle surface (Box, Braille, HalfBlock, ...)");
 
