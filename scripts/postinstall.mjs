@@ -181,7 +181,7 @@ export function runPostinstall(options = {}) {
     return { skipped: true, reason: 'dev_repo' };
   }
 
-  const packageName = `${BIN_NAME}-${platform}-${arch}`;
+  const packageName = `@bitefoundry/${BIN_NAME}-${platform}-${arch}`;
   const binaryName = platform === 'win32' ? `${BIN_NAME}.exe` : BIN_NAME;
 
   let packageDir = null;

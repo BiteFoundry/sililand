@@ -6,12 +6,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const PLATFORM_PACKAGES = {
-  'win32-x64': 'sililand-win32-x64',
-  'win32-arm64': 'sililand-win32-arm64',
-  'darwin-x64': 'sililand-darwin-x64',
-  'darwin-arm64': 'sililand-darwin-arm64',
-  'linux-x64': 'sililand-linux-x64',
-  'linux-arm64': 'sililand-linux-arm64',
+  'win32-x64': '@bitefoundry/sililand-win32-x64',
+  'win32-arm64': '@bitefoundry/sililand-win32-arm64',
+  'darwin-x64': '@bitefoundry/sililand-darwin-x64',
+  'darwin-arm64': '@bitefoundry/sililand-darwin-arm64',
+  'linux-x64': '@bitefoundry/sililand-linux-x64',
+  'linux-arm64': '@bitefoundry/sililand-linux-arm64',
 };
 
 function resolveBinary() {

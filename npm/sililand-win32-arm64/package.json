@@ -1,5 +1,5 @@
 {
-  "name": "sililand-win32-arm64",
+  "name": "@bitefoundry/sililand-win32-arm64",
   "version": "0.1.0",
   "description": "Prebuilt sililand binary for Windows arm64",
   "repository": {

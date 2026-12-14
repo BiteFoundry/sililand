@@ -1,5 +1,5 @@
 {
-  "name": "sililand-linux-x64",
+  "name": "@bitefoundry/sililand-linux-x64",
   "version": "0.1.0",
   "description": "Prebuilt static sililand binary for Linux x64",
   "repository": {

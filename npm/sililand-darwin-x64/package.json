@@ -1,5 +1,5 @@
 {
-  "name": "sililand-darwin-x64",
+  "name": "@bitefoundry/sililand-darwin-x64",
   "version": "0.1.0",
   "description": "Prebuilt sililand binary for macOS x64",
   "repository": {

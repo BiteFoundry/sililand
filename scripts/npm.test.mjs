@@ -18,20 +18,20 @@ test('sync-version --check passes and all optionalDependencies match npm/ manife
   const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   assert.equal(rootPkg.name, 'sililand');
   const expectedPlatforms = [
-    ['sililand-win32-x64', 'win32', 'x64'],
-    ['sililand-win32-arm64', 'win32', 'arm64'],
-    ['sililand-darwin-x64', 'darwin', 'x64'],
-    ['sililand-darwin-arm64', 'darwin', 'arm64'],
-    ['sililand-linux-x64', 'linux', 'x64'],
-    ['sililand-linux-arm64', 'linux', 'arm64'],
+    ['sililand-win32-x64', '@bitefoundry/sililand-win32-x64', 'win32', 'x64'],
+    ['sililand-win32-arm64', '@bitefoundry/sililand-win32-arm64', 'win32', 'arm64'],
+    ['sililand-darwin-x64', '@bitefoundry/sililand-darwin-x64', 'darwin', 'x64'],
+    ['sililand-darwin-arm64', '@bitefoundry/sililand-darwin-arm64', 'darwin', 'arm64'],
+    ['sililand-linux-x64', '@bitefoundry/sililand-linux-x64', 'linux', 'x64'],
+    ['sililand-linux-arm64', '@bitefoundry/sililand-linux-arm64', 'linux', 'arm64'],
   ];
 
-  for (const [name, osName, cpuName] of expectedPlatforms) {
-    assert.equal(rootPkg.optionalDependencies[name], rootPkg.version);
+  for (const [dirName, pkgName, osName, cpuName] of expectedPlatforms) {
+    assert.equal(rootPkg.optionalDependencies[pkgName], rootPkg.version);
     const manifest = JSON.parse(
-      fs.readFileSync(path.join(ROOT, 'npm', name, 'package.json'), 'utf8'),
+      fs.readFileSync(path.join(ROOT, 'npm', dirName, 'package.json'), 'utf8'),
     );
-    assert.equal(manifest.name, name);
+    assert.equal(manifest.name, pkgName);
     assert.equal(manifest.version, rootPkg.version);
     assert.deepEqual(manifest.os, [osName]);
     assert.deepEqual(manifest.cpu, [cpuName]);
@@ -51,7 +51,7 @@ test('postinstall links native binary and rewrites shims in simulated node_modul
     const pkgRoot = path.join(nodeModules, 'sililand');
     const binDir = path.join(pkgRoot, 'bin');
     const dotBin = path.join(nodeModules, '.bin');
-    const platPkg = path.join(nodeModules, 'sililand-win32-x64');
+    const platPkg = path.join(nodeModules, '@bitefoundry', 'sililand-win32-x64');
     const platBin = path.join(platPkg, 'bin');
 
     fs.mkdirSync(binDir, { recursive: true });
@@ -65,7 +65,7 @@ test('postinstall links native binary and rewrites shims in simulated node_modul
     fs.writeFileSync(path.join(binDir, 'sililand.js'), '#!/usr/bin/env node\n');
     fs.writeFileSync(
       path.join(platPkg, 'package.json'),
-      JSON.stringify({ name: 'sililand-win32-x64', version: '0.1.0' }),
+      JSON.stringify({ name: '@bitefoundry/sililand-win32-x64', version: '0.1.0' }),
     );
     fs.writeFileSync(path.join(platBin, 'sililand.exe'), 'FAKE_BINARY');
     fs.writeFileSync(

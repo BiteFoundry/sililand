@@ -43,11 +43,11 @@
     "test:npm": "node --test scripts/npm.test.mjs"
   },
   "optionalDependencies": {
-    "sililand-win32-x64": "0.1.0",
-    "sililand-win32-arm64": "0.1.0",
-    "sililand-darwin-x64": "0.1.0",
-    "sililand-darwin-arm64": "0.1.0",
-    "sililand-linux-x64": "0.1.0",
-    "sililand-linux-arm64": "0.1.0"
+    "@bitefoundry/sililand-win32-x64": "0.1.0",
+    "@bitefoundry/sililand-win32-arm64": "0.1.0",
+    "@bitefoundry/sililand-darwin-x64": "0.1.0",
+    "@bitefoundry/sililand-darwin-arm64": "0.1.0",
+    "@bitefoundry/sililand-linux-x64": "0.1.0",
+    "@bitefoundry/sililand-linux-arm64": "0.1.0"
   }
 }
