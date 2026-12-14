@@ -7,7 +7,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 ## Features
 
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
-- **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
+- **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
 - **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
@@ -29,22 +29,22 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 ### Terminal TUI Capture (`sililand fixtures/verilog/02_alu_hier.v --surface box`)
 
 ```text
- sililand ─ [Schematic] alu_top ─ Zoom: 53% ─ Surface: Box
+ sililand ─ [Schematic] alu_top ─ Zoom: 36% ─ Surface: Box
 ┌ Hierarchy ───────────────┐┌ alu_top ───────────────────────────────────────────────────────────────┐┌ Inspector ───────────────────────┐
-│▾ alu_top ◀               ││                        ╔═══════════════════╗                           ││Module alu_top                    │
-│  • u_dec                 ││       ┌────────────────╫┐                  ║                           ││Source    02_alu_hier.v:47        │
-│  • u_rf                  ││  ┌───┐│u_dec : decoder:0] u_rf : regfile1:0]                           ││Ports     2 in / 2 out / 0 inout  │
-│  • u_alu                 ││  ▷clk┘┘╔═▶insalu_op═[4:0]──▶─clrdata1═[31:0]u_alu : alu_core]  ╔═▶out  ││Instances 3                       │
-│                          ││        ║ ║      rs1═[4:0]──▶─werdata2═══╩╬╦═▶op  y ══result_out└────┘  ││Nets      12                      │
-│                          ││        ║ ║      rs2════╬╪╗  ║        ║  ║║ ║   zero ─╫┐  │             ││Assigns   1                       │
-│                          ││        ║ ║       rd═[4:0]╬╦▶═rs1     ║  ╚╬═▶a     ║  ●╪═▶═alu_result   │└──────────────────────────────────┘
-│                          ││  ▷instr  ║   reg_we─────┘╚╬▶═rs2     ║   ╚═▶b═════╝  ║│    ┌─────┐     │┌ Minimap ─────────────────────────┐
-│                          ││  └────┘  ╚═════════╝      ╚▶═rd      ║               ║│ ┌─▶└zero_flag  ││         ⣀⣀⣀⣀⣀⣀⣀                  │
-│                          ││                        ╔═══▶═wdata═══╝               ║│ │              ││⣀⡀⢰⠒⡶⠶⠶⢶⠒⡇ ⡤⠤⠤⡄⢸                  │
-└──────────────────────────┘│                        ╚═════════════════════════════╝│ │              ││⠓⠋⠉⡖⡇  ⢸⣛⣷⠶⡇  ⡟⠻⣷⢼⠉⠉⠉⣗⣲⡀⡖⠒⠒⠒⠒⣆⣰⠚⠛⠛│
-┌ Layers ──────────────────┐│                                                       └─┘              ││⠶⠦⠤⠇⣇⣀⣀⣸⠭⠟⠿⡇  ⡇ ⠙⠻⠤⠤⠤⠇⢸⡏⠉⠉⠉⠉⠉⠁⢠⢤⣤⣤│
-│[1]■ Blocks  [2]■ Buses   ││                                                                        ││         ⠯⠭⠷⠶⠶⠧⠤⠤⠤⠤⠤⠤⠤⠼⡇      ⢸   │
-│[3]■ Wires   [4]■ Ports   ││                                                                        ││                       ⠉⠉⠉⠉⠉⠉⠉⠉   │
+│▾ alu_top ◀               ││                                                                        ││Module alu_top                    │
+│  • u_dec                 ││                                                                        ││Source    02_alu_hier.v:47        │
+│  • u_rf                  ││                                                                        ││Ports     2 in / 2 out / 0 inout  │
+│  • u_alu                 ││        ┌───────────╦╤════════════╗                                     ││Instances 3                       │
+│                          ││   ┌──┐ │  ╔══════╗ ║│  ╔══════╗  ║                                     │└──────────────────────────────────┘
+│                          ││   ▷──┘─┘╔═▶u_dec…══╣└──▶u_rf …═══╬╗ ╔═════════╗ ┌─────────┐  ╔▶┌───▶   │┌ Minimap ─────────────────────────┐
+│                          ││         ║ ║      ══╬╤╦─▶      ║  ╠╬▶═u_alu…───╢ │result_o…═══╝         ││⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒⠒│
+└──────────────────────────┘│   ┌──┐  ║ ║      ══╩╪╬═▶      ║  ╚╩▶═      ║  ╠═▶─────────┘            ││         ⣀⣀⣀⣀⣀⣀⣀                  │
+┌ Layers ──────────────────┐│   ▷──┘══╝ ╚══════───┘╚═▶      ║     ╚══════╝  ║              ┌▶┌───▶   ││⣀⡀⢰⠒⡶⠶⠶⢶⠒⡇ ⡤⠤⠤⡄⢸                  │
+│[1]■ Blocks               ││                    ╔═══▶══════╝               ║              │         ││⠓⠋⠉⡖⡇  ⢸⣛⣷⠶⡇  ⡟⠻⣷⢼⠉⠉⠉⣗⣲⡀⡖⠒⠒⠒⠒⣆⣰⠚⠛⠛│
+│[2]■ Buses                ││                    ╚══════════════════════════╩──────────────┘         ││⠶⠦⠤⠇⣇⣀⣀⣸⠭⠟⠿⡇  ⡇ ⠙⠻⠤⠤⠤⠇⢸⡏⠉⠉⠉⠉⠉⠁⢠⢤⣤⣤│
+│[3]■ Wires                ││                                                                        ││         ⠯⠭⠷⠶⠶⠧⠤⠤⠤⠤⠤⠤⠤⠼⡇      ⢸   │
+│[4]■ Ports                ││                                                                        ││                       ⠉⠉⠉⠉⠉⠉⠉⠉   │
+│[5]■ Labels               ││                                                                        ││⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤│
 └──────────────────────────┘└────────────────────────────────────────────────────────────────────────┘└──────────────────────────────────┘
 hjkl:Pan  +/-:Zoom  f:Fit  Enter:Dive  u:Up  /:Search  n:Next  1-9:Layers  v:P&R  g:Surface  m:Minimap  e:SVG  ?:Help  q:Quit
 ```
@@ -232,6 +232,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `V` | Layout: toggle DRC violation overlay |
 | `( / )` | Layout: prev / next DRC violation |
 | `D` | Layout: toggle optical die / CAD view |
+| `T` | Cycle label visibility (`Auto` / `All` / `Off`) |
 | `e` | Save current view as `<module>.svg` |
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
@@ -288,7 +289,7 @@ GDSII / OASIS / DEF+LEF + DRC  ──┴──▶ phys/ (FlatBvh + LOD + flow) �
 
 Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`.
 
-> **Library API note**: `RenderSurface::render` now takes an explicit `FrameContext { scene_gen, obscured }` (replacing `set_scene_generation`/`set_overlay_obscured`), and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`).
+> **Library API note**: `RenderSurface::render` takes an explicit 5-field `FrameContext { scene_gen: 0, obscured: false, interactive: false, die_view: false, label_mode: LabelMode::Auto }` (`Default` values shown; 5-argument `rasterize_scene` defaults to `die_view: true` while 6-argument `rasterize_scene_with_context` takes an explicit `FrameContext`), `Primitive::Symbol(Box<SymbolData>)` keeps `SceneItem <= 64 B`, and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`).
 
 ## License
 

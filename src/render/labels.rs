@@ -383,7 +383,9 @@ impl Frame<'_> {
             l if l.is_physical() => match item.design_ref {
                 r if is_cell(r) => {
                     let b = (self.index).owner(pos, |b| b.layer.is_physical() && b.design_ref == r);
-                    let role = b.map_or(Role::Free, |_| Role::Title { nudge: false });
+                    // Only macro titles bounded by an outline stay over the optical die;
+                    // unboxed labels (GDS child TEXT, LEF-less markers) hide until CAD/zoom/select.
+                    let role = b.map_or(Role::Optical, |_| Role::Title { nudge: false });
                     (role, b, LabelTier::Title)
                 }
                 Some(_) => (Role::Optical, None, LabelTier::Port),
