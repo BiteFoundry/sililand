@@ -523,6 +523,7 @@ fn open(view: ViewArgs) -> Result<()> {
             ViewerOptions {
                 show_pg: false,
                 sta,
+                ..ViewerOptions::default()
             },
         );
     }
@@ -536,6 +537,7 @@ fn open(view: ViewArgs) -> Result<()> {
         ViewerOptions {
             show_pg: view.show_pg,
             sta,
+            ..ViewerOptions::default()
         },
     )
 }
@@ -574,7 +576,16 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout_with_options(phys, rtl, surface, ViewerOptions { show_pg, sta })
+    tui::run_layout_with_options(
+        phys,
+        rtl,
+        surface,
+        ViewerOptions {
+            show_pg,
+            sta,
+            ..ViewerOptions::default()
+        },
+    )
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given

@@ -225,6 +225,7 @@ fn sta_tui_headless_split_path_cycle_exception_and_export() {
     app.apply_options(ViewerOptions {
         show_pg: false,
         sta: Some(bundle),
+        ..ViewerOptions::default()
     });
 
     let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();

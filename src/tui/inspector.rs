@@ -20,7 +20,7 @@ use crate::ir::{
     BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
-use crate::phys::PhysicalLayout;
+use crate::phys::{NetParasitics, PhysicalLayout, SpefSummary};
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
@@ -57,9 +57,14 @@ impl App {
             self.overlay_gen,
         );
         if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            // A new item shows from its top.
-            self.inspector_scroll.at = 0;
+            // A new item shows from its top; new overlays on it keep the place.
+            let same_item = (self.inspector_cache.as_ref())
+                .is_some_and(|(k, _)| (k.0, &k.1, k.2) == (key.0, &key.1, key.2));
+            if !same_item {
+                self.inspector_scroll.at = 0;
+            }
             let mut lines = self.item_lines();
+            lines.extend(self.rc_lines());
             lines.extend(self.sta_lines());
             self.inspector_cache = Some((key, lines));
         }
@@ -253,6 +258,59 @@ struct StaTarget {
 }
 
 impl App {
+    /// The SPEF parasitics of the selected net, or the extracted nets and
+    /// the hottest ones with the module or chip shown, after any item lines.
+    fn rc_lines(&self) -> Vec<Line<'static>> {
+        let Some(spef) = &self.spef else {
+            return Vec::new();
+        };
+        let (name, hit) = match self.selected {
+            Some(DesignRef::Net(m, id)) => self.rc_net(spef, m, &self.rtl().module(m).net(id).name),
+            Some(DesignRef::Port(m, id)) => {
+                self.rc_net(spef, m, &self.rtl().module(m).port(id).name)
+            }
+            Some(DesignRef::PhysicalNet(id)) => {
+                let Some(n) = self.layout.phys.as_ref().and_then(|p| p.net(id)) else {
+                    return Vec::new();
+                };
+                (n.net_name.to_string(), spef.lookup(&n.net_name))
+            }
+            Some(DesignRef::Module(_)) | None => return rc_overview(spef),
+            Some(DesignRef::Instance(..) | DesignRef::PhysicalCell(_)) => return Vec::new(),
+        };
+        let mut out = vec![Line::default(), heading("SPEF RC", &name)];
+        let Some(p) = hit else {
+            out.push(Line::from("Not in the SPEF").fg(MUTED));
+            return out;
+        };
+        if p.net_name != name {
+            out.push(field("Matched", p.net_name.to_string()));
+        }
+        out.push(field("Cap", format!("{:.1} fF", p.total_cap_ff)));
+        out.push(field("ΣR", format!("{:.1} Ω", p.total_res_ohm)));
+        out.push(field(
+            "배선 0.5ΣR·C 근사 ",
+            format!("{:.1} ps", p.elmore_ps),
+        ));
+        out.push(field("Rank", format!("{:.0}%", p.rank_pct)));
+        out
+    }
+
+    /// Net `name` of module `m` by its SPEF name under the instance path on
+    /// screen, else as given.
+    fn rc_net<'s>(
+        &self,
+        spef: &'s SpefSummary,
+        m: ModuleId,
+        name: &str,
+    ) -> (String, Option<&'s NetParasitics>) {
+        let div = spef.divider;
+        let full = (self.hier_prefix_by(m, div))
+            .map_or_else(|| name.to_string(), |p| format!("{p}{div}{name}"));
+        let hit = spef.lookup(&full).or_else(|| spef.lookup(name));
+        (full, hit)
+    }
+
     /// The active timing path, then the SDC constraints and SDF delays of
     /// the selected item, after any item lines, early returns included.
     fn sta_lines(&self) -> Vec<Line<'static>> {
@@ -323,13 +381,12 @@ impl App {
     /// is the module shown below the top, else none, as a layout click in
     /// Split selects items of the top at any level.
     fn hier_prefix(&self, m: ModuleId) -> Option<String> {
-        (m == self.module_id() && !self.path.0.is_empty()).then(|| {
-            let names = (1..=self.path.0.len()).filter_map(|n| {
-                self.instance_at(&self.path.0[..n])
-                    .map(|i| i.name.to_string())
-            });
-            names.collect::<Vec<_>>().join("/")
-        })
+        self.hier_prefix_by(m, '/')
+    }
+
+    /// [`Self::hier_prefix`] with the instance names joined by `sep`.
+    fn hier_prefix_by(&self, m: ModuleId, sep: char) -> Option<String> {
+        (m == self.module_id() && !self.path.0.is_empty()).then(|| self.path_names(sep))
     }
 
     fn hier_name(&self, m: ModuleId, name: &str) -> String {
@@ -622,6 +679,30 @@ pub(super) fn log_tail(flow: &FlowSession, n: usize) -> Vec<Line<'static>> {
         .skip(skip)
         .map(|l| Line::from(format!(" {l}")).fg(MUTED))
         .collect()
+}
+
+/// How many nets the SPEF has, and its three hottest with their figures.
+fn rc_overview(spef: &SpefSummary) -> Vec<Line<'static>> {
+    let mut out = vec![
+        Line::default(),
+        heading("SPEF", &spef.design),
+        field("Nets", format!("{} extracted", spef.nets.len())),
+        Line::from("Hottest").bold(),
+    ];
+    for p in spef.top_nets(3) {
+        out.push(Line::from(format!(
+            " {}  {:.1} ps",
+            p.net_name, p.elmore_ps
+        )));
+        out.push(
+            Line::from(format!(
+                "   {:.1} fF  {:.1} Ω",
+                p.total_cap_ff, p.total_res_ohm
+            ))
+            .fg(MUTED),
+        );
+    }
+    out
 }
 
 /// Die size and counts of a layout opened without RTL.

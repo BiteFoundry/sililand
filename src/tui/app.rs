@@ -19,7 +19,8 @@ use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
-use crate::phys::{CrossProbeMap, PhysicalLayout};
+use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
+use crate::phys::{CrossProbeMap, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
 use crate::render::{
     BoxSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceKind, TerminalCaps,
@@ -205,6 +206,10 @@ pub struct App {
     pub(super) overlay_gen: u64,
     /// The timing report, SDC and SDF drawn over both panes; `None` without any.
     pub sta: Option<StaState>,
+    /// Per-net SPEF parasitics; `None` without a SPEF.
+    pub spef: Option<SpefSummary>,
+    /// Whether the SPEF RC heatmap shows over both panes (`w`).
+    pub show_rc_heatmap: bool,
 }
 
 impl App {
@@ -313,6 +318,8 @@ impl App {
             inspector_cache: None,
             overlay_gen: 0,
             sta: None,
+            spef: None,
+            show_rc_heatmap: false,
         }
     }
 
@@ -331,6 +338,29 @@ impl App {
         if let Some(sta) = opts.sta {
             self.set_sta(sta);
         }
+        if let Some(spef) = opts.spef {
+            self.set_spef(spef);
+        }
+    }
+
+    /// Attaches a SPEF summary (`--spef`) to the viewer and shows its RC
+    /// heatmap on the panes on screen, from the first frame.
+    pub fn set_spef(&mut self, spef: SpefSummary) {
+        self.spef = Some(spef);
+        self.show_rc_heatmap = true;
+        self.refresh_overlays();
+    }
+
+    /// `w` and the ParasiticRC layer key: shows or hides the RC heatmap.
+    pub(super) fn toggle_rc_heatmap(&mut self) {
+        self.show_rc_heatmap = !self.show_rc_heatmap;
+        let state = if self.show_rc_heatmap {
+            "shown"
+        } else {
+            "hidden"
+        };
+        self.status = format!("RC heatmap: {state}");
+        self.refresh_overlays();
     }
 
     /// Attaches an STA bundle (`--timing` / `--sdc` / `--sdf`) to the viewer
@@ -340,16 +370,42 @@ impl App {
         self.refresh_overlays();
     }
 
-    /// After the STA state changed: a new overlay generation, the schematic
-    /// on screen with its overlays again, and the layout queried again.
+    /// After the STA or SPEF state changed: a new overlay generation, the
+    /// schematic on screen with its overlays again, and the layout queried again.
     pub(super) fn refresh_overlays(&mut self) {
         self.bump_overlay();
+        self.reapply_schematic_overlays();
+        self.requery();
+    }
+
+    /// The schematic on screen with its RC, clock and timing overlays again.
+    pub(super) fn reapply_schematic_overlays(&mut self) {
         if self.design.is_some() && self.pane_view(false) == ViewMode::Schematic {
             let mut scene = std::mem::replace(&mut self.left.scene, Scene::new(ModuleId(0), ""));
             strip_sta_overlays(&mut scene);
             self.put_schematic(scene);
         }
-        self.requery();
+    }
+
+    /// The RC heatmap on a schematic of the current module while it shows.
+    fn schematic_rc(&self, scene: &mut Scene) {
+        match (&self.spef, &self.design) {
+            (Some(spef), Some(design)) if self.show_rc_heatmap => {
+                let prefix = self.path_names(spef.divider);
+                apply_schematic_rc_overlay(scene, design, self.module_id(), &prefix, spef);
+            }
+            _ => strip_rc_overlay(scene),
+        }
+    }
+
+    /// The RC heatmap on a layout scene while it shows.
+    fn layout_rc(&self, scene: &mut Scene) {
+        match (&self.spef, &self.layout.phys) {
+            (Some(spef), Some(phys)) if self.show_rc_heatmap => {
+                apply_layout_rc_overlay(scene, phys, self.layout.xprobe.as_ref(), spef);
+            }
+            _ => strip_rc_overlay(scene),
+        }
     }
 
     /// The SDC clock overlay, then the timing overlay, on a schematic of the
@@ -396,8 +452,9 @@ impl App {
         ))
     }
 
-    /// Shows a schematic of the current module with its STA overlays.
+    /// Shows a schematic of the current module with its RC, then STA overlays.
     fn put_schematic(&mut self, mut scene: Scene) {
+        self.schematic_rc(&mut scene);
         let summary = self.schematic_overlays(&mut scene);
         if let Some(sta) = &mut self.sta {
             sta.schematic_summary = summary;
@@ -515,6 +572,17 @@ impl App {
         Some(self.rtl().module(self.module_at(parent)).instance(*last))
     }
 
+    /// Names of the instances on the path to the module shown, joined by `sep`.
+    pub(super) fn path_names(&self, sep: char) -> String {
+        let names: Vec<String> = (1..=self.path.0.len())
+            .filter_map(|n| {
+                self.instance_at(&self.path.0[..n])
+                    .map(|i| i.name.to_string())
+            })
+            .collect();
+        names.join(&sep.to_string())
+    }
+
     pub fn breadcrumb(&self) -> String {
         self.path_label(&self.path.0)
     }
@@ -616,6 +684,7 @@ impl App {
             self.layout.max_depth,
             self.layout.xprobe.as_ref(),
         );
+        self.layout_rc(&mut scene);
         let summary = self.layout_overlays(&mut scene);
         // What the overlay matched depends on the area queried.
         if let Some(sta) = &mut self.sta
@@ -952,6 +1021,7 @@ impl App {
         let scene = match (&self.layout.phys, self.pane_view(right)) {
             (Some(phys), ViewMode::Layout) => {
                 let mut scene = phys.export_scene(None).expect("no layer filter to reject");
+                self.layout_rc(&mut scene);
                 self.layout_overlays(&mut scene);
                 whole = scene;
                 &whole
