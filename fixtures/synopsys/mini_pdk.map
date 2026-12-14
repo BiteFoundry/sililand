@@ -1,0 +1,40 @@
+# mini_pdk.map - a small Milkyway layer map for learning with sililand.
+#
+# MIT License, written for sililand. Stream numbers follow the open SkyWater
+# SKY130 layer table: the same stack as mini_pdk.tf, so the map opens
+# fixtures/layout/sample_chip.gds, alu_sky130.def / alu_sky130.lef and
+# fixtures/synopsys/alu_icc2.def.
+#
+#   sililand layout fixtures/layout/sample_chip.gds --layer-map fixtures/synopsys/mini_pdk.map
+#
+# Each line:   Kind  MW_Layer[:datatype]  StreamLayer[:datatype]
+#        or:   Kind  MW_Layer[:datatype]  StreamLayer  Datatype
+#
+# Kind is D, T or A. sililand finds a GDS shape's layer by its
+# (layer, datatype) pair alone, so all three kinds map the same way.
+# A stream datatype left out means 0.
+# met1, met1:pin and met1:label are one layer, met1, holding three pairs;
+# two different layers may not share a pair.
+# Layers stack in first-appearance order, 10 apart; prBoundary sits at 0.
+# A MW layer written as a number (31:0) keeps the number as its name.
+# The map carries no colours: boundary, diff, poly, metN and viaN get a fixed
+# palette, other names a stable colour derived from the name.
+# Comments start with #, // or ;.
+
+; Kind  MW layer      Stream
+D       prBoundary    235:4
+D       diff          65:20
+D       poly          66:20
+D       li1           67:20
+
+// met1 drawing, pin and label: one layer
+D       met1          68:20
+D       met1:pin      68:16
+T       met1:label    68:5
+
+D       via           68:44
+D       met2          69 20         ; datatype as its own column
+D       via2          69:44
+D       met3          70:20
+D       via3          70:44
+D       met4          71:20
