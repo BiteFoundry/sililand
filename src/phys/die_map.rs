@@ -116,6 +116,9 @@ impl DieMap {
     /// Evaluates the shaded silicon color at normalized die coordinates `u, v` in `[0.0, 1.0]`.
     pub fn shade_uv(&self, u: f32, v: f32) -> Rgba {
         let (w, h) = (usize::from(self.width), usize::from(self.height));
+        if w == 0 || h == 0 || self.tiles.len() < w * h {
+            return SILICON_BASE;
+        }
         // Tile centres sit at `(i + 0.5) / n`; past the outer centres the edge tile repeats.
         let axis = |t: f32, n: usize| {
             let f = (t.clamp(0.0, 1.0) * n as f32 - 0.5).max(0.0);

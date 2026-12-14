@@ -302,6 +302,14 @@ fn the_die_badge_follows_optical_activation_and_d_switches_to_cad() {
         ..DrcReport::default()
     });
     let mut t = term();
+    // Indexed DEF builds a real DieMap, so [Die] shows at fit; clearing it
+    // hides the badge until one is attached.
+    let line = top_line(&mut app, &mut t);
+    assert!(
+        line.contains("DRC: 0 clean") && line.contains(" ─ [Die]"),
+        "{line}"
+    );
+    app.right.scene.die_map = None;
     assert!(!top_line(&mut app, &mut t).contains("[Die]"), "no die map");
     inject_die_map(&mut app);
     let line = top_line(&mut app, &mut t);

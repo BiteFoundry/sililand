@@ -1733,6 +1733,10 @@ mod tests {
             };
             (last(&left), last(&right))
         };
+        // Indexed GDS loads build a real DieMap, so optical die view starts on
+        // the layout pane; clearing it turns die_view off until one is attached.
+        assert_eq!(draw(&mut app), ((false, false), (false, true)));
+        app.right.scene.die_map = None;
         assert_eq!(
             draw(&mut app),
             ((false, false), (false, false)),
