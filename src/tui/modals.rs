@@ -1,19 +1,24 @@
-//! The Help and Search modals drawn over the panes.
+//! The Help, Search and lab lesson picker modals drawn over the panes.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
 use super::app::{App, Scroll};
 use super::search::Search;
 use super::view::{ACCENT, MUTED};
+use crate::lab::LAB_LESSONS;
 
 #[derive(Debug, Clone)]
 pub enum Modal {
     Help,
     Search(Search),
+    /// The built-in lab lessons, `cursor` on the highlighted one.
+    LabPicker {
+        cursor: usize,
+    },
 }
 
 const HELP: [(&str, &str); 45] = [
@@ -64,6 +69,9 @@ const HELP: [(&str, &str); 45] = [
     ("/ on a layout", "Search its cells and nets"),
 ];
 
+/// The lab-only key, listed after `z / Z` in a lab session.
+const LAB_HELP_ROW: (&str, &str) = ("M", "Lab: open lesson picker");
+
 impl App {
     pub(super) fn render_search(&self, frame: &mut Frame, search: &Search) {
         let area = centered(frame.area(), 72, 20);
@@ -109,10 +117,18 @@ impl App {
     }
 }
 
-pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll) {
-    let area = centered(frame.area(), 66, HELP.len() as u16 + 2);
-    scroll.fit(HELP.len(), area.height.saturating_sub(2));
-    let lines: Vec<Line> = HELP
+pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool) {
+    let mut rows = HELP.to_vec();
+    if lab_mode {
+        let at = rows
+            .iter()
+            .position(|(keys, _)| *keys == "z / Z")
+            .map_or(rows.len(), |i| i + 1);
+        rows.insert(at, LAB_HELP_ROW);
+    }
+    let area = centered(frame.area(), 66, rows.len() as u16 + 2);
+    scroll.fit(rows.len(), area.height.saturating_sub(2));
+    let lines: Vec<Line> = rows
         .iter()
         .map(|(keys, what)| {
             Line::from(vec![
@@ -132,6 +148,52 @@ pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll) {
         Paragraph::new(lines).scroll((scroll.at, 0)).block(block),
         area,
     );
+}
+
+/// The lesson list, `cursor` highlighted and the lesson shown marked, over
+/// the highlighted lesson's summary and keys to try.
+pub(super) fn render_lab_picker(frame: &mut Frame, cursor: usize, active_id: Option<u8>) {
+    let area = centered(frame.area(), 74, 13);
+    let block = Block::bordered()
+        .title(" ASIC Learning Lab ")
+        .title_bottom(" 1-6 / j k Enter: Open  Esc: Close ")
+        .border_style(Style::new().fg(ACCENT));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let [list, _, about] = Layout::vertical([
+        Constraint::Length(LAB_LESSONS.len() as u16),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(inner);
+    let items: Vec<ListItem> = LAB_LESSONS
+        .iter()
+        .map(|lesson| {
+            let g = &lesson.guide;
+            let mut spans = vec![Span::raw(format!(" [{}] {:<8} {}", g.id, g.slug, g.title))];
+            if active_id == Some(g.id) {
+                spans.push(Span::styled("  ◀", Style::new().fg(Color::Yellow)));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+    let mut state = ListState::default().with_selected(Some(cursor));
+    frame.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().reversed()),
+        list,
+        &mut state,
+    );
+    if let Some(lesson) = LAB_LESSONS.get(cursor) {
+        let keys: Vec<&str> = lesson.guide.try_keys.iter().map(|(k, _)| *k).collect();
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from(format!(" {}", lesson.guide.summary)).fg(MUTED),
+                Line::from(format!(" Try: {}", keys.join("   "))).fg(ACCENT),
+            ]),
+            about,
+        );
+    }
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {

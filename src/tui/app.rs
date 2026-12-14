@@ -21,11 +21,12 @@ use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
+use crate::lab::{LabGuide, LessonPayload, LoadedLesson};
 use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
 use crate::phys::{CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
 use crate::render::{
-    BoxSurface, HalfBlockSurface, LabelMode, MinimapCache, RenderSurface, SurfaceKind,
+    BoxSurface, HalfBlockSurface, LabelMode, MinimapCache, RenderSurface, SurfaceArg, SurfaceKind,
     TerminalCaps, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, Point, Scene};
@@ -272,6 +273,13 @@ pub struct App {
     pub compare: Option<CompareState>,
     /// The `--vcd` waveform, its panel and where it matches each design.
     pub(super) vcd: Option<VcdState>,
+    /// The built-in lab lesson shown (`sililand lab`); `None` outside the lab.
+    pub lab_guide: Option<&'static LabGuide>,
+    /// The `--surface` of `sililand lab`, resolved again for each lesson.
+    lab_surface_arg: SurfaceArg,
+    /// Set by a lesson switch on a graphics surface: the next draw starts
+    /// from a cleared terminal.
+    needs_terminal_clear: bool,
 }
 
 impl App {
@@ -387,7 +395,89 @@ impl App {
             cone: None,
             compare: None,
             vcd: None,
+            lab_guide: None,
+            lab_surface_arg: SurfaceArg::Auto,
+            needs_terminal_clear: false,
         }
+    }
+
+    /// A viewer on a built-in lab lesson, its surface resolved for the
+    /// lesson's scene from `surface_arg`.
+    pub fn from_lab_lesson(
+        loaded: LoadedLesson,
+        caps: TerminalCaps,
+        surface_arg: SurfaceArg,
+    ) -> Result<Self> {
+        let surface =
+            super::resolve_lab_surface(surface_arg, loaded.lesson.prefers_color_surface, &caps)?;
+        let mut app = match loaded.payload {
+            LessonPayload::Schematic(design) => Self::with_surface(design, caps, surface),
+            LessonPayload::Layout { phys, rtl } => {
+                Self::layout_with_surface(*phys, rtl, caps, surface)
+            }
+        };
+        app.lab_guide = Some(&loaded.lesson.guide);
+        app.lab_surface_arg = surface_arg;
+        app.apply_options(loaded.options);
+        Ok(app)
+    }
+
+    /// `M`: the lesson picker, on the lesson shown.
+    pub fn open_lab_picker(&mut self) {
+        let cursor = self
+            .lab_guide
+            .map_or(0, |g| usize::from(g.id.saturating_sub(1)));
+        self.modal = Some(Modal::LabPicker { cursor });
+    }
+
+    /// Opens lesson `id` from the picker; the lesson shown only closes it.
+    pub(super) fn switch_lab_lesson(&mut self, id: u8) {
+        if self.lab_guide.is_some_and(|g| g.id == id) {
+            self.modal = None;
+            return;
+        }
+        match crate::lab::load_lesson(id) {
+            Ok(loaded) => self.apply_loaded_lesson(loaded),
+            Err(e) => {
+                self.status = format!("Lab load failed: {e}");
+                self.modal = None;
+            }
+        }
+    }
+
+    /// Replaces the whole viewer with `loaded`, keeping only the frame
+    /// area, camera gliding and export folder. A lesson that cannot open
+    /// leaves the one shown as it is.
+    pub(super) fn apply_loaded_lesson(&mut self, loaded: LoadedLesson) {
+        let mut next = match Self::from_lab_lesson(loaded, self.caps.clone(), self.lab_surface_arg)
+        {
+            Ok(next) => next,
+            Err(e) => {
+                self.status = format!("Lab load failed: {e}");
+                self.modal = None;
+                return;
+            }
+        };
+        let gfx = |app: &Self| {
+            [&app.left, &app.right]
+                .iter()
+                .any(|p| matches!(p.surface.kind(), SurfaceKind::Kitty | SurfaceKind::Sixel))
+        };
+        let needs_clear = gfx(self) || gfx(&next);
+        self.left.surface.clear_graphics();
+        self.right.surface.clear_graphics();
+        next.area = self.area;
+        next.smooth_camera = self.smooth_camera;
+        next.export_dir = self.export_dir.clone();
+        next.needs_terminal_clear = needs_clear;
+        *self = next;
+        self.layout_canvases();
+        self.fit();
+    }
+
+    /// Whether the next draw must clear the terminal first; asks once.
+    pub(super) fn take_terminal_clear(&mut self) -> bool {
+        std::mem::take(&mut self.needs_terminal_clear)
     }
 
     /// Turns gliding cameras on (the terminal app) or off (headless use, the
@@ -802,6 +892,33 @@ impl App {
         self.design.is_some()
             && (!right || self.view_mode == ViewMode::Split)
             && self.pane_view(right) == ViewMode::Schematic
+    }
+
+    /// Whether either pane on screen shows a schematic.
+    pub(super) fn any_schematic_shown(&self) -> bool {
+        self.schematic_shown(false) || self.schematic_shown(true)
+    }
+
+    /// Whether a schematic on screen draws a design with Liberty cells, so
+    /// `P` has PG pins to show: the RTL, or the Gate netlist beside or
+    /// instead of it.
+    pub(super) fn has_visible_pg_library(&self) -> bool {
+        let cells = |d: Option<&Design>| {
+            d.and_then(|d| d.cell_lib.as_ref())
+                .is_some_and(|lib| !lib.cells.is_empty())
+        };
+        let rtl = self.schematic_shown(false) && !self.is_gate_pane(false);
+        let gate = self.is_gate_pane(false) || self.is_gate_pane(true);
+        (rtl && cells(self.design.as_ref()))
+            || (gate && cells(self.compare.as_ref().map(|c| &c.design)))
+    }
+
+    /// Whether the layout has an optical die map for `D`.
+    pub(super) fn layout_has_die_map(&self) -> bool {
+        self.layout
+            .phys
+            .as_ref()
+            .is_some_and(|p| p.die_map.is_some())
     }
 
     /// What the selection stands for in the design of a pane: itself in its
@@ -2798,5 +2915,277 @@ mod tests {
             "the step keeps the layout query"
         );
         assert_eq!((app.right.scene_gen, app.right.camera), (queried, camera));
+    }
+
+    /// Lesson switches of `sililand lab`, over lessons read from the fixtures.
+    mod lab {
+        use std::cell::Cell as Count;
+        use std::path::PathBuf;
+
+        use ratatui::backend::Backend;
+        use ratatui_image::picker::Picker;
+
+        use super::*;
+        use crate::lab::LAB_LESSONS;
+        use crate::phys::{
+            PdkStack, load_def_with_stack, load_drc, load_oasis_with_stack, load_spef,
+        };
+        use crate::sta::StaBundle;
+        use crate::tui::{LoadConfig, ViewerOptions};
+        use crate::vcd::load_vcd;
+
+        fn fixture(rel: &str) -> PathBuf {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures")
+                .join(rel)
+        }
+
+        fn load(paths: &[&str], lib: &[&str]) -> Design {
+            LoadConfig {
+                paths: paths.iter().map(|p| fixture(p)).collect(),
+                lib: lib.iter().map(|p| fixture(p)).collect(),
+                ..LoadConfig::default()
+            }
+            .load()
+            .unwrap()
+        }
+
+        /// Lesson `id` (1, 2, 5 or 6) with the payload and overlays the lab
+        /// gives it, read from the fixtures.
+        fn lesson(id: u8) -> LoadedLesson {
+            let rtl = || load(&["verilog/02_alu_hier.v"], &[]);
+            let gates = || load(&["synopsys/alu_syn.vg"], &["synopsys/mini_stdcell.lib"]);
+            let vcd = || Some(load_vcd(&fixture("synopsys/alu_sim.vcd")).unwrap());
+            let drc = || Some(load_drc(&fixture("synopsys/alu_drc.rve")).unwrap());
+            let (payload, options) = match id {
+                1 => (
+                    LessonPayload::Schematic(rtl()),
+                    ViewerOptions {
+                        vcd: vcd(),
+                        ..ViewerOptions::default()
+                    },
+                ),
+                2 => {
+                    let gate = gates();
+                    let top = gate.primary_top().unwrap();
+                    (
+                        LessonPayload::Schematic(rtl()),
+                        ViewerOptions {
+                            compare: Some((gate, top)),
+                            ..ViewerOptions::default()
+                        },
+                    )
+                }
+                5 => {
+                    let map = PdkStack::from_layer_map_file(&fixture("synopsys/mini_pdk.map"));
+                    let oas = fixture("synopsys/alu_top.oas");
+                    let phys = load_oasis_with_stack(&oas, None, &map.unwrap()).unwrap();
+                    (
+                        LessonPayload::Layout {
+                            phys: Box::new(phys),
+                            rtl: None,
+                        },
+                        ViewerOptions {
+                            drc: drc(),
+                            ..ViewerOptions::default()
+                        },
+                    )
+                }
+                _ => {
+                    let tf = PdkStack::from_layer_map_file(&fixture("synopsys/mini_pdk.tf"));
+                    let lef = load_lef(&[fixture("layout/alu_sky130.lef")]).unwrap();
+                    let def = fixture("synopsys/alu_icc2.def");
+                    let phys = load_def_with_stack(&def, Some(&lef), &tf.unwrap()).unwrap();
+                    let gate = gates();
+                    let xprobe = CrossProbeMap::build(&gate, gate.primary_top().unwrap(), &phys);
+                    let sta = StaBundle::load(
+                        Some(&fixture("synopsys/alu_timing.rpt")),
+                        Some(&fixture("synopsys/alu.sdc")),
+                        Some(&fixture("synopsys/alu.sdf")),
+                    );
+                    (
+                        LessonPayload::Layout {
+                            phys: Box::new(phys),
+                            rtl: Some((gate, xprobe)),
+                        },
+                        ViewerOptions {
+                            sta: Some(sta.unwrap()),
+                            spef: Some(load_spef(&fixture("synopsys/alu.spef")).unwrap()),
+                            drc: drc(),
+                            vcd: vcd(),
+                            ..ViewerOptions::default()
+                        },
+                    )
+                }
+            };
+            LoadedLesson {
+                lesson: &LAB_LESSONS[usize::from(id - 1)],
+                payload,
+                options,
+            }
+        }
+
+        /// Counts the `clear_graphics` calls of a surface of its kind.
+        struct Clears(SurfaceKind, Rc<Count<usize>>);
+
+        impl RenderSurface for Clears {
+            fn kind(&self) -> SurfaceKind {
+                self.0
+            }
+
+            fn render(
+                &mut self,
+                _: &Scene,
+                _: &Camera,
+                _: Option<DesignRef>,
+                _: Rect,
+                _: &mut Buffer,
+                _: FrameContext,
+            ) {
+            }
+
+            fn clear_graphics(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+
+        fn open(id: u8) -> (App, Terminal<TestBackend>) {
+            let loaded = lesson(id);
+            drawn(
+                App::from_lab_lesson(loaded, TerminalCaps::default(), SurfaceArg::Auto).unwrap(),
+                120,
+                40,
+            )
+        }
+
+        /// Puts surfaces of `kind` counting their clears in both panes.
+        fn spy(app: &mut App, kind: SurfaceKind) -> Rc<Count<usize>> {
+            let clears = Rc::new(Count::new(0));
+            app.left.surface = Box::new(Clears(kind, Rc::clone(&clears)));
+            app.right.surface = Box::new(Clears(kind, Rc::clone(&clears)));
+            clears
+        }
+
+        #[test]
+        fn a_switch_replaces_the_payload_and_every_overlay() {
+            let (mut app, _term) = open(6);
+            app.export_dir = PathBuf::from("lab-out");
+            let area = app.area;
+            assert_eq!(app.view_mode, ViewMode::Split);
+            assert!(app.sta.is_some() && app.spef.is_some() && app.vcd.is_some());
+            assert!(app.layout.drc.is_some() && app.layout.phys.is_some());
+
+            app.apply_loaded_lesson(lesson(1));
+            assert_eq!(
+                (app.lab_guide.unwrap().id, app.view_mode),
+                (1, ViewMode::Schematic)
+            );
+            assert!(app.vcd.is_some() && app.design.is_some());
+            assert!(app.sta.is_none() && app.spef.is_none());
+            assert!(app.layout.drc.is_none() && app.layout.phys.is_none());
+
+            app.apply_loaded_lesson(lesson(5));
+            assert_eq!(
+                (app.lab_guide.unwrap().id, app.view_mode),
+                (5, ViewMode::Layout)
+            );
+            assert!(app.layout.drc.is_some() && app.layout.phys.is_some());
+            assert!(app.design.is_none() && app.vcd.is_none());
+
+            app.apply_loaded_lesson(lesson(2));
+            assert_eq!(
+                (app.lab_guide.unwrap().id, app.view_mode),
+                (2, ViewMode::Split)
+            );
+            assert!(app.compare.is_some() && app.design.is_some());
+            assert!(app.layout.drc.is_none() && app.layout.phys.is_none());
+
+            // Only the session carries over.
+            assert_eq!(app.area, area);
+            assert_eq!(app.export_dir, PathBuf::from("lab-out"));
+            assert!(app.status.is_empty(), "{}", app.status);
+        }
+
+        #[test]
+        fn only_a_switch_to_another_lesson_releases_the_graphics() {
+            let (mut app, _term) = open(1);
+            press(&mut app, '+');
+            press(&mut app, 'n');
+            app.inspector_scroll.at = 1;
+            let clears = spy(&mut app, SurfaceKind::Box);
+            let view = (app.left.camera, app.selected, app.inspector_scroll.at);
+            assert!(view.1.is_some());
+
+            app.open_lab_picker();
+            app.switch_lab_lesson(1);
+            assert!(app.modal.is_none());
+            assert_eq!(
+                (app.left.camera, app.selected, app.inspector_scroll.at),
+                view
+            );
+
+            // A lesson that does not load and a surface that does not open
+            // both leave the lesson shown as it is.
+            app.open_lab_picker();
+            app.switch_lab_lesson(9);
+            assert!(app.status.starts_with("Lab load failed"), "{}", app.status);
+            assert!(app.modal.is_none());
+            app.lab_surface_arg = SurfaceArg::Kitty;
+            app.open_lab_picker();
+            app.apply_loaded_lesson(lesson(5));
+            assert!(app.status.contains("Kitty graphics"), "{}", app.status);
+            assert!(app.modal.is_none());
+            assert_eq!(clears.get(), 0);
+            assert_eq!(
+                (app.lab_guide.unwrap().id, app.view_mode),
+                (1, ViewMode::Schematic)
+            );
+            assert_eq!(
+                (app.left.camera, app.selected, app.inspector_scroll.at),
+                view
+            );
+
+            app.lab_surface_arg = SurfaceArg::Auto;
+            app.apply_loaded_lesson(lesson(5));
+            assert_eq!(clears.get(), 2, "each pane once");
+            assert_eq!(app.lab_guide.unwrap().id, 5);
+            assert!(!app.take_terminal_clear(), "text surfaces redraw in place");
+        }
+
+        #[test]
+        fn a_graphics_surface_on_either_side_redraws_from_a_cleared_terminal() {
+            use SurfaceKind::{Box as BoxKind, HalfBlock, Kitty, Sixel};
+            for kind in [Kitty, Sixel, BoxKind, HalfBlock] {
+                let (mut app, mut term) = open(1);
+                spy(&mut app, kind);
+                // An image left over the cell of the next frame's origin.
+                let stale = ratatui::buffer::Cell::new("X");
+                term.backend_mut()
+                    .draw(std::iter::once((1, 0, &stale)))
+                    .unwrap();
+                app.apply_loaded_lesson(lesson(2));
+                let gfx = matches!(kind, Kitty | Sixel);
+                assert_eq!(app.take_terminal_clear(), gfx, "{kind:?}");
+                assert!(!app.take_terminal_clear(), "{kind:?}: asked once");
+                if gfx {
+                    term.clear().unwrap();
+                }
+                term.draw(|f| app.render(f)).unwrap();
+                let origin = term.backend().buffer()[(1, 0)].symbol();
+                assert_eq!(origin, if gfx { "s" } else { "X" }, "{kind:?}");
+            }
+
+            // The surface of the lesson opened counts too.
+            let (mut app, _term) = open(1);
+            app.caps = TerminalCaps {
+                kitty: true,
+                picker: Some(Picker::halfblocks()),
+                ..TerminalCaps::default()
+            };
+            app.lab_surface_arg = SurfaceArg::Kitty;
+            app.apply_loaded_lesson(lesson(2));
+            assert_eq!(app.surface_kind(), Kitty);
+            assert!(app.take_terminal_clear());
+        }
     }
 }

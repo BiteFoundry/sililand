@@ -37,6 +37,7 @@ pub use sta_state::StaState;
 pub use waveform::{VCD_PLAY_MS, VcdState, col_to_time, time_to_col};
 
 use crate::ir::{Design, Diagnostic, ModuleId};
+use crate::lab::LoadedLesson;
 use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
@@ -236,6 +237,30 @@ pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<d
     )
 }
 
+/// The surface of a lab lesson: physical layouts take [`resolve_pnr_surface`]'s
+/// colour fallback, schematics [`resolve_surface`]'s.
+pub fn resolve_lab_surface(
+    arg: SurfaceArg,
+    prefers_color: bool,
+    caps: &TerminalCaps,
+) -> Result<Box<dyn RenderSurface>> {
+    if prefers_color {
+        resolve_pnr_surface(arg, caps)
+    } else {
+        resolve_surface(arg, caps)
+    }
+}
+
+/// Opens a built-in lab lesson, with the lesson picker over it when `open_picker`.
+pub fn run_lab(loaded: LoadedLesson, surface: SurfaceArg, open_picker: bool) -> Result<()> {
+    let caps = TerminalCaps::for_surface(surface);
+    let mut app = App::from_lab_lesson(loaded, caps, surface)?;
+    if open_picker {
+        app.open_lab_picker();
+    }
+    run_app(app, None)
+}
+
 fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<()> {
     app.set_smooth_camera(true);
     let mut terminal = ratatui::init();
@@ -343,6 +368,11 @@ fn event_loop(
             last_vcd_tick = Instant::now();
         }
         if redraw {
+            // A lesson switch on a graphics surface draws every cell again,
+            // so an image origin equal to the last frame's is still sent.
+            if app.take_terminal_clear() {
+                terminal.clear()?;
+            }
             terminal.draw(|frame| app.render(frame))?;
         }
         if restarted_pnr {

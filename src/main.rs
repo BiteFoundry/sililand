@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
 use sililand::ir::{Design, HierarchyPath, ModuleId};
+use sililand::lab;
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
@@ -83,6 +84,8 @@ struct ViewArgs {
 enum Command {
     /// Open the interactive schematic viewer (the default without a subcommand)
     Schematic(ViewArgs),
+    /// Open the built-in ASIC learning lab: six lessons, no files needed
+    Lab(LabArgs),
     /// Place and route the top module and watch it live
     Pnr(PnrArgs),
     /// Open a GDSII, OASIS or DEF/LEF layout, alone or beside its RTL in a Split view
@@ -126,6 +129,21 @@ enum Command {
         #[arg(long, value_name = "TICK")]
         vcd_time: Option<u64>,
     },
+}
+
+#[derive(Debug, Args)]
+struct LabArgs {
+    /// Lesson number (1-6) or slug (rtl-sim, compare, sta, rc, tapeout, full); opens the picker when omitted
+    #[arg(value_name = "LESSON")]
+    lesson: Option<String>,
+
+    /// Print the 6 built-in learning lessons and exit
+    #[arg(long, conflicts_with = "lesson")]
+    list: bool,
+
+    /// Canvas drawing surface (`auto` picks Box for schematics and HalfBlock for physical layouts)
+    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
+    surface: SurfaceArg,
 }
 
 #[derive(Debug, Args)]
@@ -582,6 +600,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some(Command::Schematic(view)) => open(view),
+        Some(Command::Lab(args)) => open_lab(args),
         Some(Command::Layout(args)) => open_layout(args),
         Some(Command::Flow(args)) => open_flow(args),
         Some(Command::Pnr(args)) => {
@@ -598,6 +617,19 @@ fn main() -> Result<()> {
         }
         None => open(cli.view),
     }
+}
+
+/// `sililand lab`: the lesson list, one lesson, or Lesson 1 under the picker.
+fn open_lab(args: LabArgs) -> Result<()> {
+    if args.list {
+        print!("{}", lab::format_lesson_list());
+        return Ok(());
+    }
+    let (id, open_picker) = match args.lesson.as_deref() {
+        Some(spec) => (lab::find_lesson(spec)?.guide.id, false),
+        None => (1, true),
+    };
+    tui::run_lab(lab::load_lesson(id)?, args.surface, open_picker)
 }
 
 fn open(view: ViewArgs) -> Result<()> {

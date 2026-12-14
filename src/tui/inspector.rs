@@ -15,12 +15,13 @@ use smol_str::SmolStr;
 use super::app::{App, Focus};
 use super::flow_session::FlowSession;
 use super::sta_state::{StaState, verdict};
-use super::view::{MUTED, field, heading, um_size};
+use super::view::{ACCENT, MUTED, field, heading, um_size};
 use super::waveform::VcdState;
 use crate::ir::{
     BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
+use crate::lab::{LAB_LESSONS, LabGuide};
 use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::schematic::CompareSummary;
 use crate::sta::{
@@ -77,7 +78,8 @@ impl App {
             if !same_item {
                 self.inspector_scroll.at = 0;
             }
-            let mut lines = self.item_lines();
+            let mut lines = self.lab_guide.map_or_else(Vec::new, lab_guide_lines);
+            lines.extend(self.item_lines());
             lines.extend(self.cone_lines());
             lines.extend(self.compare_lines());
             lines.extend(self.rc_lines());
@@ -1065,6 +1067,27 @@ fn phys_net_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
 
 /// `lines` broken into rows of `width` columns, after a space where one
 /// fits, so a scrolled panel knows its height.
+/// The lab lesson's card: title, summary, the keys to try and `M`, in nine
+/// rows of the 26-column Inspector of an 80-column terminal.
+fn lab_guide_lines(g: &LabGuide) -> Vec<Line<'static>> {
+    let key = |k: String, color: Color| Span::styled(k, Style::new().fg(color).bold());
+    let mut out = vec![
+        heading(&format!("Lab {}/{}", g.id, LAB_LESSONS.len()), g.title),
+        Line::from(g.summary).fg(MUTED),
+    ];
+    // The pad keeps a space after keys of 7 columns or more.
+    out.extend(
+        (g.try_keys.iter())
+            .map(|(k, desc)| Line::from(vec![key(format!(" {k:<7} "), ACCENT), Span::raw(*desc)])),
+    );
+    out.push(Line::from(vec![
+        key(" M       ".to_string(), Color::Yellow),
+        Span::raw("Switch lesson"),
+    ]));
+    out.push(Line::default());
+    out
+}
+
 fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let mut out = Vec::with_capacity(lines.len());
