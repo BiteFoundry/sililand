@@ -6,9 +6,9 @@ use ratatui::style::{Color, Modifier};
 use ratatui_image::picker::Picker;
 use sililand::ir::{DesignRef, GateKind, InstanceId, ModuleId, NetId};
 use sililand::render::{
-    BoxSurface, BrailleSurface, FrameContext, GfxSurface, HalfBlockSurface, MinimapCache,
-    RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, available_surfaces, create_surface,
-    rasterize_scene, render_minimap, resolve_surface,
+    BoxSurface, BrailleSurface, FrameContext, GfxSurface, HalfBlockSurface, LabelMode,
+    MinimapCache, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, available_surfaces,
+    create_surface, rasterize_scene, rasterize_scene_with_context, render_minimap, resolve_surface,
 };
 use sililand::scene::{
     Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
@@ -23,6 +23,8 @@ const GATE: Rgba = Rgba::rgb(110, 220, 210);
 const FILL: Rgba = Rgba::rgb(20, 30, 45);
 const YELLOW: Color = Color::Rgb(255, 214, 0);
 const BACKGROUND: Rgba = Rgba::rgb(14, 16, 22);
+/// A bright fill, like metal under the optical die view.
+const METAL: Rgba = Rgba::rgb(200, 190, 120);
 
 const U_DEC: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(0));
 const U_ALU: DesignRef = DesignRef::Instance(ModuleId(0), InstanceId(1));
@@ -436,6 +438,37 @@ fn halfblock_highlight_and_hidden_layers() {
 }
 
 #[test]
+fn halfblock_labels_sit_on_the_background_only_in_their_own_cells() {
+    let mut scene = Scene::new(ModuleId(0), "metal");
+    scene.push(block(p(0.0, 0.0), p(20.0, 8.0), false, Some(METAL), U_ALU));
+    scene.push(label(p(5.0, 4.0), "ab", Anchor::Left));
+    scene.push(label(p(5.0, 6.0), "  ", Anchor::Left));
+    let buf = draw(
+        &mut HalfBlockSurface::default(),
+        &scene,
+        Camera::default(),
+        None,
+        24,
+        10,
+    );
+    assert_eq!(span(&buf, 4, 5, 7), "ab");
+    for x in [5, 6] {
+        assert_eq!(
+            (buf[(x, 4)].fg, buf[(x, 4)].bg),
+            (rgb(TEXT), rgb(BACKGROUND))
+        );
+    }
+    // The cells around the label, and under a whitespace-only one, keep the metal.
+    for pos in [(4, 4), (7, 4), (5, 3), (6, 5), (5, 6), (6, 6)] {
+        assert_eq!(
+            halfblock_pixels(&buf, pos),
+            (rgb(METAL), rgb(METAL)),
+            "{pos:?}"
+        );
+    }
+}
+
+#[test]
 fn halfblock_leaves_nothing_of_the_last_frame_in_a_reused_buffer() {
     let area = Rect::new(0, 0, 60, 20);
     let empty = Scene::new(ModuleId(0), "empty");
@@ -552,6 +585,42 @@ fn every_text_surface_puts_an_item_in_the_same_cell() {
             "{:?}: corner cell {corner:?} is {cell:?}",
             surface.kind()
         );
+    }
+}
+
+/// The fixture without its labels.
+fn unlabelled_fixture() -> Scene {
+    let mut scene = Scene::new(ModuleId(0), "top");
+    for item in fixture().items {
+        if !matches!(item.primitive, Primitive::Label { .. }) {
+            scene.push(item);
+        }
+    }
+    scene
+}
+
+#[test]
+fn label_mode_off_hides_every_label_on_every_surface() {
+    let (scene, bare) = (fixture(), unlabelled_fixture());
+    let off = FrameContext {
+        label_mode: LabelMode::Off,
+        ..FrameContext::default()
+    };
+    let all = caps(false, true, false);
+    for kind in [
+        SurfaceKind::Box,
+        SurfaceKind::Braille,
+        SurfaceKind::HalfBlock,
+        SurfaceKind::Kitty,
+    ] {
+        let mut surface = create_surface(kind, &all).unwrap();
+        let s = surface.as_mut();
+        let labelled = draw(s, &scene, Camera::default(), None, 60, 20);
+        let hidden = draw_ctx(s, &scene, Camera::default(), None, 60, 20, off);
+        let none = draw(s, &bare, Camera::default(), None, 60, 20);
+        // Not assert_eq: a Kitty mismatch would print the whole encoded image.
+        assert!(hidden == none, "{kind:?} draws a label under Off");
+        assert!(labelled != none, "{kind:?} draws no label under Auto");
     }
 }
 
@@ -735,6 +804,66 @@ fn raster_labels_use_the_embedded_glyphs_with_question_mark_fallback() {
         cell_pixels(&one_label("?"), 5, 5)
     );
     assert_ne!(cell_pixels(&one_label("?"), 5, 5), a);
+}
+
+/// A 12×8-cell raster through `rasterize_scene_with_context` of a block
+/// filled with `fill` and, when given, a label at cell (5, 5).
+fn raster_on(fill: Rgba, text: Option<&str>) -> image::RgbaImage {
+    let mut scene = Scene::new(ModuleId(0), "label");
+    scene.push(block(p(0.0, 0.0), p(11.0, 7.0), false, Some(fill), U_ALU));
+    if let Some(text) = text {
+        scene.push(label(p(5.0, 5.0), text, Anchor::Left));
+    }
+    let area = Rect::new(0, 0, 12, 8);
+    let ctx = FrameContext::default();
+    rasterize_scene_with_context(&scene, &Camera::default(), None, area, (8, 16), ctx).to_rgba8()
+}
+
+#[test]
+fn raster_draws_the_ellipsis_as_three_dots_on_the_bottom_row() {
+    let last = |text: &str| cell_pixels(&raster_on(BACKGROUND, Some(text)), 10, 5);
+    let ellipsis = last("u_dec…");
+    assert_ne!(ellipsis, last("u_dec?"));
+    assert_ne!(ellipsis, last("u_dec."));
+    let lit: Vec<usize> = (0..ellipsis.len())
+        .filter(|&i| ellipsis[i] == TEXT)
+        .collect();
+    assert_eq!(lit.len(), 3, "{lit:?}");
+    let (row, cols): (Vec<usize>, Vec<usize>) = lit.iter().map(|i| (i / 8, i % 8)).unzip();
+    assert!(row.iter().all(|&r| r == row[0]) && row[0] > 8, "{lit:?}");
+    assert_eq!((cols[1] - cols[0], cols[2] - cols[1]), (2, 2), "{lit:?}");
+}
+
+#[test]
+fn raster_label_pills_darken_only_their_own_cells() {
+    let bare = raster_on(METAL, None);
+    let shot = raster_on(METAL, Some("AB"));
+    // Cells (5, 5) and (6, 5) are the pixels [40, 56) × [80, 96).
+    let inside = |x: u32, y: u32| (40..56).contains(&x) && (80..96).contains(&y);
+    for (x, y, px) in shot.enumerate_pixels() {
+        if !inside(x, y) {
+            assert_eq!(px, bare.get_pixel(x, y), "({x}, {y}) is outside the label");
+        }
+    }
+    // The pill darkens the metal; the glyphs on it keep their colour.
+    let sum = |c: Rgba| u32::from(c.r) + u32::from(c.g) + u32::from(c.b);
+    for (x, y) in [(40, 80), (55, 95)] {
+        assert!(
+            sum(pixel(&shot, x, y)) * 2 < sum(pixel(&bare, x, y)),
+            "({x}, {y})"
+        );
+    }
+    for cx in [5, 6] {
+        let lit = cell_pixels(&shot, cx, 5)
+            .iter()
+            .filter(|&&c| c == TEXT)
+            .count();
+        assert!(lit >= 10, "{lit} text pixels in cell {cx}");
+    }
+    assert!(
+        raster_on(METAL, Some("  ")) == bare,
+        "a blank label paints a pill"
+    );
 }
 
 #[test]
@@ -1094,6 +1223,77 @@ fn kitty_sends_an_unchanged_frame_once() {
     assert!(!transmits(s, panned, None, gen1));
     assert!(transmits(s, panned, Some(DATA), gen1));
     assert!(transmits(s, panned, Some(DATA), gen2));
+}
+
+#[test]
+fn kitty_resends_on_a_label_mode_or_die_view_flip_but_not_on_interaction() {
+    let mut kitty = create_surface(SurfaceKind::Kitty, &caps(false, true, false)).unwrap();
+    let s = kitty.as_mut();
+    let still = Camera::default();
+    let frame = |label_mode, die_view, interactive| FrameContext {
+        scene_gen: 1,
+        interactive,
+        die_view,
+        label_mode,
+        ..FrameContext::default()
+    };
+    assert!(transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Auto, true, false)
+    ));
+    assert!(!transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Auto, true, false)
+    ));
+    // `T` changes the labels: one new image, then hits.
+    assert!(transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Off, true, false)
+    ));
+    assert!(!transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Off, true, false)
+    ));
+    // `D` changes the die view.
+    assert!(transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Off, false, false)
+    ));
+    assert!(!transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Off, false, false)
+    ));
+    // Starting and ending an interaction on the same frame is a hit.
+    assert!(!transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Off, false, true)
+    ));
+    assert!(!transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Off, false, false)
+    ));
+    assert!(transmits(
+        s,
+        still,
+        None,
+        frame(LabelMode::Auto, false, false)
+    ));
 }
 
 #[test]

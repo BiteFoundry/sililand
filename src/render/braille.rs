@@ -4,8 +4,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::box_tui::rgb;
-use super::pixel::{BACKGROUND, Canvas, Ink, PixelScratch, draw_scene, draw_texts};
+use super::box_tui::{draw_placed_label, rgb};
+use super::pixel::{BACKGROUND, Canvas, Ink, PixelScratch, draw_scene};
 use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
@@ -107,7 +107,7 @@ impl RenderSurface for BrailleSurface {
         ctx: FrameContext,
     ) {
         self.dots.reset(area);
-        let texts = draw_scene(
+        let layers = draw_scene(
             scene,
             camera,
             highlight,
@@ -117,6 +117,13 @@ impl RenderSurface for BrailleSurface {
             &mut self.scratch,
         );
         self.dots.flush(area, buf);
-        draw_texts(camera, area, buf, &texts);
+        self.scratch.draw_symbol_texts(area, buf);
+        for p in self
+            .scratch
+            .placer
+            .place(scene, &layers, camera, highlight, ctx)
+        {
+            draw_placed_label(area, buf, p, p.text(scene), None);
+        }
     }
 }
