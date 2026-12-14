@@ -242,24 +242,22 @@ fn draw_items(
                 anchor,
                 color,
             } => painter.label(*pos, text, *anchor, tone.style(apply_op(*color))),
-            Primitive::Symbol {
-                min,
-                max,
-                kind,
-                stroke,
-                fill,
-                ..
-            } => {
-                let mut style = tone.style(apply_op(*stroke));
-                if let Some(fill) = fill {
-                    style = style.bg(tone.fill(apply_op(*fill)));
+            Primitive::Symbol(sym) => {
+                let mut style = tone.style(apply_op(sym.stroke));
+                if let Some(fill) = sym.fill {
+                    style = style.bg(tone.fill(apply_op(fill)));
                 }
-                painter.rect(*min, *max, fill.is_some(), false, style);
+                painter.rect(sym.min, sym.max, sym.fill.is_some(), false, style);
                 // Centre the gate text between the borders, cut to fit, so a
                 // narrow or zoomed-out symbol does not spill over its neighbours.
-                let ((x0, y0), (x1, y1)) = (painter.cell(*min), painter.cell(*max));
+                let ((x0, y0), (x1, y1)) = (painter.cell(sym.min), painter.cell(sym.max));
                 let inner = (x1 - x0 - 1).max(0);
-                let text: Vec<char> = kind.symbol_text().chars().take(inner as usize).collect();
+                let text: Vec<char> = sym
+                    .kind
+                    .symbol_text()
+                    .chars()
+                    .take(inner as usize)
+                    .collect();
                 let start = x0 + 1 + (inner - text.len() as i32) / 2;
                 let mut utf8 = [0u8; 4];
                 for (i, ch) in text.iter().enumerate() {

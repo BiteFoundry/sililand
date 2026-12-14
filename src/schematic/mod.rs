@@ -19,7 +19,9 @@ use crate::ir::{
     Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, NetId, NetKind, Port,
     PortDir, PortId,
 };
-use crate::scene::{Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
+use crate::scene::{
+    Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
+};
 
 const V_GAP: i64 = 4;
 const SWEEPS: usize = 4;
@@ -749,7 +751,7 @@ fn emit_nodes(module_id: ModuleId, nodes: &[Node], scene: &mut Scene) {
                 scene.push(SceneItem {
                     layer: LayerId::BLOCKS,
                     design_ref: Some(DesignRef::Instance(module_id, id)),
-                    primitive: Primitive::Symbol {
+                    primitive: Primitive::Symbol(Box::new(SymbolData {
                         min: pt(x0, y0),
                         max: pt(x1, y0 + node.h),
                         kind: gate,
@@ -757,7 +759,7 @@ fn emit_nodes(module_id: ModuleId, nodes: &[Node], scene: &mut Scene) {
                         pin_ys_right: row_ys(&node.right),
                         stroke: GATE_COLOR,
                         fill: None,
-                    },
+                    })),
                 });
             }
             _ => {

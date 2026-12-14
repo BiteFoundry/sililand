@@ -92,10 +92,8 @@ fn draw_base(
         match &item.primitive {
             Primitive::Rect {
                 min, max, stroke, ..
-            }
-            | Primitive::Symbol {
-                min, max, stroke, ..
             } => pen.rect(*min, *max, false, ink(*stroke)),
+            Primitive::Symbol(sym) => pen.rect(sym.min, sym.max, false, ink(sym.stroke)),
             Primitive::Polyline { points, stroke, .. } => {
                 pen.polyline(points, false, ink(*stroke));
             }

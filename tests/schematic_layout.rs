@@ -309,10 +309,8 @@ fn register_loop(bufs: usize) -> Design {
 fn instance_boxes(scene: &Scene, count: usize) -> Vec<Aabb> {
     let mut boxes = vec![None; count];
     for item in &scene.items {
-        if let (
-            Some(DesignRef::Instance(_, id)),
-            Primitive::Rect { .. } | Primitive::Symbol { .. },
-        ) = (item.design_ref, &item.primitive)
+        if let (Some(DesignRef::Instance(_, id)), Primitive::Rect { .. } | Primitive::Symbol(_)) =
+            (item.design_ref, &item.primitive)
         {
             boxes[id.0 as usize] = Some(item.bounds());
         }
@@ -713,7 +711,8 @@ fn fixture_designs() -> [Design; 10] {
 /// (updated for `DesignRef::Instance(ModuleId, InstanceId)`, then for wires
 /// joined at their corners: same segments and markers per net, fewer items;
 /// then for constant pin labels, 32-character assign titles, gate widths
-/// that clear the centred symbol, and registers after their loop).
+/// that clear the centred symbol, registers after their loop, and
+/// `Primitive::Symbol(Box<SymbolData>)` Debug formatting).
 #[test]
 fn fixture_scenes_match_pinned_digests() {
     let digests: Vec<String> = fixture_designs()
@@ -727,8 +726,8 @@ fn fixture_scenes_match_pinned_digests() {
             "820c091bfdea2b35",
             "9fe043899ac38889",
             "527dad7d8c8f5d7d",
-            "bafcd2a4a15b25f1",
-            "ba376b6b23941aa8",
+            "9b6fe6a7eb7251c5",
+            "6a0dec4ed93026d1",
             "b9760426d55bb080",
             "e7696c0ffc750d71",
             "150a0a1c02700346",

@@ -70,10 +70,13 @@ pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::R
         for item in scene.items.iter().filter(|i| groups.shows(i.layer)) {
             match &item.primitive {
                 // Overlay highlights frame blocks; they cut and hide nothing.
-                Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. }
+                Primitive::Rect { min, max, .. }
                     if !item.layer.is_layout() && !item.layer.is_overlay() =>
                 {
                     masks.push(bbox(*min, *max));
+                }
+                Primitive::Symbol(sym) if !item.layer.is_layout() && !item.layer.is_overlay() => {
+                    masks.push(bbox(sym.min, sym.max));
                 }
                 Primitive::Label { .. } => {
                     let b = item.bounds();
@@ -205,29 +208,21 @@ fn primitive(
                 hatch(w, b, None, gap, dirs, stroke, &near(text, b))?;
             }
         }
-        Primitive::Symbol {
-            min,
-            max,
-            kind,
-            pin_ys_left,
-            pin_ys_right,
-            stroke,
-            fill,
-        } => {
-            let b @ [x0, y0, x1, y1] = bbox(*min, *max);
-            let g = Gate::new(*kind, b);
+        Primitive::Symbol(sym) => {
+            let b @ [x0, y0, x1, y1] = bbox(sym.min, sym.max);
+            let g = Gate::new(sym.kind, b);
             let (bx0, Point { x: tx, y: cy }, hh) = (g.0.x0(), g.0.center(), g.0.h() * 0.5);
-            let stroke = Hex(ink(*stroke, theme));
+            let stroke = Hex(ink(sym.stroke, theme));
             let line_paint = LinePaint(stroke);
             w.write_all(b"    ")?;
             write!(
                 w,
                 r#"<path d="{}" {} stroke="{stroke}" stroke-width="1.5"/>"#,
                 g.outline(),
-                Fill(*fill, theme)
+                Fill(sym.fill, theme)
             )?;
             // Wires end on the bounding box; lead each pin in to the outline.
-            for (ys, right) in [(pin_ys_left, false), (pin_ys_right, true)] {
+            for (ys, right) in [(&sym.pin_ys_left, false), (&sym.pin_ys_right, true)] {
                 for &y in ys {
                     let y = px(Point::new(0.0, y)).1;
                     let edge = if right { x1 } else { x0 };
@@ -237,7 +232,7 @@ fn primitive(
                     }
                 }
             }
-            match kind {
+            match sym.kind {
                 GateKind::Xor => write!(
                     w,
                     r#"<path d="M{} A{} 0 0 1 {}" {line_paint}/>"#,
@@ -270,10 +265,10 @@ fn primitive(
             }
             let mut holes = Vec::new();
             if !matches!(
-                kind,
+                sym.kind,
                 GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not
             ) {
-                let half = kind.symbol_text().chars().count() as f64 * CELL_W * 0.5;
+                let half = sym.kind.symbol_text().chars().count() as f64 * CELL_W * 0.5;
                 holes.push([
                     tx - half - HATCH_INSET,
                     cy - CELL_H * 0.5,
@@ -286,7 +281,7 @@ fn primitive(
                     Num1(tx),
                     Num1(cy),
                     TextPaint(stroke, theme),
-                    Escaped(kind.symbol_text())
+                    Escaped(sym.kind.symbol_text())
                 )?;
             }
             if theme == SvgTheme::Plotter {
@@ -853,13 +848,6 @@ fn phys_primitive(
             fill,
             stroke,
             ..
-        }
-        | Primitive::Symbol {
-            min,
-            max,
-            fill,
-            stroke,
-            ..
         } => {
             let x0 = min.x.min(max.x) * scale;
             let y0 = min.y.min(max.y) * scale;
@@ -886,6 +874,22 @@ fn phys_primitive(
                     Hex(ink(*stroke, theme)),
                 )?;
             }
+        }
+        Primitive::Symbol(sym) => {
+            let x0 = sym.min.x.min(sym.max.x) * scale;
+            let y0 = sym.min.y.min(sym.max.y) * scale;
+            let rw = (sym.max.x - sym.min.x).abs() * scale;
+            let rh = (sym.max.y - sym.min.y).abs() * scale;
+            write!(
+                w,
+                r#"    <rect x="{}" y="{}" width="{}" height="{}" {} stroke="{}" stroke-width="{sw}"/>"#,
+                Num3(x0),
+                Num3(y0),
+                Num3(rw),
+                Num3(rh),
+                Fill(sym.fill, theme),
+                Hex(ink(sym.stroke, theme)),
+            )?;
         }
         Primitive::Polygon {
             points,

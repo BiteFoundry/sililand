@@ -638,7 +638,7 @@ fn builtin_gates_keep_names_directions_and_terminal_counts() {
     let symbols = scene
         .items
         .iter()
-        .filter(|item| matches!(item.primitive, Primitive::Symbol { .. }))
+        .filter(|item| matches!(item.primitive, Primitive::Symbol(_)))
         .count();
     assert_eq!(symbols, m.instances.len());
 }

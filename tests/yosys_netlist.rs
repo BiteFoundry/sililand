@@ -68,17 +68,12 @@ fn symbols(scene: &Scene) -> Vec<Symbol> {
         .items
         .iter()
         .filter_map(|item| match &item.primitive {
-            Primitive::Symbol {
-                kind,
-                pin_ys_left,
-                pin_ys_right,
-                ..
-            } => Some(Symbol {
+            Primitive::Symbol(sym) => Some(Symbol {
                 inst: item.design_ref.unwrap(),
-                kind: *kind,
+                kind: sym.kind,
                 bounds: item.bounds(),
-                left: pin_ys_left.clone(),
-                right: pin_ys_right.clone(),
+                left: sym.pin_ys_left.clone(),
+                right: sym.pin_ys_right.clone(),
             }),
             _ => None,
         })
@@ -101,7 +96,7 @@ fn boxes(scene: &Scene) -> Vec<(Option<DesignRef>, Aabb)> {
         .filter(|item| {
             matches!(
                 item.primitive,
-                Primitive::Rect { .. } | Primitive::Symbol { .. }
+                Primitive::Rect { .. } | Primitive::Symbol(_)
             )
         })
         .map(|item| (item.design_ref, item.bounds()))

@@ -11,7 +11,7 @@ use sililand::render::{
     rasterize_scene, render_minimap, resolve_surface,
 };
 use sililand::scene::{
-    Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem,
+    Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
 };
 
 const BLOCK: Rgba = Rgba::rgb(120, 190, 255);
@@ -90,7 +90,7 @@ fn label(pos: Point, text: &str, anchor: Anchor) -> SceneItem {
 }
 
 fn gate(kind: GateKind, min: Point, max: Point, left: &[f64], right: &[f64], id: u32) -> SceneItem {
-    let primitive = Primitive::Symbol {
+    let primitive = Primitive::Symbol(Box::new(SymbolData {
         min,
         max,
         kind,
@@ -98,7 +98,7 @@ fn gate(kind: GateKind, min: Point, max: Point, left: &[f64], right: &[f64], id:
         pin_ys_right: right.to_vec(),
         stroke: GATE,
         fill: None,
-    };
+    }));
     item(
         LayerId::BLOCKS,
         Some(DesignRef::Instance(ModuleId(0), InstanceId(id))),
@@ -999,10 +999,12 @@ fn kitty_sends_an_unchanged_frame_once() {
     let gen1 = FrameContext {
         scene_gen: 1,
         obscured: false,
+        ..FrameContext::default()
     };
     let gen2 = FrameContext {
         scene_gen: 2,
         obscured: false,
+        ..FrameContext::default()
     };
     // Generation 0 is an unknown scene: every frame is sent.
     assert!(transmits(s, still, None, gen0));
@@ -1027,10 +1029,12 @@ fn kitty_reuses_its_image_under_an_overlay_and_resends_a_covered_miss() {
     let clear = FrameContext {
         scene_gen: 1,
         obscured: false,
+        ..FrameContext::default()
     };
     let covered = FrameContext {
         scene_gen: 1,
         obscured: true,
+        ..FrameContext::default()
     };
     assert!(transmits(s, still, None, clear));
     // A cache hit under a modal: the terminal already holds the image.
@@ -1066,10 +1070,12 @@ fn kitty_deletes_a_replaced_image_id_before_sending_the_new_one() {
     let clear_ctx = FrameContext {
         scene_gen: 1,
         obscured: false,
+        ..FrameContext::default()
     };
     let covered_ctx = FrameContext {
         scene_gen: 1,
         obscured: true,
+        ..FrameContext::default()
     };
     for in_tmux in [false, true] {
         let mut kitty = create_surface(SurfaceKind::Kitty, &caps(in_tmux, true, false)).unwrap();
@@ -1133,6 +1139,7 @@ fn sixel_redraws_its_origin_once_when_an_overlay_closes() {
         let ctx = FrameContext {
             scene_gen: 1,
             obscured: modal,
+            ..FrameContext::default()
         };
         let mut buf = frame_at(s, area, ctx);
         if modal {

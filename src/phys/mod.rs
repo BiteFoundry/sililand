@@ -162,6 +162,10 @@ pub struct PhysCellDef {
     pub refs: Vec<CellRef>,
     /// `refs` by `parent_bbox`, built only past `REF_TREE_MIN` references.
     pub(crate) ref_tree: FlatBvh,
+    /// Whether this cell or any descendant draws geometry. Bottom-up loaders
+    /// resolve `Some(bool)` eagerly; `None` is lazily memoized during walks for
+    /// ref-only cells constructed via public APIs without child visibility.
+    pub(crate) has_geometry: Option<bool>,
 }
 
 impl PhysCellDef {
@@ -178,7 +182,15 @@ impl PhysCellDef {
         shapes: Vec<PhysShape>,
         refs: Vec<CellRef>,
     ) -> Self {
-        Self::assemble(name, shapes, refs, |_| true)
+        let mut cell = Self::assemble(name, shapes, refs, |_| true);
+        cell.has_geometry = if !cell.shapes.is_empty() {
+            Some(true)
+        } else if cell.refs.is_empty() {
+            Some(false)
+        } else {
+            None
+        };
+        cell
     }
 
     /// `new_unindexed` where `bounded(r)` tells whether reference `r` places
@@ -195,6 +207,7 @@ impl PhysCellDef {
             .map(PhysShape::bbox)
             .chain(refs.iter().filter(|r| bounded(r)).map(|r| r.parent_bbox))
             .reduce(Aabb::union);
+        let has_geometry = Some(local_bbox.is_some());
         Self {
             name: name.into(),
             local_bbox: local_bbox.unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0)),
@@ -202,6 +215,7 @@ impl PhysCellDef {
             shape_tree: ShapeIndex::default(),
             refs,
             ref_tree: FlatBvh::default(),
+            has_geometry,
         }
     }
 

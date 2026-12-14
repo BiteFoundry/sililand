@@ -390,34 +390,32 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                     style: tone.style(c),
                 });
             }
-            Primitive::Symbol {
-                min,
-                max,
-                kind,
-                pin_ys_left,
-                pin_ys_right,
-                stroke,
-                fill,
-            } => {
-                let outline = gate_outline(*kind, *min, *max);
-                if let Some(fill) = fill.filter(|_| C::FILLS) {
+            Primitive::Symbol(sym) => {
+                let outline = gate_outline(sym.kind, sym.min, sym.max);
+                if let Some(fill) = sym.fill.filter(|_| C::FILLS) {
                     pen.fill(&outline[0], Ink::fill(tone, fill.with_opacity(layer_op)));
                 }
                 for part in &outline {
-                    pen.polyline(part, false, ink(*stroke));
+                    pen.polyline(part, false, ink(sym.stroke));
                 }
-                for (a, b) in lead_ins(&outline, *min, *max, pin_ys_left, pin_ys_right) {
-                    pen.line(a, b, ink(*stroke));
+                for (a, b) in lead_ins(
+                    &outline,
+                    sym.min,
+                    sym.max,
+                    &sym.pin_ys_left,
+                    &sym.pin_ys_right,
+                ) {
+                    pen.line(a, b, ink(sym.stroke));
                 }
-                let sc = stroke.with_opacity(layer_op);
+                let sc = sym.stroke.with_opacity(layer_op);
                 let sc = if sc.a < 255 {
                     sc.blend_over(BACKGROUND)
                 } else {
                     sc
                 };
                 texts.push(Text {
-                    pos: Point::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5),
-                    text: kind.symbol_text(),
+                    pos: Point::new((sym.min.x + sym.max.x) * 0.5, (sym.min.y + sym.max.y) * 0.5),
+                    text: sym.kind.symbol_text(),
                     anchor: Anchor::Center,
                     style: tone.style(sc),
                 });

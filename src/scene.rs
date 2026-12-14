@@ -340,6 +340,17 @@ pub enum Anchor {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SymbolData {
+    pub min: Point,
+    pub max: Point,
+    pub kind: GateKind,
+    pub pin_ys_left: Vec<f64>,
+    pub pin_ys_right: Vec<f64>,
+    pub stroke: Rgba,
+    pub fill: Option<Rgba>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Primitive {
     Rect {
         min: Point,
@@ -369,15 +380,7 @@ pub enum Primitive {
         anchor: Anchor,
         color: Rgba,
     },
-    Symbol {
-        min: Point,
-        max: Point,
-        kind: GateKind,
-        pin_ys_left: Vec<f64>,
-        pin_ys_right: Vec<f64>,
-        stroke: Rgba,
-        fill: Option<Rgba>,
-    },
+    Symbol(Box<SymbolData>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,11 +399,17 @@ impl SceneItem {
     /// The item's extent; `None` for a polyline or polygon without points.
     pub fn try_bounds(&self) -> Option<Aabb> {
         Some(match &self.primitive {
-            Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. } => Aabb::new(
+            Primitive::Rect { min, max, .. } => Aabb::new(
                 min.x.min(max.x),
                 min.y.min(max.y),
                 min.x.max(max.x),
                 min.y.max(max.y),
+            ),
+            Primitive::Symbol(sym) => Aabb::new(
+                sym.min.x.min(sym.max.x),
+                sym.min.y.min(sym.max.y),
+                sym.min.x.max(sym.max.x),
+                sym.min.y.max(sym.max.y),
             ),
             Primitive::Polyline { points, .. } | Primitive::Polygon { points, .. } => {
                 let first = points.first().copied()?;
@@ -428,11 +437,18 @@ impl SceneItem {
 
     pub fn hits(&self, world: Point, tolerance: f64) -> bool {
         match &self.primitive {
-            Primitive::Rect { min, max, .. } | Primitive::Symbol { min, max, .. } => Aabb::new(
+            Primitive::Rect { min, max, .. } => Aabb::new(
                 min.x.min(max.x),
                 min.y.min(max.y),
                 min.x.max(max.x),
                 min.y.max(max.y),
+            )
+            .contains(world),
+            Primitive::Symbol(sym) => Aabb::new(
+                sym.min.x.min(sym.max.x),
+                sym.min.y.min(sym.max.y),
+                sym.min.x.max(sym.max.x),
+                sym.min.y.max(sym.max.y),
             )
             .contains(world),
             Primitive::Polygon { points, .. } => {
@@ -506,14 +522,23 @@ pub struct Scene {
 }
 
 impl Scene {
+    pub(crate) fn empty() -> Self {
+        Self {
+            module_id: ModuleId(0),
+            title: SmolStr::new_static(""),
+            layers: Vec::new(),
+            items: Vec::new(),
+            bounds: Aabb::new(0.0, 0.0, 0.0, 0.0),
+            isotropic_svg: false,
+        }
+    }
+
     pub fn new(module_id: ModuleId, title: impl Into<SmolStr>) -> Self {
         Self {
             module_id,
             title: title.into(),
             layers: Layer::default_schematic_layers(),
-            items: Vec::new(),
-            bounds: Aabb::new(0.0, 0.0, 0.0, 0.0),
-            isotropic_svg: false,
+            ..Self::empty()
         }
     }
 

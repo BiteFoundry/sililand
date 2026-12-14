@@ -1,6 +1,6 @@
 use sililand::export::svg::{SvgTheme, export_svg};
 use sililand::ir::{GateKind, ModuleId};
-use sililand::scene::{LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
+use sililand::scene::{LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData};
 
 const INK: Rgba = Rgba::rgb(200, 210, 220);
 const THEMES: [SvgTheme; 3] = [SvgTheme::Dark, SvgTheme::Light, SvgTheme::Plotter];
@@ -21,7 +21,7 @@ fn item(layer: LayerId, primitive: Primitive) -> SceneItem {
 fn gate_at(x: f64, kind: GateKind, left: &[f64], right: &[f64]) -> SceneItem {
     item(
         LayerId::BLOCKS,
-        Primitive::Symbol {
+        Primitive::Symbol(Box::new(SymbolData {
             min: p(x, 0.0),
             max: p(x + 8.0, 4.0),
             kind,
@@ -29,7 +29,7 @@ fn gate_at(x: f64, kind: GateKind, left: &[f64], right: &[f64]) -> SceneItem {
             pin_ys_right: right.to_vec(),
             stroke: INK,
             fill: None,
-        },
+        })),
     )
 }
 

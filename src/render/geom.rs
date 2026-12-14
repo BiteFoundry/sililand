@@ -264,7 +264,7 @@ mod tests {
     use super::*;
     use crate::export::svg::{SvgTheme, export_svg};
     use crate::ir::ModuleId;
-    use crate::scene::{LayerId, Primitive, Rgba, Scene, SceneItem};
+    use crate::scene::{LayerId, Primitive, Rgba, Scene, SceneItem, SymbolData};
 
     const KINDS: [GateKind; 15] = [
         GateKind::And,
@@ -361,7 +361,7 @@ mod tests {
     }
 
     fn symbol(kind: GateKind, max: Point, pins: &[f64]) -> Primitive {
-        Primitive::Symbol {
+        Primitive::Symbol(Box::new(SymbolData {
             min: Point::new(0.0, 0.0),
             max,
             kind,
@@ -369,7 +369,7 @@ mod tests {
             pin_ys_right: pins.to_vec(),
             stroke: INK,
             fill: None,
-        }
+        }))
     }
 
     const INK: Rgba = Rgba::rgb(200, 210, 220);

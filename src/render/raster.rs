@@ -101,35 +101,34 @@ pub fn rasterize_scene(
                 anchor,
                 color,
             } => r.text(*pos, text, *anchor, tone.rgba(color.with_opacity(layer_op))),
-            Primitive::Symbol {
-                min,
-                max,
-                kind,
-                pin_ys_left,
-                pin_ys_right,
-                stroke,
-                fill,
-            } => {
-                let stroke = tone.rgba(stroke.with_opacity(layer_op));
-                let outline = gate_outline(*kind, *min, *max);
+            Primitive::Symbol(sym) => {
+                let stroke = tone.rgba(sym.stroke.with_opacity(layer_op));
+                let outline = gate_outline(sym.kind, sym.min, sym.max);
                 for (i, part) in outline.iter().enumerate() {
                     let closed = part.first() == part.last();
                     let p = path(part.iter().map(|&p| r.px(p)), closed);
-                    if let (0, Some(fill)) = (i, fill) {
+                    if let (0, Some(fill)) = (i, sym.fill) {
                         r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
                     }
                     r.stroke(&p, r.line * 1.5, stroke);
                 }
-                for (a, b) in lead_ins(&outline, *min, *max, pin_ys_left, pin_ys_right) {
+                for (a, b) in lead_ins(
+                    &outline,
+                    sym.min,
+                    sym.max,
+                    &sym.pin_ys_left,
+                    &sym.pin_ys_right,
+                ) {
                     r.stroke(&path([r.px(a), r.px(b)], false), HAIRLINE, stroke);
                 }
                 // AND/OR/XOR/NOT are told apart by shape; the boxes need text.
                 if !matches!(
-                    kind,
+                    sym.kind,
                     GateKind::And | GateKind::Or | GateKind::Xor | GateKind::Not
                 ) {
-                    let mid = Point::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5);
-                    r.text(mid, kind.symbol_text(), Anchor::Center, stroke);
+                    let mid =
+                        Point::new((sym.min.x + sym.max.x) * 0.5, (sym.min.y + sym.max.y) * 0.5);
+                    r.text(mid, sym.kind.symbol_text(), Anchor::Center, stroke);
                 }
             }
         }

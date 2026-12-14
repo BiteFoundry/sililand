@@ -64,6 +64,9 @@ pub struct FrameContext {
     /// Whether an overlay (modal popup) will be drawn over the canvas after
     /// this frame.
     pub obscured: bool,
+    /// Whether this pane is mid-interaction (smooth pan/zoom animation); surfaces
+    /// may choose lower-latency lossless transmission without changing pixels.
+    pub interactive: bool,
 }
 
 pub trait RenderSurface {

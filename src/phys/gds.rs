@@ -163,8 +163,6 @@ pub(crate) fn build_physical_layout(
 
     // Struct index -> cell index; cells are stored bottom-up so children precede parents.
     let mut cell_of = vec![usize::MAX; raw.len()];
-    // Whether each built cell draws anything; empty ones do not stretch their parents.
-    let mut bounded: Vec<bool> = Vec::with_capacity(order.len());
     let mut used = UsedLayers::default();
     let mut cells: Vec<PhysCellDef> = Vec::with_capacity(order.len());
     for &s in &order {
@@ -182,11 +180,9 @@ pub(crate) fn build_physical_layout(
         for shape in &shapes {
             used.insert(shape.layer);
         }
-        let draws = !shapes.is_empty() || placed.iter().any(|r| bounded[r.cell_idx]);
         cells.push(PhysCellDef::assemble(name, shapes, placed, |r| {
-            bounded[r.cell_idx]
+            cells[r.cell_idx].has_geometry == Some(true)
         }));
-        bounded.push(draws);
         cell_of[s] = cells.len() - 1;
     }
     // The indexes are built only once the unreachable cells are freed.

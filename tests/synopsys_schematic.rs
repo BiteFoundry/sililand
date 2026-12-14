@@ -213,7 +213,7 @@ fn instance_box(scene: &Scene, k: u32) -> Aabb {
             item.design_ref == Some(DesignRef::Instance(TOP, InstanceId(k)))
                 && matches!(
                     item.primitive,
-                    Primitive::Rect { .. } | Primitive::Symbol { .. }
+                    Primitive::Rect { .. } | Primitive::Symbol(_)
                 )
         })
         .unwrap()
@@ -237,11 +237,9 @@ fn symbol_rows(scene: &Scene, k: u32) -> (usize, usize) {
         .items
         .iter()
         .find_map(|item| match &item.primitive {
-            Primitive::Symbol {
-                pin_ys_left,
-                pin_ys_right,
-                ..
-            } if item.design_ref == r => Some((pin_ys_left.len(), pin_ys_right.len())),
+            Primitive::Symbol(sym) if item.design_ref == r => {
+                Some((sym.pin_ys_left.len(), sym.pin_ys_right.len()))
+            }
             _ => None,
         })
         .unwrap()

@@ -75,6 +75,7 @@ impl App {
                 FrameContext {
                     scene_gen: self.left.scene_gen,
                     obscured: modal,
+                    ..FrameContext::default()
                 },
             );
         }
@@ -88,6 +89,7 @@ impl App {
                 FrameContext {
                     scene_gen: self.right.scene_gen,
                     obscured: modal,
+                    ..FrameContext::default()
                 },
             );
         }
