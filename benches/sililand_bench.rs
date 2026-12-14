@@ -13,8 +13,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use sililand::export::svg::{SvgTheme, export_svg, write_svg};
 use sililand::ir::{
-    Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, Port,
-    PortConn, PortDir, PortId,
+    Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, NetKind,
+    Port, PortConn, PortDir, PortId,
 };
 use sililand::phys::{PdkPreset, PhysicalLayout, chip_to_world, load_def, load_gds, load_lef};
 use sililand::pnr::{self, PnrConfig};
@@ -105,18 +105,21 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
             name: SmolStr::new_static("clk"),
             range: None,
             is_port: true,
+            kind: NetKind::Wire,
         },
         Net {
             id: NetId(1),
             name: SmolStr::new_static("in0"),
             range: None,
             is_port: true,
+            kind: NetKind::Wire,
         },
         Net {
             id: NetId(2),
             name: SmolStr::new_static("in1"),
             range: None,
             is_port: true,
+            kind: NetKind::Wire,
         },
     ];
     let mut instances = Vec::with_capacity(cells);
@@ -133,6 +136,7 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
             name: SmolStr::new(format!("w{i}")),
             range: None,
             is_port: i + 1 == cells,
+            kind: NetKind::Wire,
         });
         let a = if i == 0 {
             NetId(1)
@@ -198,6 +202,7 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
             top_modules: vec![top_id],
             modules: vec![dff_mod, and_mod, top],
             diagnostics: Vec::new(),
+            cell_lib: None,
         },
         top_id,
     )

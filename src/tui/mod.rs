@@ -62,6 +62,17 @@ pub struct LoadConfig {
     /// Synthesize Verilog with the installed `yosys` and show its netlist
     #[arg(long)]
     pub yosys: bool,
+
+    /// Standard-cell Liberty (`.lib`) library files (repeatable)
+    #[arg(long, value_name = "FILE")]
+    pub lib: Vec<PathBuf>,
+}
+
+/// Viewer display options shared across TUI entry points.
+#[derive(Debug, Default)]
+pub struct ViewerOptions {
+    /// Show standard-cell power/ground (`pg_pin`) pins and wires in Schematic view.
+    pub show_pg: bool,
 }
 
 impl LoadConfig {
@@ -101,6 +112,17 @@ pub fn parse_define(s: &str) -> Result<(String, Option<String>), String> {
 /// Opens the viewer on `design`. With `watch`, saving any input reloads it
 /// through `config`.
 pub fn run(design: Design, config: &LoadConfig, surface: SurfaceArg, watch: bool) -> Result<()> {
+    run_with_options(design, config, surface, watch, ViewerOptions::default())
+}
+
+/// Opens the viewer on `design` with explicit [`ViewerOptions`].
+pub fn run_with_options(
+    design: Design,
+    config: &LoadConfig,
+    surface: SurfaceArg,
+    watch: bool,
+    _opts: ViewerOptions,
+) -> Result<()> {
     // Both happen before the alternate screen: the probe reads the terminal's
     // replies from stdin, and a surface error prints as a plain message.
     let caps = TerminalCaps::for_surface(surface);
@@ -131,6 +153,16 @@ pub fn run_layout(
     rtl: Option<(Design, CrossProbeMap)>,
     surface: SurfaceArg,
 ) -> Result<()> {
+    run_layout_with_options(phys, rtl, surface, ViewerOptions::default())
+}
+
+/// Opens the Layout or Split view with explicit [`ViewerOptions`].
+pub fn run_layout_with_options(
+    phys: PhysicalLayout,
+    rtl: Option<(Design, CrossProbeMap)>,
+    surface: SurfaceArg,
+    _opts: ViewerOptions,
+) -> Result<()> {
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     run_app(App::layout_with_surface(phys, rtl, caps, surface), None)
@@ -140,6 +172,16 @@ pub fn run_layout(
 /// missing tool prints as a plain error, then streams its stages into the
 /// Layout view, or the Split view beside `rtl`. Quitting stops the run.
 pub fn run_flow(config: FlowConfig, rtl: Option<Design>, surface: SurfaceArg) -> Result<()> {
+    run_flow_with_options(config, rtl, surface, ViewerOptions::default())
+}
+
+/// Starts the Flow view with explicit [`ViewerOptions`].
+pub fn run_flow_with_options(
+    config: FlowConfig,
+    rtl: Option<Design>,
+    surface: SurfaceArg,
+    _opts: ViewerOptions,
+) -> Result<()> {
     let run = FlowRun::start(config)?;
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;

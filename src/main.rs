@@ -178,6 +178,7 @@ impl RtlArgs {
             include_dirs: self.include_dirs.clone(),
             defines: self.defines.clone(),
             yosys: self.yosys,
+            lib: Vec::new(),
         })
     }
 }

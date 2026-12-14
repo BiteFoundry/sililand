@@ -133,6 +133,12 @@ fn pin(label: SmolStr, nets: Vec<NetId>) -> Pin {
 }
 
 pub fn layout_module(design: &Design, module_id: ModuleId) -> Scene {
+    layout_module_with_pg(design, module_id, false)
+}
+
+/// Lays out `module_id`; when `show_pg` is `false`, Liberty `pg_pin`
+/// connections are hidden for readability.
+pub fn layout_module_with_pg(design: &Design, module_id: ModuleId, _show_pg: bool) -> Scene {
     let module = design.module(module_id);
     let mut nodes = build_nodes(design, module);
     let edges = signal_edges(&nodes);

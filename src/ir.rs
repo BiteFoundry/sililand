@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -131,12 +132,98 @@ pub struct Instance {
     pub source_span: Option<SourceSpan>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum NetKind {
+    #[default]
+    Wire,
+    Supply0,
+    Supply1,
+    Tri,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeqKind {
+    FlipFlop,
+    Latch,
+}
+
+#[derive(Debug, Clone)]
+pub struct CellPinMeta {
+    pub name: SmolStr,
+    pub dir: PortDir,
+    pub is_pg: bool,
+    pub is_clock: bool,
+    pub function: Option<SmolStr>,
+    pub capacitance_pf: Option<f64>,
+}
+
+impl PartialEq for CellPinMeta {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.dir == other.dir
+            && self.is_pg == other.is_pg
+            && self.is_clock == other.is_clock
+            && self.function == other.function
+            && self.capacitance_pf.map(f64::to_bits) == other.capacitance_pf.map(f64::to_bits)
+    }
+}
+
+impl Eq for CellPinMeta {}
+
+#[derive(Debug, Clone)]
+pub struct CellMeta {
+    pub name: SmolStr,
+    pub area: Option<f64>,
+    pub gate_kind: GateKind,
+    pub seq: Option<SeqKind>,
+    /// Signal `pin`s in declaration order first, followed by `pg_pin`s.
+    pub pins: Vec<CellPinMeta>,
+}
+
+impl CellMeta {
+    pub fn find_pin(&self, name: &str) -> Option<&CellPinMeta> {
+        self.pins.iter().find(|p| p.name == name)
+    }
+}
+
+impl PartialEq for CellMeta {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.area.map(f64::to_bits) == other.area.map(f64::to_bits)
+            && self.gate_kind == other.gate_kind
+            && self.seq == other.seq
+            && self.pins == other.pins
+    }
+}
+
+impl Eq for CellMeta {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellLibrary {
+    pub cells: HashMap<SmolStr, CellMeta>,
+}
+
+impl CellLibrary {
+    pub fn get(&self, name: &str) -> Option<&CellMeta> {
+        self.cells.get(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Net {
     pub id: NetId,
     pub name: SmolStr,
     pub range: Option<BitRange>,
     pub is_port: bool,
+    pub kind: NetKind,
 }
 
 impl Net {
@@ -271,6 +358,7 @@ pub struct Design {
     pub top_modules: Vec<ModuleId>,
     pub modules: Vec<Module>,
     pub diagnostics: Vec<Diagnostic>,
+    pub cell_lib: Option<Arc<CellLibrary>>,
 }
 
 impl Design {
@@ -287,6 +375,45 @@ impl Design {
             .first()
             .copied()
             .or_else(|| self.modules.first().map(|m| m.id))
+    }
+
+    /// Liberty metadata for a leaf module (`BlackBox` or `PrimitiveGate`).
+    /// User-defined modules sharing a cell name are never matched.
+    pub fn cell_meta(&self, id: ModuleId) -> Option<&CellMeta> {
+        let module = self.module(id);
+        if !module.kind.is_leaf() {
+            return None;
+        }
+        self.cell_lib.as_deref()?.get(module.name.as_str())
+    }
+
+    /// Whether `port_name` on leaf module `child_id` is declared as a Liberty `pg_pin`.
+    pub fn is_pg_pin(&self, child_id: ModuleId, port_name: &str) -> bool {
+        self.cell_meta(child_id)
+            .and_then(|cell| cell.find_pin(port_name))
+            .is_some_and(|pin| pin.is_pg)
+    }
+
+    /// Attaches `lib` to the design and promotes undefined `BlackBox` leaf
+    /// modules that match `lib` to `PrimitiveGate` with updated port
+    /// directions, preserving existing bit ranges, extra pins, and all
+    /// `UserModule`s.
+    pub fn apply_cell_library(&mut self, lib: Arc<CellLibrary>) {
+        for module in &mut self.modules {
+            if module.kind != ModuleKind::BlackBox {
+                continue;
+            }
+            let Some(meta) = lib.get(module.name.as_str()) else {
+                continue;
+            };
+            module.kind = ModuleKind::PrimitiveGate(meta.gate_kind);
+            for port in &mut module.ports {
+                if let Some(pin) = meta.find_pin(port.name.as_str()) {
+                    port.dir = pin.dir;
+                }
+            }
+        }
+        self.cell_lib = Some(lib);
     }
 }
 
@@ -306,5 +433,109 @@ mod tests {
         assert_eq!(BitRange::numeric(i32::MIN, i32::MAX).width(), None);
         assert!(BitRange::numeric(i32::MAX, i32::MIN).is_bus());
         assert!(BitRange::from_expr("W-1:0").is_bus());
+    }
+
+    #[test]
+    fn cell_library_eq_and_blackbox_only_promotion() {
+        let mut cells = HashMap::new();
+        cells.insert(
+            SmolStr::new_static("INV_X1"),
+            CellMeta {
+                name: SmolStr::new_static("INV_X1"),
+                area: Some(1.25),
+                gate_kind: GateKind::Not,
+                seq: None,
+                pins: vec![
+                    CellPinMeta {
+                        name: SmolStr::new_static("A"),
+                        dir: PortDir::Input,
+                        is_pg: false,
+                        is_clock: false,
+                        function: None,
+                        capacitance_pf: Some(0.002),
+                    },
+                    CellPinMeta {
+                        name: SmolStr::new_static("Y"),
+                        dir: PortDir::Output,
+                        is_pg: false,
+                        is_clock: false,
+                        function: Some(SmolStr::new_static("!A")),
+                        capacitance_pf: None,
+                    },
+                    CellPinMeta {
+                        name: SmolStr::new_static("VDD"),
+                        dir: PortDir::InOut,
+                        is_pg: true,
+                        is_clock: false,
+                        function: None,
+                        capacitance_pf: None,
+                    },
+                ],
+            },
+        );
+        let lib = Arc::new(CellLibrary { cells });
+        assert_eq!(lib, lib.clone());
+
+        let bb = Module {
+            id: ModuleId(0),
+            name: SmolStr::new_static("INV_X1"),
+            kind: ModuleKind::BlackBox,
+            params: vec![],
+            ports: vec![
+                Port {
+                    id: PortId(0),
+                    name: SmolStr::new_static("A"),
+                    dir: PortDir::InOut,
+                    range: Some(BitRange::numeric(3, 0)),
+                    net_id: None,
+                },
+                Port {
+                    id: PortId(1),
+                    name: SmolStr::new_static("VNW"),
+                    dir: PortDir::InOut,
+                    range: None,
+                    net_id: None,
+                },
+            ],
+            instances: vec![],
+            nets: vec![],
+            assigns: vec![],
+            source_span: None,
+        };
+        let user_same_name = Module {
+            id: ModuleId(1),
+            name: SmolStr::new_static("INV_X1"),
+            kind: ModuleKind::UserModule,
+            params: vec![],
+            ports: vec![],
+            instances: vec![],
+            nets: vec![],
+            assigns: vec![],
+            source_span: None,
+        };
+        let mut design = Design {
+            top_modules: vec![ModuleId(1)],
+            modules: vec![bb, user_same_name],
+            diagnostics: vec![],
+            cell_lib: None,
+        };
+        design.apply_cell_library(Arc::clone(&lib));
+
+        assert_eq!(
+            design.module(ModuleId(0)).kind,
+            ModuleKind::PrimitiveGate(GateKind::Not)
+        );
+        assert_eq!(design.module(ModuleId(0)).ports[0].dir, PortDir::Input);
+        assert_eq!(
+            design.module(ModuleId(0)).ports[0].range,
+            Some(BitRange::numeric(3, 0))
+        );
+        assert_eq!(design.module(ModuleId(0)).ports[1].dir, PortDir::InOut);
+        assert_eq!(design.module(ModuleId(1)).kind, ModuleKind::UserModule);
+        assert!(design.cell_meta(ModuleId(0)).is_some());
+        assert!(design.cell_meta(ModuleId(1)).is_none());
+        assert!(design.is_pg_pin(ModuleId(0), "VDD"));
+        assert!(!design.is_pg_pin(ModuleId(0), "A"));
+        assert!(!design.is_pg_pin(ModuleId(1), "VDD"));
     }
 }

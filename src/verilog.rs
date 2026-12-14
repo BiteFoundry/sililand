@@ -13,8 +13,9 @@ use sv_parser::{
 };
 
 use crate::ir::{
-    AssignEdge, BitRange, Design, Diagnostic, GateKind, Instance, InstanceId, Module, ModuleId,
-    ModuleKind, Net, NetId, Parameter, Port, PortConn, PortDir, PortId, SourceSpan,
+    AssignEdge, BitRange, CellLibrary, Design, Diagnostic, GateKind, Instance, InstanceId, Module,
+    ModuleId, ModuleKind, Net, NetId, NetKind, Parameter, Port, PortConn, PortDir, PortId,
+    SourceSpan,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -31,6 +32,15 @@ pub struct ParseOptions {
 /// modules from the other files are kept. Returns an error when no module
 /// could be parsed, a directory cannot be read, or `opts.top` names no module.
 pub fn parse_verilog(opts: &ParseOptions) -> Result<Design> {
+    parse_verilog_with_lib(opts, None)
+}
+
+/// Parses Verilog/SystemVerilog files and directories into a [`Design`],
+/// optionally resolving undefined standard-cell instances against `lib`.
+pub fn parse_verilog_with_lib(
+    opts: &ParseOptions,
+    lib: Option<Arc<CellLibrary>>,
+) -> Result<Design> {
     let mut defines: Defines = opts
         .defines
         .iter()
@@ -78,6 +88,9 @@ pub fn parse_verilog(opts: &ParseOptions) -> Result<Design> {
         bail!(msg);
     }
     link_instances(&mut design, &wildcards);
+    if let Some(lib) = lib {
+        design.apply_cell_library(lib);
+    }
     design.top_modules = select_tops(&design, opts.top.as_deref())?;
     Ok(design)
 }
@@ -523,6 +536,7 @@ impl ModuleBuilder<'_> {
             name,
             range,
             is_port,
+            kind: NetKind::Wire,
         });
         id
     }

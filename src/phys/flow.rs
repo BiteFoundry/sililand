@@ -190,7 +190,7 @@ impl FlowInput {
             [_, ..] if inputs.iter().all(rtl) => {
                 let files = collect_files(inputs)?;
                 if files.is_empty() {
-                    bail!("no Verilog sources (.v, .sv) in {}", names(inputs));
+                    bail!("no Verilog sources (.v, .sv, .vg) in {}", names(inputs));
                 }
                 FlowInput::Rtl(files)
             }

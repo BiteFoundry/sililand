@@ -345,7 +345,7 @@ fn flow_refuses_a_directory_without_verilog() {
     let err = refused(&["flow", s(&empty), "--run-dir", s(&run)], None);
     assert!(
         err.contains(&format!(
-            "no Verilog sources (.v, .sv) in {}",
+            "no Verilog sources (.v, .sv, .vg) in {}",
             empty.display()
         )),
         "{err}"

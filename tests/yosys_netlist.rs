@@ -927,7 +927,7 @@ fn run_yosys_reports_a_directory_without_verilog_files() {
     let err = run_yosys_verilog(&opts).unwrap_err().to_string();
     assert_eq!(
         err,
-        format!("no Verilog files (.v, .sv) in {}", dir.display())
+        format!("no Verilog files (.v, .sv, .vg) in {}", dir.display())
     );
     assert_eq!(yosys_leftovers(), 0);
 }

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use sililand::ir::{
     AssignEdge, BitRange, Design, DesignRef, GateKind, Instance, InstanceId, Module, ModuleId,
-    ModuleKind, Net, NetId, Port, PortConn, PortDir, PortId,
+    ModuleKind, Net, NetId, NetKind, Port, PortConn, PortDir, PortId,
 };
 use sililand::scene::{Aabb, Anchor, LayerId, MarkerKind, Point, Primitive, Scene};
 use sililand::schematic::layout_module;
@@ -36,6 +36,7 @@ fn add_net(m: &mut Module, name: &str, width: i32, is_port: bool) -> NetId {
         name: name.into(),
         range: range(width),
         is_port,
+        kind: NetKind::Wire,
     });
     id
 }
@@ -201,6 +202,7 @@ fn alu_design(decoder_blackbox: bool) -> Design {
         top_modules: vec![ModuleId(0)],
         modules: vec![top, dec, rf, alu],
         diagnostics: vec![],
+        cell_lib: None,
     }
 }
 
@@ -217,6 +219,7 @@ fn ports_only_design(with_assign: bool) -> Design {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
         diagnostics: vec![],
+        cell_lib: None,
     }
 }
 
@@ -296,6 +299,7 @@ fn register_loop(bufs: usize) -> Design {
         top_modules: vec![ModuleId(0)],
         modules: vec![top, dff, xor, buf],
         diagnostics: vec![],
+        cell_lib: None,
     }
 }
 
@@ -807,6 +811,7 @@ fn long_assign_title_is_cut_with_ascii_dots() {
         top_modules: vec![ModuleId(0)],
         modules: vec![m],
         diagnostics: vec![],
+        cell_lib: None,
     };
     let scene = layout_module(&design, ModuleId(0));
     let title = format!("y = {}...", "~".repeat(25));
@@ -841,6 +846,7 @@ fn gate_symbol_clears_asymmetric_pin_labels() {
         top_modules: vec![ModuleId(0)],
         modules: vec![top, nand],
         diagnostics: vec![],
+        cell_lib: None,
     };
     let scene = layout_module(&design, ModuleId(0));
     let gate = instance_boxes(&scene, 1)[0];
@@ -886,6 +892,7 @@ fn series_black_boxes_and_inout_ports_take_sides_from_drivers() {
         top_modules: vec![ModuleId(0)],
         modules: vec![top, bb],
         diagnostics: vec![],
+        cell_lib: None,
     };
     let scene = layout_module(&design, ModuleId(0));
     let top = design.module(ModuleId(0));
@@ -987,6 +994,7 @@ fn fifty_thousand_column_chain_lays_out() {
         top_modules: vec![ModuleId(0)],
         modules: vec![top, buf],
         diagnostics: vec![],
+        cell_lib: None,
     };
 
     let scene = layout_module(&design, ModuleId(0));

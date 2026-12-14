@@ -22,7 +22,7 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
     AssignEdge, BitRange, Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind,
-    Net, NetId, Port, PortConn, PortDir, PortId, SourceSpan,
+    Net, NetId, NetKind, Port, PortConn, PortDir, PortId, SourceSpan,
 };
 use crate::verilog::ParseOptions;
 
@@ -335,6 +335,7 @@ impl Nets {
             name: unique,
             range: bus_range(bits.len()),
             is_port,
+            kind: NetKind::Wire,
         });
         for (i, bit) in bits.iter().enumerate() {
             if let Bit::Id(b) = bit {
@@ -589,9 +590,9 @@ fn select_tops(
 
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 
-/// Synthesizes `opts.paths` (files, or directories of `.v`/`.sv` files) with
-/// `yosys` (`prep`, generic RTL cells) and reads the netlist it writes to a
-/// temporary JSON file.
+/// Synthesizes `opts.paths` (files, or directories of `.v`/`.sv`/`.vg` files)
+/// with `yosys` (`prep`, generic RTL cells) and reads the netlist it writes to
+/// a temporary JSON file.
 pub fn run_yosys_verilog(opts: &ParseOptions) -> Result<Design> {
     // The top name goes into the yosys script.
     if let Some(top) = &opts.top
@@ -645,7 +646,7 @@ fn yosys_command(opts: &ParseOptions, json: &Path) -> Result<Command> {
     let files = crate::verilog::collect_files(&opts.paths)?;
     if files.is_empty() {
         let inputs: Vec<String> = opts.paths.iter().map(|p| p.display().to_string()).collect();
-        bail!("no Verilog files (.v, .sv) in {}", inputs.join(", "));
+        bail!("no Verilog files (.v, .sv, .vg) in {}", inputs.join(", "));
     }
     let top = match &opts.top {
         Some(top) => format!("-top {top}"),
