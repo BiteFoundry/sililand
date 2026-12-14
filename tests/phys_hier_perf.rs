@@ -1,10 +1,15 @@
 //! PDK presets, hierarchical viewport/LOD/export queries and a 100k+ polygon
 //! GDSII performance and peak-memory check.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use gds21::{GdsBoundary, GdsElement, GdsLibrary, GdsPoint, GdsStruct};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use sililand::ir::{DesignRef, InstanceId, ModuleId};
@@ -14,8 +19,11 @@ use sililand::phys::{
     chip_aabb_to_world, load_def_unindexed_with_stack, load_def_with_stack,
     load_gds_unindexed_with_stack, load_gds_with_stack,
 };
-use sililand::render::{FrameContext, HalfBlockSurface, RenderSurface};
-use sililand::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point, Primitive, Rgba, Scene};
+use sililand::render::{FrameContext, HalfBlockSurface, RenderSurface, SurfaceKind, TerminalCaps};
+use sililand::scene::{
+    Aabb, Anchor, Camera, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem,
+};
+use sililand::tui::App;
 
 #[path = "common/gds_gen.rs"]
 mod gds_gen;
@@ -28,11 +36,88 @@ fn shapes_and_references_stay_small() {
     let sizes = [
         ("PhysShape", size_of::<PhysShape>(), 56),
         ("CellRef", size_of::<CellRef>(), 96),
+        ("SceneItem", size_of::<SceneItem>(), 64),
+        ("Primitive", size_of::<Primitive>(), 48),
     ];
     println!("size_of: {sizes:?}");
     for (name, size, most) in sizes {
         assert!(size <= most, "{name} is {size} bytes, over {most}");
     }
+}
+
+#[test]
+fn app_requery_reuses_scene_capacity_on_misses_and_keeps_gen_on_hits() {
+    struct GenSpy(Rc<Cell<u64>>);
+
+    impl RenderSurface for GenSpy {
+        fn kind(&self) -> SurfaceKind {
+            SurfaceKind::Box
+        }
+
+        fn render(
+            &mut self,
+            _: &Scene,
+            _: &Camera,
+            _: Option<DesignRef>,
+            _: Rect,
+            _: &mut Buffer,
+            ctx: FrameContext,
+        ) {
+            self.0.set(ctx.scene_gen);
+        }
+    }
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout/sample_chip.gds");
+    let phys = load_gds_with_stack(&path, None, &PdkStack::from_preset(PdkPreset::Sky130)).unwrap();
+    let seen_gen = Rc::new(Cell::new(0));
+    let mut app = App::layout_with_surface(
+        phys,
+        None,
+        TerminalCaps::from_env(),
+        Box::new(GenSpy(Rc::clone(&seen_gen))),
+    );
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let draw = |app: &mut App, term: &mut Terminal<TestBackend>| {
+        term.draw(|f| app.render(f)).unwrap();
+    };
+    draw(&mut app, &mut term);
+
+    // Reserve extra room so two zoom misses stay inside the existing buffers
+    // and prove `requery()` reuses `pane.scene` instead of allocating fresh Vecs.
+    app.left.scene.items.reserve(2048);
+    app.left.scene.layers.reserve(64);
+    let items_cap = app.left.scene.items.capacity();
+    let items_ptr = app.left.scene.items.as_ptr();
+    let layers_cap = app.left.scene.layers.capacity();
+    let layers_ptr = app.left.scene.layers.as_ptr();
+    let gen0 = seen_gen.get();
+    assert_ne!(gen0, 0);
+
+    // Miss #1: zoom in forces a viewport requery while keeping both allocations.
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE)));
+    draw(&mut app, &mut term);
+    let gen1 = seen_gen.get();
+    assert_ne!(gen1, gen0, "zoom-in miss must bump scene_gen");
+    assert_eq!(app.left.scene.items.capacity(), items_cap);
+    assert_eq!(app.left.scene.items.as_ptr(), items_ptr);
+    assert_eq!(app.left.scene.layers.capacity(), layers_cap);
+    assert_eq!(app.left.scene.layers.as_ptr(), layers_ptr);
+
+    // Cache hit: one small pan stays inside overscan and does not bump scene_gen.
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE)));
+    draw(&mut app, &mut term);
+    assert_eq!(seen_gen.get(), gen1, "overscan hit must not bump scene_gen");
+
+    // Miss #2: zoom out forces a second requery, still reusing both allocations.
+    assert!(app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE)));
+    draw(&mut app, &mut term);
+    let gen2 = seen_gen.get();
+    assert_ne!(gen2, gen1, "zoom-out miss must bump scene_gen");
+    assert_eq!(app.left.scene.items.capacity(), items_cap);
+    assert_eq!(app.left.scene.items.as_ptr(), items_ptr);
+    assert_eq!(app.left.scene.layers.capacity(), layers_cap);
+    assert_eq!(app.left.scene.layers.as_ptr(), layers_ptr);
 }
 
 // ---------------------------------------------------------------- PDK presets

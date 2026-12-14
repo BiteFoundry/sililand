@@ -327,7 +327,32 @@ fn phys_100k(c: &mut Criterion) {
     let query = |chip: &PhysicalLayout, cam: &Camera| {
         chip.query_viewport(cam.viewport_aabb(w, h), cam.zoom, None, None)
     };
+    let full_view = full.viewport_aabb(w, h);
     let full_scene = query(&flat, &full);
+    let mut sorted_scene = full_scene.clone();
+    let sorted_lookup = sorted_scene.layer_lookup();
+    sorted_scene
+        .items
+        .sort_by_key(|item| sorted_lookup.z_order(item.layer));
+    let mut unsorted_scene = sorted_scene.clone();
+    let half = unsorted_scene.items.len() / 2;
+    let mut interleaved = Vec::with_capacity(unsorted_scene.items.len());
+    for i in 0..half {
+        interleaved.push(unsorted_scene.items[half + i].clone());
+        interleaved.push(unsorted_scene.items[i].clone());
+    }
+    if unsorted_scene.items.len() % 2 == 1 {
+        interleaved.push(unsorted_scene.items[unsorted_scene.items.len() - 1].clone());
+    }
+    unsorted_scene.items = interleaved;
+    let unsorted_lookup = unsorted_scene.layer_lookup();
+    assert!(
+        unsorted_scene
+            .items
+            .windows(2)
+            .any(|w| unsorted_lookup.z_order(w[0].layer) > unsorted_lookup.z_order(w[1].layer)),
+        "visible_items_into_unsorted must contain z-order inversions"
+    );
 
     let flat_path = std::env::temp_dir().join(format!(
         "sililand_bench_flat_load_{}.gds",
@@ -355,6 +380,18 @@ fn phys_100k(c: &mut Criterion) {
     g.bench_function("array_query_full", |b| b.iter(|| query(&array, &full)));
     g.bench_function("array_query_zoomed", |b| b.iter(|| query(&array, &zoomed)));
     g.bench_function("flat_query_full", |b| b.iter(|| query(&flat, &full)));
+    g.bench_function("flat_query_full_into", |b| {
+        let mut scene = flat.query_viewport(full_view, full.zoom, None, None);
+        b.iter(|| flat.query_viewport_into(full_view, full.zoom, None, None, &mut scene))
+    });
+    g.bench_function("visible_items_into_sorted", |b| {
+        let mut visible = Vec::new();
+        b.iter(|| sorted_scene.visible_items_into(full_view, &mut visible))
+    });
+    g.bench_function("visible_items_into_unsorted", |b| {
+        let mut visible = Vec::new();
+        b.iter(|| unsorted_scene.visible_items_into(full_view, &mut visible))
+    });
     g.bench_function("flat_query_zoomed", |b| b.iter(|| query(&flat, &zoomed)));
     g.bench_function("flat_overview", |b| b.iter(|| flat.overview_scene()));
     g.bench_function("flat_halfblock_120x40", |b| {

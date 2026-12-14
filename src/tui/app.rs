@@ -464,7 +464,7 @@ impl App {
     /// The schematic on screen with its RC, clock and timing overlays again.
     pub(super) fn reapply_schematic_overlays(&mut self) {
         if self.design.is_some() && self.pane_view(false) == ViewMode::Schematic {
-            let mut scene = std::mem::replace(&mut self.left.scene, Scene::new(ModuleId(0), ""));
+            let mut scene = std::mem::replace(&mut self.left.scene, Scene::empty());
             strip_sta_overlays(&mut scene);
             self.put_schematic(scene);
         }
@@ -761,11 +761,18 @@ impl App {
             view.max_x + mx,
             view.max_y + my,
         );
-        let mut scene = phys.query_viewport(
+        let pane = if right {
+            &mut self.right
+        } else {
+            &mut self.left
+        };
+        let mut scene = std::mem::replace(&mut pane.scene, Scene::empty());
+        phys.query_viewport_into(
             area,
             camera.zoom,
             self.layout.max_depth,
             self.layout.xprobe.as_ref(),
+            &mut scene,
         );
         self.layout_rc(&mut scene);
         let summary = self.layout_overlays(&mut scene);
