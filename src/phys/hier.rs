@@ -39,12 +39,32 @@ impl PhysicalLayout {
         max_depth: Option<usize>,
         xprobe: Option<&CrossProbeMap>,
     ) -> Scene {
-        let mut walk = Walk::new(self, &self.layers, xprobe);
+        let mut scene = Scene::empty();
+        self.query_viewport_into(view_world, zoom, max_depth, xprobe, &mut scene);
+        scene
+    }
+
+    /// [`PhysicalLayout::query_viewport`] written over `scene`, reusing the
+    /// allocations of its `items` and `layers`.
+    pub fn query_viewport_into(
+        &self,
+        view_world: Aabb,
+        zoom: f64,
+        max_depth: Option<usize>,
+        xprobe: Option<&CrossProbeMap>,
+        scene: &mut Scene,
+    ) {
+        scene.module_id = ModuleId(0);
+        scene.title.clone_from(&self.title);
+        scene.layers.clone_from(&self.layers);
+        scene.items.clear();
+        scene.bounds = self.bounds;
+        scene.isotropic_svg = true;
+        let mut walk = Walk::new(self, &self.layers, xprobe, &mut scene.items);
         walk.view = Some(world_aabb_to_chip(view_world));
         walk.zoom = Some(zoom);
         walk.max_depth = max_depth;
         walk.cell(self.top_cell, Affine2d::IDENTITY, 0, None);
-        walk.into_scene(self.layers.clone())
     }
 
     /// Whole chip at minimap detail: one level of hierarchy, small shapes dropped.
@@ -78,9 +98,16 @@ impl PhysicalLayout {
                 l.visible = names.iter().any(|n| l.name.eq_ignore_ascii_case(n));
             }
         }
-        let mut walk = Walk::new(self, &layers, None);
+        let mut scene = Scene {
+            title: self.title.clone(),
+            layers,
+            bounds: self.bounds,
+            isotropic_svg: true,
+            ..Scene::empty()
+        };
+        let mut walk = Walk::new(self, &scene.layers, None, &mut scene.items);
         walk.cell(self.top_cell, Affine2d::IDENTITY, 0, None);
-        Ok(walk.into_scene(layers))
+        Ok(scene)
     }
 
     /// Full world bounding box of a component or net (union over all physical
@@ -119,7 +146,9 @@ struct Walk<'a> {
     /// Screen cells per μm; `None` disables LOD.
     zoom: Option<f64>,
     max_depth: Option<usize>,
-    items: Vec<SceneItem>,
+    items: &'a mut Vec<SceneItem>,
+    /// `cell_draws` of cells without `has_geometry`, sized on first use.
+    draws_cache: Vec<Option<bool>>,
 }
 
 impl<'a> Walk<'a> {
@@ -127,6 +156,7 @@ impl<'a> Walk<'a> {
         layout: &'a PhysicalLayout,
         layers: &[Layer],
         xprobe: Option<&'a CrossProbeMap>,
+        items: &'a mut Vec<SceneItem>,
     ) -> Self {
         let len = layers.iter().map(|l| l.id.index() + 1).max().unwrap_or(0);
         let mut colors = vec![None; len];
@@ -146,17 +176,29 @@ impl<'a> Walk<'a> {
             view: None,
             zoom: None,
             max_depth: None,
-            items: Vec::new(),
+            items,
+            draws_cache: Vec::new(),
         }
     }
 
-    fn into_scene(self, layers: Vec<Layer>) -> Scene {
-        let mut scene = Scene::new(ModuleId(0), self.layout.title.clone());
-        scene.layers = layers;
-        scene.items = self.items;
-        scene.bounds = self.layout.bounds;
-        scene.isotropic_svg = true;
-        scene
+    /// Whether cell `idx` holds a shape, itself or through the cells it places.
+    fn cell_draws(&mut self, idx: usize) -> bool {
+        let layout = self.layout;
+        if let Some(draws) = layout.cells[idx].has_geometry {
+            return draws;
+        }
+        if self.draws_cache.is_empty() {
+            self.draws_cache = vec![None; layout.cells.len()];
+        }
+        if let Some(draws) = self.draws_cache[idx] {
+            return draws;
+        }
+        let draws = layout.cells[idx]
+            .refs
+            .iter()
+            .any(|r| self.cell_draws(r.cell_idx));
+        self.draws_cache[idx] = Some(draws);
+        draws
     }
 
     fn design_ref(&self, r: PhysRef) -> DesignRef {
@@ -340,7 +382,8 @@ impl<'a> Walk<'a> {
         // `parent_bbox` covers every array instance in this cell's frame.
         let layout = self.layout;
         // An empty cell draws nothing, not even a collapsed box at its placement.
-        if local_view.is_some_and(|v| !r.parent_bbox.intersects(v)) || !draws(layout, r.cell_idx) {
+        if local_view.is_some_and(|v| !r.parent_bbox.intersects(v)) || !self.cell_draws(r.cell_idx)
+        {
             return;
         }
         let child = &layout.cells[r.cell_idx];
@@ -514,12 +557,6 @@ fn array_range(
         (lo <= hi).then_some(lo as u32..=hi as u32)
     };
     Some((clamp(lo[0], hi[0], cols)?, clamp(lo[1], hi[1], rows)?))
-}
-
-/// Whether cell `idx` holds a shape, itself or through the cells it places.
-fn draws(layout: &PhysicalLayout, idx: usize) -> bool {
-    let cell = &layout.cells[idx];
-    !cell.shapes.is_empty() || cell.refs.iter().any(|r| draws(layout, r.cell_idx))
 }
 
 /// The inverse transform, or `None` when it is singular or not finite.
