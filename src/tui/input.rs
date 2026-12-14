@@ -166,6 +166,9 @@ impl App {
                 self.toggle_clock_overlay();
             }
             KeyCode::Char('w') if self.spef.is_some() => self.toggle_rc_heatmap(),
+            KeyCode::Char('V') => self.toggle_drc(),
+            KeyCode::Char('(') => self.step_drc(-1),
+            KeyCode::Char(')') => self.step_drc(1),
             KeyCode::Char('[' | ']')
                 if self.flow.is_some()
                     && matches!(self.view_mode, ViewMode::Layout | ViewMode::Split) =>

@@ -20,7 +20,7 @@ use crate::ir::{
     BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
-use crate::phys::{NetParasitics, PhysicalLayout, SpefSummary};
+use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
@@ -66,6 +66,7 @@ impl App {
             let mut lines = self.item_lines();
             lines.extend(self.rc_lines());
             lines.extend(self.sta_lines());
+            lines.extend(self.drc_lines());
             self.inspector_cache = Some((key, lines));
         }
         let mut out = self
@@ -293,6 +294,58 @@ impl App {
             format!("{:.1} ps", p.elmore_ps),
         ));
         out.push(field("Rank", format!("{:.0}%", p.rank_pct)));
+        out
+    }
+
+    /// The DRC report's counts, then the violation `(` / `)` picked: its
+    /// rule, description, geometry and chip bounds, after any item lines.
+    fn drc_lines(&self) -> Vec<Line<'static>> {
+        let Some(drc) = &self.layout.drc else {
+            return Vec::new();
+        };
+        let n = drc.violations.len();
+        let mut out = vec![Line::default(), heading("DRC", &drc.cell_name)];
+        if n == 0 {
+            out.push(Line::from("0 violations (clean)"));
+            return out;
+        }
+        let count = |k: usize, what: &str| format!("{k} {what}{}", if k == 1 { "" } else { "s" });
+        let overlay = if self.layout.drc_visible { "on" } else { "off" };
+        out.push(Line::from(format!(
+            "{}, {}, overlay {overlay}",
+            count(n, "violation"),
+            count(drc.rules.len(), "rule")
+        )));
+        let Some((i, v)) = (self.layout.drc_cursor).and_then(|i| Some((i, drc.violations.get(i)?)))
+        else {
+            return out;
+        };
+        out.push(field("Violation", format!("#{}/{n}", i + 1)));
+        if let Some(rule) = drc.rule(v) {
+            out.push(field("Rule", rule.name.to_string()));
+            out.extend(
+                rule.description
+                    .lines()
+                    .map(|l| Line::from(format!(" {l}"))),
+            );
+        }
+        out.push(field(
+            "Kind",
+            match &v.geom {
+                DrcGeom::Box(_) => "Box".to_string(),
+                DrcGeom::Polygon(pts) => format!("Polygon ({} pts)", pts.len()),
+                DrcGeom::Edges(edges) => format!("Edges ({} segs)", edges.len()),
+            },
+        ));
+        let b = v.bbox_um;
+        out.push(field(
+            "At",
+            format!(
+                "({:.3}, {:.3})..({:.3}, {:.3}) μm",
+                b.min_x, b.min_y, b.max_x, b.max_y
+            ),
+        ));
+        out.push(field("Size", um_size(b)));
         out
     }
 

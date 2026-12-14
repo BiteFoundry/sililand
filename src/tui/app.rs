@@ -20,7 +20,7 @@ use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
 use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
-use crate::phys::{CrossProbeMap, PhysicalLayout, SpefSummary};
+use crate::phys::{CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
 use crate::render::{
     BoxSurface, HalfBlockSurface, MinimapCache, RenderSurface, SurfaceKind, TerminalCaps,
@@ -112,6 +112,12 @@ pub struct LayoutState {
     /// The layout query behind the scene of the pane it names, and the world
     /// area it covers.
     last_query: Option<(QueryKey, Aabb)>,
+    /// The DRC report drawn over the layout; `None` without one.
+    pub drc: Option<DrcReport>,
+    /// Whether the DRC markers show (`V`).
+    pub drc_visible: bool,
+    /// The violation `(` / `)` last jumped to; `None` for a clean report.
+    pub drc_cursor: Option<usize>,
 }
 
 /// A scrolled panel as of the last frame: the first line shown, its largest
@@ -368,6 +374,80 @@ impl App {
     pub fn set_sta(&mut self, sta: StaBundle) {
         self.sta = (!sta.is_empty()).then(|| StaState::from_bundle(sta));
         self.refresh_overlays();
+    }
+
+    /// Attaches a DRC report (`--drc`) to the layout and shows its markers
+    /// from the first frame, the first violation picked.
+    pub fn set_drc(&mut self, report: DrcReport) {
+        self.layout.drc_visible = true;
+        self.layout.drc_cursor = (!report.violations.is_empty()).then_some(0);
+        self.layout.drc = Some(report);
+        self.bump_overlay();
+        self.requery();
+    }
+
+    /// `V`: shows or hides the DRC markers of a layout on screen.
+    pub(crate) fn toggle_drc(&mut self) {
+        let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout_shown()) else {
+            return;
+        };
+        let n = drc.violations.len();
+        self.layout.drc_visible = !self.layout.drc_visible;
+        self.status = match (self.layout.drc_visible, n) {
+            (false, _) => "DRC overlay: OFF".to_string(),
+            (true, 0) => "DRC overlay: ON (clean)".to_string(),
+            (true, 1) => "DRC overlay: ON (1 violation)".to_string(),
+            (true, n) => format!("DRC overlay: ON ({n} violations)"),
+        };
+        self.bump_overlay();
+        self.requery();
+    }
+
+    /// `(` / `)`: the previous or next DRC violation, shown and centred at
+    /// the current zoom on the layout pane, which takes focus in Split.
+    pub(crate) fn step_drc(&mut self, delta: isize) {
+        let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout_shown()) else {
+            return;
+        };
+        let n = drc.violations.len();
+        if n == 0 {
+            self.status = "DRC: 0 violations".to_string();
+            return;
+        }
+        let at = self.layout.drc_cursor.unwrap_or(0) as isize;
+        let next = (at + delta).rem_euclid(n as isize) as usize;
+        let v = &drc.violations[next];
+        let center = v.world_bbox().center();
+        let (name, desc) = drc.rule(v).map_or(("DRC", ""), |r| {
+            (
+                r.name.as_str(),
+                r.description.lines().next().unwrap_or("").trim(),
+            )
+        });
+        self.status = if desc.is_empty() {
+            format!("DRC {}/{n}: {name}", next + 1)
+        } else {
+            format!("DRC {}/{n}: {name} — {desc}", next + 1)
+        };
+        self.layout.drc_visible = true;
+        self.layout.drc_cursor = Some(next);
+        let right = self.view_mode == ViewMode::Split;
+        if right {
+            self.set_focus(Focus::RightCanvas);
+        }
+        let pane = self.pane_mut(right);
+        pane.record(false);
+        pane.place((center, pane.camera.zoom));
+        self.bump_overlay();
+        self.requery();
+    }
+
+    /// The DRC markers on a layout scene while they show, over the other
+    /// overlays; `view` keeps those meeting a queried area, `None` all.
+    fn layout_drc(&self, scene: &mut Scene, view: Option<Aabb>) {
+        if let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout.drc_visible) {
+            drc.append_to_scene(scene, view, self.layout.drc_cursor);
+        }
     }
 
     /// After the STA or SPEF state changed: a new overlay generation, the
@@ -686,6 +766,7 @@ impl App {
         );
         self.layout_rc(&mut scene);
         let summary = self.layout_overlays(&mut scene);
+        self.layout_drc(&mut scene, Some(area));
         // What the overlay matched depends on the area queried.
         if let Some(sta) = &mut self.sta
             && sta.layout_summary != summary
@@ -1014,7 +1095,7 @@ impl App {
     }
 
     /// Saves the active pane as SVG: a layout as its whole top cell on the
-    /// visible layers, with the STA overlays.
+    /// visible layers, with the RC, STA and every shown DRC marker.
     pub(super) fn export(&mut self) {
         let right = self.right_active();
         let whole;
@@ -1023,6 +1104,7 @@ impl App {
                 let mut scene = phys.export_scene(None).expect("no layer filter to reject");
                 self.layout_rc(&mut scene);
                 self.layout_overlays(&mut scene);
+                self.layout_drc(&mut scene, None);
                 whole = scene;
                 &whole
             }
