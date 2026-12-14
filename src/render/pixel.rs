@@ -7,13 +7,102 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
+use super::FrameContext;
 use super::box_tui::{Tone, draw_label};
 use super::geom::{gate_outline, lead_ins, marker_outline};
 use crate::ir::DesignRef;
-use crate::scene::{Anchor, Camera, Point, Primitive, Rgba, Scene};
+use crate::phys::{DieMap, die_blend};
+use crate::scene::{Anchor, Camera, Point, Primitive, Rgba, Scene, SceneItem};
 
 /// Background behind the opaque pixel surfaces (Half-block, graphics).
 pub(super) const BACKGROUND: Rgba = Rgba::rgb(14, 16, 22);
+
+/// The optical die's outermost pixels or dots, setting it off the background.
+const DIE_BEVEL: Rgba = Rgba::rgb(0x26, 0x30, 0x44);
+
+/// Least alpha of the trace a thin physical shape leaves when its fill
+/// covers nothing.
+pub(super) const TRACE_ALPHA: u8 = 24;
+
+/// How far the optical die view replaces the CAD shapes in this frame:
+/// `0.0` unless `ctx` allows it, the scene has a die map and every physical
+/// layer shows at full opacity, so a hidden or faded layer never lingers in
+/// the die's colours.
+pub(super) fn die_mix(scene: &Scene, camera: &Camera, area: Rect, ctx: FrameContext) -> f32 {
+    let all_physical_full = scene
+        .layers
+        .iter()
+        .filter(|l| l.id.is_physical())
+        .all(|l| l.visible && l.opacity == 255);
+    match &scene.die_map {
+        Some(die) if ctx.die_view && all_physical_full => die_blend(die.bounds, camera, area),
+        _ => 0.0,
+    }
+}
+
+/// Calls `put` for each dot of a `w × h` canvas whose centre lies on the
+/// die projected to `x0..x1 × y0..y1` dots, with the die's shade at that
+/// centre's place on the whole, unclipped die, or [`DIE_BEVEL`] on the
+/// die's outermost dots.
+pub(super) fn die_dots(
+    die: &DieMap,
+    (x0, y0, x1, y1): (f64, f64, f64, f64),
+    (w, h): (i32, i32),
+    mut put: impl FnMut(i32, i32, Rgba),
+) {
+    // Dots `lo..hi` have their centres in `a..b`.
+    let span = |a: f64, b: f64| ((a - 0.5).ceil() as i32, (b - 0.5).ceil() as i32);
+    let ((c0, c1), (r0, r1)) = (span(x0, x1), span(y0, y1));
+    let (du, dv) = (1.0 / (x1 - x0), 1.0 / (y1 - y0));
+    let first = c0.clamp(0, w);
+    for y in r0.clamp(0, h)..r1.clamp(0, h) {
+        let v = ((f64::from(y) + 0.5 - y0) * dv) as f32;
+        let mut u = (f64::from(first) + 0.5 - x0) * du;
+        for x in first..c1.clamp(0, w) {
+            let edge = x == c0 || x == c1 - 1 || y == r0 || y == r1 - 1;
+            let c = if edge {
+                DIE_BEVEL
+            } else {
+                die.shade_uv(u as f32, v)
+            };
+            put(x, y, c);
+            u += du;
+        }
+    }
+}
+
+/// The tone and layer opacity `item` is drawn with on the pixel surfaces.
+/// Analysis overlays keep their colour while another item is selected.
+/// Under the optical die view (`die_mix > 0`) physical shapes fade, filled
+/// ones to 15 % and outlines to 45 %; the selection and labels do not.
+pub(super) fn item_style(
+    item: &SceneItem,
+    highlight: Option<DesignRef>,
+    layer_op: u8,
+    die_mix: f32,
+) -> (Tone, u8) {
+    let tone = match Tone::of(item.design_ref, highlight) {
+        Tone::Dim if item.layer.is_overlay() => Tone::Normal,
+        t => t,
+    };
+    let fade = match &item.primitive {
+        _ if !item.layer.is_physical() || tone == Tone::Bright => 1.0,
+        Primitive::Label { .. } => 1.0,
+        Primitive::Rect { fill: Some(_), .. } | Primitive::Polygon { fill: Some(_), .. } => {
+            1.0 - 0.85 * die_mix
+        }
+        _ => 1.0 - 0.55 * die_mix,
+    };
+    (tone, (f32::from(layer_op) * fade + 0.5) as u8)
+}
+
+/// `c` with its alpha scaled by `k` in `0..=1`.
+pub(super) fn faded(c: Rgba, k: f32) -> Rgba {
+    Rgba {
+        a: (f32::from(c.a) * k + 0.5) as u8,
+        ..c
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Ink {
@@ -206,30 +295,44 @@ impl<C: Canvas> Pen<'_, C> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fill_rect(&mut self, min: Point, max: Point, ink: Ink) {
+        self.fill_rect_hit(min, max, ink);
+    }
+
     /// Fills the axis-aligned rect `min`..`max` dot for dot as [`Pen::fill`]
     /// fills its four corners: rows whose centre lies between the two edges,
-    /// columns whose centre lies between the two sides.
-    pub(super) fn fill_rect(&mut self, min: Point, max: Point, ink: Ink) {
+    /// columns whose centre lies between the two sides. Tells whether any
+    /// dot was filled.
+    fn fill_rect_hit(&mut self, min: Point, max: Point, ink: Ink) -> bool {
         let (bw, bh) = self.canvas.bounds();
         let ((ax, ay), (bx, by)) = (self.dot(min), self.dot(max));
         let row_min = (ay.min(by).floor() as i32).max(0);
         let row_max = (ay.max(by).ceil() as i32).min(bh - 1);
         let c0 = ((ax.min(bx) - 0.5).ceil() as i32).max(0);
         let c1 = ((ax.max(bx) - 0.5).floor() as i32).min(bw - 1);
+        let mut hit = false;
         for row in row_min..=row_max {
             let yc = f64::from(row) + 0.5;
             if (ay <= yc) != (by <= yc) {
                 self.canvas.fill_span(row, c0, c1, ink);
+                hit |= c0 <= c1;
             }
         }
+        hit
     }
 
     /// Even-odd scanline fill of a closed polygon, sampled at dot centres and
     /// clamped to canvas dot bounds.
     pub(super) fn fill(&mut self, poly: &[Point], ink: Ink) {
+        self.fill_hit(poly, ink);
+    }
+
+    /// [`Pen::fill`], telling whether any dot was filled.
+    fn fill_hit(&mut self, poly: &[Point], ink: Ink) -> bool {
         let (bw, bh) = self.canvas.bounds();
         if bw <= 0 || bh <= 0 || poly.len() < 3 {
-            return;
+            return false;
         }
         let PenScratch { dots, crossings } = &mut self.scratch;
         dots.clear();
@@ -245,6 +348,7 @@ impl<C: Canvas> Pen<'_, C> {
         });
         let row_min = (lo.floor() as i32).max(0);
         let row_max = (hi.ceil() as i32).min(bh - 1);
+        let mut hit = false;
         for row in row_min..=row_max {
             let yc = f64::from(row) + 0.5;
             crossings.clear();
@@ -258,8 +362,10 @@ impl<C: Canvas> Pen<'_, C> {
                 let c0 = ((x0 - 0.5).ceil() as i32).max(0);
                 let c1 = ((x1 - 0.5).floor() as i32).min(bw - 1);
                 self.canvas.fill_span(row, c0, c1, ink);
+                hit |= c0 <= c1;
             }
         }
+        hit
     }
 }
 
@@ -314,15 +420,20 @@ pub(super) struct Text<'a> {
     style: Style,
 }
 
-/// Draws the visible items of `scene` as dots into `canvas` and returns the
-/// labels and gate texts to overlay with [`draw_texts`]. `scratch` holds the
-/// visible item list and the fill buffers.
+/// Draws the visible items of `scene` as dots into `canvas`, `sx × sy` dots
+/// per cell of `area`, and returns the labels and gate texts to overlay with
+/// [`draw_texts`]. `scratch` holds the visible item list and the fill
+/// buffers.
+///
+/// Canvases that fill (Half-block) also draw the optical die view and fade
+/// out the outline of small physical shapes; a thin one whose fill hits no
+/// dot centre leaves a one-dot trace instead.
 pub(super) fn draw_scene<'s, C: Canvas>(
     scene: &'s Scene,
     camera: &Camera,
     highlight: Option<DesignRef>,
-    area: Rect,
-    (sx, sy): (f64, f64),
+    (area, (sx, sy)): (Rect, (f64, f64)),
+    ctx: FrameContext,
     canvas: &mut C,
     scratch: &mut PixelScratch,
 ) -> Vec<Text<'s>> {
@@ -334,13 +445,50 @@ pub(super) fn draw_scene<'s, C: Canvas>(
         sy,
         scratch: &mut scratch.pen,
     };
+    let die_mix = if C::FILLS {
+        die_mix(scene, camera, area, ctx)
+    } else {
+        0.0
+    };
+    if let Some(die) = scene.die_map.as_deref().filter(|_| die_mix > 0.0) {
+        let a = (die_mix * 255.0 + 0.5) as u8;
+        let (x0, y0) = pen.dot(Point::new(die.bounds.min_x, die.bounds.min_y));
+        let (x1, y1) = pen.dot(Point::new(die.bounds.max_x, die.bounds.max_y));
+        die_dots(die, (x0, y0, x1, y1), pen.canvas.bounds(), |x, y, c| {
+            let color = Rgba { a, ..c };
+            pen.canvas.plot(x, y, Ink { color, bold: false });
+        });
+    }
     let mut texts = Vec::new();
     let layers = scene.visible_items_into(view, &mut scratch.visible);
     for &(_, idx) in &scratch.visible {
         let item = &scene.items[idx];
-        let layer_op = layers.opacity(item.layer);
-        let tone = Tone::of(item.design_ref, highlight);
+        let (tone, layer_op) = item_style(item, highlight, layers.opacity(item.layer), die_mix);
         let ink = |c: Rgba| Ink::new(tone, c.with_opacity(layer_op));
+        // How much of a filled physical shape's outline shows at `short`
+        // dots across: none under 1.2, fading in up to 3.6.
+        let cad = C::FILLS && item.layer.is_physical() && tone != Tone::Bright;
+        let outline = |filled: bool, short: f64| {
+            if cad && filled {
+                ((short as f32 - 1.2) / 2.4).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        let scaled = |ink: Ink, k: f32| Ink {
+            color: faded(ink.color, k),
+            ..ink
+        };
+        // The fill ink of a live shape, at least [`TRACE_ALPHA`], for a trace.
+        let trace = |fill: Rgba, ink: Ink| {
+            (fill.a > 0 && layer_op > 0).then_some(Ink {
+                color: Rgba {
+                    a: ink.color.a.max(TRACE_ALPHA),
+                    ..ink.color
+                },
+                bold: false,
+            })
+        };
         match &item.primitive {
             Primitive::Rect {
                 min,
@@ -349,10 +497,25 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 stroke,
                 double_border,
             } => {
-                if let Some(fill) = fill.filter(|_| C::FILLS) {
-                    pen.fill_rect(*min, *max, Ink::fill(tone, fill.with_opacity(layer_op)));
+                let fill = fill.filter(|_| C::FILLS);
+                let fill_ink = fill.map(|f| Ink::fill(tone, f.with_opacity(layer_op)));
+                let hit = fill_ink.is_some_and(|ink| pen.fill_rect_hit(*min, *max, ink));
+                let ((ax, ay), (bx, by)) = (pen.dot(*min), pen.dot(*max));
+                let (w, h) = ((bx - ax).abs(), (by - ay).abs());
+                let k = outline(fill.is_some(), w.min(h));
+                if k > 0.0 {
+                    pen.rect(*min, *max, *double_border, scaled(ink(*stroke), k));
+                } else if let Some(t) = fill.zip(fill_ink).and_then(|(f, i)| trace(f, i))
+                    && !hit
+                {
+                    // Along the centreline of the long side.
+                    let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+                    if w >= h {
+                        pen.segment((ax, my), (bx, my), t);
+                    } else {
+                        pen.segment((mx, ay), (mx, by), t);
+                    }
                 }
-                pen.rect(*min, *max, *double_border, ink(*stroke));
             }
             Primitive::Polygon {
                 points,
@@ -360,10 +523,22 @@ pub(super) fn draw_scene<'s, C: Canvas>(
                 stroke,
             } => {
                 if points.len() >= 2 {
-                    if let Some(fill) = fill.filter(|_| C::FILLS) {
-                        pen.fill(points, Ink::fill(tone, fill.with_opacity(layer_op)));
+                    let fill = fill.filter(|_| C::FILLS);
+                    let fill_ink = fill.map(|f| Ink::fill(tone, f.with_opacity(layer_op)));
+                    let hit = fill_ink.is_some_and(|ink| pen.fill_hit(points, ink));
+                    let (lo, hi) = points.iter().map(|&p| pen.dot(p)).fold(
+                        ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)),
+                        |(lo, hi), (x, y)| ((lo.0.min(x), lo.1.min(y)), (hi.0.max(x), hi.1.max(y))),
+                    );
+                    let k = outline(fill.is_some(), (hi.0 - lo.0).min(hi.1 - lo.1));
+                    if k > 0.0 {
+                        pen.polygon_outline(points, scaled(ink(*stroke), k));
+                    } else if let Some(t) = fill.zip(fill_ink).and_then(|(f, i)| trace(f, i))
+                        && !hit
+                    {
+                        // Along the polygon's own path, bends included.
+                        pen.polygon_outline(points, t);
                     }
-                    pen.polygon_outline(points, ink(*stroke));
                 }
             }
             Primitive::Polyline {
@@ -531,8 +706,8 @@ mod tests {
                 &scene,
                 &Camera::default(),
                 None,
-                area,
-                (2.0, 4.0),
+                (area, (2.0, 4.0)),
+                FrameContext::default(),
                 &mut grid,
                 &mut scratch,
             );

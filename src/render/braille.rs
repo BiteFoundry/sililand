@@ -104,15 +104,15 @@ impl RenderSurface for BrailleSurface {
         highlight: Option<DesignRef>,
         area: Rect,
         buf: &mut Buffer,
-        _ctx: FrameContext,
+        ctx: FrameContext,
     ) {
         self.dots.reset(area);
         let texts = draw_scene(
             scene,
             camera,
             highlight,
-            area,
-            (2.0, 4.0),
+            (area, (2.0, 4.0)),
+            ctx,
             &mut self.dots,
             &mut self.scratch,
         );

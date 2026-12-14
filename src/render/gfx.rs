@@ -31,6 +31,7 @@ struct GfxFrameKey {
     highlight: Option<DesignRef>,
     area: Rect,
     font_size: (u16, u16),
+    die_view: bool,
 }
 
 /// Not `Clone`: it alone deletes the Kitty images it put in the terminal.
@@ -41,6 +42,8 @@ pub struct GfxSurface {
     /// Kitty transmission options the terminal confirmed.
     compress: bool,
     shm: bool,
+    /// Over SSH the link, not the zlib pass, is the bottleneck.
+    remote: bool,
     was_obscured: bool,
     /// Flips when an overlay goes away, so the Sixel origin cell differs from
     /// the last frame and the terminal draws the image under it again.
@@ -86,6 +89,8 @@ impl GfxSurface {
             in_tmux,
             compress: caps.contains(&Capability::KittyCompression),
             shm: caps.contains(&Capability::KittySharedMemory),
+            remote: std::env::var_os("SSH_CONNECTION").is_some()
+                || std::env::var_os("SSH_TTY").is_some(),
             was_obscured: false,
             origin_mark: false,
             last: None,
@@ -130,6 +135,7 @@ impl RenderSurface for GfxSurface {
             highlight,
             area,
             font_size: self.font_size,
+            die_view: ctx.die_view,
         };
         if std::mem::replace(&mut self.was_obscured, ctx.obscured) && !ctx.obscured {
             self.origin_mark = !self.origin_mark;
@@ -148,6 +154,7 @@ impl RenderSurface for GfxSurface {
                     highlight,
                     area,
                     self.font_size,
+                    ctx,
                     &mut self.visible,
                 );
                 let size = Size::new(area.width, area.height);
@@ -158,8 +165,9 @@ impl RenderSurface for GfxSurface {
                         // memory object nobody would read.
                         let shm = self.shm && !ctx.obscured;
                         // Mid-interaction the zlib pass costs more than the
-                        // bytes it saves; the pixels are the same either way.
-                        let compress = self.compress && !ctx.interactive;
+                        // bytes it saves on a local link; the pixels are the
+                        // same either way.
+                        let compress = self.compress && (self.remote || !ctx.interactive);
                         Kitty::new(image, size, kitty_id, self.in_tmux, compress, shm)
                             .map(Protocol::Kitty)
                     }
@@ -251,7 +259,7 @@ mod tests {
     #[test]
     fn kitty_sends_uncompressed_only_while_interactive() {
         let mut kitty = GfxSurface::new(SurfaceKind::Kitty, &Picker::halfblocks(), false);
-        (kitty.compress, kitty.shm) = (true, false);
+        (kitty.compress, kitty.shm, kitty.remote) = (true, false, false);
         let mut scene = Scene::new(ModuleId(0), "top");
         scene.push(SceneItem {
             layer: LayerId::BLOCKS,
@@ -291,5 +299,9 @@ mod tests {
         let sent = first_cell(&mut kitty, &scene, &panned, settled);
         assert!(sent.contains("a=T") && sent.contains("o=z,"), "{sent:.120}");
         assert_eq!((kitty.visible.as_ptr(), kitty.visible.capacity()), visible);
+        // Over SSH an interactive miss stays compressed.
+        kitty.remote = true;
+        let sent = first_cell(&mut kitty, &scene, &still, moving);
+        assert!(sent.contains("a=T") && sent.contains("o=z,"), "{sent:.120}");
     }
 }

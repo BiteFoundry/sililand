@@ -26,7 +26,7 @@ use crossterm::execute;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::DefaultTerminal;
 
-pub use app::{App, Focus, LayoutState, PaneState, ViewMode};
+pub use app::{App, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
 pub use flow_session::{FlowSession, FlowStageEntry};
 pub use modals::Modal;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
@@ -230,6 +230,7 @@ pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<d
 }
 
 fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<()> {
+    app.set_smooth_camera(true);
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen; mouse capture is ours to undo.
     let hook = std::panic::take_hook();
@@ -249,6 +250,9 @@ fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<(
 
 type WatchEvents = Receiver<notify::Result<notify::Event>>;
 
+/// Time between the steps of a gliding camera.
+const CAMERA_FRAME: Duration = Duration::from_millis(16);
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &mut App,
@@ -256,24 +260,50 @@ fn event_loop(
 ) -> Result<()> {
     terminal.draw(|frame| app.render(frame))?;
     let mut last_tick = Instant::now();
+    // When a gliding camera last stepped; `None` while none glides.
+    let mut last_anim: Option<Instant> = None;
     while !app.quit {
         let mut redraw = false;
-        // Wake for the next tick, or now and then for a reloaded design;
-        // with neither, wait for input.
-        let wait = if app.needs_tick() {
-            Some(Duration::from_millis(33).min(app.tick_interval()))
+        // Wake for the next camera step or tick, or now and then for a
+        // reloaded design; with none, wait for input.
+        let anim_wait = app.camera_animating().then(|| {
+            last_anim.map_or(Duration::ZERO, |t| CAMERA_FRAME.saturating_sub(t.elapsed()))
+        });
+        let work_wait = if app.needs_tick() {
+            let due = app.tick_interval().saturating_sub(last_tick.elapsed());
+            Some(due.min(Duration::from_millis(33)))
         } else {
             reloads.map(|_| Duration::from_millis(200))
         };
+        let wait = match (anim_wait, work_wait) {
+            (Some(a), Some(w)) => Some(a.min(w)),
+            (a, w) => a.or(w),
+        };
+        // Input queued past the wake time waits for the next pass.
+        let deadline = wait.map(|w| Instant::now() + w);
         let before = playback(app);
         if wait.map_or(Ok(true), event::poll)? {
             redraw = handle_events(app, event::read()?, || {
-                Ok(if event::poll(Duration::ZERO)? {
+                let due = deadline.is_some_and(|d| Instant::now() >= d);
+                Ok(if !due && event::poll(Duration::ZERO)? {
                     Some(event::read()?)
                 } else {
                     None
                 })
             })?;
+        }
+        // A new glide steps at once, a running one once its frame is due,
+        // by the time that passed.
+        if app.camera_animating() {
+            let now = Instant::now();
+            let dt = match last_anim {
+                None => Some(CAMERA_FRAME),
+                Some(t) => Some(now - t).filter(|&dt| dt >= CAMERA_FRAME),
+            };
+            if let Some(dt) = dt {
+                redraw |= app.advance_camera(dt);
+                last_anim = Some(now);
+            }
         }
         if let Some(result) = reloads.and_then(|rx| rx.try_iter().last()) {
             app.reload(result);
@@ -293,6 +323,9 @@ fn event_loop(
         }
         if restarted {
             last_tick = Instant::now();
+        }
+        if !app.camera_animating() {
+            last_anim = None;
         }
     }
     Ok(())

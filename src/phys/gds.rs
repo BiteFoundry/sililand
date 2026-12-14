@@ -215,7 +215,7 @@ pub(crate) fn build_physical_layout(
 
     // Only layers the shown cells draw, so the layer panel lists what is on screen.
     let layers = stack.used_layers(&used.to_set());
-    Ok(PhysicalLayout {
+    let mut layout = PhysicalLayout {
         title: cells[top_cell].name.clone(),
         top_cell,
         bounds: chip_aabb_to_world(cells[top_cell].local_bbox),
@@ -226,7 +226,11 @@ pub(crate) fn build_physical_layout(
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
-    })
+    };
+    if index {
+        layout.build_die_map();
+    }
+    Ok(layout)
 }
 
 /// Reads records up to `ENDLIB`, turning each element into a shape or a

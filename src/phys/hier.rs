@@ -60,6 +60,12 @@ impl PhysicalLayout {
         scene.items.clear();
         scene.bounds = self.bounds;
         scene.isotropic_svg = true;
+        // A depth limit hides the cells below it; the whole-die map would show them.
+        scene.die_map = if max_depth.is_none() {
+            self.die_map.clone()
+        } else {
+            None
+        };
         let mut walk = Walk::new(self, &self.layers, xprobe, &mut scene.items);
         walk.view = Some(world_aabb_to_chip(view_world));
         walk.zoom = Some(zoom);
@@ -484,7 +490,7 @@ impl<'a> Walk<'a> {
 /// Column and row ranges of array `r` whose instances can intersect `view`
 /// (parent frame), given the bounding box `b0` of instance (0, 0); `None`
 /// when no instance can.
-fn array_range(
+pub(crate) fn array_range(
     r: &CellRef,
     b0: Aabb,
     view: Aabb,
@@ -560,7 +566,7 @@ fn array_range(
 }
 
 /// The inverse transform, or `None` when it is singular or not finite.
-fn invert(x: Affine2d) -> Option<Affine2d> {
+pub(crate) fn invert(x: Affine2d) -> Option<Affine2d> {
     let det = x.a * x.d - x.b * x.c;
     let (a, b, c, d) = (x.d / det, -x.b / det, -x.c / det, x.a / det);
     let inv = Affine2d {

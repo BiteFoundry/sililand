@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use anyhow::Result;
 use crossterm::event::KeyCode;
@@ -38,6 +39,16 @@ const HISTORY_CAP: usize = 64;
 /// A layout pane also queries this share of its width and height beyond each
 /// edge, so small pans reuse the scene.
 const OVERSCAN: f64 = 0.25;
+/// Time constant of a gliding camera's approach to its target, in seconds.
+const CAMERA_TAU_SECS: f64 = 0.055;
+/// A glide ends on its target within this many cells of offset and this
+/// relative zoom.
+const SETTLE_CELLS: f64 = 0.02;
+const SETTLE_ZOOM_REL: f64 = 0.001;
+/// While a layout pane glides, its scene serves zooms in this range of the
+/// zoom it was queried at.
+const ZOOM_HYSTERESIS_LO: f64 = 0.65;
+const ZOOM_HYSTERESIS_HI: f64 = 1.60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -60,6 +71,16 @@ pub enum ViewMode {
     Split,
 }
 
+/// What a zoomed-out layout shows (`D`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DieViewMode {
+    /// The optical die where the pane can show it, the CAD layers elsewhere.
+    #[default]
+    Auto,
+    /// The CAD layers at every zoom.
+    Cad,
+}
+
 /// A layout query: pane (`true` for the right), zoom bits, cell depth,
 /// overview generation, and shared analysis overlay generation.
 type QueryKey = (bool, u64, Option<usize>, u64, u64);
@@ -67,7 +88,10 @@ type QueryKey = (bool, u64, Option<usize>, u64, u64);
 /// One canvas: the main pane, or the right pane of the Split view.
 pub struct PaneState {
     pub scene: Scene,
+    /// Where the pane looks; a smooth camera glides `display_camera` to it.
     pub camera: Camera,
+    /// Where the pane is drawn, read through [`App::render_camera`].
+    display_camera: Camera,
     pub(super) surface: Box<dyn RenderSurface>,
     /// Canvas area of the last frame, used for fitting, zooming and mouse hits.
     pub(super) canvas: Rect,
@@ -118,6 +142,8 @@ pub struct LayoutState {
     pub drc_visible: bool,
     /// The violation `(` / `)` last jumped to; `None` for a clean report.
     pub drc_cursor: Option<usize>,
+    /// Optical die or CAD layers when zoomed out (`D`).
+    pub die_view: DieViewMode,
 }
 
 /// A scrolled panel as of the last frame: the first line shown, its largest
@@ -216,6 +242,8 @@ pub struct App {
     pub spef: Option<SpefSummary>,
     /// Whether the SPEF RC heatmap shows over both panes (`w`).
     pub show_rc_heatmap: bool,
+    /// Whether panes glide to camera changes, stepped by [`App::advance_camera`].
+    smooth_camera: bool,
 }
 
 impl App {
@@ -326,7 +354,93 @@ impl App {
             sta: None,
             spef: None,
             show_rc_heatmap: false,
+            smooth_camera: false,
         }
+    }
+
+    /// Turns gliding cameras on (the terminal app) or off (headless use, the
+    /// default); either way the panes show their cameras at once.
+    pub fn set_smooth_camera(&mut self, enabled: bool) {
+        self.smooth_camera = enabled;
+        self.snap_displays();
+        self.requery();
+    }
+
+    /// Whether a pane on screen still glides to its camera.
+    pub fn camera_animating(&self) -> bool {
+        self.smooth_camera
+            && (self.left.camera_differs()
+                || (self.view_mode == ViewMode::Split && self.right.camera_differs()))
+    }
+
+    /// Whether one pane still glides to its camera.
+    pub fn pane_animating(&self, right: bool) -> bool {
+        self.smooth_camera && self.pane(right).camera_differs()
+    }
+
+    /// The camera a pane is drawn with, which input and the ruler read too.
+    pub fn render_camera(&self, right: bool) -> Camera {
+        let pane = self.pane(right);
+        if self.smooth_camera {
+            pane.display_camera
+        } else {
+            pane.camera
+        }
+    }
+
+    /// Glides the panes on screen `dt` further and queries the layout for
+    /// where it is drawn; returns whether a pane moved, its last step included.
+    pub fn advance_camera(&mut self, dt: Duration) -> bool {
+        if !self.smooth_camera {
+            return false;
+        }
+        let left = self.left.step_display(dt);
+        let right = self.view_mode == ViewMode::Split && self.right.step_display(dt);
+        if left || right {
+            self.requery();
+        }
+        left || right
+    }
+
+    /// Ends the glides of both panes on their cameras.
+    fn snap_displays(&mut self) {
+        self.left.snap_display();
+        self.right.snap_display();
+    }
+
+    /// Whether a pane shows the layout as the optical die: Auto, all cell
+    /// levels, a pixel surface, and a die map under every physical layer
+    /// shown in full. Otherwise it shows the CAD layers.
+    pub(super) fn pane_optical_active(&self, right: bool) -> bool {
+        let pane = self.pane(right);
+        let scene = &pane.scene;
+        self.pane_view(right) == ViewMode::Layout
+            && self.layout.die_view == DieViewMode::Auto
+            && self.layout.max_depth.is_none()
+            && matches!(
+                pane.surface.kind(),
+                SurfaceKind::HalfBlock | SurfaceKind::Kitty | SurfaceKind::Sixel
+            )
+            && scene.die_map.is_some()
+            && (scene.layers.iter())
+                .filter(|l| l.id.is_physical())
+                .all(|l| l.visible && l.opacity == 255)
+    }
+
+    /// `D`: switches a layout between Auto and the CAD layers, and says
+    /// which one shows.
+    pub(super) fn toggle_die_view(&mut self) {
+        self.layout.die_view = match self.layout.die_view {
+            DieViewMode::Auto => DieViewMode::Cad,
+            DieViewMode::Cad => DieViewMode::Auto,
+        };
+        let optical = self.pane_optical_active(self.view_mode == ViewMode::Split);
+        self.status = match (self.layout.die_view, optical) {
+            (DieViewMode::Cad, _) => "Die view: CAD",
+            (DieViewMode::Auto, true) => "Die view: Auto (optical)",
+            (DieViewMode::Auto, false) => "Die view: Auto (CAD active)",
+        }
+        .to_string();
     }
 
     /// Advances the shared analysis-overlay generation and invalidates the
@@ -731,9 +845,8 @@ impl App {
         let Some(phys) = &self.layout.phys else {
             return;
         };
-        let pane = self.pane(right);
-        let (w, h) = pane.canvas_size();
-        let camera = pane.camera;
+        let (w, h) = self.pane(right).canvas_size();
+        let camera = self.render_camera(right);
         let view = camera.viewport_aabb(w, h);
         let key = (
             right,
@@ -747,10 +860,22 @@ impl App {
             area.contains(Point::new(view.min_x, view.min_y))
                 && area.contains(Point::new(view.max_x, view.max_y))
         };
+        // A gliding pane keeps a scene queried at a nearby zoom; a settled
+        // one needs its exact zoom.
+        let animating = self.pane_animating(right);
+        let serves = |k: QueryKey| {
+            let ratio = camera.zoom / f64::from_bits(k.1);
+            (k.0, k.2, k.3, k.4) == (key.0, key.2, key.3, key.4)
+                && if animating {
+                    (ZOOM_HYSTERESIS_LO..=ZOOM_HYSTERESIS_HI).contains(&ratio)
+                } else {
+                    k.1 == key.1
+                }
+        };
         if self
             .layout
             .last_query
-            .is_some_and(|(k, area)| k == key && inside(area))
+            .is_some_and(|(k, area)| serves(k) && inside(area))
         {
             return;
         }
@@ -788,22 +913,26 @@ impl App {
         self.layout.last_query = Some((key, area));
     }
 
-    /// Fits every pane on screen to its whole scene, a layout to the whole chip.
+    /// Fits every pane on screen to its whole scene, a layout to the whole
+    /// chip, at once: a new view or module does not glide in.
     pub fn fit(&mut self) {
         self.fit_pane(false);
         if self.view_mode == ViewMode::Split {
             self.fit_pane(true);
         }
+        self.snap_displays();
         self.requery();
     }
 
     /// Fits one pane; an empty canvas, or a flow's layout before its first
-    /// stage, is fitted once it has room and something to show.
+    /// stage, is fitted once it has room and something to show. That first
+    /// fit shows at once; later ones glide.
     pub(super) fn fit_pane(&mut self, right: bool) {
         let (w, h) = self.pane(right).canvas_size();
         let view = self.pane_view(right);
         let pending =
             w == 0.0 || h == 0.0 || (view == ViewMode::Layout && self.layout.phys.is_none());
+        let was_fitted = self.pane(right).fitted;
         self.pane_mut(right).fitted = !pending;
         if pending {
             return;
@@ -812,7 +941,11 @@ impl App {
             (Some(phys), ViewMode::Layout) => phys.bounds,
             _ => self.pane(right).scene.bounds,
         };
-        self.pane_mut(right).camera.fit_to(bounds, w, h);
+        let pane = self.pane_mut(right);
+        pane.camera.fit_to(bounds, w, h);
+        if !was_fitted {
+            pane.snap_display();
+        }
     }
 
     /// Takes the canvases of a new frame layout. A pane gets its first fit
@@ -829,6 +962,7 @@ impl App {
             pane.history.size = (f64::from(rect.width), f64::from(rect.height));
             if pane.fitted {
                 pane.place(view);
+                pane.snap_display();
             } else {
                 self.fit_pane(right);
             }
@@ -852,7 +986,8 @@ impl App {
     /// Shows the module at `path` (fitted, when the level changes) and selects
     /// `target` in it, centred on screen.
     pub fn goto(&mut self, path: HierarchyPath, target: Option<DesignRef>) {
-        if path != self.path {
+        let level = path != self.path;
+        if level {
             self.path = path;
             self.reset_history();
             self.relayout();
@@ -861,6 +996,11 @@ impl App {
         self.selected = target;
         if let Some(target) = target {
             self.center_pane(false, target);
+        }
+        // Another level shows where it ends up, without a glide.
+        if level {
+            self.snap_displays();
+            self.requery();
         }
     }
 
@@ -945,6 +1085,7 @@ impl App {
             self.layout.last_query = None;
         }
         self.relayout();
+        self.snap_displays();
         self.requery();
         self.status = if found.is_some() {
             "Reloaded".to_string()
@@ -974,6 +1115,8 @@ impl App {
         if let Some(target) = self.selected {
             self.center_pane(false, target);
         }
+        self.snap_displays();
+        self.requery();
     }
 
     /// Builds the current module's scenes in the current view; the layout is
@@ -1135,6 +1278,7 @@ impl PaneState {
         Self {
             scene: Scene::new(ModuleId(0), ""),
             camera: Camera::default(),
+            display_camera: Camera::default(),
             surface,
             canvas: Rect::default(),
             scene_gen,
@@ -1154,6 +1298,44 @@ impl PaneState {
             self.camera.screen_to_world(w / 2.0, h / 2.0),
             self.camera.zoom,
         )
+    }
+
+    /// Draws the pane at its camera, ending a glide.
+    pub(super) fn snap_display(&mut self) {
+        self.display_camera = self.camera;
+    }
+
+    fn camera_differs(&self) -> bool {
+        self.display_camera != self.camera
+    }
+
+    /// Glides the drawn camera `dt` towards the target: the zoom in log
+    /// space, the offset by the share of the change in `1 / zoom` that
+    /// holds the screen point both cameras show at one world point. Ends on
+    /// the target once close. Returns whether it moved.
+    fn step_display(&mut self, dt: Duration) -> bool {
+        if !self.camera_differs() {
+            return false;
+        }
+        let (cur, target) = (self.display_camera, self.camera);
+        let alpha = 1.0 - (-dt.as_secs_f64() / CAMERA_TAU_SECS).exp();
+        let ln_r = (target.zoom / cur.zoom).ln();
+        let (zoom, beta) = if ln_r == 0.0 {
+            (target.zoom, alpha)
+        } else {
+            let beta = (-alpha * ln_r).exp_m1() / (-ln_r).exp_m1();
+            (cur.zoom * (alpha * ln_r).exp(), beta)
+        };
+        let next = Camera {
+            offset_x: cur.offset_x + (target.offset_x - cur.offset_x) * beta,
+            offset_y: cur.offset_y + (target.offset_y - cur.offset_y) * beta,
+            zoom,
+        };
+        let settled = (target.offset_x - next.offset_x).abs() * target.zoom < SETTLE_CELLS
+            && (target.offset_y - next.offset_y).abs() * target.zoom < SETTLE_CELLS
+            && (target.zoom / next.zoom - 1.0).abs() < SETTLE_ZOOM_REL;
+        self.display_camera = if settled { target } else { next };
+        true
     }
 
     /// Puts world point `c` at the centre of the pane, at `zoom`.
@@ -1278,7 +1460,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::phys::{CellRef, PdkPreset, load_gds};
+    use std::sync::Arc;
+
+    use crate::phys::{CellRef, DieMap, DieTile, PdkPreset, load_gds};
+    use crate::render::FrameContext;
     use crate::tui::input::PAN_X;
     use crate::verilog::{ParseOptions, parse_verilog};
 
@@ -1353,6 +1538,229 @@ mod tests {
         (a.offset_x - b.offset_x).abs() < 1e-9
             && (a.offset_y - b.offset_y).abs() < 1e-9
             && (a.zoom - b.zoom).abs() < 1e-12
+    }
+
+    /// Keeps the context of each frame drawn, as a surface of its kind.
+    struct Frames(SurfaceKind, Rc<RefCell<Vec<FrameContext>>>);
+
+    impl RenderSurface for Frames {
+        fn kind(&self) -> SurfaceKind {
+            self.0
+        }
+
+        fn render(
+            &mut self,
+            _: &Scene,
+            _: &Camera,
+            _: Option<DesignRef>,
+            _: Rect,
+            _: &mut Buffer,
+            ctx: FrameContext,
+        ) {
+            self.1.borrow_mut().push(ctx);
+        }
+    }
+
+    const FRAME: Duration = Duration::from_millis(16);
+
+    /// A die map over the chip, on the layout and the layout pane's scene.
+    fn add_die_map(app: &mut App) {
+        let phys = app.layout.phys.as_mut().unwrap();
+        let tile = DieTile {
+            density: 200,
+            ..DieTile::default()
+        };
+        let map = Arc::new(DieMap {
+            bounds: phys.bounds,
+            width: 2,
+            height: 2,
+            tiles: vec![tile; 4],
+        });
+        phys.die_map = Some(Arc::clone(&map));
+        let right = app.view_mode == ViewMode::Split;
+        app.pane_mut(right).scene.die_map = Some(map);
+    }
+
+    /// The layout pane rests, its scene queried at the zoom it is drawn at.
+    fn queried_exactly(app: &App) -> bool {
+        let right = app.view_mode == ViewMode::Split;
+        let zoom = app.render_camera(right).zoom.to_bits();
+        !app.pane_animating(right)
+            && (app.layout.last_query).is_some_and(|(k, _)| k.0 == right && k.1 == zoom)
+    }
+
+    /// Starts a zoom glide on the layout pane, still drawn as queried.
+    fn glide_layout(app: &mut App) {
+        let right = app.view_mode == ViewMode::Split;
+        app.set_focus(if right {
+            Focus::RightCanvas
+        } else {
+            Focus::Canvas
+        });
+        assert!(press(app, '+'));
+        assert!(app.pane_animating(right));
+        assert!(!queried_exactly(app));
+    }
+
+    #[test]
+    fn panes_glide_and_settle_on_their_own_and_a_settled_layout_queries_its_zoom() {
+        let (mut app, _term) = drawn(split(), 160, 50);
+        app.set_smooth_camera(true);
+        assert!(!app.camera_animating());
+        // A zoom on the layout, and a longer pan on the schematic.
+        app.set_focus(Focus::RightCanvas);
+        assert!(press(&mut app, '+'));
+        let queried = app.right.scene_gen;
+        app.set_focus(Focus::Canvas);
+        for _ in 0..3 {
+            press(&mut app, 'L');
+        }
+        let (left, right) = (app.render_camera(false), app.render_camera(true));
+        assert!(app.advance_camera(FRAME));
+        assert_ne!(app.render_camera(false), left);
+        assert_ne!(app.render_camera(true), right, "both panes step");
+        let mut layout_first = false;
+        while app.advance_camera(FRAME) {
+            if app.pane_animating(true) {
+                assert_eq!(app.right.scene_gen, queried, "a glide keeps the scene");
+            } else {
+                assert!(queried_exactly(&app));
+                layout_first |= app.pane_animating(false);
+            }
+        }
+        assert!(
+            layout_first,
+            "the layout settles while the schematic glides"
+        );
+        assert_ne!(app.right.scene_gen, queried, "the new zoom is queried");
+        assert!(!app.camera_animating());
+        assert_eq!(app.render_camera(false), app.left.camera);
+        assert_eq!(app.render_camera(true), app.right.camera);
+    }
+
+    #[test]
+    fn a_gliding_layout_keeps_its_scene_within_the_zoom_band_and_inside_its_area() {
+        let (mut app, _term) = drawn(App::new_layout(chip(), None), 160, 50);
+        app.set_smooth_camera(true);
+        let queried = app.left.scene_gen;
+        // 1.25² is inside the band: two zooms glide on one scene.
+        press(&mut app, '+');
+        press(&mut app, '+');
+        let mut gens = vec![];
+        while app.pane_animating(false) {
+            app.advance_camera(FRAME);
+            gens.push(app.left.scene_gen);
+        }
+        let (gliding, last) = gens.split_at(gens.len() - 1);
+        assert!(gliding.iter().all(|&g| g == queried));
+        assert_ne!(last[0], queried, "the settled zoom is queried");
+        // 1.25⁴ is past it: the glide queries again on the way.
+        let settled = app.left.scene_gen;
+        for _ in 0..4 {
+            press(&mut app, '+');
+        }
+        let mut gens = vec![];
+        while app.pane_animating(false) {
+            app.advance_camera(FRAME);
+            gens.push(app.left.scene_gen);
+        }
+        assert!(gens[..gens.len() - 1].iter().any(|&g| g != settled));
+        assert!(queried_exactly(&app));
+    }
+
+    #[test]
+    fn every_snap_queries_the_layout_at_the_zoom_it_is_drawn_at() {
+        let (mut app, mut term) = drawn(split(), 160, 50);
+        app.set_smooth_camera(true);
+        glide_layout(&mut app);
+        app.set_smooth_camera(false);
+        assert!(queried_exactly(&app), "turning the glide off");
+        app.set_smooth_camera(true);
+
+        glide_layout(&mut app);
+        term.backend_mut().resize(150, 45);
+        term.draw(|f| app.render(f)).unwrap();
+        assert!(queried_exactly(&app), "a resize");
+
+        glide_layout(&mut app);
+        app.reload(Ok(rtl("01_counter.v")));
+        assert!(queried_exactly(&app), "a reload");
+
+        glide_layout(&mut app);
+        app.set_view(ViewMode::Layout);
+        assert!(queried_exactly(&app), "another view");
+
+        // Another level.
+        let design = rtl("02_alu_hier.v");
+        let phys = chip();
+        let xprobe = CrossProbeMap::build(&design, design.primary_top().unwrap(), &phys);
+        let (mut app, _term) = drawn(App::new_layout(phys, Some((design, xprobe))), 160, 50);
+        app.set_smooth_camera(true);
+        let child = (app.hierarchy().into_iter())
+            .find(|p| {
+                p.len() == 1 && app.rtl().module(app.module_at(p)).kind == ModuleKind::UserModule
+            })
+            .unwrap();
+        glide_layout(&mut app);
+        app.goto(HierarchyPath(child), None);
+        assert!(queried_exactly(&app), "a drill down");
+        glide_layout(&mut app);
+        app.go_up();
+        assert!(queried_exactly(&app), "going up");
+
+        // The first fit shows at once; a later one glides.
+        let mut app = App::new_layout(chip(), None);
+        app.set_smooth_camera(true);
+        let (mut app, _term) = drawn(app, 160, 50);
+        assert!(app.left.fitted && queried_exactly(&app));
+        press(&mut app, '+');
+        while app.advance_camera(FRAME) {}
+        assert!(press(&mut app, 'f'));
+        assert!(app.camera_animating(), "f glides");
+    }
+
+    #[test]
+    fn frames_mark_gliding_panes_and_the_optical_die_on_pixel_surfaces() {
+        let (mut app, mut term) = drawn(split(), 160, 50);
+        let (left, right) = (Rc::default(), Rc::default());
+        app.left.surface = Box::new(Frames(SurfaceKind::HalfBlock, Rc::clone(&left)));
+        app.right.surface = Box::new(Frames(SurfaceKind::HalfBlock, Rc::clone(&right)));
+        let mut draw = |app: &mut App| {
+            term.draw(|f| app.render(f)).unwrap();
+            let last = |frames: &Rc<RefCell<Vec<FrameContext>>>| {
+                let ctx = *frames.borrow().last().unwrap();
+                (ctx.interactive, ctx.die_view)
+            };
+            (last(&left), last(&right))
+        };
+        assert_eq!(
+            draw(&mut app),
+            ((false, false), (false, false)),
+            "no die map"
+        );
+        add_die_map(&mut app);
+        assert_eq!(draw(&mut app), ((false, false), (false, true)));
+
+        app.set_smooth_camera(true);
+        app.set_focus(Focus::RightCanvas);
+        press(&mut app, '+');
+        assert_eq!(draw(&mut app), ((false, false), (true, true)));
+        app.set_focus(Focus::Canvas);
+        press(&mut app, 'l');
+        assert_eq!(draw(&mut app), ((true, false), (true, true)));
+        while app.advance_camera(FRAME) {}
+        assert_eq!(draw(&mut app), ((false, false), (false, true)));
+
+        for (kind, optical) in [
+            (SurfaceKind::Box, false),
+            (SurfaceKind::Braille, false),
+            (SurfaceKind::Kitty, true),
+            (SurfaceKind::Sixel, true),
+            (SurfaceKind::HalfBlock, true),
+        ] {
+            app.right.surface = Box::new(Frames(kind, Rc::clone(&right)));
+            assert_eq!(draw(&mut app).1, (false, optical), "{kind:?}");
+        }
     }
 
     #[test]

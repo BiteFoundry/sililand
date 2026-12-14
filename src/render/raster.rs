@@ -10,9 +10,10 @@ use tiny_skia::{
 use super::FrameContext;
 use super::box_tui::Tone;
 use super::geom::{gate_outline, lead_ins, marker_outline};
-use super::pixel::BACKGROUND;
+use super::pixel::{BACKGROUND, TRACE_ALPHA, die_dots, die_mix, faded, item_style};
 use crate::ir::{DesignRef, GateKind};
-use crate::scene::{Anchor, Camera, Point, Primitive, Rgba, Scene};
+use crate::phys::DieMap;
+use crate::scene::{Anchor, Camera, LayerId, Point, Primitive, Rgba, Scene};
 
 /// Renders the items visible through `camera` on a canvas of `area`'s size
 /// in cells, `font_size` = (width, height) pixels per cell. Labels take one
@@ -48,20 +49,33 @@ pub fn rasterize_scene_with_context(
     highlight: Option<DesignRef>,
     area: Rect,
     font_size: (u16, u16),
-    _ctx: FrameContext,
+    ctx: FrameContext,
 ) -> DynamicImage {
-    let mut visible = Vec::new();
-    rasterize_scene_with_visible(scene, camera, highlight, area, font_size, &mut visible)
+    rasterize_scene_with_visible(
+        scene,
+        camera,
+        highlight,
+        area,
+        font_size,
+        ctx,
+        &mut Vec::new(),
+    )
 }
 
-/// [`rasterize_scene`] with `visible` as scratch space for the visible item
-/// list, so a surface can keep it from frame to frame.
+/// [`rasterize_scene_with_context`] with `visible` as scratch space for the
+/// visible item list, so a surface can keep it from frame to frame.
+///
+/// Physical filled shapes under 2 px across drop their outline, fading it
+/// back in up to 6 px; a thin one whose fill would round away leaves a
+/// one-pixel trace instead. Schematic buses, wires and gate outlines thicken
+/// with the zoom above 1 and thin below it.
 pub(super) fn rasterize_scene_with_visible(
     scene: &Scene,
     camera: &Camera,
     highlight: Option<DesignRef>,
     area: Rect,
     font_size: (u16, u16),
+    ctx: FrameContext,
     visible: &mut Vec<(i32, usize)>,
 ) -> DynamicImage {
     let (fw, fh) = (f64::from(font_size.0), f64::from(font_size.1));
@@ -77,12 +91,34 @@ pub(super) fn rasterize_scene_with_visible(
         fh,
         line: (fh / 14.0).max(1.0) as f32,
     };
+    let die_mix = die_mix(scene, camera, area, ctx);
+    if let Some(die) = scene.die_map.as_deref().filter(|_| die_mix > 0.0) {
+        r.die(die, die_mix);
+    }
+    let zoom = camera.zoom as f32;
+    let zoom_scale = zoom.sqrt().clamp(0.55, 2.2);
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     let layers = scene.visible_items_into(view, visible);
     for &(_, idx) in visible.iter() {
         let item = &scene.items[idx];
-        let layer_op = layers.opacity(item.layer);
-        let tone = Tone::of(item.design_ref, highlight);
+        let (tone, layer_op) = item_style(item, highlight, layers.opacity(item.layer), die_mix);
+        let cad = item.layer.is_physical() && tone != Tone::Bright;
+        // How much of a filled physical shape's outline shows at `short` px
+        // across: none under 2, fading in up to 6.
+        let outline = |filled: bool, short: f32| {
+            if cad && filled {
+                ((short - 2.0) / 4.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        // The fill colour of a live shape, at least [`TRACE_ALPHA`], for a trace.
+        let trace = |fill: Rgba, c: Rgba| {
+            (fill.a > 0 && layer_op > 0).then_some(Rgba {
+                a: c.a.max(TRACE_ALPHA),
+                ..c
+            })
+        };
         match &item.primitive {
             Primitive::Rect {
                 min,
@@ -93,15 +129,31 @@ pub(super) fn rasterize_scene_with_visible(
             } => {
                 let (p, q) = (r.px(*min), r.px(*max));
                 let (a, b) = ((p.0.min(q.0), p.1.min(q.1)), (p.0.max(q.0), p.1.max(q.1)));
+                let (w, h) = (b.0 - a.0, b.1 - a.1);
+                let k = outline(fill.is_some(), w.min(h));
                 if let Some(fill) = fill {
                     let c = tone.fill_rgba(fill.with_opacity(layer_op));
-                    r.blend_box(a.0, a.1, b.0, b.1, c);
+                    match trace(*fill, c).filter(|_| k == 0.0 && w.min(h) < 1.0) {
+                        // Along the centreline of the long side, in place of
+                        // a fill that would round away.
+                        Some(t) if w >= h => {
+                            let y = (a.1 + b.1) / 2.0;
+                            r.blend_box(a.0, y - 0.5, b.0, y + 0.5, t);
+                        }
+                        Some(t) => {
+                            let x = (a.0 + b.0) / 2.0;
+                            r.blend_box(x - 0.5, a.1, x + 0.5, b.1, t);
+                        }
+                        None => r.blend_box(a.0, a.1, b.0, b.1, c),
+                    }
                 }
-                let c = tone.rgba(stroke.with_opacity(layer_op));
-                r.outline(a, b, c);
-                let inset = r.line * 3.0;
-                if *double_border && b.0 - a.0 > 2.0 * inset && b.1 - a.1 > 2.0 * inset {
-                    r.outline((a.0 + inset, a.1 + inset), (b.0 - inset, b.1 - inset), c);
+                if k > 0.0 {
+                    let c = faded(tone.rgba(stroke.with_opacity(layer_op)), k);
+                    r.outline(a, b, c);
+                    let inset = r.line * 3.0;
+                    if *double_border && w > 2.0 * inset && h > 2.0 * inset {
+                        r.outline((a.0 + inset, a.1 + inset), (b.0 - inset, b.1 - inset), c);
+                    }
                 }
             }
             Primitive::Polygon {
@@ -111,10 +163,23 @@ pub(super) fn rasterize_scene_with_visible(
             } => {
                 if points.len() >= 2 {
                     let p = path(points.iter().map(|&pt| r.px(pt)), true);
+                    let short = p.as_ref().map_or(0.0, |p| {
+                        let b = p.bounds();
+                        b.width().min(b.height())
+                    });
+                    let k = outline(fill.is_some(), short);
                     if let Some(fill) = fill {
-                        r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
+                        let c = tone.fill_rgba(fill.with_opacity(layer_op));
+                        match trace(*fill, c).filter(|_| k == 0.0 && r.ribbon_width(points) < 1.0) {
+                            // Along the polygon's own path, bends included.
+                            Some(t) => r.stroke(&p, HAIRLINE, t),
+                            None => r.fill(&p, c),
+                        }
                     }
-                    r.stroke(&p, HAIRLINE, tone.rgba(stroke.with_opacity(layer_op)));
+                    if k > 0.0 {
+                        let c = faded(tone.rgba(stroke.with_opacity(layer_op)), k);
+                        r.stroke(&p, HAIRLINE, c);
+                    }
                 }
             }
             Primitive::Polyline {
@@ -122,7 +187,20 @@ pub(super) fn rasterize_scene_with_visible(
                 is_bus,
                 stroke,
             } => {
-                let width = if *is_bus { r.line * 2.5 } else { HAIRLINE };
+                // Only the schematic's own lines follow the zoom; equal to
+                // the fixed widths at zoom 1.
+                let schematic = matches!(item.layer, LayerId::BUSES | LayerId::WIRES);
+                let width = match (*is_bus, schematic) {
+                    (true, true) => r.line * 2.5 * zoom_scale,
+                    (true, false) => r.line * 2.5,
+                    // From a one-pixel line at zoom 1 to the zoomed width
+                    // by zoom 2.5.
+                    (false, true) if zoom > 1.0 => {
+                        let target = (r.line * 0.85 * zoom_scale).max(1.0);
+                        1.0 + (target - 1.0) * ((zoom - 1.0) / 1.5).min(1.0)
+                    }
+                    (false, _) => HAIRLINE,
+                };
                 let p = path(points.iter().map(|&p| r.px(p)), false);
                 r.stroke(&p, width, tone.rgba(stroke.with_opacity(layer_op)));
             }
@@ -150,7 +228,7 @@ pub(super) fn rasterize_scene_with_visible(
                     if let (0, Some(fill)) = (i, sym.fill) {
                         r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
                     }
-                    r.stroke(&p, r.line * 1.5, stroke);
+                    r.stroke(&p, (r.line * 1.5 * zoom_scale).max(1.0), stroke);
                 }
                 for (a, b) in lead_ins(
                     &outline,
@@ -200,8 +278,40 @@ const CAP: f32 = std::f32::consts::FRAC_PI_8;
 
 impl Raster<'_> {
     fn px(&self, p: Point) -> (f32, f32) {
+        let (x, y) = self.px64(p);
+        (x as f32, y as f32)
+    }
+
+    fn px64(&self, p: Point) -> (f64, f64) {
         let (x, y) = self.camera.world_to_screen(p);
-        ((x * self.fw) as f32, (y * self.fh) as f32)
+        (x * self.fw, y * self.fh)
+    }
+
+    /// Twice the area over the perimeter of the closed polygon `points`, in
+    /// pixels: the width of a thin ribbon, however it bends.
+    fn ribbon_width(&self, points: &[Point]) -> f32 {
+        let (mut area, mut perimeter) = (0.0, 0.0);
+        let mut prev = self.px64(points[points.len() - 1]);
+        for &pt in points {
+            let q = self.px64(pt);
+            area += prev.0 * q.1 - q.0 * prev.1;
+            perimeter += (q.0 - prev.0).hypot(q.1 - prev.1);
+            prev = q;
+        }
+        (area.abs() / perimeter) as f32
+    }
+
+    /// Blends the optical die view `mix` of the way over the background.
+    fn die(&mut self, die: &DieMap, mix: f32) {
+        let (x0, y0) = self.px64(Point::new(die.bounds.min_x, die.bounds.min_y));
+        let (x1, y1) = self.px64(Point::new(die.bounds.max_x, die.bounds.max_y));
+        let w = self.pixmap.width() as i32;
+        let bounds = (w, self.pixmap.height() as i32);
+        let k = (mix * 255.0 + 0.5) as u32;
+        let px = self.pixmap.data_mut().as_chunks_mut::<4>().0;
+        die_dots(die, (x0, y0, x1, y1), bounds, |x, y, c| {
+            blend(&mut px[(y * w + x) as usize], c, k);
+        });
     }
 
     fn stroke(&mut self, path: &Option<Path>, width: f32, c: Rgba) {
