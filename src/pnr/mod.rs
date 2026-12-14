@@ -1,6 +1,7 @@
 //! Built-in lightweight mini Place & Route engine and Scene builder.
 
 pub mod cell_lib;
+pub mod def_export;
 pub mod floorplan;
 pub mod netlist;
 pub mod place;
@@ -14,6 +15,7 @@ use smol_str::SmolStr;
 use crate::ir::{Design, DesignRef, ModuleId, NetId, PortDir};
 use crate::scene::Rgba;
 
+pub use self::def_export::{export_def, to_physical_layout};
 pub use self::scene::frame_to_scene;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
