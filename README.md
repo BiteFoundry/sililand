@@ -8,6 +8,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse and graphics lifecycle cleanup), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
+- **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
 - **High-Speed Physical Layout Viewer (`GDSII` / `DEF` / `LEF`)**: Pure-Rust streaming GDSII reader (`.gds`, `.gds2`, `.gdsii`) and zero-copy LEF/DEF parser (all 8 orientations), lazy hierarchical `SREF`/`AREF` traversal with per-layer `FlatBvh` spatial index and LOD, built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom TOML `--layer-map`, layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
 - **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout` and `Schematic | P&R` views (`v`) with shared selection, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
@@ -78,10 +79,12 @@ All commands below work directly with the bundled `fixtures/` directory:
 sililand fixtures/verilog/04_rv32i_mini/
 sililand schematic fixtures/verilog/03_uart_multi/ -I fixtures/verilog/03_uart_multi/inc -D BAUD_DIV=16 --watch
 
-# 2. Yosys JSON or Synopsys DC/FC gate-level netlist with Liberty (`.lib`) standard cells
+# 2. Yosys JSON or Synopsys DC/FC gate-level netlist with Liberty (`.lib`) & STA (`--timing`/`--sdc`/`--sdf`)
 sililand fixtures/yosys/01_alu_gates.json --surface braille
-sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib
-sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib --show-pg -o alu_syn_pg.svg
+sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --timing fixtures/synopsys/alu_timing.rpt --sdc fixtures/synopsys/alu.sdc --sdf fixtures/synopsys/alu.sdf
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --timing fixtures/synopsys/alu_timing.rpt --sdc fixtures/synopsys/alu.sdc -o alu_sta.svg
 
 # 3. Built-in mini P&R with live placement & 3-layer A* routing animation
 sililand pnr fixtures/verilog/02_alu_hier.v --animate --seed 42
@@ -106,7 +109,7 @@ sililand export fixtures/verilog/02_alu_hier.v --mode pnr -o alu_pnr.def
 sililand export fixtures/layout/sample_chip.gds --layers met1,via -o chip_m1.svg
 ```
 
-Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch` on a GDSII/DEF file, `--layers`/`--lef`/`--layer-map` on RTL export, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file.
+Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF file, `--layers`/`--lef`/`--layer-map` on RTL export, `--timing`/`--sdc`/`--sdf`/`--show-pg` on `export --mode pnr`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf` auxiliary files.
 
 ### Background Flow Runner (`sililand flow`)
 
@@ -176,6 +179,9 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `g` | Cycle render surface (`Box`, `Braille`, `HalfBlock`, `Kitty`, `Sixel`) |
 | `m` | Toggle Braille minimap |
 | `P` | Schematic: toggle PG pins |
+| `t` | Schematic/Layout: toggle timing path overlay (P&R: congestion heatmap) |
+| `{` / `}` | STA: previous / next timing path |
+| `x` | STA: toggle SDC clock domain overlay |
 | `e` | Save current view as `<module>.svg` |
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |

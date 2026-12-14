@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -439,6 +439,7 @@ fn first_word(s: &str) -> &str {
 
 /// Reads and parses a timing report file from disk.
 pub fn load_timing(path: &Path) -> Result<TimingReport> {
-    let src = std::fs::read_to_string(path)?;
+    let src = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read timing report {}", path.display()))?;
     parse_timing(&src, &path.display().to_string())
 }

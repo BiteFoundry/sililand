@@ -653,3 +653,112 @@ fn liberty_and_show_pg_refusal_matrix_and_export_roundtrips() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+const ALU_TIMING: &str = "fixtures/synopsys/alu_timing.rpt";
+const ALU_SDC: &str = "fixtures/synopsys/alu.sdc";
+const ALU_SDF: &str = "fixtures/synopsys/alu.sdf";
+
+#[test]
+fn sta_flags_help_counts_and_placement() {
+    for (args, expected) in [
+        (&["--help"][..], 1usize),
+        (&["schematic", "--help"], 1),
+        (&["layout", "--help"], 1),
+        (&["export", "--help"], 1),
+        (&["pnr", "--help"], 0),
+        (&["flow", "--help"], 0),
+    ] {
+        let out = sililand(args, None);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let help = String::from_utf8_lossy(&out.stdout);
+        for flag in ["--timing ", "--sdc ", "--sdf "] {
+            let count = help
+                .lines()
+                .filter(|l| l.trim_start().starts_with(flag))
+                .count();
+            assert_eq!(count, expected, "{args:?} {flag}: {help}");
+        }
+    }
+
+    reaches_the_viewer(&["--timing", ALU_TIMING, "--lib", MINI_LIB, ALU_VG], None);
+    reaches_the_viewer(
+        &[
+            "schematic",
+            "--timing",
+            ALU_TIMING,
+            "--sdc",
+            ALU_SDC,
+            "--sdf",
+            ALU_SDF,
+            "--lib",
+            MINI_LIB,
+            ALU_VG,
+        ],
+        None,
+    );
+    reaches_the_viewer(
+        &[
+            "layout", DEF, "--lef", LEF, "--rtl", ALU_VG, "--lib", MINI_LIB, "--timing",
+            ALU_TIMING, "--sdc", ALU_SDC, "--sdf", ALU_SDF,
+        ],
+        None,
+    );
+    reaches_the_viewer(&["layout", DEF, "--lef", LEF, "--timing", ALU_TIMING], None);
+}
+
+#[test]
+fn sta_export_refuses_pnr_mode_and_invalid_inputs_before_writing() {
+    let dir = tmp("s2_cli");
+
+    for (flag, file, name) in [
+        ("--timing", ALU_TIMING, "pnr_timing"),
+        ("--sdc", ALU_SDC, "pnr_sdc"),
+        ("--sdf", ALU_SDF, "pnr_sdf"),
+    ] {
+        // `--mode pnr` SVG refusal leaves new file absent and existing file untouched.
+        let err = export_refused(&[ALU_VG, "--mode", "pnr", flag, file], &dir, name);
+        assert!(err.contains(flag) && err.contains("--mode pnr"), "{err}");
+
+        // `--mode pnr` DEF / .DEF refusal gives the DEF explanation and preserves existing file.
+        for ext in ["def", "DEF"] {
+            let kept = dir.join(format!("{name}_kept.{ext}"));
+            let missing = dir.join(format!("{name}_new.{ext}"));
+            fs::write(&kept, "KEEP_DEF").unwrap();
+            for out_path in [&missing, &kept] {
+                let err = refused(
+                    &[
+                        "export",
+                        ALU_VG,
+                        "--mode",
+                        "pnr",
+                        flag,
+                        file,
+                        "-o",
+                        s(out_path),
+                    ],
+                    None,
+                );
+                assert!(
+                    err.contains(flag) && err.contains("DEF output (-o *.def)"),
+                    "{err}"
+                );
+            }
+            assert!(!missing.exists());
+            assert_eq!(fs::read_to_string(&kept).unwrap(), "KEEP_DEF");
+        }
+    }
+
+    // Invalid STA files fail cleanly without touching existing `-o` output.
+    let err = export_refused(&[ALU_VG, "--timing", ALU], &dir, "bad_timing");
+    assert!(err.contains("no complete timing paths"), "{err}");
+    let err = export_refused(&[ALU_VG, "--sdc", ALU], &dir, "bad_sdc");
+    assert!(err.contains("no supported SDC constraints"), "{err}");
+    let err = export_refused(&[ALU_VG, "--sdf", ALU], &dir, "bad_sdf");
+    assert!(err.contains("DELAYFILE"), "{err}");
+
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
-use sililand::ir::Design;
+use sililand::ir::{Design, HierarchyPath};
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
@@ -17,6 +17,10 @@ use sililand::phys::{
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
 use sililand::schematic;
+use sililand::sta::{
+    StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic, apply_timing_to_layout,
+    apply_timing_to_schematic,
+};
 use sililand::tui::{self, LoadConfig, ViewerOptions, parse_define};
 
 #[derive(Debug, Parser)]
@@ -51,6 +55,9 @@ struct ViewArgs {
     /// Show standard-cell power/ground (pg_pin) pins and wires in Schematic view
     #[arg(long)]
     show_pg: bool,
+
+    #[command(flatten)]
+    sta: StaArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -85,6 +92,8 @@ enum Command {
         /// Show standard-cell power/ground (pg_pin) pins and wires in Schematic view
         #[arg(long)]
         show_pg: bool,
+        #[command(flatten)]
+        sta: StaArgs,
     },
 }
 
@@ -103,6 +112,9 @@ struct LayoutArgs {
 
     #[command(flatten)]
     pdk: PdkArgs,
+
+    #[command(flatten)]
+    sta: StaArgs,
 
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
@@ -197,6 +209,42 @@ impl RtlArgs {
             yosys: self.yosys,
             lib: self.lib.clone(),
         })
+    }
+}
+
+/// Static Timing Analysis inputs (`--timing`, `--sdc`, `--sdf`) overlaid on
+/// schematics and physical layouts.
+#[derive(Debug, Clone, Default, Args)]
+struct StaArgs {
+    /// PrimeTime / DC / ICC2 `report_timing` or OpenSTA `report_checks -format full` file
+    #[arg(long, value_name = "FILE")]
+    timing: Option<PathBuf>,
+
+    /// Static SDC constraints file (`create_clock`, I/O delays, exceptions)
+    #[arg(long, value_name = "FILE")]
+    sdc: Option<PathBuf>,
+
+    /// IEEE 1497 SDF delay annotation file
+    #[arg(long, value_name = "FILE")]
+    sdf: Option<PathBuf>,
+}
+
+impl StaArgs {
+    fn given(&self) -> [(&'static str, bool); 3] {
+        [
+            ("--timing", self.timing.is_some()),
+            ("--sdc", self.sdc.is_some()),
+            ("--sdf", self.sdf.is_some()),
+        ]
+    }
+
+    fn load(&self) -> Result<Option<StaBundle>> {
+        let bundle = StaBundle::load(
+            self.timing.as_deref(),
+            self.sdc.as_deref(),
+            self.sdf.as_deref(),
+        )?;
+        Ok((!bundle.is_empty()).then_some(bundle))
     }
 }
 
@@ -304,6 +352,7 @@ fn main() -> Result<()> {
             pdk,
             layers,
             show_pg,
+            sta,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             let layout = layout_file(&load);
@@ -328,29 +377,72 @@ fn main() -> Result<()> {
                         ],
                         "to Verilog or Yosys JSON input, only to a GDSII/DEF layout",
                     )?;
-                    if matches!(mode, ModeArg::Pnr) && show_pg {
-                        reject([("--show-pg", true)], "with --mode pnr")?;
-                    }
                     if def_out && !matches!(mode, ModeArg::Pnr) {
                         bail!("exporting to .def requires --mode pnr");
+                    }
+                    if matches!(mode, ModeArg::Pnr) {
+                        if def_out {
+                            reject(sta.given(), "to DEF output (-o *.def)")?;
+                        } else {
+                            reject(sta.given(), "with --mode pnr")?;
+                        }
+                        if show_pg {
+                            reject([("--show-pg", true)], "with --mode pnr")?;
+                        }
                     }
                 }
             }
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
+                let sta_bundle = sta.load()?;
                 let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
-                (phys.export_scene(filter)?, String::new())
+                let mut scene = phys.export_scene(filter)?;
+                if let Some(sta) = &sta_bundle {
+                    if let Some(sdc) = &sta.sdc {
+                        apply_clocks_to_layout(&mut scene, &phys, None, sdc, true);
+                    }
+                    if sta.timing.is_some() || sta.sdf.is_some() {
+                        apply_timing_to_layout(
+                            &mut scene,
+                            &phys,
+                            None,
+                            sta.timing.as_ref(),
+                            0,
+                            sta.sdf.as_ref(),
+                            true,
+                        );
+                    }
+                }
+                (scene, String::new())
             } else {
+                let sta_bundle = sta.load()?;
                 let design = load_design(&load)?;
                 let top = design
                     .primary_top()
                     .context("the design has no module to export")?;
                 match mode {
-                    ModeArg::Schematic => (
-                        schematic::layout_module_with_pg(&design, top, show_pg),
-                        String::new(),
-                    ),
+                    ModeArg::Schematic => {
+                        let mut scene = schematic::layout_module_with_pg(&design, top, show_pg);
+                        if let Some(sta) = &sta_bundle {
+                            if let Some(sdc) = &sta.sdc {
+                                apply_clocks_to_schematic(&mut scene, &design, top, sdc, true);
+                            }
+                            if sta.timing.is_some() || sta.sdf.is_some() {
+                                apply_timing_to_schematic(
+                                    &mut scene,
+                                    &design,
+                                    top,
+                                    &HierarchyPath::default(),
+                                    sta.timing.as_ref(),
+                                    0,
+                                    sta.sdf.as_ref(),
+                                    true,
+                                );
+                            }
+                        }
+                        (scene, String::new())
+                    }
                     ModeArg::Pnr => {
                         let cfg = PnrConfig {
                             seed,
@@ -422,9 +514,19 @@ fn open(view: ViewArgs) -> Result<()> {
                 .chain([("--show-pg", view.show_pg), ("--watch", view.watch)]),
             not_verilog(file),
         )?;
+        let sta = view.sta.load()?;
         let phys = load_layout(file, &PdkArgs::default(), view.load.top.as_deref(), true)?;
-        return tui::run_layout(phys, None, view.surface);
+        return tui::run_layout_with_options(
+            phys,
+            None,
+            view.surface,
+            ViewerOptions {
+                show_pg: false,
+                sta,
+            },
+        );
     }
+    let sta = view.sta.load()?;
     let design = load_design(&view.load)?;
     tui::run_with_options(
         design,
@@ -433,7 +535,7 @@ fn open(view: ViewArgs) -> Result<()> {
         view.watch,
         ViewerOptions {
             show_pg: view.show_pg,
-            ..ViewerOptions::default()
+            sta,
         },
     )
 }
@@ -444,6 +546,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         rtl,
         top,
         pdk,
+        sta,
         surface,
     } = args;
     if !is_layout(&file) {
@@ -459,6 +562,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         )?;
     }
     let show_pg = rtl.show_pg;
+    let sta = sta.load()?;
     let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
     let rtl = if rtl.rtl.is_empty() {
         None
@@ -470,15 +574,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout_with_options(
-        phys,
-        rtl,
-        surface,
-        ViewerOptions {
-            show_pg,
-            ..ViewerOptions::default()
-        },
-    )
+    tui::run_layout_with_options(phys, rtl, surface, ViewerOptions { show_pg, sta })
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
