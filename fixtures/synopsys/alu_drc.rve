@@ -1,0 +1,39 @@
+// Calibre RVE-compatible ASCII DRC results for alu_top
+// (fixtures/synopsys/alu_icc2.def, DIEAREA (0, 0) (80, 50) um): four rules,
+// one result each, in DEF database units (1000 per um).
+// Hand-written learning fixture for sililand (MIT).
+alu_top 1000
+M1.S.1
+1 1 2 Dec 14 09:30:00 2026
+Metal1 minimum spacing is 0.14 um; these two facing met1 edges are only 0.10 um apart.
+Fix: spread the two wires apart or jog one of them onto a free track.
+e 1 2
+20000 24000 26000 24000
+26000 24100 20000 24100
+M2.W.1
+1 1 2 Dec 14 09:30:00 2026
+Metal2 minimum width is 0.14 um; this met2 sliver is only 0.10 um wide.
+Fix: widen the shape to the rule width or remove the sliver.
+p 1 4
+42000 29000
+46000 29000
+46000 29100
+42000 29100
+VIA1.E.1
+1 1 2 Dec 14 09:30:00 2026
+met1 must enclose via1 by 0.06 um on every side; the uncovered corner is flagged.
+Found inside u_alu (alu_core at 56, 17 um): CN maps its cell coordinates into alu_top.
+p 1 6
+CN alu_core c 1 0 0 1 56000 17000
+2500 3500
+3500 3500
+3500 4500
+3000 4500
+3000 4000
+2500 4000
+POLY.D.1
+1 1 2 Dec 14 09:30:00 2026
+Poly edges in standard-cell row ROW_1 must be at least 0.21 um from the next poly.
+Fix: move one of the two neighbouring cells by a site or swap in a wider filler.
+e 1 1
+14000 37000 18000 37000
