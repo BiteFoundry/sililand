@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use sililand::phys::flow::FlowInput;
+use sililand::phys::{PdkPreset, load_def};
 use sililand::tui::LoadConfig;
 
 const GDS: &str = "fixtures/layout/sample_chip.gds";
 const DEF: &str = "fixtures/layout/alu_sky130.def";
 const LEF: &str = "fixtures/layout/alu_sky130.lef";
 const ALU: &str = "fixtures/verilog/02_alu_hier.v";
+const YOSYS_ALU: &str = "fixtures/yosys/01_alu_gates.json";
 const UART: &str = "fixtures/verilog/03_uart_multi";
 const UART_INC: &str = "fixtures/verilog/03_uart_multi/inc";
 
@@ -414,5 +416,67 @@ fn flow_directory_gives_librelane_the_sources_the_split_view_shows() {
         Some(&bin),
     );
     assert_eq!(config(&run)["DESIGN_NAME"], "alu_top");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn export_def_rejects_non_pnr_or_physical_without_touching_existing_file() {
+    let dir = tmp("export_def_refused");
+    let kept = dir.join("existing.def");
+    let missing = dir.join("new.def");
+    fs::write(&kept, "KEEP_DEF_CONTENTS").unwrap();
+
+    for (args, expected) in [
+        (
+            vec!["export", ALU, "-o", s(&kept)],
+            "exporting to .def requires --mode pnr",
+        ),
+        (
+            vec!["export", ALU, "-o", s(&missing)],
+            "exporting to .def requires --mode pnr",
+        ),
+        (vec!["export", GDS, "-o", s(&kept)], "DEF output (-o *.def)"),
+        (
+            vec!["export", GDS, "--mode", "pnr", "-o", s(&kept)],
+            "--mode pnr",
+        ),
+    ] {
+        let err = refused(&args, None);
+        assert!(err.contains(expected), "{args:?}: {err}");
+    }
+
+    assert!(!missing.exists(), "refused DEF export created a new file");
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "KEEP_DEF_CONTENTS");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn export_pnr_to_def_writes_valid_def_and_roundtrips_through_load_def() {
+    let dir = tmp("export_def_ok");
+    for (input, out_name, expected_design) in [
+        (ALU, "alu_top.def", "alu_top"),
+        (YOSYS_ALU, "alu_gates.DEF", "alu_gates"),
+    ] {
+        let out_path = dir.join(out_name);
+        let out = sililand(
+            &["export", input, "--mode", "pnr", "-o", s(&out_path)],
+            None,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{input}: {stderr}");
+        assert!(
+            stdout.contains(expected_design) && stdout.contains("routed "),
+            "{stdout}"
+        );
+        let def_text = fs::read_to_string(&out_path).unwrap();
+        assert!(def_text.contains("VERSION 5.8 ;"));
+        assert!(def_text.contains("END DESIGN"));
+
+        let loaded = load_def(&out_path, None, PdkPreset::Sky130).unwrap();
+        assert_eq!(loaded.title.as_str(), expected_design);
+        assert!(!loaded.components.is_empty());
+        assert!(!loaded.nets.is_empty());
+    }
     fs::remove_dir_all(&dir).unwrap();
 }

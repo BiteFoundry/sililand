@@ -2,16 +2,16 @@
 
 **Silicon + Land** — a terminal EDA schematic, built-in mini P&R, and physical IC layout (`GDSII` / `DEF` / `LEF`) viewer in pure Rust (`unsafe_code = "forbid"`).
 
-Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand` renders schematics, gate netlists, live place-and-route runs, and 100k+ polygon physical layouts through one layered 2D `Scene` pipeline onto Box-Drawing, Braille, Half-Block, Kitty/Sixel terminal graphics, and layered/plotter SVG.
+Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand` renders schematics, gate netlists, live place-and-route runs, and 100k+ polygon physical layouts through one layered 2D `Scene` pipeline onto Box-Drawing, Braille, Half-Block, Kitty/Sixel terminal graphics, layered/plotter SVG, and DEF 5.8.
 
 ## Features
 
-- **Pure-Rust Verilog / SystemVerilog Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines), Sugiyama hierarchical placement, orthogonal channel routing, bus width notation, drill-down hierarchy, `/` search, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
-- **Multi-Surface Terminal Rendering & SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image`), and deterministic layered SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
-- **Zero-Dependency Mini P&R Studio**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`) and HPWL sparkline HUD.
-- **High-Speed Physical Layout Viewer (`GDSII` / `DEF` / `LEF`)**: Lazy hierarchical `SREF`/`AREF` traversal (`gds21`) with per-cell `rstar` R-tree and LOD, pure-Rust LEF/DEF parser (all 8 orientations), built-in PDK presets (`sky130`, `sg13g2`, `generic`), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
-- **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout` and `Schematic | P&R` views (`v`) with shared selection and off-screen opposite-pane centering (`c`).
-- **Background LibreLane & OpenROAD Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots into the TUI live (`sililand flow`) with `[`/`]` stage stepping and clean process-group teardown on exit.
+- **Pure-Rust Verilog / SystemVerilog Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines), Sugiyama hierarchical placement, orthogonal channel routing, bus width notation, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols (including `NAND`/`NOR`/`XNOR`/`CMP`).
+- **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse and graphics lifecycle cleanup), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
+- **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
+- **High-Speed Physical Layout Viewer (`GDSII` / `DEF` / `LEF`)**: Pure-Rust streaming GDSII reader (`.gds`, `.gds2`, `.gdsii`) and zero-copy LEF/DEF parser (all 8 orientations), lazy hierarchical `SREF`/`AREF` traversal with per-layer `FlatBvh` spatial index and LOD, built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom TOML `--layer-map`, layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
+- **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout` and `Schematic | P&R` views (`v`) with shared selection, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
+- **Background LibreLane & OpenROAD Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots into the TUI live (`sililand flow`, including Verilog directory inputs) with `[`/`]` stage stepping, bounded stage memory with async reload, and clean process-group / Windows job-tree teardown on exit.
 
 ## Previews
 
@@ -76,21 +76,27 @@ sililand fixtures/yosys/01_alu_gates.json --surface braille
 # 3. Built-in mini P&R with live placement & 3-layer A* routing animation
 sililand pnr fixtures/verilog/02_alu_hier.v --animate --seed 42
 
-# 4. Physical GDSII / DEF+LEF layout viewer
+# 4. Physical GDSII (.gds / .gds2 / .gdsii) or DEF+LEF layout viewer
 sililand fixtures/layout/sample_chip.gds
-sililand layout fixtures/layout/alu_sky130.def --lef fixtures/layout/alu_sky130.lef --pdk sky130
+sililand layout fixtures/layout/alu_sky130.def \
+  --lef fixtures/layout/alu_sky130.lef \
+  --pdk sky130 \
+  --layer-map custom_layers.toml
 
 # 5. Unified Split View (Schematic | Physical Layout) with bidirectional cross-probing
 sililand layout fixtures/layout/alu_sky130.def \
   --lef fixtures/layout/alu_sky130.lef \
-  --rtl fixtures/verilog/02_alu_hier.v
+  --rtl fixtures/verilog/02_alu_hier.v --rtl-top alu_top
 
-# 6. Layered & plotter SVG export
+# 6. Layered SVG, Plotter SVG, and Mini P&R DEF 5.8 export
 sililand export fixtures/verilog/04_rv32i_mini --top cpu_core -o rv32i.svg
 sililand export fixtures/yosys/01_alu_gates.json --theme plotter -o alu_plotter.svg
 sililand export fixtures/verilog/02_alu_hier.v --mode pnr -o alu_pnr.svg
+sililand export fixtures/verilog/02_alu_hier.v --mode pnr -o alu_pnr.def
 sililand export fixtures/layout/sample_chip.gds --layers met1,via -o chip_m1.svg
 ```
+
+Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch` on a GDSII/DEF file, `--layers`/`--lef`/`--layer-map` on RTL export, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file.
 
 ### Background Flow Runner (`sililand flow`)
 
@@ -100,17 +106,19 @@ When `librelane` or `openroad` is installed on `PATH`, `sililand flow` runs it i
 # LibreLane from an existing config (unique run tag; never overwrites prior runs)
 sililand flow config.json --lef cells.lef --rtl rtl/*.v --pdk sky130
 
-# LibreLane directly from Verilog sources (auto-opens Split View with cross-probing)
-sililand flow fixtures/verilog/02_alu_hier.v --top alu_top --lef fixtures/layout/alu_sky130.lef
+# LibreLane directly from a Verilog file or directory (auto-opens Split View with cross-probing)
+sililand flow fixtures/verilog/03_uart_multi -I fixtures/verilog/03_uart_multi/inc \
+  --lef cells.lef -- --dockerized --pdk sky130B
 
 # OpenROAD Tcl script (preserves caller working directory; passes $SILILAND_RUN_DIR)
-sililand flow scripts/pnr.tcl --run-dir ./or_run --lef cells.lef --rtl rtl/*.v
+sililand flow scripts/pnr.tcl --run-dir ./or_run --lef cells.lef --rtl rtl/*.v --rtl-top alu_top
 ```
 
 Notes:
-- `--pdk` selects `sililand`'s display layer palette (`sky130`, `sg13g2`, `generic`); LibreLane's PDK, clock, and constraints come from the design config or tool environment.
+- `--pdk` selects `sililand`'s display palette (`sky130` by default, `sg13g2`, `generic`). When explicitly passed to `sililand flow` for LibreLane, `--pdk sky130` also forwards `--pdk sky130A` and `--pdk sg13g2` forwards `--pdk ihp-sg13g2`; when omitted, LibreLane's PDK comes from the design config, trailing `-- <args>`, or environment. Use `--layer-map <file.toml>` to override display colors and GDS/DEF layer mappings.
+- `--rtl`, `-I`, `-D`, `--yosys`, and `--rtl-top` configure the Split view's RTL (in `flow`, Verilog inputs double as the Split view's RTL unless `--rtl` is given; `--top` sets LibreLane's `DESIGN_NAME` for Verilog inputs).
 - `--run-dir` must be a new or empty directory so earlier results are never deleted or mixed into a new run.
-- For OpenROAD Tcl scripts, publish each stage atomically into `$::env(SILILAND_RUN_DIR)` as `floorplan.def`, `place.def`, `cts.def`, `route.def` (or `*.gds`) so `sililand` only loads completed files:
+- For OpenROAD Tcl scripts, publish each stage atomically into `$::env(SILILAND_RUN_DIR)` as `floorplan.def`, `place.def`, `cts.def`, `route.def` (or `*.gds` / `*.gds2` / `*.gdsii`) so `sililand` only loads completed files:
 
 ```tcl
 proc publish_stage {name} {
@@ -127,7 +135,7 @@ publish_stage route
 
 ## Keybindings
 
-Matches the in-app `?` help modal (`src/tui/view.rs::HELP`):
+Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 
 | Key | Action |
 |---|---|
@@ -141,7 +149,7 @@ Matches the in-app `?` help modal (`src/tui/view.rs::HELP`):
 | `Tab`, `Shift+Tab` | Cycle focus (Canvas, Right Canvas, Hierarchy, Layers, Inspector) |
 | `j` / `k` / `Enter` | Move / open in Hierarchy focus |
 | `n` / `N` | Next / previous item |
-| `/` | Search modules, instances, ports, nets |
+| `/` | Search modules, instances, ports, nets (and cells/nets on a layout) |
 | `1`–`9` | Toggle layer visibility |
 | `j` / `k` / `Space` | Move / toggle in Layers focus |
 | `o` / `O` | Layers focus: lower / raise layer opacity |
@@ -160,46 +168,60 @@ Matches the in-app `?` help modal (`src/tui/view.rs::HELP`):
 | `e` | Save current view as `<module>.svg` |
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
+| `z` / `Z` | Undo / redo a view change |
+| `j k PgUp PgDn` | Scroll Inspector focus and the `?` help modal |
 
 ## Benchmarks
 
-Measured on **AMD EPYC 7B12 (8 vCPU)**, **Linux `x86_64`**, **`rustc 1.99.1`**, release profile (`lto = "thin"`, `strip = true`).
+Measured on **AMD Ryzen 9 9950X (16C/32T)**, **Windows `x86_64`**, **`rustc 1.99.1`**, release profile (`lto = "thin"`, `strip = true`).
 
-### Criterion Benchmarks (`cargo bench --bench sililand_bench -- --quick`)
+### Criterion Benchmarks (`cargo bench --locked --bench sililand_bench -- --quick`)
 
 | Benchmark | Median | Notes |
 |---|---:|---|
-| `parse_verilog/rv32i_mini` | 28.83 ms | Multi-file 4-level RV32I RTL (`sv-parser`) |
-| `parse_verilog/alu_gates_yosys` | 48.88 µs | Yosys JSON gate netlist |
-| `schematic_layout/rv32i_cpu_core` | 44.86 µs | Sugiyama layout + orthogonal routing (`cpu_core`) |
-| `schematic_layout/alu_gates` | 30.72 µs | Gate-level schematic layout |
-| `pnr_pipeline/alu_top` | 1.95 ms | Full mini P&R (floorplan + SA place + 3-layer A* route) |
-| `phys_100k/array_query_full` | 280.8 ns | 104k-polygon `AREF` GDSII at fit zoom (1 LOD outline box) |
-| `phys_100k/array_query_zoomed` | 2.56 µs | 104k-polygon `AREF` GDSII zoomed (2 cells/μm, 34 items) |
-| `phys_100k/flat_query_full` | 7.61 ms | 104k-polygon flat 6.6 MiB GDSII at fit zoom (16,000 items) |
-| `phys_100k/flat_query_zoomed` | 2.36 µs | 104k-polygon flat GDSII zoomed (2 cells/μm, 34 items) |
-| `phys_100k/flat_overview` | 7.26 ms | 104k-polygon flat GDSII minimap overview (16,000 items) |
-| `phys_100k/flat_halfblock_120x40` | 5.21 ms | `HalfBlock` render of full flat scene (`120×40` cells) |
-| `phys_100k/flat_raster_480x320` | 57.55 ms | `tiny-skia` rasterization of full flat scene (`480×320` px) |
+| `parse_verilog/rv32i_mini` | 18.19 ms | Multi-file 4-level RV32I RTL (`sv-parser`) |
+| `parse_verilog/alu_gates_yosys` | 41.57 µs | Yosys JSON gate netlist |
+| `parse_verilog/flat_2k_netlist` | 262.07 ms | 2,000-cell flat structural Verilog |
+| `schematic_layout/rv32i_cpu_core` | 16.31 µs | Sugiyama layout + orthogonal routing (`cpu_core`) |
+| `schematic_layout/alu_gates` | 12.11 µs | Gate-level schematic layout |
+| `schematic_layout/fanout_2k` | 2.02 ms | High-fanout 2,000-cell schematic layout |
+| `pnr_pipeline/alu_top` | 495.90 µs | Full mini P&R (floorplan + SA place + 3-layer A* route) |
+| `pnr_pipeline/synth_200_cells` | 26.18 ms | 200-cell synthetic P&R (`place` 17.65 ms, `route` 8.48 ms) |
+| `def_lef_load/repeated_3k_macros` | 890.91 µs | Zero-copy DEF/LEF load with 3,000 repeated macro instances |
+| `phys_100k/load_flat_gds` | 19.84 ms | Pure-Rust streaming load of 104k-polygon 6.6 MiB GDSII |
+| `phys_100k/array_query_full` | 204.79 ns | 104k-polygon `AREF` GDSII at fit zoom (1 LOD outline box) |
+| `phys_100k/array_query_zoomed` | 1.26 µs | 104k-polygon `AREF` GDSII zoomed (2 cells/μm, 34 items) |
+| `phys_100k/flat_query_full` | 537.15 µs | 104k-polygon flat GDSII at fit zoom (`FlatBvh`, 16,000 items) |
+| `phys_100k/flat_query_zoomed` | 1.72 µs | 104k-polygon flat GDSII zoomed (2 cells/μm, 34 items) |
+| `phys_100k/flat_overview` | 540.03 µs | 104k-polygon flat GDSII minimap overview (16,000 items) |
+| `phys_100k/flat_halfblock_120x40` | 690.93 µs | `HalfBlock` render of full flat scene (`120×40` cells) |
+| `phys_100k/flat_raster_480x320` | 4.92 ms | `tiny-skia` rasterization of full flat scene (`480×320` px) |
+| `phys_100k/flat_raster_1800x1008` | 13.82 ms | `tiny-skia` rasterization of full flat scene (`1800×1008` px) |
+| `svg_export_100k/dark` | 72.63 ms | Streaming SVG export of 104k-polygon scene (`write_svg`: 58.48 ms, `plotter`: 54.27 ms) |
 
-### 104,000-Polygon Release Frame & Memory Test (`cargo test --release --test phys_hier_perf -- --nocapture`)
+### 104,000-Polygon Release Frame Test (`cargo test --release --locked --test phys_hier_perf -- --nocapture`)
 
 | 104k-Polygon GDSII Case | Load | Overview | Worst Frame (`120×40` HalfBlock, 23 pan/zoom frames) | Peak `VmHWM` |
 |---|---:|---:|---:|---:|
-| Hierarchical `AREF` (16 KiB `.gds`) | 1.4 ms | 5.92 ms | **7.87 ms** (zoomed: 0.17–0.30 ms) | **8.2 MB** |
-| Flat (6.6 MiB `.gds`) | 101.4 ms | 7.72 ms | **13.65 ms** (target `< 33 ms`) | **41.2 MB** (target `< 250 MB`) |
+| Hierarchical `AREF` (16 KiB `.gds`) | 4.6 ms | 0.91 ms | **1.42 ms** (zoomed: 0.07–0.08 ms) | n/a (Windows; `/proc/self/status` is Linux-only) |
+| Flat (6.6 MiB `.gds`) | 51.5 ms | 0.88 ms | **1.57 ms** (target `< 33 ms`) | n/a (Windows; `/proc/self/status` is Linux-only) |
+
+Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>() == 96 B`.
 
 ## Architecture
 
 ```text
 Verilog/SV (sv-parser) ──┐
 Yosys JSON / --yosys  ───┼──▶ ir::Design ──┬──▶ schematic/ ──┐
-                         │                 └──▶ pnr/       ──┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-GDSII (gds21) / DEF+LEF ─┴──▶ phys/ (R-tree + LOD + flow) ──┘                 └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
-                              └─ CrossProbeMap ◀──▶ DesignRef
+                         │                 └──▶ pnr/ ────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
+GDSII (pure-Rust) /   ───┴──▶ phys/ (FlatBvh + LOD + flow) ──┘                 └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
+DEF+LEF (zero-copy)           ▲  └─ CrossProbeMap ◀──▶ DesignRef
+                              └── pnr::export_def / to_physical_layout
 ```
 
-Single Rust binary crate (`sililand`), `#![forbid(unsafe_code)]`, verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+Rust library + binary crate (`sililand`, 19 integration test targets + 1 Criterion benchmark suite), `unsafe_code = "forbid"`, verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`.
+
+> **Library API note**: `RenderSurface::render` now takes an explicit `FrameContext { scene_gen, obscured }` (replacing `set_scene_generation`/`set_overlay_obscured`), and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`).
 
 ## License
 

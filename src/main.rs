@@ -59,7 +59,7 @@ enum Command {
     Layout(LayoutArgs),
     /// Run LibreLane or OpenROAD in the background and watch each stage's layout live
     Flow(FlowArgs),
-    /// Export the schematic, the P&R layout or a GDSII/DEF layout to SVG
+    /// Export the schematic, the P&R layout (SVG or `.def`) or a GDSII/DEF layout to SVG
     Export {
         #[command(flatten)]
         load: LoadConfig,
@@ -288,21 +288,30 @@ fn main() -> Result<()> {
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             let layout = layout_file(&load);
+            let def_out = output
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("def"));
             match layout {
                 Some(file) => reject(
-                    verilog_options(&load)
-                        .into_iter()
-                        .chain([("--mode pnr", matches!(mode, ModeArg::Pnr))]),
+                    verilog_options(&load).into_iter().chain([
+                        ("--mode pnr", matches!(mode, ModeArg::Pnr)),
+                        ("DEF output (-o *.def)", def_out),
+                    ]),
                     not_verilog(file),
                 )?,
-                None => reject(
-                    [
-                        ("--layers", !layers.is_empty()),
-                        ("--lef", !pdk.lef.is_empty()),
-                        ("--layer-map", pdk.layer_map.is_some()),
-                    ],
-                    "to Verilog or Yosys JSON input, only to a GDSII/DEF layout",
-                )?,
+                None => {
+                    reject(
+                        [
+                            ("--layers", !layers.is_empty()),
+                            ("--lef", !pdk.lef.is_empty()),
+                            ("--layer-map", pdk.layer_map.is_some()),
+                        ],
+                        "to Verilog or Yosys JSON input, only to a GDSII/DEF layout",
+                    )?;
+                    if def_out && !matches!(mode, ModeArg::Pnr) {
+                        bail!("exporting to .def requires --mode pnr");
+                    }
+                }
             }
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
@@ -324,6 +333,21 @@ fn main() -> Result<()> {
                         let (netlist, floorplan, done) = pnr::run_pnr(&design, top, cfg);
                         let r = done.routing.as_ref().expect("the final frame is routed");
                         let routed = format!(", routed {}/{} nets", r.routed_nets, r.total_nets);
+                        if def_out {
+                            let writing = || format!("writing {}", output.display());
+                            let mut out =
+                                BufWriter::new(File::create(&output).with_context(writing)?);
+                            out.write_all(pnr::export_def(&netlist, &floorplan, &done).as_bytes())
+                                .with_context(writing)?;
+                            out.flush().with_context(writing)?;
+                            println!(
+                                "Exported {} to {} ({} cells{routed})",
+                                netlist.module_name,
+                                output.display(),
+                                netlist.cells.len()
+                            );
+                            return Ok(());
+                        }
                         (pnr::frame_to_scene(&netlist, &floorplan, &done), routed)
                     }
                 }
