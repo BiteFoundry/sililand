@@ -322,6 +322,17 @@ impl App {
                 Some(depth) => format!(" ─ Depth: {depth}"),
                 None => " ─ Depth: All".to_string(),
             }));
+            if let Some(drc) = &self.layout.drc {
+                let (badge, color) = match (drc.violations.len(), self.layout.drc_visible) {
+                    (0, _) => (" ─ DRC: 0 clean".to_string(), Color::Green),
+                    (n, false) => (format!(" ─ DRC: {n} (off)"), MUTED),
+                    (n, true) => {
+                        let at = self.layout.drc_cursor.map_or(1, |i| i + 1);
+                        (format!(" ─ DRC: {at}/{n}"), Color::Red)
+                    }
+                };
+                spans.push(Span::styled(badge, Style::new().fg(color).bold()));
+            }
         }
         spans.push(Span::raw(format!(
             " ─ Surface: {}",
