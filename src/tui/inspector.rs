@@ -22,8 +22,9 @@ use crate::phys::PhysicalLayout;
 /// Log lines under the flow's stages in the Inspector.
 const INSPECTOR_LOG_LINES: usize = 8;
 
-/// What the Inspector's item lines depend on: selection, level and layout.
-pub(super) type InspectorKey = (Option<DesignRef>, HierarchyPath, u64);
+/// What the Inspector's item lines depend on: selection, level, layout, and
+/// shared analysis overlay generation.
+pub(super) type InspectorKey = (Option<DesignRef>, HierarchyPath, u64, u64);
 
 impl App {
     /// The Inspector in `area`, wrapped to its width and scrolled.
@@ -43,7 +44,12 @@ impl App {
     /// The item lines, made again only for a new selection, level or layout,
     /// then the flow's stages and latest log.
     fn inspector_lines(&mut self) -> Vec<Line<'static>> {
-        let key = (self.selected, self.path.clone(), self.layout.overview_gen);
+        let key = (
+            self.selected,
+            self.path.clone(),
+            self.layout.overview_gen,
+            self.overlay_gen,
+        );
         if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
             // A new item shows from its top.
             self.inspector_scroll.at = 0;

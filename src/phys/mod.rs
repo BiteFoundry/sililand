@@ -383,6 +383,8 @@ pub struct PhysNetMeta {
     pub net_name: SmolStr,
     /// Union of all routed segments for this net in screen-world coordinates (`world_y = -chip_y`).
     pub bbox: Option<Aabb>,
+    /// DEF `( component pin )` connections recorded for this net (`("PIN", name)` for I/O pins).
+    pub pins: Vec<(SmolStr, SmolStr)>,
 }
 
 #[derive(Debug, Clone)]

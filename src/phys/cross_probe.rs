@@ -160,6 +160,11 @@ impl CrossProbeMap {
     pub fn phys_len(&self) -> usize {
         self.phys_count
     }
+
+    /// The schematic port paired with a matched port net, if any.
+    pub fn port_for(&self, net_ref: DesignRef) -> Option<DesignRef> {
+        self.port_of.get(&net_ref).copied()
+    }
 }
 
 /// Names of one module's instances and nets, without escapes.
@@ -205,17 +210,22 @@ impl<'d> Scope<'d> {
             if let Some(&hit) = self.nets.get(name) {
                 return Some(hit);
             }
-            let (base, bit) = name.strip_suffix(close)?.rsplit_once(open)?;
-            if bit.is_empty() || !bit.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            name = base;
+            name = strip_bus_bit(name, (open, close))?;
         }
     }
 }
 
+/// Drops one trailing numeric bus index (`name[0]` -> `name`) using `(open, close)`.
+pub(crate) fn strip_bus_bit(name: &str, (open, close): (char, char)) -> Option<&str> {
+    let (base, bit) = name.strip_suffix(close)?.rsplit_once(open)?;
+    if bit.is_empty() || !bit.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(base)
+}
+
 /// Byte offsets of the dividers in `name` that no backslash escapes.
-fn cuts(name: &str, divider: char) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn cuts(name: &str, divider: char) -> impl Iterator<Item = usize> + '_ {
     let mut escaped = false;
     name.char_indices().filter_map(move |(i, c)| {
         let cut = c == divider && !escaped;
@@ -225,7 +235,7 @@ fn cuts(name: &str, divider: char) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// Name with DEF/Verilog escapes removed (`\\u_alu`, `alu_result\\[0\\]`).
-fn plain(name: &str) -> Cow<'_, str> {
+pub(crate) fn plain(name: &str) -> Cow<'_, str> {
     let trimmed = name.trim();
     if trimmed.contains('\\') {
         Cow::Owned(trimmed.replace('\\', ""))

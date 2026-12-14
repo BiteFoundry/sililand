@@ -602,6 +602,7 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
             id,
             net_name: name.into(),
             bbox: None,
+            pins: Vec::new(),
         });
     }
     let map = CrossProbeMap::build(&design, top_id, &layout);
@@ -754,6 +755,7 @@ fn with_nets(mut layout: PhysicalLayout, names: &[&str]) -> PhysicalLayout {
             id,
             net_name: (*name).into(),
             bbox: None,
+            pins: Vec::new(),
         })
         .collect();
     layout

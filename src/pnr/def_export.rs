@@ -222,6 +222,7 @@ pub fn to_physical_layout(
                 id: id as u32,
                 net_name: name.clone(),
                 bbox,
+                pins: Vec::new(),
             })
             .collect(),
         divider_char: '/',

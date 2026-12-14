@@ -124,6 +124,10 @@ impl LayerId {
     pub const PORTS: LayerId = LayerId(3);
     pub const LABELS: LayerId = LayerId(4);
 
+    // Analysis overlays (disjoint from schematic 0..=4, P&R 10..=18, physical 100+)
+    pub const TIMING_PATH: LayerId = LayerId(5);
+    pub const CLOCK_TREE: LayerId = LayerId(6);
+
     // P&R physical layout layers (disjoint from schematic IDs 0..=4)
     pub const DIE: LayerId = LayerId(10);
     pub const STD_CELLS: LayerId = LayerId(11);
@@ -153,6 +157,10 @@ impl LayerId {
     pub fn is_layout(self) -> bool {
         self.0 >= Self::DIE.0
     }
+
+    pub fn is_overlay(self) -> bool {
+        matches!(self.0, 5 | 6)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +174,28 @@ pub struct Layer {
 }
 
 impl Layer {
+    pub fn timing_path(visible: bool) -> Self {
+        Self {
+            id: LayerId::TIMING_PATH,
+            name: SmolStr::new_static("TimingPath"),
+            z_order: 950,
+            visible,
+            color: Rgba::rgb(255, 85, 85),
+            opacity: 255,
+        }
+    }
+
+    pub fn clock_tree(visible: bool) -> Self {
+        Self {
+            id: LayerId::CLOCK_TREE,
+            name: SmolStr::new_static("ClockTree"),
+            z_order: 900,
+            visible,
+            color: Rgba::rgb(80, 210, 255),
+            opacity: 255,
+        }
+    }
+
     pub fn default_schematic_layers() -> Vec<Layer> {
         vec![
             Layer {
@@ -511,6 +541,17 @@ impl Scene {
 
     pub fn layer_opacity(&self, id: LayerId) -> u8 {
         self.layer(id).map_or(255, |l| l.opacity)
+    }
+
+    /// Maximum `z_order` among non-overlay layers (0 when none exist), used to
+    /// place analysis overlays cleanly above custom high-Z stacks without overflow.
+    pub fn max_base_z(&self) -> i32 {
+        self.layers
+            .iter()
+            .filter(|l| !l.id.is_overlay())
+            .map(|l| l.z_order)
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn toggle_layer(&mut self, index: usize) {

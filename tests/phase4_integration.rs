@@ -312,6 +312,7 @@ fn def_without_lef_opens_cleanly_without_lef_sizes() {
         id: 900,
         net_name: "floating".into(),
         bbox: None,
+        pins: Vec::new(),
     });
     let u_alu = def
         .components

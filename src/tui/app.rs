@@ -7,6 +7,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 use smol_str::SmolStr;
 
+use super::ViewerOptions;
 use super::flow_session::FlowSession;
 use super::input::Drag;
 use super::inspector::InspectorKey;
@@ -53,10 +54,9 @@ pub enum ViewMode {
     Split,
 }
 
-/// A layout query: pane (`true` for the right), zoom bits, cell depth, and
-/// the overview generation, which changes with the layout and with layer
-/// visibility.
-type QueryKey = (bool, u64, Option<usize>, u64);
+/// A layout query: pane (`true` for the right), zoom bits, cell depth,
+/// overview generation, and shared analysis overlay generation.
+type QueryKey = (bool, u64, Option<usize>, u64, u64);
 
 /// One canvas: the main pane, or the right pane of the Split view.
 pub struct PaneState {
@@ -195,6 +195,9 @@ pub struct App {
     pub(super) help_scroll: Scroll,
     /// The Inspector's item lines and what they were made for.
     pub(super) inspector_cache: Option<(InspectorKey, Vec<Line<'static>>)>,
+    /// Generation shared across STA / SPEF / DRC overlays to invalidate layout
+    /// viewport queries and Inspector caches cleanly without separate counters.
+    pub(super) overlay_gen: u64,
 }
 
 impl App {
@@ -301,7 +304,30 @@ impl App {
             inspector_scroll: Scroll::default(),
             help_scroll: Scroll::default(),
             inspector_cache: None,
+            overlay_gen: 0,
         }
+    }
+
+    /// Advances the shared analysis-overlay generation and invalidates the
+    /// cached layout viewport query so both panes and Inspector refresh.
+    pub(super) fn bump_overlay(&mut self) {
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
+        self.layout.last_query = None;
+    }
+
+    /// Applies startup [`ViewerOptions`] identically for CLI and headless tests.
+    pub fn apply_options(&mut self, opts: ViewerOptions) {
+        if opts.show_pg {
+            self.set_show_pg(true);
+        }
+        if let Some(sta) = opts.sta {
+            self.set_sta(sta);
+        }
+    }
+
+    /// Attaches an STA bundle (`--timing` / `--sdc` / `--sdf`) to the viewer.
+    pub fn set_sta(&mut self, _sta: crate::sta::StaBundle) {
+        self.bump_overlay();
     }
 
     /// Gives a pane's scene a new generation after it changed.
@@ -488,6 +514,7 @@ impl App {
             camera.zoom.to_bits(),
             self.layout.max_depth,
             self.layout.overview_gen,
+            self.overlay_gen,
         );
         // The last query still serves while the whole viewport is inside it.
         let inside = |area: Aabb| {

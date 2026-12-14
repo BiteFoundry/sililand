@@ -37,6 +37,7 @@ use crate::phys::{CrossProbeMap, FlowConfig, FlowRun, PhysicalLayout};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
+use crate::sta::StaBundle;
 use crate::verilog::{ParseOptions, parse_verilog_with_lib};
 use crate::yosys;
 
@@ -74,6 +75,8 @@ pub struct LoadConfig {
 pub struct ViewerOptions {
     /// Show standard-cell power/ground (`pg_pin`) pins and wires in Schematic view.
     pub show_pg: bool,
+    /// Optional STA timing report, static SDC constraints, and SDF delays.
+    pub sta: Option<StaBundle>,
 }
 
 impl LoadConfig {
@@ -142,9 +145,7 @@ pub fn run_with_options(
     let surface = resolve_surface(surface, &caps)?;
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
     let mut app = App::with_surface(design, caps, surface);
-    if opts.show_pg {
-        app.set_show_pg(true);
-    }
+    app.apply_options(opts);
     let reloads = watcher.map(|(watcher, events)| {
         let config = config.clone();
         (watcher, spawn_loader(events, move || config.load()))
@@ -182,9 +183,7 @@ pub fn run_layout_with_options(
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     let mut app = App::layout_with_surface(phys, rtl, caps, surface);
-    if opts.show_pg {
-        app.set_show_pg(true);
-    }
+    app.apply_options(opts);
     run_app(app, None)
 }
 
@@ -206,9 +205,7 @@ pub fn run_flow_with_options(
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     let mut app = App::flow_with_surface(run, rtl, caps, surface);
-    if opts.show_pg {
-        app.set_show_pg(true);
-    }
+    app.apply_options(opts);
     run_app(app, None)
 }
 

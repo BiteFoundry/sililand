@@ -805,11 +805,13 @@ fn bounds_of_finds_off_screen_components_and_nets() {
         id: 4,
         net_name: "alu_result".into(),
         bbox: Some(wire),
+        pins: Vec::new(),
     });
     chip.nets.push(PhysNetMeta {
         id: 9,
         net_name: "unrouted".into(),
         bbox: None,
+        pins: Vec::new(),
     });
 
     assert_eq!(chip.bounds_of(DesignRef::PhysicalCell(1), None), Some(far));
@@ -841,6 +843,7 @@ fn component_and_net_lookup_by_dense_and_sparse_ids() {
         id,
         net_name: format!("n{id}").into(),
         bbox: None,
+        pins: Vec::new(),
     };
     let mut chip = layout(vec![PhysCellDef::new("top", vec![], vec![])]);
 

@@ -406,6 +406,7 @@ impl<'l> DefBuilder<'l> {
             id,
             net_name: name.into(),
             bbox: None,
+            pins: Vec::new(),
         });
         id
     }
@@ -642,9 +643,16 @@ impl<'l> DefBuilder<'l> {
                         }
                         last = Some(p);
                     }
-                    // `( component pin )` connection
+                    // `( component pin [ + ... ] )` connection
                     None => {
-                        s.any(|w| w == ")");
+                        let comp = s.next().filter(|&t| t != ")");
+                        let pin = comp.and_then(|_| s.next().filter(|&t| t != ")"));
+                        if let (Some(c), Some(p)) = (comp, pin) {
+                            self.nets[id as usize].pins.push((c.into(), p.into()));
+                            s.any(|w| w == ")");
+                        } else if comp.is_some() {
+                            s.any(|w| w == ")");
+                        }
                     }
                 },
                 via if layer.is_some() => self.via(&mut s, via, r, last)?,

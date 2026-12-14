@@ -433,6 +433,7 @@ fn open(view: ViewArgs) -> Result<()> {
         view.watch,
         ViewerOptions {
             show_pg: view.show_pg,
+            ..ViewerOptions::default()
         },
     )
 }
@@ -469,7 +470,15 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         let xprobe = CrossProbeMap::build(&design, top, &phys);
         Some((design, xprobe))
     };
-    tui::run_layout_with_options(phys, rtl, surface, ViewerOptions { show_pg })
+    tui::run_layout_with_options(
+        phys,
+        rtl,
+        surface,
+        ViewerOptions {
+            show_pg,
+            ..ViewerOptions::default()
+        },
+    )
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
@@ -478,7 +487,15 @@ fn open_flow(args: FlowArgs) -> Result<()> {
     let surface = args.surface;
     let show_pg = args.rtl.show_pg;
     let (config, design) = flow_setup(args)?;
-    tui::run_flow_with_options(config, design, surface, ViewerOptions { show_pg })
+    tui::run_flow_with_options(
+        config,
+        design,
+        surface,
+        ViewerOptions {
+            show_pg,
+            ..ViewerOptions::default()
+        },
+    )
 }
 
 /// The flow's config and the design shown beside it. Verilog inputs, each

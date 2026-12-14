@@ -6,6 +6,7 @@ pub mod pnr;
 pub mod render;
 pub mod scene;
 pub mod schematic;
+pub mod sta;
 pub mod tui;
 pub mod verilog;
 pub mod yosys;
