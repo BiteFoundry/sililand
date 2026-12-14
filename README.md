@@ -6,12 +6,12 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 
 ## Features
 
-- **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
+- **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), interactive combinational **Fanin / Fanout Logic Cone** tracing (`B` / `F`, stopping cleanly at sequential `[FF]` boundaries without bridging power/clock rails), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
 - **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
-- **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout` and `Schematic | P&R` views (`v`) with shared selection, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
+- **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout`, `Schematic | P&R`, and **RTL ↔ Synthesized Gate-Level Compare** (`--compare <GATE>` with `--lib`) views (`v`) with shared selection, 1→N gold multi-cell gate highlights, per-block gate/area breakdown in Inspector, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
 - **Background LibreLane, OpenROAD & Synopsys Tcl Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots (`.def`, `.gds`/`.gds2`/`.gdsii`, `.oas`/`.oasis`) into the TUI live (`sililand flow --tool auto|librelane|openroad|fc_shell|icc2_shell|dc_shell`, including Verilog directory inputs) with `[`/`]` stage stepping, bounded stage memory with async reload, and clean process-group / Windows job-tree teardown on exit.
 
 ## Previews
@@ -79,8 +79,9 @@ All commands below work directly with the bundled `fixtures/` directory:
 sililand fixtures/verilog/04_rv32i_mini/
 sililand schematic fixtures/verilog/03_uart_multi/ -I fixtures/verilog/03_uart_multi/inc -D BAUD_DIV=16 --watch
 
-# 2. Yosys JSON or Synopsys DC/FC gate-level netlist with Liberty (`.lib`) & STA (`--timing`/`--sdc`/`--sdf`)
+# 2. Yosys JSON, Synopsys gate-level netlist (`--lib` / STA), or RTL vs. Gate-Level Compare Split (`--compare`)
 sililand fixtures/yosys/01_alu_gates.json --surface braille
+sililand fixtures/verilog/02_alu_hier.v --compare fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib
 sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
   --timing fixtures/synopsys/alu_timing.rpt --sdc fixtures/synopsys/alu.sdc --sdf fixtures/synopsys/alu.sdf
 sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
@@ -214,8 +215,8 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `o` / `O` | Layers focus: lower / raise layer opacity |
 | `<` / `>` | Layout: less / more GDSII cell depth |
 | `d` | Ruler: click two points in μm (`d` / `Esc` ends) |
-| `c` | Center the other pane on the selection (including off-screen targets) |
-| `v` | Switch Schematic / P&R view, Split, Layout |
+| `c` | Center the other pane on the selection (Compare: union of matched gates / RTL owner) |
+| `v` | Switch Schematic / P&R view, Split, Layout (Compare: `Split` → `Gate` → `RTL` → `Split`) |
 | `Space` | P&R: play / pause, replay at the end |
 | `.` | P&R: pause and step one frame |
 | `[` / `]` | P&R: slower / faster playback |
@@ -224,6 +225,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `t` | P&R: toggle congestion heatmap |
 | `g` | Cycle render surface (`Box`, `Braille`, `HalfBlock`, `Kitty`, `Sixel`) |
 | `m` | Toggle Braille minimap |
+| `B` / `F` | Schematic: toggle fanin / fanout logic cone |
 | `P` | Schematic: toggle PG pins |
 | `t` | Schematic/Layout: toggle timing path overlay (P&R: congestion heatmap) |
 | `{` / `}` | STA: previous / next timing path |
@@ -233,7 +235,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `( / )` | Layout: prev / next DRC violation |
 | `D` | Layout: toggle optical die / CAD view |
 | `T` | Cycle label visibility (`Auto` / `All` / `Off`) |
-| `e` | Save current view as `<module>.svg` |
+| `e` | Save current view as `<module>.svg` (Compare: `<module>.rtl.svg` / `<module>.gate.svg`) |
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
 | `z` / `Z` | Undo / redo a view change |

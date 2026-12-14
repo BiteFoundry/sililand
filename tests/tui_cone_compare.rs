@@ -1,7 +1,6 @@
-//! \`B\` / \`F\` logic cones and the \`--compare\` RTL / Gate Split on screen:
-//! keys, badges, panes, \`v\` and \`c\`, the Inspector, Help, SVG names and the
-//! CLI. The L1.0 cone and compare engines are stubs (empty cones, a map with
-//! no matches), so each test writes the matches it needs into the map.
+//! `B` / `F` logic cones and the `--compare` RTL / Gate Split on screen:
+//! keys, badges, panes, `v` and `c`, the Inspector, Help, SVG names and the
+//! CLI.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -223,19 +222,19 @@ fn b_and_f_flip_each_side_of_the_cone_once_per_press() {
             'B',
             ConeDir::Fanin,
             Some(("[Cone: In]", Color::Cyan)),
-            "Logic cone: Fanin (0 cells, depth 0)",
+            "Logic cone: Fanin (3 cells, depth 2)",
         ),
         (
             'F',
             ConeDir::Both,
             Some(("[Cone: In+Out]", Color::Magenta)),
-            "Logic cone: In 0 / Out 0 cells",
+            "Logic cone: In 3 / Out 2 cells",
         ),
         (
             'B',
             ConeDir::Fanout,
             Some(("[Cone: Out]", Color::Yellow)),
-            "Logic cone: Fanout (0 cells, depth 0)",
+            "Logic cone: Fanout (2 cells, depth 2)",
         ),
         ('F', ConeDir::Off, None, "Logic cone: off"),
     ] {
@@ -352,7 +351,12 @@ fn reload_matches_the_new_rtl_again_and_ends_both_cones() {
     h.draw();
     let cmp = h.app.compare.as_ref().unwrap();
     assert!(cmp.cone.is_none() && !cmp.selected_is_gate);
-    assert!(cmp.map.rtl_to_gate.is_empty(), "the map is built again");
+    let new_u_alu = h.rtl_inst("u_alu");
+    assert_eq!(
+        cmp.map.gate_matches(new_u_alu).len(),
+        11,
+        "reload rebuilds CompareMap from the new RTL (replacing the 1-gate synthetic override)"
+    );
     assert_eq!((h.app.selected, h.app.cone.as_ref()), (None, None));
     assert!(!h.cone_layer(false) && !h.cone_layer(true));
     assert_eq!(h.app.view_mode(), ViewMode::Split);
@@ -448,7 +452,8 @@ fn compare_splits_rtl_and_gate_and_v_cycles_gate_rtl_and_split() {
 fn c_centres_the_other_pane_on_what_the_selection_stands_for_there() {
     let mut h = Harness::compare();
     let (u_alu, u_rf) = (h.rtl_inst("u_alu"), h.rtl_inst("u_rf"));
-    h.click(false, u_rf);
+    let obuf = h.gate_inst("U_OBUF_0");
+    h.click(true, obuf);
     h.press('c');
     assert_eq!(h.app.status, "No match in opposite pane");
 
