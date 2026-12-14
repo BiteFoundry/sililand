@@ -59,6 +59,8 @@ pub struct PhysLabel {
     pub pos: Point,
     pub text: SmolStr,
     pub anchor: Anchor,
+    /// The DEF `+ PORT` named, shared by its copies on each layer the port touches.
+    pub(crate) port_id: Option<u32>,
 }
 
 impl PhysGeom {
@@ -71,6 +73,22 @@ impl PhysGeom {
             pos,
             text: text.into(),
             anchor,
+            port_id: None,
+        }))
+    }
+
+    /// A name of DEF port `port_id`, drawn once however many layers carry a copy.
+    pub(crate) fn port_label(
+        pos: Point,
+        text: impl Into<SmolStr>,
+        anchor: Anchor,
+        port_id: u32,
+    ) -> Self {
+        PhysGeom::Label(Box::new(PhysLabel {
+            pos,
+            text: text.into(),
+            anchor,
+            port_id: Some(port_id),
         }))
     }
 

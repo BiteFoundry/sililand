@@ -298,6 +298,7 @@ fn parse_def(
         net_ids: HashMap::new(),
         vias: HashMap::new(),
         rows: Vec::new(),
+        next_port_id: 0,
     };
     let mut title = SmolStr::new(stem);
     let (mut divider_char, mut bus_bit_chars) = ('/', ('[', ']'));
@@ -551,6 +552,8 @@ struct DefBuilder<'l> {
     /// `ROW`s as (origin, `DO` counts, `STEP`, LEF site size), drawn once
     /// all are read so a row without a site can take the pitch of the others.
     rows: Vec<Row>,
+    /// Id of the next pin port drawn, which its name labels share.
+    next_port_id: u32,
 }
 
 type Row = (Point, (f64, f64), Option<(f64, f64)>, Option<(f64, f64)>);
@@ -774,7 +777,8 @@ impl<'l> DefBuilder<'l> {
         self.port(name, net, &mut shapes, at)
     }
 
-    /// Draws the shapes of one pin port at its placement; an unplaced port draws nothing.
+    /// Draws the shapes of one pin port at its placement, and its name at the
+    /// centre of them all on each layer they use; an unplaced port draws nothing.
     fn port(
         &mut self,
         pin: &str,
@@ -792,11 +796,24 @@ impl<'l> DefBuilder<'l> {
             ..orientation(orient)?.0
         };
         let r = Some(PhysRef::Net(self.net_id(net)));
+        let (mut bbox, mut layers): (Option<Aabb>, Vec<&str>) = (None, Vec::new());
         for (layer, geom) in shapes.drain(..) {
             let geom = placed(geom, xf);
-            let center = geom.bbox().center();
+            let b = geom.bbox();
+            bbox = Some(bbox.map_or(b, |u| u.union(b)));
+            if !layers.contains(&layer) {
+                layers.push(layer);
+            }
             self.push(layer, r, geom);
-            self.push(layer, r, label(pin, center, Anchor::Center));
+        }
+        if let Some(bbox) = bbox {
+            // One name per port: the view draws the copy on the first visible layer.
+            let (id, text) = (self.next_port_id, SmolStr::from(&*unescape_def(pin)));
+            self.next_port_id += 1;
+            for layer in layers {
+                let name = PhysGeom::port_label(bbox.center(), text.clone(), Anchor::Center, id);
+                self.push(layer, r, name);
+            }
         }
         Ok(())
     }
