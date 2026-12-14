@@ -23,6 +23,20 @@ pub fn rasterize_scene(
     area: Rect,
     font_size: (u16, u16),
 ) -> DynamicImage {
+    let mut visible = Vec::new();
+    rasterize_scene_with_visible(scene, camera, highlight, area, font_size, &mut visible)
+}
+
+/// [`rasterize_scene`] with `visible` as scratch space for the visible item
+/// list, so a surface can keep it from frame to frame.
+pub(super) fn rasterize_scene_with_visible(
+    scene: &Scene,
+    camera: &Camera,
+    highlight: Option<DesignRef>,
+    area: Rect,
+    font_size: (u16, u16),
+    visible: &mut Vec<(i32, usize)>,
+) -> DynamicImage {
     let (fw, fh) = (f64::from(font_size.0), f64::from(font_size.1));
     let width = (u32::from(area.width) * u32::from(font_size.0)).max(1);
     let height = (u32::from(area.height) * u32::from(font_size.1)).max(1);
@@ -37,9 +51,8 @@ pub fn rasterize_scene(
         line: (fh / 14.0).max(1.0) as f32,
     };
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
-    let mut visible = Vec::new();
-    let layers = scene.visible_items_into(view, &mut visible);
-    for &(_, idx) in &visible {
+    let layers = scene.visible_items_into(view, visible);
+    for &(_, idx) in visible.iter() {
         let item = &scene.items[idx];
         let layer_op = layers.opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);

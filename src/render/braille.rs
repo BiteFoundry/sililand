@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
 use super::box_tui::rgb;
-use super::pixel::{BACKGROUND, Canvas, Ink, draw_scene, draw_texts};
+use super::pixel::{BACKGROUND, Canvas, Ink, PixelScratch, draw_scene, draw_texts};
 use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
@@ -85,11 +85,11 @@ impl Canvas for Dots {
     }
 }
 
-/// Keeps its dots and visible-item list from frame to frame.
+/// Keeps its dots and drawing buffers from frame to frame.
 #[derive(Debug, Default)]
 pub struct BrailleSurface {
     dots: Dots,
-    visible: Vec<(i32, usize)>,
+    scratch: PixelScratch,
 }
 
 impl RenderSurface for BrailleSurface {
@@ -114,7 +114,7 @@ impl RenderSurface for BrailleSurface {
             area,
             (2.0, 4.0),
             &mut self.dots,
-            &mut self.visible,
+            &mut self.scratch,
         );
         self.dots.flush(area, buf);
         draw_texts(camera, area, buf, &texts);

@@ -55,7 +55,7 @@ pub(super) trait Canvas {
 }
 
 /// Buffers [`Pen::fill`] reuses from one polygon and scanline to the next.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct PenScratch {
     dots: Vec<(f64, f64)>,
     crossings: Vec<f64>,
@@ -66,7 +66,14 @@ pub(super) struct Pen<'a, C> {
     pub camera: &'a Camera,
     pub sx: f64,
     pub sy: f64,
-    pub scratch: PenScratch,
+    pub scratch: &'a mut PenScratch,
+}
+
+/// Buffers a pixel surface keeps from frame to frame for [`draw_scene`].
+#[derive(Debug, Default)]
+pub(super) struct PixelScratch {
+    pub visible: Vec<(i32, usize)>,
+    pub pen: PenScratch,
 }
 
 impl<C: Canvas> Pen<'_, C> {
@@ -308,8 +315,8 @@ pub(super) struct Text<'a> {
 }
 
 /// Draws the visible items of `scene` as dots into `canvas` and returns the
-/// labels and gate texts to overlay with [`draw_texts`]. `visible` is
-/// scratch space for the visible item list.
+/// labels and gate texts to overlay with [`draw_texts`]. `scratch` holds the
+/// visible item list and the fill buffers.
 pub(super) fn draw_scene<'s, C: Canvas>(
     scene: &'s Scene,
     camera: &Camera,
@@ -317,7 +324,7 @@ pub(super) fn draw_scene<'s, C: Canvas>(
     area: Rect,
     (sx, sy): (f64, f64),
     canvas: &mut C,
-    visible: &mut Vec<(i32, usize)>,
+    scratch: &mut PixelScratch,
 ) -> Vec<Text<'s>> {
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     let mut pen = Pen {
@@ -325,11 +332,11 @@ pub(super) fn draw_scene<'s, C: Canvas>(
         camera,
         sx,
         sy,
-        scratch: PenScratch::default(),
+        scratch: &mut scratch.pen,
     };
     let mut texts = Vec::new();
-    let layers = scene.visible_items_into(view, visible);
-    for &(_, idx) in visible.iter() {
+    let layers = scene.visible_items_into(view, &mut scratch.visible);
+    for &(_, idx) in &scratch.visible {
         let item = &scene.items[idx];
         let layer_op = layers.opacity(item.layer);
         let tone = Tone::of(item.design_ref, highlight);
@@ -434,6 +441,8 @@ pub(super) fn draw_texts(camera: &Camera, area: Rect, buf: &mut Buffer, texts: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::ModuleId;
+    use crate::scene::{LayerId, MarkerKind, SceneItem};
 
     struct Grid(Vec<(i32, i32)>);
 
@@ -451,12 +460,13 @@ mod tests {
 
     fn plotted(camera: &Camera, draw: impl FnOnce(&mut Pen<'_, Grid>)) -> Vec<(i32, i32)> {
         let mut grid = Grid(Vec::new());
+        let mut scratch = PenScratch::default();
         draw(&mut Pen {
             canvas: &mut grid,
             camera,
             sx: 2.0,
             sy: 4.0,
-            scratch: PenScratch::default(),
+            scratch: &mut scratch,
         });
         grid.0
     }
@@ -499,5 +509,46 @@ mod tests {
             }
         }
         assert!(total > 1000, "{total} dots");
+    }
+
+    #[test]
+    fn draw_scene_keeps_its_buffers_from_frame_to_frame() {
+        let mut scene = Scene::new(ModuleId(0), "top");
+        scene.push(SceneItem {
+            layer: LayerId::PORTS,
+            design_ref: None,
+            primitive: Primitive::Marker {
+                pos: Point::new(5.0, 3.0),
+                kind: MarkerKind::Via,
+                color: Rgba::rgb(240, 140, 210),
+            },
+        });
+        let mut scratch = PixelScratch::default();
+        let mut frame = || {
+            let mut grid = Grid(Vec::new());
+            let area = Rect::new(0, 0, 20, 6);
+            draw_scene(
+                &scene,
+                &Camera::default(),
+                None,
+                area,
+                (2.0, 4.0),
+                &mut grid,
+                &mut scratch,
+            );
+            let PixelScratch { visible, pen } = &scratch;
+            // The fill ran: both buffers hold an allocation to keep.
+            assert!(!pen.dots.is_empty() && pen.crossings.capacity() > 0);
+            (
+                grid.0,
+                [
+                    visible.as_ptr().addr(),
+                    pen.dots.as_ptr().addr(),
+                    pen.crossings.as_ptr().addr(),
+                ],
+            )
+        };
+        let first = frame();
+        assert_eq!(frame(), first);
     }
 }

@@ -14,7 +14,7 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::protocol::sixel::Sixel;
 
-use super::raster::rasterize_scene;
+use super::raster::rasterize_scene_with_visible;
 use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
@@ -51,6 +51,8 @@ pub struct GfxSurface {
     shown_id: Option<u32>,
     /// Replaced ids whose delete has not yet gone out in an unobscured frame.
     stale_ids: Vec<u32>,
+    /// The rasterizer's visible-item list, kept from frame to frame.
+    visible: Vec<(i32, usize)>,
 }
 
 impl std::fmt::Debug for GfxSurface {
@@ -89,6 +91,7 @@ impl GfxSurface {
             last: None,
             shown_id: None,
             stale_ids: Vec::new(),
+            visible: Vec::new(),
         }
     }
 
@@ -139,7 +142,14 @@ impl RenderSurface for GfxSurface {
             }
             _ => {
                 self.last = None;
-                let image = rasterize_scene(scene, camera, highlight, area, self.font_size);
+                let image = rasterize_scene_with_visible(
+                    scene,
+                    camera,
+                    highlight,
+                    area,
+                    self.font_size,
+                    &mut self.visible,
+                );
                 let size = Size::new(area.width, area.height);
                 let kitty_id = KITTY_IMAGE_ID ^ ((u32::from(area.x) << 16) | u32::from(area.y));
                 let protocol = match self.kind {
@@ -147,7 +157,10 @@ impl RenderSurface for GfxSurface {
                         // An overlay may cover the transmit cell: no shared
                         // memory object nobody would read.
                         let shm = self.shm && !ctx.obscured;
-                        Kitty::new(image, size, kitty_id, self.in_tmux, self.compress, shm)
+                        // Mid-interaction the zlib pass costs more than the
+                        // bytes it saves; the pixels are the same either way.
+                        let compress = self.compress && !ctx.interactive;
+                        Kitty::new(image, size, kitty_id, self.in_tmux, compress, shm)
                             .map(Protocol::Kitty)
                     }
                     _ => Sixel::new(image, size, self.in_tmux).map(Protocol::Sixel),
@@ -213,5 +226,68 @@ impl RenderSurface for GfxSurface {
 impl Drop for GfxSurface {
     fn drop(&mut self) {
         self.clear_graphics();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ModuleId;
+    use crate::scene::{LayerId, Point, Primitive, Rgba, SceneItem};
+
+    /// What one 30×10 frame puts in the canvas's first cell.
+    fn first_cell(
+        kitty: &mut GfxSurface,
+        scene: &Scene,
+        camera: &Camera,
+        ctx: FrameContext,
+    ) -> String {
+        let area = Rect::new(0, 0, 30, 10);
+        let mut buf = Buffer::empty(area);
+        kitty.render(scene, camera, None, area, &mut buf, ctx);
+        buf[(0, 0)].symbol().to_string()
+    }
+
+    #[test]
+    fn kitty_sends_uncompressed_only_while_interactive() {
+        let mut kitty = GfxSurface::new(SurfaceKind::Kitty, &Picker::halfblocks(), false);
+        (kitty.compress, kitty.shm) = (true, false);
+        let mut scene = Scene::new(ModuleId(0), "top");
+        scene.push(SceneItem {
+            layer: LayerId::BLOCKS,
+            design_ref: None,
+            primitive: Primitive::Rect {
+                min: Point::new(2.0, 1.0),
+                max: Point::new(12.0, 5.0),
+                fill: None,
+                stroke: Rgba::rgb(120, 190, 255),
+                double_border: false,
+            },
+        });
+        let (still, mut panned) = (Camera::default(), Camera::default());
+        panned.pan(1.0, 0.0);
+        let moving = FrameContext {
+            scene_gen: 1,
+            obscured: false,
+            interactive: true,
+        };
+        let settled = FrameContext {
+            scene_gen: 1,
+            obscured: false,
+            interactive: false,
+        };
+        let sent = first_cell(&mut kitty, &scene, &still, moving);
+        assert!(
+            sent.contains("a=T") && !sent.contains("o=z,"),
+            "{sent:.120}"
+        );
+        let visible = (kitty.visible.as_ptr(), kitty.visible.capacity());
+        // Settling on the same frame is a cache hit: nothing is sent again.
+        let hit = first_cell(&mut kitty, &scene, &still, settled);
+        assert!(!hit.contains("a=T"), "{hit:.120}");
+        // The next settled miss is compressed again.
+        let sent = first_cell(&mut kitty, &scene, &panned, settled);
+        assert!(sent.contains("a=T") && sent.contains("o=z,"), "{sent:.120}");
+        assert_eq!((kitty.visible.as_ptr(), kitty.visible.capacity()), visible);
     }
 }

@@ -298,15 +298,55 @@ pub(crate) struct FlatBvh {
 
 #[derive(Debug, Clone, Copy)]
 struct BvhNode {
-    bbox: Aabb,
-    /// Largest width or height of an item below, in `f64` as the
-    /// per-shape LOD test computes it.
-    max_extent: f64,
+    /// The items' `f64` bounds rounded outward.
+    bbox: Aabb32,
+    /// Largest width or height of an item below, rounded up from the `f64`
+    /// the per-shape LOD test computes.
+    max_extent: f32,
     /// Leaf: first position in `indices`; inner node: its second child
     /// (the first one follows the node).
     start: u32,
     /// Items in a leaf; 0 for an inner node.
     count: u32,
+}
+
+/// An `f32` box containing the `f64` box it was made from.
+#[derive(Debug, Clone, Copy)]
+struct Aabb32 {
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+impl Aabb32 {
+    fn enclosing(b: Aabb) -> Self {
+        Self {
+            min_x: floor_f32(b.min_x),
+            min_y: floor_f32(b.min_y),
+            max_x: ceil_f32(b.max_x),
+            max_y: ceil_f32(b.max_y),
+        }
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+}
+
+/// The largest `f32` not above `x`.
+fn floor_f32(x: f64) -> f32 {
+    let f = x as f32;
+    if f64::from(f) > x { f.next_down() } else { f }
+}
+
+/// The smallest `f32` not below `x`.
+fn ceil_f32(x: f64) -> f32 {
+    let f = x as f32;
+    if f64::from(f) < x { f.next_up() } else { f }
 }
 
 impl FlatBvh {
@@ -334,8 +374,8 @@ impl FlatBvh {
         }
         let at = self.nodes.len();
         self.nodes.push(BvhNode {
-            bbox,
-            max_extent,
+            bbox: Aabb32::enclosing(bbox),
+            max_extent: ceil_f32(max_extent),
             start: lo as u32,
             count: items.len() as u32,
         });
@@ -371,13 +411,23 @@ impl FlatBvh {
         big: &impl Fn(f64) -> bool,
         item: &mut impl FnMut(u32),
     ) {
+        self.query_node(root, Aabb32::enclosing(view), big, item);
+    }
+
+    fn query_node(
+        &self,
+        root: u32,
+        view: Aabb32,
+        big: &impl Fn(f64) -> bool,
+        item: &mut impl FnMut(u32),
+    ) {
         let n = self.nodes[root as usize];
-        if !n.bbox.intersects(view) || !big(n.max_extent) {
+        if !n.bbox.intersects(view) || !big(f64::from(n.max_extent)) {
             return;
         }
         if n.count == 0 {
-            self.query(root + 1, view, big, item);
-            self.query(n.start, view, big, item);
+            self.query_node(root + 1, view, big, item);
+            self.query_node(n.start, view, big, item);
         } else {
             let run = &self.indices[n.start as usize..][..n.count as usize];
             for &i in run {
@@ -538,5 +588,98 @@ impl Affine2d {
             .fold(Aabb::from_point(corners[0]), |acc, p| {
                 acc.union(Aabb::from_point(p))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bvh_node_fits_in_28_bytes() {
+        let size = size_of::<BvhNode>();
+        assert!(size <= 28, "BvhNode is {size} bytes");
+    }
+
+    #[test]
+    fn f32_bounds_round_outward() {
+        let tiny = f32::from_bits(1);
+        // Finite in `f64`, past `f32::MAX`.
+        let huge = 1e39;
+        for (x, floor, ceil) in [
+            (1.5, 1.5, 1.5),
+            (0.0, 0.0, 0.0),
+            (-0.0, -0.0, -0.0),
+            (f64::INFINITY, f32::INFINITY, f32::INFINITY),
+            (f64::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY),
+            (1e-50, 0.0, tiny),
+            (-1e-50, -tiny, -0.0),
+            (huge, f32::MAX, f32::INFINITY),
+            (-huge, f32::NEG_INFINITY, -f32::MAX),
+        ] {
+            assert_eq!(floor_f32(x).to_bits(), floor.to_bits(), "floor_f32({x:e})");
+            assert_eq!(ceil_f32(x).to_bits(), ceil.to_bits(), "ceil_f32({x:e})");
+        }
+        // Normal, subnormal and overflowing magnitudes of both signs: an exact
+        // value keeps its bits, any other lands on the neighbouring `f32` each side.
+        let mut xs = vec![0.1, 0.35, 1000.0 + 2f64.powi(-20), f64::from(f32::MAX)];
+        for e in (-1080..1024).step_by(13) {
+            for m in [1.0, 1.1, 1.5 + 2f64.powi(-40), 2.0 - 2f64.powi(-52)] {
+                xs.push(m * 2f64.powi(e));
+            }
+        }
+        for x in xs.into_iter().flat_map(|x| [x, -x]) {
+            let (lo, hi) = (floor_f32(x), ceil_f32(x));
+            if f64::from(lo) == x {
+                assert_eq!(lo.to_bits(), hi.to_bits(), "{x:e}");
+                assert_eq!(lo.is_sign_negative(), x.is_sign_negative(), "{x:e}");
+            } else {
+                assert!(f64::from(lo) < x && x < f64::from(hi), "{x:e}");
+                assert_eq!(lo.next_up().to_bits(), hi.to_bits(), "{x:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn flat_bvh_query_returns_every_box_meeting_the_view() {
+        // Rows a sub-ULP step apart near y = 1000, where neighbouring edges
+        // share one `f32`, and widths at and just under the 0.35 LOD threshold
+        // (`0.35_f64 as f32` rounds below it).
+        let ulp = 2f64.powi(-20);
+        let widths = [0.35, 0.35 + 2f64.powi(-40), 0.35 - 2f64.powi(-40)];
+        let boxes: Vec<Aabb> = (0..300)
+            .map(|i| {
+                let x = f64::from(i % 3) * -0.35;
+                let y = 1000.0 + f64::from(i / 3) * ulp;
+                Aabb::new(x, y, x + widths[i as usize % 3], y + ulp)
+            })
+            .collect();
+        let mut bvh = FlatBvh::default();
+        let root = bvh.add_tree(0..boxes.len() as u32, &boxes);
+        assert!(bvh.nodes.len() > 1, "a single leaf");
+        let mut checked = 0;
+        for b in boxes.iter().step_by(7) {
+            // Touching each side exactly, or missing it by one sub-ULP step.
+            let views = [
+                Aabb::new(b.max_x, b.max_y, b.max_x + 1.0, b.max_y + ulp),
+                Aabb::new(b.min_x - 1.0, b.min_y - ulp, b.min_x, b.min_y),
+                Aabb::new(b.min_x, b.max_y + ulp, b.max_x, b.max_y + 2.0 * ulp),
+                Aabb::new(b.min_x, b.min_y - 2.0 * ulp, b.max_x, b.min_y - ulp),
+            ];
+            for view in views {
+                for min_extent in [0.0, 0.35] {
+                    let big = |e: f64| e >= min_extent;
+                    let mut got = Vec::new();
+                    bvh.query(root, view, &big, &mut |i| got.push(i));
+                    for (i, b) in boxes.iter().enumerate() {
+                        if b.intersects(view) && big(b.width().max(b.height())) {
+                            assert!(got.contains(&(i as u32)), "{b:?} missed by {view:?}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} boxes met a view");
     }
 }

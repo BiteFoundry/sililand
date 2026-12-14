@@ -2,10 +2,11 @@
 //! coordinates (`+Y` up, μm).
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
 use crate::phys::cross_probe::unescape_def;
@@ -240,12 +241,14 @@ fn read_def(
     pdk: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("cannot read DEF file {}", path.display()))?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut layout = parse_def(&text, &stem, lef, pdk)
-        .with_context(|| format!("invalid DEF file {}", path.display()))?;
-    drop(text);
+    let mut layout = File::open(path)
+        .map_err(DefError::from)
+        .and_then(|f| parse_def(BufReader::with_capacity(64 * 1024, f), &stem, lef, pdk))
+        .map_err(|e| match e {
+            DefError::Read(e) => e.context(format!("cannot read DEF file {}", path.display())),
+            DefError::Syntax(e) => e.context(format!("invalid DEF file {}", path.display())),
+        })?;
     if index {
         for c in &mut layout.cells {
             c.build_index();
@@ -254,12 +257,32 @@ fn read_def(
     Ok(layout)
 }
 
+/// Why a DEF did not load: its bytes are no UTF-8 text that could be read,
+/// or the text is no DEF.
+#[derive(Debug)]
+enum DefError {
+    Read(anyhow::Error),
+    Syntax(anyhow::Error),
+}
+
+impl From<anyhow::Error> for DefError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Syntax(e)
+    }
+}
+
+impl From<std::io::Error> for DefError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Read(e.into())
+    }
+}
+
 fn parse_def(
-    text: &str,
+    src: impl BufRead,
     stem: &str,
     lef: Option<&LefLibrary>,
     pdk: PdkStack,
-) -> Result<PhysicalLayout> {
+) -> Result<PhysicalLayout, DefError> {
     let mut b = DefBuilder {
         lef,
         dbu: 1000.0,
@@ -277,55 +300,66 @@ fn parse_def(
     };
     let mut title = SmolStr::new(stem);
     let (mut divider_char, mut bus_bit_chars) = ('/', ('[', ']'));
-    let mut t = Lexer::new(text);
+    let mut s = DefStream::new(src);
+    // Each statement after its first token is read by a `Lexer` of its own.
     loop {
         // A file cut short, for instance while a flow still writes it, is not a design.
-        let tok = t.next().context("the file ends before END DESIGN")?;
+        let tok = s.token()?.context("the file ends before END DESIGN")?;
         match tok {
-            "DESIGN" => title = t.stmt().word()?.into(),
+            "DESIGN" => title = Lexer::new(s.rest()?).stmt().word()?.into(),
             // `DIVIDERCHAR "/"` and `BUSBITCHARS "[]"`, as the names below write them.
             "DIVIDERCHAR" => {
-                if let Some(c) = t.stmt().word()?.trim_matches('"').chars().next() {
+                let mut stmt = Lexer::new(s.rest()?);
+                if let Some(c) = stmt.stmt().word()?.trim_matches('"').chars().next() {
                     divider_char = c;
                 }
             }
             "BUSBITCHARS" => {
-                let mut c = t.stmt().word()?.trim_matches('"').chars();
+                let mut stmt = Lexer::new(s.rest()?);
+                let mut c = stmt.stmt().word()?.trim_matches('"').chars();
                 if let (Some(open), Some(close)) = (c.next(), c.next()) {
                     bus_bit_chars = (open, close);
                 }
             }
             // `UNITS DISTANCE MICRONS n`
             "UNITS" => {
-                let dbu = num(t.stmt().last().unwrap_or_default())?;
+                let dbu = num(Lexer::new(s.rest()?).stmt().last().unwrap_or_default())?;
                 if !(dbu.is_finite() && dbu > 0.0) {
-                    bail!("UNITS gives {dbu} database units per micron");
+                    return Err(anyhow!("UNITS gives {dbu} database units per micron").into());
                 }
                 b.dbu = dbu;
             }
-            "DIEAREA" => b.die_area(t.stmt())?,
-            "COMPONENTS" => section(&mut t, |s| b.component(s))?,
-            "PINS" => section(&mut t, |s| b.pin(s))?,
-            "NETS" | "SPECIALNETS" => section(&mut t, |s| b.net(s, tok == "SPECIALNETS"))?,
-            "VIAS" => section(&mut t, |s| b.via_def(s))?,
-            "BLOCKAGES" => section(&mut t, |s| b.blockage(s))?,
-            "ROW" => b.row(t.stmt())?,
+            "DIEAREA" => b.die_area(Lexer::new(s.rest()?).stmt())?,
+            "COMPONENTS" => section(&mut s, |st| b.component(st))?,
+            "PINS" => section(&mut s, |st| b.pin(st))?,
+            "NETS" | "SPECIALNETS" => {
+                let special = tok == "SPECIALNETS";
+                section(&mut s, |st| b.net(st, special))?;
+            }
+            "VIAS" => section(&mut s, |st| b.via_def(st))?,
+            "BLOCKAGES" => section(&mut s, |st| b.blockage(st))?,
+            "ROW" => b.row(Lexer::new(s.rest()?).stmt())?,
             // Skipped as a block: property names such as `DESIGN` would read as statements.
-            "PROPERTYDEFINITIONS" => t.skip_block(tok)?,
+            "PROPERTYDEFINITIONS" => s.skip_block("PROPERTYDEFINITIONS")?,
             // `END DESIGN` ends the file; any other `END` closes a skipped section.
             "END" => {
-                if t.word()? == "DESIGN" {
+                if s.word()? == "DESIGN" {
                     break;
                 }
             }
             _ => {
-                t.stmt();
+                s.rest()?;
             }
         }
     }
+    // What follows `END DESIGN` is no DEF, but still has to read as text.
+    while s.token()?.is_some() {}
     b.draw_rows();
     let mut cells = b.cells;
-    cells.push(PhysCellDef::new_unindexed(title.clone(), b.shapes, b.refs));
+    let top = PhysCellDef::assemble(title.clone(), b.shapes, b.refs, |r| {
+        cells[r.cell_idx].has_geometry == Some(true)
+    });
+    cells.push(top);
     let top_cell = cells.len() - 1;
     Ok(PhysicalLayout {
         title,
@@ -341,19 +375,156 @@ fn parse_def(
 }
 
 /// Hands each `- ... ;` entry of a DEF section to `entry`, up to its `END <SECTION>`.
-fn section<'a>(t: &mut Lexer<'a>, mut entry: impl FnMut(Stmt<'_, 'a>) -> Result<()>) -> Result<()> {
-    t.stmt(); // entry count
+fn section<R: BufRead>(
+    s: &mut DefStream<R>,
+    mut entry: impl for<'s> FnMut(Stmt<'_, 's>) -> Result<()>,
+) -> Result<(), DefError> {
+    s.rest()?; // entry count
     loop {
-        match t.word()? {
-            "-" => entry(t.stmt())?,
+        match s.word()? {
+            "-" => entry(Lexer::new(s.rest()?).stmt())?,
             "END" => {
-                t.next();
+                s.token()?;
                 return Ok(());
             }
             _ => {
-                t.stmt();
+                s.rest()?;
             }
         }
+    }
+}
+
+/// DEF text read through `fill_buf` / `consume`, a token or the rest of a
+/// statement at a time. `text` keeps what is left of the last chunk, and
+/// the text of a read that runs past it: a long line of short statements is
+/// never kept whole, and a statement longer than the reader's buffer grows
+/// `text` chunk by chunk, each byte checked and scanned once.
+struct DefStream<R> {
+    src: R,
+    /// Text from `src`, handed out up to `pos`.
+    text: String,
+    pos: usize,
+    /// The first bytes of a character the last chunk cut off.
+    cut: Vec<u8>,
+}
+
+impl<R: BufRead> DefStream<R> {
+    fn new(src: R) -> Self {
+        Self {
+            src,
+            text: String::new(),
+            pos: 0,
+            cut: Vec::new(),
+        }
+    }
+
+    /// The next token, `None` at the end of the file.
+    fn token(&mut self) -> Result<Option<&str>, DefError> {
+        let (mut scan, mut len, mut start) = (Scan::default(), 0, None);
+        let text = self.read(|chunk| {
+            for (i, &c) in chunk.iter().enumerate() {
+                match (start, scan.step(c)) {
+                    (None, Class::Gap) | (Some(_), Class::Word) => {}
+                    (None, Class::Word) => start = Some(len + i),
+                    (None, Class::Punct) => {
+                        start = Some(len + i);
+                        return Some(i + 1);
+                    }
+                    (Some(_), _) => return Some(i),
+                }
+            }
+            len += chunk.len();
+            None
+        })?;
+        Ok(start.map(|i| &text[i..]))
+    }
+
+    fn word(&mut self) -> Result<&str, DefError> {
+        Ok(self.token()?.context("unexpected end of file")?)
+    }
+
+    /// The rest of the current statement through its `;`, or to the end of the file.
+    fn rest(&mut self) -> Result<&str, DefError> {
+        let mut scan = Scan::default();
+        self.read(|chunk| {
+            let mut i = 0;
+            while let Some(&c) = chunk.get(i) {
+                let plain = scan.plain(&chunk[i..]);
+                if plain > 0 {
+                    scan.step(chunk[i + plain - 1]);
+                    i += plain;
+                    continue;
+                }
+                i += 1;
+                if scan.step(c) == Class::Punct && c == b';' {
+                    return Some(i);
+                }
+            }
+            None
+        })
+    }
+
+    /// Skips to the `END name` that closes the block just opened by `name`.
+    fn skip_block(&mut self, name: &str) -> Result<(), DefError> {
+        let mut end = false;
+        loop {
+            let w = self.word()?;
+            if end && w == name {
+                return Ok(());
+            }
+            end = w == "END";
+        }
+    }
+
+    /// The next text, handing what is not read yet to `end` a chunk at a
+    /// time until it gives `Some(n)`: the read ends after the first `n` bytes
+    /// of that chunk. Reads end next to ASCII bytes, never inside a character.
+    fn read(&mut self, mut end: impl FnMut(&[u8]) -> Option<usize>) -> Result<&str, DefError> {
+        let mut start = self.pos;
+        loop {
+            if let Some(n) = end(&self.text.as_bytes()[self.pos..]) {
+                self.pos += n;
+                return Ok(&self.text[start..self.pos]);
+            }
+            // Only the text of this read goes on with the next chunk.
+            self.text.drain(..start);
+            (start, self.pos) = (0, self.text.len());
+            if !self.refill()? {
+                return Ok(&self.text);
+            }
+        }
+    }
+
+    /// Adds the next chunk of `src` to `text`; false at the end of the file.
+    fn refill(&mut self) -> Result<bool, DefError> {
+        let bad = || DefError::Read(anyhow!("stream did not contain valid UTF-8"));
+        let chunk = self.src.fill_buf()?;
+        let n = chunk.len();
+        if n == 0 {
+            return if self.cut.is_empty() {
+                Ok(false)
+            } else {
+                Err(bad())
+            };
+        }
+        let bytes = if self.cut.is_empty() {
+            chunk
+        } else {
+            self.cut.extend_from_slice(chunk);
+            &self.cut
+        };
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            // The first bytes of a character cut off at the end wait for the next chunk.
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid up to there")
+            }
+            Err(_) => return Err(bad()),
+        };
+        self.text.push_str(text);
+        self.cut = bytes[text.len()..].to_vec();
+        self.src.consume(n);
+        Ok(true)
     }
 }
 
@@ -1000,10 +1171,72 @@ fn num(w: &str) -> Result<f64> {
         .with_context(|| format!("expected a number, found `{w}`"))
 }
 
-/// LEF/DEF tokens borrowed from the text, one token ahead. `(`, `)` and `;`
-/// stand alone and a token starting with `#` comments out the rest of the
-/// line, except inside a quoted string or after a backslash; tokens keep
-/// their quotes and escapes, so `a\[0\]` stays as written.
+/// The token rules of LEF/DEF text, a byte at a time: ASCII whitespace and a
+/// `#` that starts a token, up to the end of its line, separate tokens; `(`,
+/// `)` and `;` stand alone outside a quoted string; a backslash keeps the
+/// next byte in its token. `Lexer::cut` and `DefStream` both cut with it.
+#[derive(Default)]
+struct Scan {
+    in_token: bool,
+    quoted: bool,
+    escaped: bool,
+    comment: bool,
+}
+
+/// A byte to `Scan`: between tokens, in a word, or a token of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Gap,
+    Word,
+    Punct,
+}
+
+impl Scan {
+    fn step(&mut self, c: u8) -> Class {
+        let class = if self.comment {
+            self.comment = c != b'\n';
+            Class::Gap
+        } else if self.escaped {
+            self.escaped = false;
+            Class::Word
+        } else {
+            match c {
+                b'\\' => {
+                    self.escaped = true;
+                    Class::Word
+                }
+                b'"' => {
+                    self.quoted = !self.quoted;
+                    Class::Word
+                }
+                _ if self.quoted => Class::Word,
+                b'(' | b')' | b';' => Class::Punct,
+                b'#' if !self.in_token => {
+                    self.comment = true;
+                    Class::Gap
+                }
+                c if c.is_ascii_whitespace() => Class::Gap,
+                _ => Class::Word,
+            }
+        };
+        self.in_token = class == Class::Word;
+        class
+    }
+    /// How many of `bytes` this scan would only take into or out of a word:
+    /// none while a comment, string or escape is open, else those before the
+    /// first `"`, `\\`, `#` or `;`.
+    fn plain(&self, bytes: &[u8]) -> usize {
+        if self.comment || self.quoted || self.escaped {
+            return 0;
+        }
+        (bytes.iter())
+            .position(|c| matches!(c, b'"' | b'\\' | b'#' | b';'))
+            .unwrap_or(bytes.len())
+    }
+}
+
+/// LEF/DEF tokens borrowed from the text, one token ahead, cut by `Scan`;
+/// tokens keep their quotes and escapes, so `a\[0\]` stays as written.
 struct Lexer<'a> {
     rest: &'a str,
     ahead: Option<&'a str>,
@@ -1045,41 +1278,20 @@ impl<'a> Lexer<'a> {
     /// Splits the next token off `rest`.
     fn cut(&mut self) -> Option<&'a str> {
         let b = self.rest.as_bytes();
-        let mut i = 0;
-        loop {
-            while b.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            if b.get(i) != Some(&b'#') {
-                break;
-            }
-            while b.get(i).is_some_and(|&c| c != b'\n') {
-                i += 1;
-            }
-        }
-        if i == b.len() {
+        let mut scan = Scan::default();
+        let Some(start) = b.iter().position(|&c| scan.step(c) != Class::Gap) else {
             self.rest = "";
             return None;
-        }
-        let start = i;
-        if matches!(b[i], b'(' | b')' | b';') {
-            i += 1;
+        };
+        // A word runs up to the first byte out of it; `(`, `)` and `;` are one byte.
+        let end = if scan.in_token {
+            (b[start + 1..].iter())
+                .position(|&c| scan.step(c) != Class::Word)
+                .map_or(b.len(), |n| start + 1 + n)
         } else {
-            // Splits only at ASCII bytes, so never inside a UTF-8 character.
-            let mut quoted = false;
-            while let Some(&c) = b.get(i) {
-                match c {
-                    b'\\' => i += 1,
-                    b'"' => quoted = !quoted,
-                    b'(' | b')' | b';' if !quoted => break,
-                    c if !quoted && c.is_ascii_whitespace() => break,
-                    _ => {}
-                }
-                i += 1;
-            }
-            i = i.min(b.len());
-        }
-        let (tok, rest) = self.rest.split_at(i);
+            start + 1
+        };
+        let (tok, rest) = self.rest.split_at(end);
         self.rest = rest;
         Some(&tok[start..])
     }
@@ -1141,5 +1353,248 @@ impl<'a> Iterator for Stmt<'_, 'a> {
 impl Drop for Stmt<'_, '_> {
     fn drop(&mut self) {
         while self.next().is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, BufReader, Read};
+
+    use super::*;
+
+    const SKY130_DEF: &str = include_str!("../../fixtures/layout/alu_sky130.def");
+    const ICC2_DEF: &str = include_str!("../../fixtures/synopsys/alu_icc2.def");
+    const SKY130_LEF: &str = include_str!("../../fixtures/layout/alu_sky130.lef");
+    /// A property block naming `DESIGN`, sections that end where the next one
+    /// starts, escapes, a string over two lines, a comment holding `;` and `"`,
+    /// and no line break after `END DESIGN`.
+    const BLOCKS: &str = "VERSION 5.8 ; PROPERTYDEFINITIONS DESIGN FAB STRING \"a ; b\" ; \
+        END PROPERTYDEFINITIONS\r\nDESIGN 블록 ;\nCOMPONENTS 2 ; \
+        - u\\;1 blk + PROPERTY p \"x\n; y\" + PLACED ( 0 0 ) N ; \
+        - net#2 blk + PLACED ( 5 5 ) S ; END COMPONENTS PINS 0 ; END PINS\n\
+        NETS 1 ; - n\\\"1 ( u\\;1 a ) + ROUTED met1 ( 0 0 ) ( 10 * ) ; END NETS # done ; \"\n\
+        END DESIGN";
+
+    /// `text` handed out `chunk` bytes per `fill_buf`.
+    fn stream(text: &[u8], chunk: usize) -> DefStream<BufReader<&[u8]>> {
+        DefStream::new(BufReader::with_capacity(chunk, text))
+    }
+
+    fn parse(src: impl BufRead, lef: Option<&LefLibrary>) -> Result<PhysicalLayout, DefError> {
+        parse_def(src, "stem", lef, PdkStack::from_preset(PdkPreset::Sky130))
+    }
+
+    /// `Lexer::cut` as it was before `Scan`, the reference for the token rules.
+    fn old_cut(rest: &mut &str) -> Option<String> {
+        let b = rest.as_bytes();
+        let mut i = 0;
+        loop {
+            while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+                i += 1;
+            }
+            if b.get(i) != Some(&b'#') {
+                break;
+            }
+            while b.get(i).is_some_and(|&c| c != b'\n') {
+                i += 1;
+            }
+        }
+        if i == b.len() {
+            *rest = "";
+            return None;
+        }
+        let start = i;
+        if matches!(b[i], b'(' | b')' | b';') {
+            i += 1;
+        } else {
+            let mut quoted = false;
+            while let Some(&c) = b.get(i) {
+                match c {
+                    b'\\' => i += 1,
+                    b'"' => quoted = !quoted,
+                    b'(' | b')' | b';' if !quoted => break,
+                    c if !quoted && c.is_ascii_whitespace() => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            i = i.min(b.len());
+        }
+        let tok = rest[start..i].to_owned();
+        *rest = &rest[i..];
+        Some(tok)
+    }
+
+    /// Pseudo-random texts of the pieces the token rules tell apart.
+    fn tricky_texts() -> Vec<String> {
+        const PIECES: [&str; 15] = [
+            "a", "END", " ", "\n", "\r\n", "\t", "#", "\"", "\\", "(", ")", ";", "한", "-", "x#",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        (0..3000)
+            .map(|_| {
+                let len = next() % 24;
+                (0..len).map(|_| PIECES[next() % PIECES.len()]).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scan_cuts_the_tokens_the_lexer_always_cut() {
+        for text in tricky_texts() {
+            let mut rest = text.as_str();
+            let want: Vec<String> = std::iter::from_fn(|| old_cut(&mut rest)).collect();
+            assert_eq!(Lexer::new(&text).collect::<Vec<_>>(), want, "{text:?}");
+            for chunk in 1..=3 {
+                let mut s = stream(text.as_bytes(), chunk);
+                let got: Vec<String> =
+                    std::iter::from_fn(|| s.token().unwrap().map(str::to_owned)).collect();
+                assert_eq!(got, want, "{text:?} in {chunk}-byte chunks");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_frames_statements_as_the_lexer_reads_them() {
+        let texts = tricky_texts();
+        let fixtures = [SKY130_DEF, ICC2_DEF, BLOCKS];
+        for text in texts.iter().map(String::as_str).chain(fixtures) {
+            // A first token, then the rest of its statement, as `parse_def` reads them.
+            let mut lex = Lexer::new(text);
+            let want: Vec<(String, Vec<String>)> = std::iter::from_fn(|| {
+                let first = lex.next()?.to_owned();
+                Some((first, lex.stmt().map(str::to_owned).collect()))
+            })
+            .collect();
+            for chunk in [1, 2, 3, 64 * 1024] {
+                let mut s = stream(text.as_bytes(), chunk);
+                let got: Vec<(String, Vec<String>)> = std::iter::from_fn(|| {
+                    let first = s.token().unwrap()?.to_owned();
+                    let mut lex = Lexer::new(s.rest().unwrap());
+                    Some((first, lex.stmt().map(str::to_owned).collect()))
+                })
+                .collect();
+                assert_eq!(got, want, "{text:?} in {chunk}-byte chunks");
+            }
+        }
+    }
+
+    #[test]
+    fn every_chunk_size_parses_alike() {
+        let mut lef = LefLibrary::default();
+        parse_lef(SKY130_LEF, &mut lef).unwrap();
+        for (text, lef) in [
+            (SKY130_DEF, Some(&lef)),
+            (ICC2_DEF, Some(&lef)),
+            (BLOCKS, None),
+        ] {
+            let whole = parse(text.as_bytes(), lef).unwrap();
+            assert_eq!(whole.cells[whole.top_cell].has_geometry, Some(true));
+            let want = format!("{whole:?}");
+            for chunk in 1..=9 {
+                let got = parse(BufReader::with_capacity(chunk, text.as_bytes()), lef).unwrap();
+                assert_eq!(format!("{got:?}"), want, "{chunk}-byte chunks");
+            }
+        }
+        let blocks = parse(BLOCKS.as_bytes(), None).unwrap();
+        assert_eq!(blocks.title, "블록");
+        let names: Vec<&str> = blocks
+            .components
+            .iter()
+            .map(|c| c.inst_name.as_str())
+            .collect();
+        assert_eq!(names, [r"u\;1", "net#2"]);
+        assert_eq!(blocks.nets[0].net_name, r#"n\"1"#);
+        assert_eq!(blocks.nets[0].pins, [(r"u\;1".into(), "a".into())]);
+    }
+
+    #[test]
+    fn text_grows_to_one_statement_only() {
+        // One special net of 4001 wires past 64 KiB, read 7 bytes at a time.
+        let wire = " NEW met1 200 ( 0 0 ) ( 9 * )";
+        let entry = format!(
+            "- VDD + ROUTED met1 200 ( 0 0 ) ( 9 * ){} ;",
+            wire.repeat(4000)
+        );
+        assert!(entry.len() > 64 * 1024);
+        let def = format!("DESIGN g ;\nSPECIALNETS 1 ;\n{entry}\nEND SPECIALNETS\nEND DESIGN\n");
+        let layout = parse(BufReader::with_capacity(7, def.as_bytes()), None).unwrap();
+        assert_eq!(layout.cells[layout.top_cell].shapes.len(), 4001);
+        let mut s = stream(def.as_bytes(), 7);
+        for want in ["DESIGN", "SPECIALNETS"] {
+            assert_eq!(s.token().unwrap(), Some(want));
+            s.rest().unwrap();
+        }
+        assert_eq!(s.token().unwrap(), Some("-"));
+        assert_eq!(s.rest().unwrap(), &entry[1..]);
+        assert_eq!(s.token().unwrap(), Some("END"));
+
+        // A line of 100,000 short statements is never held whole.
+        let line = "- u blk + PLACED ( 0 0 ) N ; ".repeat(100_000);
+        let mut s = stream(line.as_bytes(), 64 * 1024);
+        while s.token().unwrap().is_some() {
+            s.rest().unwrap();
+        }
+        assert!(s.text.capacity() <= 2 * 64 * 1024, "{}", s.text.capacity());
+    }
+
+    /// Fails every read, as a disk gone in the middle of a file.
+    struct Gone;
+
+    impl Read for Gone {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("the disk went away"))
+        }
+    }
+
+    fn cause(e: anyhow::Error) -> String {
+        e.root_cause().to_string()
+    }
+
+    #[test]
+    fn read_failures_stay_apart_from_syntax_errors() {
+        let ok = "DESIGN e ;\nCOMPONENTS 1 ;\n- u_한 blk + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n"
+            .as_bytes();
+        let korean = ok.iter().position(|&c| c >= 0x80).unwrap();
+        let mut broken = ok.to_vec();
+        broken.remove(korean + 1);
+        let trailing = [ok, b"# \xed\x95"].concat();
+        for chunk in 1..=4 {
+            let read = |bytes: &[u8]| parse(BufReader::with_capacity(chunk, bytes), None);
+            read(ok).unwrap();
+            for bad in [&broken, &trailing] {
+                match read(bad) {
+                    Err(DefError::Read(e)) => {
+                        assert_eq!(cause(e), "stream did not contain valid UTF-8")
+                    }
+                    r => panic!("{chunk}: {r:?}"),
+                }
+            }
+            // The disk goes inside a name, and after `END DESIGN`.
+            for end in [korean, ok.len()] {
+                match parse(BufReader::with_capacity(chunk, ok[..end].chain(Gone)), None) {
+                    Err(DefError::Read(e)) => assert_eq!(cause(e), "the disk went away"),
+                    r => panic!("{chunk}: {r:?}"),
+                }
+            }
+        }
+        let syntax: [(&[u8], &str); 4] = [
+            (&ok[..ok.len() - 11], "the file ends before END DESIGN"),
+            (b"DESIGN e ;\nEND", "unexpected end of file"),
+            (b"PROPERTYDEFINITIONS DESIGN", "unexpected end of file"),
+            (b"DESIGN ;", "unexpected end of statement"),
+        ];
+        for (text, want) in syntax {
+            match parse(text, None) {
+                Err(DefError::Syntax(e)) => assert_eq!(cause(e), want),
+                r => panic!("{r:?}"),
+            }
+        }
     }
 }

@@ -469,6 +469,63 @@ fn halfblock_leaves_nothing_of_the_last_frame_in_a_reused_buffer() {
     assert_eq!(reused, fresh);
 }
 
+/// The fixture plus a filled polygon, a filled gate and a filled Via marker:
+/// each runs `Pen::fill` (Braille fills markers only).
+fn filled_fixture() -> Scene {
+    let mut scene = fixture();
+    let triangle = Primitive::Polygon {
+        points: vec![p(2.0, 8.0), p(11.0, 9.0), p(5.0, 14.0)],
+        fill: Some(FILL),
+        stroke: BLOCK,
+    };
+    scene.push(item(LayerId::BLOCKS, Some(U_DEC), triangle));
+    let xor = Primitive::Symbol(Box::new(SymbolData {
+        min: p(40.0, 9.0),
+        max: p(46.0, 13.0),
+        kind: GateKind::Xor,
+        pin_ys_left: vec![10.0, 12.0],
+        pin_ys_right: vec![11.0],
+        stroke: GATE,
+        fill: Some(FILL),
+    }));
+    scene.push(item(LayerId::BLOCKS, Some(G_MUX), xor));
+    let via = Primitive::Marker {
+        pos: p(50.0, 15.0),
+        kind: MarkerKind::Via,
+        color: PORT,
+    };
+    scene.push(item(LayerId::PORTS, None, via));
+    scene
+}
+
+#[test]
+fn pixel_surfaces_redraw_a_frame_alike_after_reusing_their_buffers() {
+    let scene = filled_fixture();
+    let zoomed = Camera {
+        offset_x: 30.0,
+        offset_y: 5.0,
+        zoom: 4.0,
+    };
+    let caps = TerminalCaps::default();
+    for kind in [SurfaceKind::HalfBlock, SurfaceKind::Braille] {
+        let mut reused = create_surface(kind, &caps).unwrap();
+        let first = draw(reused.as_mut(), &scene, Camera::default(), None, 60, 20);
+        // A zoomed-in frame grows the fill buffers past what the first needed.
+        draw(reused.as_mut(), &scene, zoomed, Some(U_ALU), 60, 20);
+        let again = draw(reused.as_mut(), &scene, Camera::default(), None, 60, 20);
+        let mut fresh = create_surface(kind, &caps).unwrap();
+        let fresh = draw(fresh.as_mut(), &scene, Camera::default(), None, 60, 20);
+        assert_eq!(first, again, "{kind:?}");
+        assert_eq!(again, fresh, "{kind:?}");
+        if kind == SurfaceKind::HalfBlock {
+            // Inside the triangle both pixels are its fill.
+            assert_eq!(halfblock_pixels(&first, (5, 10)), (rgb(FILL), rgb(FILL)));
+        } else {
+            assert!(is_braille(first[(50, 15)].symbol()), "no Via dots");
+        }
+    }
+}
+
 #[test]
 fn every_text_surface_puts_an_item_in_the_same_cell() {
     let scene = fixture();
@@ -974,6 +1031,25 @@ fn graphics_surfaces_emit_terminal_image_sequences() {
             buf[(0, 0)].symbol().contains(intro),
             "{kind:?} sends no image"
         );
+    }
+}
+
+#[test]
+fn graphics_surfaces_send_a_frame_alike_across_frames() {
+    let scene = filled_fixture();
+    let (still, mut panned) = (Camera::default(), Camera::default());
+    panned.pan(3.0, 1.0);
+    let all = caps(false, true, true);
+    for kind in [SurfaceKind::Kitty, SurfaceKind::Sixel] {
+        let mut reused = create_surface(kind, &all).unwrap();
+        let first = draw(reused.as_mut(), &scene, still, None, 30, 10);
+        draw(reused.as_mut(), &scene, panned, Some(U_ALU), 30, 10);
+        let again = draw(reused.as_mut(), &scene, still, None, 30, 10);
+        let mut fresh = create_surface(kind, &all).unwrap();
+        let fresh = draw(fresh.as_mut(), &scene, still, None, 30, 10);
+        // Not assert_eq: a mismatch would print the whole encoded image.
+        assert!(first == again, "{kind:?} frame differs after reuse");
+        assert!(again == fresh, "{kind:?} frame differs from a new surface");
     }
 }
 
