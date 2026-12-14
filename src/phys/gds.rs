@@ -86,19 +86,19 @@ pub fn load_gds_unindexed_with_stack(
 /// A structure as read: its drawn shapes, its references by name, and how
 /// many elements it holds for picking the top cell.
 #[derive(Default)]
-struct RawCell {
-    name: SmolStr,
-    shapes: Vec<PhysShape>,
-    refs: Vec<RawRef>,
-    elems: usize,
+pub(crate) struct RawCell {
+    pub(crate) name: SmolStr,
+    pub(crate) shapes: Vec<PhysShape>,
+    pub(crate) refs: Vec<RawRef>,
+    pub(crate) elems: usize,
 }
 
-/// An `SREF` / `AREF` before its child cell is built, in μm.
-struct RawRef {
-    name: SmolStr,
-    origin: Point,
-    strans: (f64, bool, f64),
-    array: Option<Box<ArrayGrid>>,
+/// An `SREF` / `AREF` / OASIS `PLACEMENT` before its child cell is built, in μm.
+pub(crate) struct RawRef {
+    pub(crate) name: SmolStr,
+    pub(crate) origin: Point,
+    pub(crate) strans: (f64, bool, f64),
+    pub(crate) array: Option<Box<ArrayGrid>>,
 }
 
 /// The records of the element being read, cleared at its `ENDEL`.
@@ -126,11 +126,23 @@ fn read_gds(
     mut stack: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let mut raw = File::open(path)
+    let raw = File::open(path)
         .map_err(anyhow::Error::from)
         .and_then(|f| parse_gds(BufReader::new(f), &mut stack))
         .map_err(|e| anyhow!("failed to read GDSII file {}: {e:#}", path.display()))?;
+    build_physical_layout(raw, path, top, stack, index, "GDSII")
+}
 
+/// Assembles raw hierarchical cells (GDSII or OASIS) bottom-up into a
+/// [`PhysicalLayout`], building per-cell spatial indexes once when `index` is true.
+pub(crate) fn build_physical_layout(
+    mut raw: Vec<RawCell>,
+    path: &Path,
+    top: Option<&str>,
+    stack: PdkStack,
+    index: bool,
+    format: &str,
+) -> Result<PhysicalLayout> {
     let by_name: HashMap<SmolStr, usize> = raw
         .iter()
         .enumerate()
@@ -146,8 +158,8 @@ fn read_gds(
                 .collect()
         })
         .collect();
-    let top_idx = select_top(&raw, &by_name, &children, top, path)?;
-    let order = post_order(&raw, &children, top_idx)?;
+    let top_idx = select_top(&raw, &by_name, &children, top, path, format)?;
+    let order = post_order(&raw, &children, top_idx, format)?;
 
     // Struct index -> cell index; cells are stored bottom-up so children precede parents.
     let mut cell_of = vec![usize::MAX; raw.len()];
@@ -418,9 +430,10 @@ fn select_top(
     children: &[Vec<usize>],
     top: Option<&str>,
     path: &Path,
+    format: &str,
 ) -> Result<usize> {
     if cells.is_empty() {
-        bail!("GDSII file {} contains no cells", path.display());
+        bail!("{format} file {} contains no cells", path.display());
     }
     if let Some(name) = top {
         return by_name.get(name).copied().ok_or_else(|| {
@@ -448,7 +461,12 @@ fn select_top(
 
 /// DFS from `top`: returns reachable structs in post-order (children first, `top` last)
 /// or one error naming the cells of the first reference cycle found.
-fn post_order(cells: &[RawCell], children: &[Vec<usize>], top: usize) -> Result<Vec<usize>> {
+fn post_order(
+    cells: &[RawCell],
+    children: &[Vec<usize>],
+    top: usize,
+    format: &str,
+) -> Result<Vec<usize>> {
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         New,
@@ -481,7 +499,7 @@ fn post_order(cells: &[RawCell], children: &[Vec<usize>], top: usize) -> Result<
                     .map(|&(p, _)| cells[p].name.as_str())
                     .collect();
                 cycle.push(&cells[child].name);
-                bail!("cyclic GDSII cell reference: {}", cycle.join(" -> "));
+                bail!("cyclic {format} cell reference: {}", cycle.join(" -> "));
             }
             Mark::Done => {}
         }
@@ -573,11 +591,28 @@ fn path_geom(p: &Elem, dbu: f64) -> Option<PhysGeom> {
         4 => (f64::from(p.ext.0) * dbu, f64::from(p.ext.1) * dbu),
         _ => (0.0, 0.0),
     };
-    // Centerline with repeated points dropped.
-    let mut c: Vec<Point> = Vec::with_capacity(p.xy.len());
-    for (i, &q) in p.xy.iter().enumerate() {
-        if i == 0 || p.xy[i - 1] != q {
-            c.push(um(q, dbu));
+    let pts: Vec<Point> = p.xy.iter().map(|&q| um(q, dbu)).collect();
+    ribbon_polygon(&pts, hw, begin_ext, end_ext)
+}
+
+/// Converts a μm centerline with half-width and start/end extensions into a
+/// closed mitered/bevelled ribbon polygon (shared by GDSII and OASIS `PATH`).
+pub(crate) fn ribbon_polygon(
+    pts: &[Point],
+    hw_um: f64,
+    begin_ext_um: f64,
+    end_ext_um: f64,
+) -> Option<PhysGeom> {
+    let hw = if hw_um > 0.0 && hw_um.is_finite() {
+        hw_um
+    } else {
+        DEFAULT_PATH_WIDTH_UM / 2.0
+    };
+    // Centerline with consecutive repeated points dropped.
+    let mut c: Vec<Point> = Vec::with_capacity(pts.len());
+    for &q in pts {
+        if c.last().is_none_or(|prev| prev.x != q.x || prev.y != q.y) {
+            c.push(q);
         }
     }
     let n = c.len();
@@ -595,8 +630,11 @@ fn path_geom(p: &Elem, dbu: f64) -> Option<PhysGeom> {
         })
         .collect();
     let (d0, dn) = (dirs[0], dirs[n - 2]);
-    c[0] = Point::new(c[0].x - d0.x * begin_ext, c[0].y - d0.y * begin_ext);
-    c[n - 1] = Point::new(c[n - 1].x + dn.x * end_ext, c[n - 1].y + dn.y * end_ext);
+    c[0] = Point::new(c[0].x - d0.x * begin_ext_um, c[0].y - d0.y * begin_ext_um);
+    c[n - 1] = Point::new(
+        c[n - 1].x + dn.x * end_ext_um,
+        c[n - 1].y + dn.y * end_ext_um,
+    );
 
     // Left side forward, then right side backward, closing the ribbon.
     let (mut left, mut right) = (Vec::with_capacity(n), Vec::with_capacity(n));

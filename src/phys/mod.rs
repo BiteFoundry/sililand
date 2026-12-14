@@ -3,9 +3,11 @@
 
 pub mod cross_probe;
 pub mod def_lef;
+pub mod drc;
 pub mod flow;
 pub mod gds;
 pub mod hier;
+pub mod oasis;
 pub mod pdk;
 pub mod spef;
 pub mod techmap;
@@ -19,11 +21,15 @@ pub use def_lef::{
     LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
     load_lef,
 };
+pub use drc::{DrcGeom, DrcReport, DrcRule, DrcViolation, load_drc, parse_drc};
 pub use flow::{
     FlowConfig, FlowEvent, FlowHandle, FlowLog, FlowRun, FlowSnapshot, FlowStage, FlowTool,
     SharedLog,
 };
 pub use gds::{load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack};
+pub use oasis::{
+    load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
+};
 pub use pdk::{PdkPreset, PdkStack};
 pub use spef::{NetParasitics, SpefSummary, load_spef};
 
