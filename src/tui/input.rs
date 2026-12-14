@@ -96,6 +96,9 @@ impl App {
         if self.focus == Focus::Layers && self.layer_key(key.code) {
             return true;
         }
+        if self.focus == Focus::Waveform && self.waveform_key(key.code) {
+            return true;
+        }
         let right = self.right_active();
         let changed = if let Some((dx, dy)) = pan_step(key.code) {
             let pane = self.pane_mut(right);
@@ -118,7 +121,9 @@ impl App {
                 pan_step(code).is_some()
                     || matches!(
                         code,
-                        KeyCode::Char('+' | '=' | '-') | KeyCode::PageUp | KeyCode::PageDown
+                        KeyCode::Char('+' | '=' | '-' | ',' | ';')
+                            | KeyCode::PageUp
+                            | KeyCode::PageDown
                     )
             }
         }
@@ -165,6 +170,12 @@ impl App {
                 self.toggle_clock_overlay();
             }
             KeyCode::Char('w') if self.spef.is_some() => self.toggle_rc_heatmap(),
+            KeyCode::Char('W') if self.vcd.is_some() && self.design.is_some() => {
+                self.toggle_waveform();
+            }
+            KeyCode::Char(c @ (',' | ';')) if self.vcd.is_some() => {
+                self.step_vcd(if c == ';' { 1 } else { -1 });
+            }
             KeyCode::Char('V') => self.toggle_drc(),
             KeyCode::Char('(') => self.step_drc(-1),
             KeyCode::Char(')') => self.step_drc(1),
@@ -339,6 +350,9 @@ impl App {
             order.push(Focus::Layers);
         }
         order.push(Focus::Inspector);
+        if self.waveform_shown() {
+            order.push(Focus::Waveform);
+        }
         order
     }
 
@@ -365,6 +379,10 @@ impl App {
             return false;
         }
         let pos = Position::new(mouse.column, mouse.row);
+        // The waveform panel takes its presses before any canvas drag starts.
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) && self.waveform_click(pos) {
+            return true;
+        }
         let right = self.view_mode == ViewMode::Split && self.right.canvas.contains(pos);
         let c = self.pane(right).canvas;
         let inside = c.contains(pos);
@@ -471,6 +489,7 @@ impl App {
                 Some(LayerId::TIMING_PATH) => return self.toggle_timing_overlay(),
                 Some(LayerId::CLOCK_TREE) => return self.toggle_clock_overlay(),
                 Some(LayerId::PARASITIC_RC) => return self.toggle_rc_heatmap(),
+                Some(LayerId::WAVEFORM) => return self.toggle_vcd_overlay(),
                 Some(LayerId::LOGIC_CONE) => {
                     *self.cone_slot(self.is_gate_pane(right)) = None;
                     self.sync_cone_layer(right);
@@ -506,8 +525,13 @@ impl App {
                 self.sync_cone_layer(pane);
             }
         }
+        // The VCD colours copies of the ports, wires and buses it shows.
+        let vcd_resync = self.vcd.is_some()
+            && matches!(id, Some(LayerId::PORTS | LayerId::WIRES | LayerId::BUSES));
         if resync {
             self.reapply_schematic_overlays();
+        } else if vcd_resync {
+            self.apply_vcd_step();
         }
     }
 

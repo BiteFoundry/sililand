@@ -16,6 +16,7 @@ use super::app::{App, Focus};
 use super::flow_session::FlowSession;
 use super::sta_state::{StaState, verdict};
 use super::view::{MUTED, field, heading, um_size};
+use super::waveform::VcdState;
 use crate::ir::{
     BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
@@ -25,13 +26,22 @@ use crate::schematic::CompareSummary;
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
+use crate::vcd::{LogicVal, logic_color};
 
 /// Log lines under the flow's stages in the Inspector.
 const INSPECTOR_LOG_LINES: usize = 8;
 
 /// What the Inspector's item lines depend on: selection, whether it reads the
-/// Gate netlist, level, layout, and shared analysis overlay generation.
-pub(super) type InspectorKey = (Option<DesignRef>, bool, HierarchyPath, u64, u64);
+/// Gate netlist, level, layout, shared analysis overlay generation, and the
+/// VCD cursor's tick.
+pub(super) type InspectorKey = (
+    Option<DesignRef>,
+    bool,
+    HierarchyPath,
+    u64,
+    u64,
+    Option<u64>,
+);
 
 impl App {
     /// The Inspector in `area`, wrapped to its width and scrolled.
@@ -57,9 +67,11 @@ impl App {
             self.path.clone(),
             self.layout.overview_gen,
             self.overlay_gen,
+            self.vcd.as_ref().map(VcdState::cursor_time),
         );
         if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            // A new item shows from its top; new overlays on it keep the place.
+            // A new item shows from its top; new overlays or VCD times on it
+            // keep the place.
             let same_item = (self.inspector_cache.as_ref())
                 .is_some_and(|(k, _)| (k.0, k.1, &k.2, k.3) == (key.0, key.1, &key.2, key.3));
             if !same_item {
@@ -132,24 +144,31 @@ impl App {
                 out.push(Line::from(format!("Ports ({})", inst.connections.len())).bold());
                 for conn in &inst.connections {
                     let dir = conn_port(child, conn).map(|p| p.dir);
-                    let mut line = format!(
+                    let mut spans = vec![Span::raw(format!(
                         " {} {} ─ {}",
                         dir_glyph(dir),
                         conn_label(child, conn),
                         conn.expr
-                    );
+                    ))];
+                    // The value beside its net, before the tags, so it stays on the row.
+                    if let Some(val) = self.pin_value(design, mod_id, inst, conn) {
+                        let color = vcd_color(&val);
+                        spans.push(Span::styled(format!(" ={}", val.format_compact()), color));
+                    }
+                    let mut tags = String::new();
                     if let Some(pin) = cell_pin(design, inst, conn) {
                         if pin.is_clock {
-                            line.push_str(" [CLK]");
+                            tags.push_str(" [CLK]");
                         }
                         if pin.is_pg {
-                            line.push_str(" [PG]");
+                            tags.push_str(" [PG]");
                         }
                         if let Some(pf) = pin.capacitance_pf {
-                            line.push_str(&format!(" Cap {}", cap(pf)));
+                            tags.push_str(&format!(" Cap {}", cap(pf)));
                         }
                     }
-                    out.push(Line::from(line));
+                    spans.push(Span::raw(tags));
+                    out.push(Line::from(spans));
                 }
                 let nets: HashSet<_> = inst.connections.iter().flat_map(|c| &c.net_ids).collect();
                 out.push(field("Nets", format!("{} connected", nets.len())));
@@ -159,6 +178,7 @@ impl App {
                 let net = module.net(id);
                 out.push(heading("Net", &net.name));
                 out.push(field("Range", range(net.range.as_ref())));
+                out.extend(self.vcd_value_line(DesignRef::Net(mod_id, id)));
                 let kind = match net.kind {
                     NetKind::Wire => None,
                     NetKind::Supply0 => Some("supply0"),
@@ -205,6 +225,7 @@ impl App {
                 out.push(heading("Port", &port.name));
                 out.push(field("Dir", format!("{:?}", port.dir)));
                 out.push(field("Range", range(port.range.as_ref())));
+                out.extend(self.vcd_value_line(DesignRef::Port(mod_id, id)));
             }
             Some(DesignRef::PhysicalCell(id)) => {
                 out.push(heading("Physical Cell", &format!("#{id}")));
@@ -236,6 +257,12 @@ impl App {
                 }
                 out.push(field("Nets", module.nets.len().to_string()));
                 out.push(field("Assigns", module.assigns.len().to_string()));
+                if let Some(vcd) = &self.vcd {
+                    let link = vcd.link(self.inspect_gate());
+                    out.push(Line::from("VCD").bold());
+                    out.push(field("Time", vcd.data.format_time(vcd.cursor_time())));
+                    out.push(field("Matched", format!("{} signals", link.matched.len())));
+                }
                 let diags = &design.diagnostics;
                 if !diags.is_empty() {
                     out.push(
@@ -249,6 +276,85 @@ impl App {
         }
         out
     }
+}
+
+impl App {
+    /// `Value @ <time>` of a port or net the VCD matches.
+    fn vcd_value_line(&self, sel: DesignRef) -> Option<Line<'static>> {
+        let vcd = self.vcd.as_ref()?;
+        let m = vcd.link(self.inspect_gate()).matched_for(sel)?;
+        let (now, val) = (
+            vcd.cursor_time(),
+            vcd.data.value_at(m.series, vcd.cursor_time()),
+        );
+        let text = match val.width() {
+            0 | 1 => val.format_compact().to_string(),
+            _ => format!("{} ({})", val.format_compact(), val.format_binary()),
+        };
+        Some(Line::from(vec![
+            Span::styled(format!("Value @ {}: ", vcd.data.format_time(now)), MUTED),
+            Span::styled(text, vcd_color(&val)),
+        ]))
+    }
+
+    /// The VCD value on pin `conn` of `inst` in module `mod_id` when it is the
+    /// module shown: the child's own dumped pin, else the net the expression
+    /// names, else one constant bit of a net; none for other expressions.
+    fn pin_value(
+        &self,
+        design: &Design,
+        mod_id: ModuleId,
+        inst: &Instance,
+        conn: &PortConn,
+    ) -> Option<LogicVal> {
+        let vcd = self.vcd.as_ref()?;
+        let gate = self.inspect_gate();
+        let link = vcd.link(gate);
+        if mod_id != self.design_of(gate).1 {
+            return None;
+        }
+        let (data, now) = (&vcd.data, vcd.cursor_time());
+        let pin = conn_label(design.module(inst.module_id), conn);
+        let dumped = data.signals.iter().find(|s| {
+            s.name == pin
+                && s.scope.len() == link.target_scope.len() + 1
+                && s.scope.starts_with(&link.target_scope)
+                && s.scope.last() == Some(&inst.name)
+        });
+        if let Some(sig) = dumped {
+            return Some(data.value_at(sig.series, now));
+        }
+        let module = design.module(mod_id);
+        let net_value = |id: NetId| {
+            let series = link.series_for(DesignRef::Net(mod_id, id))?;
+            Some(data.value_at(series, now))
+        };
+        let expr = conn.expr.trim();
+        let expr = expr.strip_prefix('\\').unwrap_or(expr);
+        if let Some(id) = module.find_net(expr) {
+            return net_value(id);
+        }
+        // `name[i]` of the one net it connects.
+        let [id] = conn.net_ids.as_slice() else {
+            return None;
+        };
+        let (name, idx) = expr.strip_suffix(']')?.split_once('[')?;
+        let net = module.net(*id);
+        let idx: i32 = idx.trim().parse().ok()?;
+        let r = net.range.as_ref()?;
+        let (msb, lsb) = (r.msb?, r.lsb?);
+        if net.name != name.trim() || idx < msb.min(lsb) || idx > msb.max(lsb) {
+            return None;
+        }
+        let bit = if msb >= lsb { idx - lsb } else { lsb - idx };
+        net_value(*id)?.bit_at(bit as u32)
+    }
+}
+
+/// The colour of a VCD value's state.
+fn vcd_color(val: &LogicVal) -> Style {
+    let c = logic_color(val.bit_state());
+    Style::new().fg(Color::Rgb(c.r, c.g, c.b))
 }
 
 /// The selected item by the names STA files give it.

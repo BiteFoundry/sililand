@@ -16,7 +16,7 @@ pub enum Modal {
     Search(Search),
 }
 
-const HELP: [(&str, &str); 42] = [
+const HELP: [(&str, &str); 45] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -58,6 +58,9 @@ const HELP: [(&str, &str); 42] = [
     ("q, Ctrl+C", "Quit"),
     ("z / Z", "Undo / redo a view change"),
     ("j k PgUp PgDn", "Scroll Inspector focus and this help"),
+    ("W", "Toggle VCD waveform panel"),
+    (", / ;", "VCD: prev / next timestamp"),
+    ("Waveform focus", "h/l step, j/k sig, +/- zoom, Space, f, r"),
     ("/ on a layout", "Search its cells and nets"),
 ];
 

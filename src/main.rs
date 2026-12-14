@@ -24,6 +24,7 @@ use sililand::sta::{
     apply_timing_to_schematic,
 };
 use sililand::tui::{self, LoadConfig, ViewerOptions, parse_define};
+use sililand::vcd::{apply_vcd_to_schematic, load_vcd};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -72,6 +73,10 @@ struct ViewArgs {
     /// Top module of the --compare netlist (default: the module named like the RTL top)
     #[arg(long, value_name = "MOD")]
     compare_top: Option<String>,
+
+    /// VCD waveform dump: its values over the schematics and in a docked waveform panel (W)
+    #[arg(long, value_name = "FILE")]
+    vcd: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -114,6 +119,12 @@ enum Command {
         /// ASCII DRC violation report (Calibre RVE subset or rule-box text) for physical SVG overlay
         #[arg(long, value_name = "FILE")]
         drc: Option<PathBuf>,
+        /// VCD waveform dump whose values colour the exported schematic
+        #[arg(long, value_name = "FILE")]
+        vcd: Option<PathBuf>,
+        /// Raw VCD timestamp tick to sample (requires --vcd; default: its first timestamp)
+        #[arg(long, value_name = "TICK")]
+        vcd_time: Option<u64>,
     },
 }
 
@@ -143,6 +154,10 @@ struct LayoutArgs {
     /// ASCII DRC violation report (Calibre RVE subset or rule-box text) for DRC overlay
     #[arg(long, value_name = "FILE")]
     drc: Option<PathBuf>,
+
+    /// VCD waveform dump shown over the --rtl schematic and in a docked waveform panel (W)
+    #[arg(long, value_name = "FILE")]
+    vcd: Option<PathBuf>,
 
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
@@ -389,8 +404,13 @@ fn main() -> Result<()> {
             sta,
             spef,
             drc,
+            vcd,
+            vcd_time,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
+            if vcd_time.is_some() && vcd.is_none() {
+                bail!("--vcd-time requires --vcd");
+            }
             let oasis_out = output
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"));
@@ -410,6 +430,8 @@ fn main() -> Result<()> {
                         ("--show-pg", show_pg),
                         ("--mode pnr", matches!(mode, ModeArg::Pnr)),
                         ("DEF output (-o *.def)", def_out),
+                        ("--vcd", vcd.is_some()),
+                        ("--vcd-time", vcd_time.is_some()),
                     ]),
                     not_verilog(file),
                 )?,
@@ -427,7 +449,11 @@ fn main() -> Result<()> {
                         bail!("exporting to .def requires --mode pnr");
                     }
                     if matches!(mode, ModeArg::Pnr) {
-                        let analysis = sta.given().into_iter().chain([("--spef", spef.is_some())]);
+                        let analysis = sta.given().into_iter().chain([
+                            ("--spef", spef.is_some()),
+                            ("--vcd", vcd.is_some()),
+                            ("--vcd-time", vcd_time.is_some()),
+                        ]);
                         if def_out {
                             reject(analysis, "to DEF output (-o *.def)")?;
                         } else {
@@ -473,6 +499,7 @@ fn main() -> Result<()> {
             } else {
                 let sta_bundle = sta.load()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
+                let vcd_data = vcd.as_deref().map(load_vcd).transpose()?;
                 let design = load_design(&load)?;
                 let top = design
                     .primary_top()
@@ -483,22 +510,30 @@ fn main() -> Result<()> {
                         if let Some(spef) = &spef_summary {
                             apply_schematic_rc_overlay(&mut scene, &design, top, "", spef);
                         }
-                        if let Some(sta) = &sta_bundle {
-                            if let Some(sdc) = &sta.sdc {
-                                apply_clocks_to_schematic(&mut scene, &design, top, sdc, true);
-                            }
-                            if sta.timing.is_some() || sta.sdf.is_some() {
-                                apply_timing_to_schematic(
-                                    &mut scene,
-                                    &design,
-                                    top,
-                                    &HierarchyPath::default(),
-                                    sta.timing.as_ref(),
-                                    0,
-                                    sta.sdf.as_ref(),
-                                    true,
-                                );
-                            }
+                        if let Some(sdc) = sta_bundle.as_ref().and_then(|s| s.sdc.as_ref()) {
+                            apply_clocks_to_schematic(&mut scene, &design, top, sdc, true);
+                        }
+                        // The TUI's layer order: RC, clocks, VCD values, then timing.
+                        if let Some(vcd) = &vcd_data {
+                            let time = vcd_time.unwrap_or_else(|| vcd.start_time());
+                            let root = HierarchyPath::default();
+                            apply_vcd_to_schematic(
+                                &mut scene, &design, top, &root, vcd, time, true,
+                            );
+                        }
+                        if let Some(sta) = &sta_bundle
+                            && (sta.timing.is_some() || sta.sdf.is_some())
+                        {
+                            apply_timing_to_schematic(
+                                &mut scene,
+                                &design,
+                                top,
+                                &HierarchyPath::default(),
+                                sta.timing.as_ref(),
+                                0,
+                                sta.sdf.as_ref(),
+                                true,
+                            );
                         }
                         (scene, String::new())
                     }
@@ -573,6 +608,7 @@ fn open(view: ViewArgs) -> Result<()> {
                 ("--watch", view.watch),
                 ("--compare", !view.compare.is_empty()),
                 ("--compare-top", view.compare_top.is_some()),
+                ("--vcd", view.vcd.is_some()),
             ]),
             not_verilog(file),
         )?;
@@ -610,6 +646,7 @@ fn open(view: ViewArgs) -> Result<()> {
     }
     let sta = view.sta.load()?;
     let spef = view.spef.as_deref().map(load_spef).transpose()?;
+    let vcd = view.vcd.as_deref().map(load_vcd).transpose()?;
     let design = load_design(&view.load)?;
     let compare = if view.compare.is_empty() {
         None
@@ -626,6 +663,7 @@ fn open(view: ViewArgs) -> Result<()> {
             sta,
             spef,
             compare,
+            vcd,
             ..ViewerOptions::default()
         },
     )
@@ -671,6 +709,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         sta,
         spef,
         drc,
+        vcd,
         surface,
     } = args;
     if !is_layout(&file) {
@@ -681,7 +720,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     }
     if rtl.rtl.is_empty() {
         reject(
-            rtl.given(),
+            rtl.given().into_iter().chain([("--vcd", vcd.is_some())]),
             "without --rtl naming the RTL to show beside the layout",
         )?;
     }
@@ -689,6 +728,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     let sta = sta.load()?;
     let spef = spef.as_deref().map(load_spef).transpose()?;
     let drc = drc.as_deref().map(load_drc).transpose()?;
+    let vcd = vcd.as_deref().map(load_vcd).transpose()?;
     let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
     let rtl = if rtl.rtl.is_empty() {
         None
@@ -709,6 +749,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
             sta,
             spef,
             drc,
+            vcd,
             ..ViewerOptions::default()
         },
     )
