@@ -1,9 +1,11 @@
 //! Kitty and Sixel surfaces: the rasterized scene sent as a terminal image.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as _};
+use std::num::NonZeroU16;
 
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Rect, Size};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::Widget;
@@ -47,9 +49,19 @@ pub struct GfxSurface {
     /// Over SSH the link, not the zlib pass, is the bottleneck.
     remote: bool,
     was_obscured: bool,
-    /// Flips when an overlay goes away, so the Sixel origin cell differs from
-    /// the last frame and the terminal draws the image under it again.
+    /// Flips when an overlay closes or a text overlay (ruler) changes, so the
+    /// Sixel origin cell differs from the last frame and redraws cleanly.
     origin_mark: bool,
+    /// Last unobscured canvas area rendered with Sixel, so in-place updates on
+    /// the same area can omit `ratatui-image`'s redundant leading `clear_area`.
+    sixel_area: Option<Rect>,
+    /// Whether the previous Sixel frame emitted `buf[origin]` without
+    /// `clear_area`, kept in sync on cache hits for 0-cell idle diffs.
+    last_sixel_stripped: bool,
+    /// Screen-space text overlay (ruler) reported for this frame (Sixel only).
+    pending_overlay: Option<[u64; 4]>,
+    /// Text overlay key drawn on the previous non-frozen Sixel frame.
+    prev_overlay: Option<[u64; 4]>,
     /// The last frame's encoded image; it is what the terminal now holds.
     last: Option<(GfxFrameKey, Protocol)>,
     /// The Kitty image id this surface last sent.
@@ -96,6 +108,10 @@ impl GfxSurface {
                 || std::env::var_os("SSH_TTY").is_some(),
             was_obscured: false,
             origin_mark: false,
+            sixel_area: None,
+            last_sixel_stripped: false,
+            pending_overlay: None,
+            prev_overlay: None,
             last: None,
             shown_id: None,
             stale_ids: Vec::new(),
@@ -113,6 +129,158 @@ impl GfxSurface {
         seq.push_str(end);
         seq
     }
+
+    fn set_sixel_origin_fg(&self, area: Rect, buf: &mut Buffer) {
+        if let Some(cell) = buf.cell_mut((area.x, area.y)) {
+            cell.set_fg(if self.origin_mark {
+                Color::Black
+            } else {
+                Color::Reset
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_sixel_frame(
+        &mut self,
+        scene: &Scene,
+        camera: &Camera,
+        highlight: Option<DesignRef>,
+        area: Rect,
+        buf: &mut Buffer,
+        ctx: FrameContext,
+        key: GfxFrameKey,
+        uncovered: bool,
+        overlay_now: Option<[u64; 4]>,
+    ) {
+        // Freeze the same-area Sixel background while a modal is open so a
+        // background glide, VCD tick, or P&R step never overwrites unchanged
+        // modal cells; closing the modal restores the latest key with `ECH`.
+        let frozen = ctx.obscured
+            && ctx.scene_gen != 0
+            && self.last.as_ref().is_some_and(|(k, _)| k.area == area);
+        if frozen {
+            if let Some((_, Protocol::Sixel(sixel))) = &self.last {
+                render_sixel_to_buf(sixel, area, buf, self.last_sixel_stripped, self.in_tmux);
+                self.set_sixel_origin_fg(area, buf);
+            }
+            return;
+        }
+        let prev_overlay = std::mem::replace(&mut self.prev_overlay, overlay_now);
+        let overlay_changed = prev_overlay != overlay_now;
+        let overlay_clear = overlay_now.is_some() || prev_overlay.is_some();
+        if uncovered || overlay_changed {
+            self.origin_mark = !self.origin_mark;
+        }
+        if let Some((last, Protocol::Sixel(sixel))) = &self.last
+            && ctx.scene_gen != 0
+            && *last == key
+        {
+            let force_clear = uncovered || overlay_clear;
+            let strip = !force_clear && self.last_sixel_stripped;
+            self.last_sixel_stripped = strip;
+            render_sixel_to_buf(sixel, area, buf, strip, self.in_tmux);
+            self.set_sixel_origin_fg(area, buf);
+            return;
+        }
+        self.last = None;
+        let image = rasterize_scene_into(
+            scene,
+            camera,
+            highlight,
+            area,
+            self.font_size,
+            ctx,
+            &mut self.scratch,
+        );
+        let size = Size::new(area.width, area.height);
+        match Sixel::new(image, size, self.in_tmux) {
+            Ok(sixel) => {
+                let needs_clear = ctx.scene_gen == 0
+                    || ctx.obscured
+                    || uncovered
+                    || overlay_clear
+                    || self.sixel_area != Some(area);
+                let strip = !needs_clear;
+                self.last_sixel_stripped = strip;
+                self.sixel_area = Some(area);
+                render_sixel_to_buf(&sixel, area, buf, strip, self.in_tmux);
+                if ctx.scene_gen != 0 {
+                    self.last = Some((key, Protocol::Sixel(sixel)));
+                }
+                self.set_sixel_origin_fg(area, buf);
+            }
+            Err(e) => {
+                let msg = format!("{} image encoding failed: {e}", self.kind.label());
+                buf.set_stringn(area.x, area.y, msg, usize::from(area.width), Style::new());
+            }
+        }
+    }
+}
+
+/// Drops `ratatui-image`'s leading `clear_area` (`ECH` + cursor steps) before
+/// the Sixel DCS so opaque in-place redraws paint directly over the old image.
+fn strip_sixel_clear(data: &str, in_tmux: bool) -> Cow<'_, str> {
+    if in_tmux {
+        const PFX: &str = "\x1bPtmux;";
+        if let Some(rest) = data.strip_prefix(PFX)
+            && let Some(pos) = rest.find("\x1b\x1bP")
+        {
+            let mut out = String::with_capacity(PFX.len() + rest.len() - pos);
+            out.push_str(PFX);
+            out.push_str(&rest[pos..]);
+            return Cow::Owned(out);
+        }
+        Cow::Borrowed(data)
+    } else {
+        match data.find("\x1bP") {
+            Some(pos) => Cow::Borrowed(&data[pos..]),
+            None => Cow::Borrowed(data),
+        }
+    }
+}
+
+/// Renders `sixel` into `buf` with one origin `set_symbol` call, optionally
+/// stripping `clear_area`, and appends 1-based `CUP` to `(area.x + 1, area.y)`
+/// so an adjacent non-skipped cell (e.g. a first-row ruler mark) lands on row 0
+/// instead of the final Sixel band.
+fn render_sixel_to_buf(
+    sixel: &Sixel,
+    area: Rect,
+    buf: &mut Buffer,
+    strip_clear: bool,
+    in_tmux: bool,
+) {
+    if sixel.size.width > area.width || sixel.size.height > area.height {
+        return;
+    }
+    let body = if strip_clear {
+        strip_sixel_clear(&sixel.data, in_tmux)
+    } else {
+        Cow::Borrowed(sixel.data.as_str())
+    };
+    let mut sym = String::with_capacity(body.len() + 16);
+    sym.push_str(&body);
+    let _ = write!(
+        sym,
+        "\x1b[{};{}H",
+        u32::from(area.y) + 1,
+        u32::from(area.x) + 2
+    );
+    let origin = (area.x, area.y);
+    if let Some(cell) = buf.cell_mut(origin) {
+        cell.set_symbol(&sym)
+            .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+    }
+    for y in area.y..area.y + sixel.size.height {
+        for x in area.x..area.x + sixel.size.width {
+            if (x, y) != origin
+                && let Some(cell) = buf.cell_mut((x, y))
+            {
+                cell.set_diff_option(CellDiffOption::Skip);
+            }
+        }
+    }
 }
 
 impl RenderSurface for GfxSurface {
@@ -129,6 +297,7 @@ impl RenderSurface for GfxSurface {
         buf: &mut Buffer,
         ctx: FrameContext,
     ) {
+        let overlay_now = self.pending_overlay.take();
         if area.is_empty() {
             return;
         }
@@ -141,7 +310,22 @@ impl RenderSurface for GfxSurface {
             die_view: ctx.die_view,
             label_mode: ctx.label_mode,
         };
-        if std::mem::replace(&mut self.was_obscured, ctx.obscured) && !ctx.obscured {
+        let uncovered = std::mem::replace(&mut self.was_obscured, ctx.obscured) && !ctx.obscured;
+        if self.kind == SurfaceKind::Sixel {
+            self.render_sixel_frame(
+                scene,
+                camera,
+                highlight,
+                area,
+                buf,
+                ctx,
+                key,
+                uncovered,
+                overlay_now,
+            );
+            return;
+        }
+        if uncovered {
             self.origin_mark = !self.origin_mark;
         }
         let origin = (area.x, area.y);
@@ -163,25 +347,18 @@ impl RenderSurface for GfxSurface {
                 );
                 let size = Size::new(area.width, area.height);
                 let kitty_id = KITTY_IMAGE_ID ^ ((u32::from(area.x) << 16) | u32::from(area.y));
-                let protocol = match self.kind {
-                    SurfaceKind::Kitty => {
-                        // An overlay may cover the transmit cell: no shared
-                        // memory object nobody would read.
-                        let shm = self.shm && !ctx.obscured;
-                        // Mid-interaction the zlib pass costs more than the
-                        // bytes it saves on a local link; the pixels are the
-                        // same either way.
-                        let compress = self.compress && (self.remote || !ctx.interactive);
-                        Kitty::new(image, size, kitty_id, self.in_tmux, compress, shm)
-                            .map(Protocol::Kitty)
-                    }
-                    _ => Sixel::new(image, size, self.in_tmux).map(Protocol::Sixel),
-                };
+                // An overlay may cover the transmit cell: no shared memory
+                // object nobody would read.
+                let shm = self.shm && !ctx.obscured;
+                // Mid-interaction the zlib pass costs more than the bytes it
+                // saves on a local link; the pixels are the same either way.
+                let compress = self.compress && (self.remote || !ctx.interactive);
+                let protocol = Kitty::new(image, size, kitty_id, self.in_tmux, compress, shm)
+                    .map(Protocol::Kitty);
                 match protocol {
                     Ok(protocol) => {
                         Image::new(&protocol).render(area, buf);
-                        if self.kind == SurfaceKind::Kitty
-                            && let Some(prev) = self.shown_id.replace(kitty_id)
+                        if let Some(prev) = self.shown_id.replace(kitty_id)
                             && prev != kitty_id
                             && !self.stale_ids.contains(&prev)
                         {
@@ -204,13 +381,7 @@ impl RenderSurface for GfxSurface {
         let Some(cell) = buf.cell_mut(origin) else {
             return;
         };
-        if self.kind == SurfaceKind::Sixel {
-            cell.set_fg(if self.origin_mark {
-                Color::Black
-            } else {
-                Color::Reset
-            });
-        } else if !self.stale_ids.is_empty() {
+        if !self.stale_ids.is_empty() {
             let symbol = self.kitty_delete(self.stale_ids.iter().copied()) + cell.symbol();
             cell.set_symbol(&symbol);
             if !ctx.obscured {
@@ -219,8 +390,18 @@ impl RenderSurface for GfxSurface {
         }
     }
 
+    fn set_text_overlay(&mut self, key: Option<[u64; 4]>) {
+        if self.kind == SurfaceKind::Sixel {
+            self.pending_overlay = key;
+        }
+    }
+
     fn clear_graphics(&mut self) {
         self.last = None;
+        self.sixel_area = None;
+        self.last_sixel_stripped = false;
+        self.pending_overlay = None;
+        self.prev_overlay = None;
         let ids: Vec<u32> = self
             .shown_id
             .take()

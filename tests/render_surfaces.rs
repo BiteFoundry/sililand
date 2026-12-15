@@ -1489,3 +1489,180 @@ fn graphics_need_the_picker_as_well_as_the_reported_protocol() {
         assert!(create_surface(kind, &no_picker).is_err());
     }
 }
+
+#[test]
+fn sixel_skips_clear_area_only_on_in_place_updates_and_keeps_idle_zero_diff() {
+    let scene = filled_fixture();
+    let (still, mut panned) = (Camera::default(), Camera::default());
+    panned.pan(2.0, 1.0);
+    let ctx = FrameContext {
+        scene_gen: 1,
+        obscured: false,
+        ..FrameContext::default()
+    };
+    for in_tmux in [false, true] {
+        let mut sixel = create_surface(SurfaceKind::Sixel, &caps(in_tmux, false, true)).unwrap();
+        let s = sixel.as_mut();
+        let area = Rect::new(0, 0, 30, 10);
+        let ech = if in_tmux { "\x1b\x1b[30X" } else { "\x1b[30X" };
+        let dcs_start = if in_tmux {
+            "\x1bPtmux;\x1b\x1bP"
+        } else {
+            "\x1bP"
+        };
+
+        // 1. First frame includes `clear_area` (ECH) to erase initial text cells.
+        let mut f1 = Buffer::empty(Rect::new(0, 0, 40, 14));
+        s.render(&scene, &still, None, area, &mut f1, ctx);
+        assert!(f1[(0, 0)].symbol().contains(ech), "in_tmux={in_tmux}");
+
+        // 2. In-place pan on the exact same unobscured area strips `clear_area`.
+        let mut f2 = Buffer::empty(Rect::new(0, 0, 40, 14));
+        s.render(&scene, &panned, None, area, &mut f2, ctx);
+        let sym2 = f2[(0, 0)].symbol();
+        assert!(!sym2.contains(ech), "in_tmux={in_tmux}: kept ECH on pan");
+        assert!(sym2.starts_with(dcs_start), "in_tmux={in_tmux}");
+
+        // 3. Idle cache hit right after a stripped miss produces a 0-cell diff.
+        let mut f3 = Buffer::empty(Rect::new(0, 0, 40, 14));
+        s.render(&scene, &panned, None, area, &mut f3, ctx);
+        assert!(
+            f2.diff(&f3).is_empty(),
+            "in_tmux={in_tmux}: idle frame resent after stripped miss"
+        );
+
+        // 4. Resized/moved area restores `clear_area`.
+        let moved_area = Rect::new(2, 1, 28, 10);
+        let ech28 = if in_tmux { "\x1b\x1b[28X" } else { "\x1b[28X" };
+        let mut f4 = Buffer::empty(Rect::new(0, 0, 40, 14));
+        s.render(&scene, &panned, None, moved_area, &mut f4, ctx);
+        assert!(
+            f4[(2, 1)].symbol().contains(ech28),
+            "in_tmux={in_tmux}: resize must restore ECH"
+        );
+
+        // 5. `clear_graphics` resets `sixel_area`, restoring `clear_area` next frame.
+        s.clear_graphics();
+        let mut f5 = Buffer::empty(Rect::new(0, 0, 40, 14));
+        s.render(&scene, &panned, None, moved_area, &mut f5, ctx);
+        assert!(
+            f5[(2, 1)].symbol().contains(ech28),
+            "in_tmux={in_tmux}: clear_graphics must restore ECH"
+        );
+    }
+}
+
+#[test]
+fn sixel_freezes_background_during_open_modal_and_restores_latest_on_close() {
+    use ratatui::widgets::{Clear, Paragraph, Widget};
+    let scene = filled_fixture();
+    let (cam0, mut cam1, mut cam2) = (Camera::default(), Camera::default(), Camera::default());
+    cam1.pan(1.5, 0.0);
+    cam2.pan(3.5, 0.5);
+    let mut sixel = create_surface(SurfaceKind::Sixel, &caps(false, false, true)).unwrap();
+    let s = sixel.as_mut();
+    let area = Rect::new(0, 0, 30, 10);
+    let render_one =
+        |s: &mut dyn RenderSurface, cam: Camera, scene_gen: u64, modal: bool, a: Rect| {
+            let ctx = FrameContext {
+                scene_gen,
+                obscured: modal,
+                ..FrameContext::default()
+            };
+            let mut buf = Buffer::empty(Rect::new(0, 0, 40, 14));
+            s.render(&scene, &cam, None, a, &mut buf, ctx);
+            if modal {
+                let popup = Rect::new(8, 3, 14, 4);
+                Clear.render(popup, &mut buf);
+                Paragraph::new("modal").render(popup, &mut buf);
+            }
+            buf
+        };
+
+    // Normal open, then in-place stripped pan.
+    let _ = render_one(s, cam0, 1, false, area);
+    let panned = render_one(s, cam1, 1, false, area);
+    assert!(!panned[(0, 0)].symbol().contains("\x1b[30X"));
+
+    // Open modal while camera and scene_gen keep changing: Sixel origin stays
+    // frozen (0 Sixel diff) so unchanged modal cells are never wiped.
+    let modal1 = render_one(s, cam1, 1, true, area);
+    assert!(
+        !panned
+            .diff(&modal1)
+            .iter()
+            .any(|&(x, y, _)| (x, y) == (0, 0)),
+        "opening modal must not resend Sixel"
+    );
+    let modal2 = render_one(s, cam2, 2, true, area);
+    assert!(
+        modal1.diff(&modal2).is_empty(),
+        "background glide/tick under modal must not overwrite modal"
+    );
+
+    // Closing modal restores the latest key (cam2, gen 2) WITH `clear_area` once.
+    let closed = render_one(s, cam2, 2, false, area);
+    let diff = modal2.diff(&closed);
+    assert_eq!(diff.len(), 1);
+    assert_eq!((diff[0].0, diff[0].1), (0, 0));
+    assert!(diff[0].2.symbol().contains("\x1b[30X"));
+    assert!(
+        closed.diff(&render_one(s, cam2, 2, false, area)).is_empty(),
+        "idle after modal close must be 0-diff"
+    );
+
+    // Startup with modal already open (e.g. `sililand lab` picker), then resize under modal.
+    let mut fresh = create_surface(SurfaceKind::Sixel, &caps(false, false, true)).unwrap();
+    let f = fresh.as_mut();
+    let start_modal = render_one(f, cam0, 1, true, area);
+    assert!(start_modal[(0, 0)].symbol().contains("\x1b[30X"));
+    let start_modal_tick = render_one(f, cam1, 2, true, area);
+    assert!(start_modal.diff(&start_modal_tick).is_empty());
+    let resized_area = Rect::new(0, 0, 26, 9);
+    let resized_modal = render_one(f, cam1, 2, true, resized_area);
+    assert!(resized_modal[(0, 0)].symbol().contains("\x1b[26X"));
+    let after_resize_close = render_one(f, cam2, 3, false, resized_area);
+    assert!(after_resize_close[(0, 0)].symbol().contains("\x1b[26X"));
+}
+
+#[test]
+fn sixel_appends_cup_after_dcs_so_adjacent_first_row_ruler_lands_on_row_zero() {
+    use ratatui::backend::{Backend, CrosstermBackend};
+    let mut sixel = create_surface(SurfaceKind::Sixel, &caps(false, false, true)).unwrap();
+    let area = Rect::new(4, 2, 30, 10);
+    let mut buf = Buffer::empty(Rect::new(0, 0, 40, 14));
+    sixel.render(
+        &filled_fixture(),
+        &Camera::default(),
+        None,
+        area,
+        &mut buf,
+        FrameContext {
+            scene_gen: 1,
+            ..FrameContext::default()
+        },
+    );
+    // Simulate a top-row ruler mark directly adjacent to the Sixel origin `(area.x + 1, area.y)`.
+    buf[(area.x + 1, area.y)]
+        .set_symbol("◆")
+        .set_diff_option(ratatui::buffer::CellDiffOption::AlwaysUpdate);
+
+    let prev = Buffer::empty(Rect::new(0, 0, 40, 14));
+    let mut out = Vec::new();
+    {
+        let mut backend = CrosstermBackend::new(&mut out);
+        backend.draw(prev.diff(&buf).into_iter()).unwrap();
+    }
+    let text = String::from_utf8_lossy(&out);
+    // 1-based CUP for (area.x + 1, area.y) = (5, 2) => row 3, col 6 => `\x1b[3;6H`.
+    let cup = "\x1b[3;6H";
+    let dcs_end = text.rfind("\x1b\\").expect("Sixel ST");
+    let cup_pos = text
+        .find(cup)
+        .expect("missing post-DCS CUP for adjacent cell");
+    let mark_pos = text.find('◆').expect("missing adjacent ruler mark");
+    assert!(
+        dcs_end < cup_pos && cup_pos < mark_pos,
+        "expected DCS ST < CUP < adjacent mark"
+    );
+}

@@ -13,19 +13,26 @@ mod sta_state;
 mod view;
 mod waveform;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use crossterm::cursor::Show;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind};
-use crossterm::execute;
+use crossterm::terminal::{
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode,
+};
+use crossterm::{execute, queue};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use ratatui::DefaultTerminal;
+use ratatui::Terminal;
+use ratatui::backend::{Backend, CrosstermBackend};
 
 pub use app::{App, CompareState, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
 pub use flow_session::{FlowSession, FlowStageEntry};
@@ -261,50 +268,244 @@ pub fn run_lab(loaded: LoadedLesson, surface: SurfaceArg, open_picker: bool) -> 
     run_app(app, None)
 }
 
+/// Buffers a frame's output inside a `DECSET 2026` synchronized update so
+/// clears, resizes, cell diffs, and graphics arrive in one write.
+struct FrameBuffer<W> {
+    inner: W,
+    buf: Vec<u8>,
+    batching: bool,
+    cursor_hidden: bool,
+    empty_draw: Vec<u8>,
+}
+
+/// Shared handle to [`FrameBuffer`]: one clone goes to `CrosstermBackend`, the
+/// other brackets each frame with `begin_frame` / `finish_frame` without
+/// needing `ratatui`'s unstable `writer_mut` feature.
+struct FrameSink<W>(Rc<RefCell<FrameBuffer<W>>>);
+
+impl<W> Clone for FrameSink<W> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+/// Exact bytes `CrosstermBackend::draw(empty) + hide_cursor` emits for this
+/// build's feature set, so idle no-op redraws skip writing to the terminal.
+fn empty_draw_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut backend = CrosstermBackend::new(&mut bytes);
+        let _ = backend.draw(std::iter::empty());
+        let _ = backend.hide_cursor();
+    }
+    bytes
+}
+
+impl<W: Write> FrameSink<W> {
+    fn new(inner: W) -> Self {
+        Self(Rc::new(RefCell::new(FrameBuffer {
+            inner,
+            buf: Vec::with_capacity(64 * 1024),
+            batching: false,
+            cursor_hidden: false,
+            empty_draw: empty_draw_bytes(),
+        })))
+    }
+
+    /// Starts buffering a frame and writes `BeginSynchronizedUpdate`; returns
+    /// the byte length of that header so `finish_frame` can inspect the body.
+    fn begin_frame(&self) -> usize {
+        let mut b = self.0.borrow_mut();
+        b.buf.clear();
+        b.batching = true;
+        let _ = queue!(&mut b.buf, BeginSynchronizedUpdate);
+        b.buf.len()
+    }
+
+    /// Ends the frame batch. Failed draws discard the unsent buffer; idle draws
+    /// whose body matches a no-op draw once the cursor is already hidden skip
+    /// writing altogether; all other frames flush in one `write_all`.
+    fn finish_frame(&self, begin_len: usize, ok: bool) -> io::Result<()> {
+        let mut guard = self.0.borrow_mut();
+        let b = &mut *guard;
+        b.batching = false;
+        if !ok {
+            b.buf.clear();
+            return Ok(());
+        }
+        let body = &b.buf[begin_len..];
+        if b.cursor_hidden && (body.is_empty() || body == b.empty_draw.as_slice()) {
+            b.buf.clear();
+            return Ok(());
+        }
+        queue!(&mut b.buf, EndSynchronizedUpdate)?;
+        let res = b.inner.write_all(&b.buf).and_then(|()| b.inner.flush());
+        b.buf.clear();
+        if res.is_ok() {
+            b.cursor_hidden = true;
+        }
+        res
+    }
+}
+
+impl<W: Write> Write for FrameSink<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut b = self.0.borrow_mut();
+        if b.batching {
+            b.buf.extend_from_slice(data);
+            Ok(data.len())
+        } else {
+            b.inner.write(data)
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut b = self.0.borrow_mut();
+        if b.batching { Ok(()) } else { b.inner.flush() }
+    }
+}
+
+fn draw_frame<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<FrameSink<W>>>,
+    sink: &FrameSink<W>,
+    app: &mut App,
+) -> io::Result<()> {
+    let begin_len = sink.begin_frame();
+    let draw_res = (|| {
+        if app.take_terminal_clear() {
+            terminal.clear()?;
+        }
+        terminal.draw(|frame| app.render(frame))?;
+        Ok(())
+    })();
+    let end_res = sink.finish_frame(begin_len, draw_res.is_ok());
+    draw_res.and(end_res)
+}
+
+fn restore_terminal() {
+    let _ = execute!(
+        io::stdout(),
+        EndSynchronizedUpdate,
+        DisableMouseCapture,
+        Show,
+    );
+    let _ = ratatui::try_restore();
+}
+
 fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<()> {
     app.set_smooth_camera(true);
-    let mut terminal = ratatui::init();
-    // ratatui's panic hook restores the screen; mouse capture is ours to undo.
-    let hook = std::panic::take_hook();
+    // Single panic hook installed before raw mode (no stacked `ratatui::init`
+    // hook), always closing synchronized update, mouse capture, cursor, and alt screen.
+    let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableMouseCapture);
-        hook(info);
+        restore_terminal();
+        prev_hook(info);
     }));
-    let result = execute!(io::stdout(), EnableMouseCapture)
-        .map_err(Into::into)
-        .and_then(|()| event_loop(&mut terminal, &mut app, reloads));
-    let _ = execute!(io::stdout(), DisableMouseCapture);
+    let setup = (|| -> Result<_> {
+        enable_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        let sink = FrameSink::new(io::stdout());
+        let terminal = Terminal::new(CrosstermBackend::new(sink.clone()))?;
+        Ok((terminal, sink))
+    })();
+    let (mut terminal, sink) = match setup {
+        Ok(pair) => pair,
+        Err(err) => {
+            restore_terminal();
+            return Err(err);
+        }
+    };
+    let result = event_loop(&mut terminal, &sink, &mut app, reloads);
+    drop(terminal);
     app.left.surface.clear_graphics();
     app.right.surface.clear_graphics();
-    ratatui::restore();
+    restore_terminal();
     result
 }
 
 type WatchEvents = Receiver<notify::Result<notify::Event>>;
 
-/// Time between the steps of a gliding camera.
+/// Time between the steps of a gliding camera on text and Kitty surfaces.
 const CAMERA_FRAME: Duration = Duration::from_millis(16);
+/// Post-draw cooldown for gliding camera steps on Sixel (caps rate at <= 30 fps).
+const SIXEL_CAMERA_FRAME: Duration = Duration::from_millis(33);
 
-fn event_loop(
-    terminal: &mut DefaultTerminal,
+fn camera_frame_interval(app: &App) -> Duration {
+    let sixel_visible = app.left.surface.kind() == SurfaceKind::Sixel
+        || (app.view_mode() == ViewMode::Split && app.right.surface.kind() == SurfaceKind::Sixel);
+    if sixel_visible {
+        SIXEL_CAMERA_FRAME
+    } else {
+        CAMERA_FRAME
+    }
+}
+
+/// Paces smooth camera steps independently from P&R/VCD redraws.
+#[derive(Debug, Default)]
+struct CameraPacer {
+    /// Start instant of the last camera step, for real wall-clock `dt`.
+    last_step: Option<Instant>,
+    /// Earliest instant the next camera step may run.
+    next_due: Option<Instant>,
+}
+
+impl CameraPacer {
+    fn wait(&self, now: Instant) -> Duration {
+        self.next_due
+            .map_or(Duration::ZERO, |due| due.saturating_duration_since(now))
+    }
+
+    fn due_dt(&mut self, now: Instant, interval: Duration) -> Option<Duration> {
+        match self.last_step {
+            None => {
+                self.last_step = Some(now);
+                Some(interval)
+            }
+            Some(prev) if self.next_due.is_none_or(|due| now >= due) => {
+                self.last_step = Some(now);
+                Some(now.saturating_duration_since(prev))
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn on_step_drawn(
+        &mut self,
+        step_start: Instant,
+        drawn_at: Instant,
+        interval: Duration,
+        pace_from_done: bool,
+    ) {
+        let base = if pace_from_done { drawn_at } else { step_start };
+        self.next_due = Some(base + interval);
+    }
+
+    fn reset(&mut self) {
+        self.last_step = None;
+        self.next_due = None;
+    }
+}
+
+fn event_loop<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<FrameSink<W>>>,
+    sink: &FrameSink<W>,
     app: &mut App,
     reloads: Option<&Receiver<Result<Design>>>,
 ) -> Result<()> {
-    terminal.draw(|frame| app.render(frame))?;
+    draw_frame(terminal, sink, app)?;
     // P&R/Flow and VCD playback keep their own clocks, so neither paces the other.
     let mut last_tick = Instant::now();
     let mut last_vcd_tick = Instant::now();
     let vcd_interval = Duration::from_millis(VCD_PLAY_MS);
     let work_cap = Duration::from_millis(33);
-    // When a gliding camera last stepped; `None` while none glides.
-    let mut last_anim: Option<Instant> = None;
+    let mut pacer = CameraPacer::default();
     while !app.quit {
         let mut redraw = false;
+        let mut stepped_camera = false;
+        let mut step_start = Instant::now();
         // Wake for the next camera step or tick, or now and then for a
         // reloaded design; with none, wait for input.
-        let anim_wait = app.camera_animating().then(|| {
-            last_anim.map_or(Duration::ZERO, |t| CAMERA_FRAME.saturating_sub(t.elapsed()))
-        });
+        let anim_wait = app.camera_animating().then(|| pacer.wait(Instant::now()));
         let pnr_wait = app.needs_pnr_flow_tick().then(|| {
             let due = app
                 .pnr_flow_tick_interval()
@@ -325,7 +526,7 @@ fn event_loop(
         let deadline = wait.map(|w| Instant::now() + w);
         let (before_pnr, before_vcd) = (playback(app), vcd_playback(app));
         if wait.map_or(Ok(true), event::poll)? {
-            redraw = handle_events(app, event::read()?, || {
+            let outcome = handle_events_detail(app, event::read()?, || {
                 let due = deadline.is_some_and(|d| Instant::now() >= d);
                 Ok(if !due && event::poll(Duration::ZERO)? {
                     Some(event::read()?)
@@ -333,18 +534,19 @@ fn event_loop(
                     None
                 })
             })?;
+            redraw = outcome.redraw_now;
         }
-        // A new glide steps at once, a running one once its frame is due,
-        // by the time that passed.
+        // A new glide steps at once, a running one once its deadline is due,
+        // by the real time since the previous step.
         if app.camera_animating() {
             let now = Instant::now();
-            let dt = match last_anim {
-                None => Some(CAMERA_FRAME),
-                Some(t) => Some(now - t).filter(|&dt| dt >= CAMERA_FRAME),
-            };
-            if let Some(dt) = dt {
-                redraw |= app.advance_camera(dt);
-                last_anim = Some(now);
+            let interval = camera_frame_interval(app);
+            if let Some(dt) = pacer.due_dt(now, interval) {
+                step_start = now;
+                if app.advance_camera(dt) {
+                    redraw = true;
+                    stepped_camera = true;
+                }
             }
         }
         if let Some(result) = reloads.and_then(|rx| rx.try_iter().last()) {
@@ -368,12 +570,12 @@ fn event_loop(
             last_vcd_tick = Instant::now();
         }
         if redraw {
-            // A lesson switch on a graphics surface draws every cell again,
-            // so an image origin equal to the last frame's is still sent.
-            if app.take_terminal_clear() {
-                terminal.clear()?;
+            draw_frame(terminal, sink, app)?;
+            if stepped_camera {
+                let done = Instant::now();
+                let interval = camera_frame_interval(app);
+                pacer.on_step_drawn(step_start, done, interval, interval == SIXEL_CAMERA_FRAME);
             }
-            terminal.draw(|frame| app.render(frame))?;
         }
         if restarted_pnr {
             last_tick = Instant::now();
@@ -382,7 +584,7 @@ fn event_loop(
             last_vcd_tick = Instant::now();
         }
         if !app.camera_animating() {
-            last_anim = None;
+            pacer.reset();
         }
     }
     Ok(())
@@ -444,18 +646,39 @@ fn spawn_loader(
 /// Quiet time after the last save before the design loads again.
 const RELOAD_SETTLE: Duration = Duration::from_millis(100);
 
+/// What a burst of input events changed: `redraw_now` is true when anything
+/// visible changed immediately (non-camera state, cleared status, or a snapped
+/// `display_camera`); pure target-camera moves while gliding defer to the next
+/// camera step so intermediate frames do not draw an unchanged `display_camera`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EventOutcome {
+    redraw_now: bool,
+    any_change: bool,
+}
+
 /// Handles `first` and the events queued behind it, which `next` yields, in
 /// order; returns whether anything on screen changed. A drag followed by
 /// another drag is left to the later one, which pans from the same start, and
 /// drags, zooms and camera keys re-query the layout once, before the next
 /// other event or at the end.
+#[cfg(test)]
 fn handle_events(
     app: &mut App,
     first: Event,
-    mut next: impl FnMut() -> io::Result<Option<Event>>,
+    next: impl FnMut() -> io::Result<Option<Event>>,
 ) -> io::Result<bool> {
+    handle_events_detail(app, first, next).map(|o| o.any_change)
+}
+
+fn handle_events_detail(
+    app: &mut App,
+    first: Event,
+    mut next: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<EventOutcome> {
     use MouseEventKind::{Drag, ScrollDown, ScrollUp};
-    let (mut changed, mut moved) = (false, false);
+    let before_display = (app.render_camera(false), app.render_camera(true));
+    let had_status = !app.status.is_empty();
+    let (mut non_camera, mut moved, mut moved_any) = (false, false, false);
     let mut queued = Some(first);
     while let Some(event) = queued.take() {
         queued = next()?;
@@ -466,16 +689,21 @@ fn handle_events(
                 if superseded {
                     app.skip_drag(&m);
                 } else {
-                    moved |= app.apply_mouse(m);
+                    let m_moved = app.apply_mouse(m);
+                    moved |= m_moved;
+                    moved_any |= m_moved;
                 }
             }
-            Event::Key(key) if app.moves_camera(&key) => moved |= app.apply_key(key),
+            Event::Key(key) if app.moves_camera(&key) => {
+                let k_moved = app.apply_key(key);
+                moved |= k_moved;
+                moved_any |= k_moved;
+            }
             event => {
                 if std::mem::take(&mut moved) {
                     app.requery();
-                    changed = true;
                 }
-                changed |= match event {
+                non_camera |= match event {
                     Event::Key(key) => app.handle_key(key),
                     Event::Mouse(mouse) => app.handle_mouse(mouse),
                     Event::Resize(..) => true,
@@ -487,7 +715,12 @@ fn handle_events(
     if moved {
         app.requery();
     }
-    Ok(changed || moved)
+    let status_cleared = had_status && app.status.is_empty();
+    let display_changed = (app.render_camera(false), app.render_camera(true)) != before_display;
+    Ok(EventOutcome {
+        redraw_now: non_camera || status_cleared || display_changed,
+        any_change: non_camera || moved_any,
+    })
 }
 
 /// Watches the input directories and the folders holding input files (editors
@@ -767,5 +1000,202 @@ mod tests {
         assert!(!restarted(Some((3, true)), Some((3, false))), "a pause");
         assert!(!restarted(Some((0, true)), Some((0, true))));
         assert!(!restarted(None, None));
+    }
+
+    #[derive(Default, Clone)]
+    struct SpyWriter {
+        state: Rc<RefCell<(Vec<Vec<u8>>, usize)>>,
+    }
+
+    impl SpyWriter {
+        fn writes(&self) -> Vec<Vec<u8>> {
+            self.state.borrow().0.clone()
+        }
+
+        fn flushes(&self) -> usize {
+            self.state.borrow().1
+        }
+    }
+
+    impl Write for SpyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.state.borrow_mut().0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.state.borrow_mut().1 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn frame_sink_batches_begin_draw_end_into_one_write_and_skips_idle_frame() {
+        use ratatui::{TerminalOptions, Viewport};
+        let spy = SpyWriter::default();
+        let sink = FrameSink::new(spy.clone());
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(sink.clone()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let mut app = counter();
+
+        // First frame flushes once, wrapped in DECSET 2026 begin/end.
+        draw_frame(&mut terminal, &sink, &mut app).unwrap();
+        let writes = spy.writes();
+        assert_eq!(writes.len(), 1, "expected single write_all per frame");
+        assert_eq!(spy.flushes(), 1);
+        assert!(writes[0].starts_with(b"\x1b[?2026h"));
+        assert!(writes[0].ends_with(b"\x1b[?2026l"));
+
+        // Identical second frame matches empty_draw after cursor is hidden: 0 writes & 0 flushes.
+        draw_frame(&mut terminal, &sink, &mut app).unwrap();
+        assert_eq!(spy.writes().len(), 1, "idle redraw wrote to terminal");
+        assert_eq!(spy.flushes(), 1, "idle redraw flushed terminal");
+
+        // Changing visible state emits exactly one more synchronized write.
+        app.status = "changed".to_string();
+        draw_frame(&mut terminal, &sink, &mut app).unwrap();
+        let writes = spy.writes();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(spy.flushes(), 2);
+        assert!(writes[1].starts_with(b"\x1b[?2026h"));
+        assert!(writes[1].ends_with(b"\x1b[?2026l"));
+    }
+
+    #[test]
+    fn frame_sink_discards_failed_batch_and_restores_passthrough() {
+        let spy = SpyWriter::default();
+        let mut sink = FrameSink::new(spy.clone());
+        let begin_len = sink.begin_frame();
+        sink.write_all(b"partial-frame").unwrap();
+        sink.flush().unwrap();
+        assert!(spy.writes().is_empty() && spy.flushes() == 0);
+
+        // Failed draw discards unsent bytes and exits batch mode so subsequent
+        // teardown output (e.g. `Show` from `Terminal::drop`) passes straight through.
+        sink.finish_frame(begin_len, false).unwrap();
+        assert!(spy.writes().is_empty() && spy.flushes() == 0);
+        execute!(&mut sink, Show).unwrap();
+        assert_eq!(spy.writes().len(), 1);
+        assert_eq!(spy.flushes(), 1);
+        assert!(spy.writes()[0].ends_with(b"\x1b[?25h"));
+    }
+
+    #[test]
+    fn handle_events_detail_distinguishes_camera_glide_from_status_drag_and_resize() {
+        let mut app = counter();
+        app.set_smooth_camera(true);
+
+        // 1. Pure target-camera repeat + release with empty status defers to advance_camera.
+        let mut rest = [key(KeyCode::Char('l'), KeyEventKind::Release)].into_iter();
+        let out = handle_events_detail(
+            &mut app,
+            key(KeyCode::Char('l'), KeyEventKind::Repeat),
+            || Ok(rest.next()),
+        )
+        .unwrap();
+        assert!(!out.redraw_now && out.any_change);
+        assert!(app.camera_animating());
+
+        // 2. Camera key that clears an existing status message redraws immediately.
+        app.status = "Labels: All".to_string();
+        let out = handle_events_detail(
+            &mut app,
+            key(KeyCode::Char('l'), KeyEventKind::Press),
+            || Ok(None),
+        )
+        .unwrap();
+        assert!(out.redraw_now && app.status.is_empty());
+
+        // 3. Mouse drag snaps display_camera and redraws immediately even while gliding.
+        let c = app.canvas();
+        let (x, y) = (c.x + c.width / 2, c.y + c.height / 2);
+        let mut rest = [mouse(MouseEventKind::Drag(MouseButton::Left), x - 4, y)].into_iter();
+        let out = handle_events_detail(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+            || Ok(rest.next()),
+        )
+        .unwrap();
+        assert!(out.redraw_now);
+
+        // 4. Resize always redraws immediately.
+        let out = handle_events_detail(&mut app, Event::Resize(100, 30), || Ok(None)).unwrap();
+        assert!(out.redraw_now);
+    }
+
+    #[test]
+    fn camera_pacer_bounds_sixel_after_draw_and_ignores_other_draws() {
+        let mut pacer = CameraPacer::default();
+        let t0 = Instant::now();
+
+        // First Sixel step runs at once with the target interval.
+        assert_eq!(pacer.wait(t0), Duration::ZERO);
+        assert_eq!(
+            pacer.due_dt(t0, SIXEL_CAMERA_FRAME),
+            Some(SIXEL_CAMERA_FRAME)
+        );
+        // Slow 20 ms draw finishes at t0 + 20 ms; next step is due at t0 + 53 ms.
+        let done0 = t0 + Duration::from_millis(20);
+        pacer.on_step_drawn(t0, done0, SIXEL_CAMERA_FRAME, true);
+        // Simulated 15 ms P&R draw at t0 + 35 ms does not call on_step_drawn and
+        // must not push back next_due.
+        let t_pnr = t0 + Duration::from_millis(35);
+        assert_eq!(pacer.wait(t_pnr), Duration::from_millis(18));
+        assert_eq!(pacer.due_dt(t_pnr, SIXEL_CAMERA_FRAME), None);
+
+        // At t0 + 53 ms the step is due and receives real wall-clock dt = 53 ms.
+        let t1 = t0 + Duration::from_millis(53);
+        assert_eq!(pacer.wait(t1), Duration::ZERO);
+        assert_eq!(
+            pacer.due_dt(t1, SIXEL_CAMERA_FRAME),
+            Some(Duration::from_millis(53))
+        );
+
+        // Reset + non-Sixel pace from step_start (16 ms cadence regardless of draw duration).
+        pacer.reset();
+        assert_eq!(pacer.due_dt(t0, CAMERA_FRAME), Some(CAMERA_FRAME));
+        pacer.on_step_drawn(t0, t0 + Duration::from_millis(5), CAMERA_FRAME, false);
+        assert_eq!(
+            pacer.wait(t0 + Duration::from_millis(10)),
+            Duration::from_millis(6)
+        );
+        assert_eq!(
+            pacer.due_dt(t0 + Duration::from_millis(16), CAMERA_FRAME),
+            Some(Duration::from_millis(16))
+        );
+    }
+
+    #[test]
+    fn camera_frame_interval_checks_only_visible_panes() {
+        use crate::render::create_surface;
+        use ratatui_image::picker::Picker;
+        let caps = TerminalCaps {
+            in_tmux: false,
+            kitty: true,
+            sixel: true,
+            picker: Some(Picker::halfblocks()),
+        };
+        let design = counter().design.unwrap();
+
+        let box_app = App::new(design.clone());
+        assert_eq!(camera_frame_interval(&box_app), CAMERA_FRAME);
+
+        let sixel = create_surface(SurfaceKind::Sixel, &caps).unwrap();
+        let sixel_app = App::with_surface(design.clone(), caps.clone(), sixel);
+        assert_eq!(camera_frame_interval(&sixel_app), SIXEL_CAMERA_FRAME);
+
+        let kitty = create_surface(SurfaceKind::Kitty, &caps).unwrap();
+        let kitty_app = App::with_surface(design.clone(), caps.clone(), kitty);
+        assert_eq!(camera_frame_interval(&kitty_app), CAMERA_FRAME);
+
+        // A hidden right Sixel surface in non-Split mode does not slow a Box left pane.
+        let mut mixed = App::new(design);
+        mixed.right.surface = create_surface(SurfaceKind::Sixel, &caps).unwrap();
+        assert_eq!(camera_frame_interval(&mixed), CAMERA_FRAME);
     }
 }

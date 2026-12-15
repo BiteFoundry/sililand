@@ -1079,3 +1079,100 @@ fn split_search_lists_rtl_first_then_layout_items_without_rtl() {
     assert_eq!(h.app.selected, Some(DesignRef::PhysicalNet(vdd.id)));
     assert_centered(&h.app.right.camera, h.app.right_canvas(), vdd.bbox.unwrap());
 }
+
+#[test]
+fn sixel_ruler_with_modal_close_restores_once_and_handles_half_integer_moves() {
+    let caps = TerminalCaps {
+        in_tmux: false,
+        kitty: false,
+        sixel: true,
+        picker: Some(Picker::halfblocks()),
+    };
+    let surface = create_surface(SurfaceKind::Sixel, &caps).unwrap();
+    let mut app = App::layout_with_surface(sample_chip(), None, caps, surface);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut frame = |app: &mut App| term.draw(|f| app.render(f)).unwrap().buffer.clone();
+
+    let _plain = frame(&mut app);
+    let canvas = app.canvas();
+    let origin = (canvas.x, canvas.y);
+    let point = |app: &App, sx: f64, sy: f64| app.left.camera.screen_to_world(sx, sy);
+
+    // Fix a ruler on exact half-integer coordinates (where an old hash could have 0 low bits).
+    let a = point(&app, 4.5, 4.5);
+    let b1 = point(&app, 12.5, 8.5);
+    app.ruler = Some(Ruler {
+        right: false,
+        a: Some(a),
+        b: Some(b1),
+    });
+    let ruled = frame(&mut app);
+    assert!(!ruler_cells(&ruled, canvas).is_empty());
+
+    // 1. Open `LabPicker` (74×13 centered at y=13..26, leaving `origin` uncovered),
+    //    then close it while ruler stays fixed (`d -> Enter -> M -> Esc`).
+    app.modal = Some(Modal::LabPicker { cursor: 0 });
+    let with_picker = frame(&mut app);
+    assert!(
+        !ruled
+            .diff(&with_picker)
+            .iter()
+            .any(|&(x, y, _)| (x, y) == origin),
+        "opening LabPicker over fixed ruler must not resend Sixel"
+    );
+
+    app.modal = None;
+    let closed = frame(&mut app);
+    let restore = with_picker.diff(&closed);
+    assert!(
+        restore.iter().any(|&(x, y, cell)| (x, y) == origin
+            && cell.symbol().contains("\x1bP")
+            && cell.symbol().contains(&format!("\x1b[{}X", canvas.width))),
+        "closing LabPicker with active ruler must resend Sixel with ECH once"
+    );
+
+    // Next stationary frame with the same ruler must NOT resend Sixel origin.
+    let idle = frame(&mut app);
+    assert!(
+        !closed.diff(&idle).iter().any(|&(x, y, _)| (x, y) == origin),
+        "idle frame after modal close must not resend Sixel"
+    );
+
+    // 2. Open `Help` (which covers `origin` at 120×40), then close it: restores once.
+    app.modal = Some(Modal::Help);
+    let with_help = frame(&mut app);
+    assert!(!with_help[origin].symbol().contains("\x1bP"));
+    app.modal = None;
+    let after_help = frame(&mut app);
+    assert!(
+        with_help
+            .diff(&after_help)
+            .iter()
+            .any(|&(x, y, cell)| (x, y) == origin
+                && cell.symbol().contains("\x1bP")
+                && cell.symbol().contains(&format!("\x1b[{}X", canvas.width))),
+        "closing Help over active ruler must restore Sixel with ECH once"
+    );
+    let idle = frame(&mut app);
+    assert!(
+        !after_help
+            .diff(&idle)
+            .iter()
+            .any(|&(x, y, _)| (x, y) == origin)
+    );
+
+    // Moving ruler to another exact half-integer endpoint refreshes Sixel with ECH once.
+    app.ruler = Some(Ruler {
+        right: false,
+        a: Some(a),
+        b: Some(point(&app, 16.5, 12.5)),
+    });
+    let moved = frame(&mut app);
+    assert!(
+        idle.diff(&moved)
+            .iter()
+            .any(|&(x, y, cell)| (x, y) == origin
+                && cell.symbol().contains(&format!("\x1b[{}X", canvas.width))),
+        "half-integer ruler move must refresh Sixel with ECH"
+    );
+}

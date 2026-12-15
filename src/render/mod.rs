@@ -91,6 +91,12 @@ pub trait RenderSurface {
     /// Releases any terminal-side graphic image this surface owns (pane hide,
     /// surface switch, or shutdown before terminal restore).
     fn clear_graphics(&mut self) {}
+
+    /// Reports the active screen-space text overlay (such as the distance
+    /// ruler) drawn over this pane on the current frame, so Sixel keeps its
+    /// cell-clear prefix and refreshes its origin once when the overlay
+    /// appears, moves, or ends.
+    fn set_text_overlay(&mut self, _key: Option<[u64; 4]>) {}
 }
 
 /// Keeps its wire cells and visible-item list from frame to frame.

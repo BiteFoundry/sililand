@@ -61,6 +61,14 @@ impl App {
     }
 }
 
+/// Exact screen-space endpoints of a ruler, used by Sixel to detect when
+/// ruler marks appear, move, or disappear without RGB hash collisions.
+pub(super) fn overlay_key(camera: &Camera, a: Point, b: Point) -> [u64; 4] {
+    let (ax, ay) = camera.world_to_screen(a);
+    let (bx, by) = camera.world_to_screen(b);
+    [ax, ay, bx, by].map(f64::to_bits)
+}
+
 /// Line from A to B with both ends marked, over the measured pane drawn by
 /// a `kind` surface. Only the part on screen is stepped through.
 pub(super) fn draw_ruler(
@@ -107,18 +115,6 @@ pub(super) fn draw_ruler(
     }
     put(ax, ay, "◆");
     put(bx, by, "◆");
-    // Sixel paints its image from the first cell alone, the others being
-    // skipped, so marks the ruler leaves are painted over only when that cell
-    // is sent again. Tinted by where the ruler lies (the image leaves it
-    // uncoloured), it differs, and is sent, as the ruler appears, moves and
-    // goes; its symbol and diff option stay as the image set them.
-    if kind == SurfaceKind::Sixel {
-        let key = [ax, ay, bx, by].iter().fold(0_u64, |k, v| {
-            (k ^ v.to_bits()).wrapping_mul(0x0100_0000_01b3)
-        });
-        let [r, g, b, ..] = key.to_le_bytes();
-        buf[(area.x, area.y)].set_fg(Color::Rgb(r, g, b));
-    }
 }
 
 /// Liang-Barsky: the parameters `t0 <= t1` in `[0, 1]` of the part of

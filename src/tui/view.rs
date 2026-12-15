@@ -9,7 +9,7 @@ use super::flow_session::FlowSession;
 use super::inspector::log_tail;
 use super::modals::{Modal, render_help, render_lab_picker};
 use super::pnr_session::{PnrSession, SPEEDS_MS};
-use super::ruler::draw_ruler;
+use super::ruler::{draw_ruler, overlay_key as ruler_overlay_key};
 use super::sta_state::verdict;
 use crate::ir::{DesignRef, InstanceId};
 use crate::phys::die_blend;
@@ -88,7 +88,17 @@ impl App {
         };
         let ((left_camera, left_ctx, left_highlight), (right_camera, right_ctx, right_highlight)) =
             (frame_of(false), frame_of(true));
+        let ruler_key = |right: bool, cam: &crate::scene::Camera| {
+            self.ruler
+                .filter(|r| r.right == right)
+                .and_then(|r| Some(ruler_overlay_key(cam, r.a?, r.b.unwrap_or(r.a?))))
+        };
+        let (left_ruler, right_ruler) = (
+            ruler_key(false, &left_camera),
+            ruler_key(true, &right_camera),
+        );
         if waiting.is_none() || split {
+            self.left.surface.set_text_overlay(left_ruler);
             self.left.surface.render(
                 &self.left.scene,
                 &left_camera,
@@ -99,6 +109,7 @@ impl App {
             );
         }
         if split && waiting.is_none() {
+            self.right.surface.set_text_overlay(right_ruler);
             self.right.surface.render(
                 &self.right.scene,
                 &right_camera,
