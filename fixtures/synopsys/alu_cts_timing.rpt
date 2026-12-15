@@ -1,0 +1,138 @@
+****************************************
+Report : timing
+        -path_type full_clock_expanded
+        -delay_type min_max
+        -input_pins
+        -nets
+        -transition_time
+        -capacitance
+Design : alu_top
+Version: sililand learning fixture
+Date   : Tue Dec 15 12:00:00 2026
+****************************************
+
+ sililand learning fixture. Copyright (c) 2026 sililand contributors.
+ MIT License, see LICENSE. Written in the PrimeTime report_timing layout
+ for fixtures/synopsys/alu_syn.vg after clock tree synthesis: a CTS root
+ buffer cts_buf_0 drives u_rf/U_REG_0 directly and u_rf/U_REG_1 through a
+ second stage cts_buf_1, so the two sinks see different clock latencies.
+ The CTS buffers are not in alu_syn.vg or alu_icc2.def. Delays are invented
+ teaching values in ns, not computed from mini_stdcell.lib.
+ & marks delays computed with an RC network.
+
+ Operating Conditions: typical   Library: mini_stdcell
+ Wire Load Model Mode: top
+
+  Startpoint: u_rf/U_REG_0
+               (rising edge-triggered flip-flop clocked by clk)
+  Endpoint: u_rf/U_REG_1
+               (rising edge-triggered flip-flop clocked by clk)
+  Path Group: clk
+  Path Type: max
+
+  Point                                         Fanout       Cap     Trans      Incr       Path
+  ---------------------------------------------------------------------------------------------
+  clock clk (rise edge)                                                         0.00       0.00
+  clock source latency                                                          0.02       0.02
+  clk (in)                                                            0.00      0.00       0.02 r
+  cts_buf_0/A (CLKBUF_X2)                                             0.01      0.01 &     0.03 r
+  cts_buf_0/Y (CLKBUF_X2)                                             0.03      0.04       0.07 r
+  cts_n0 (net)                                       2    0.0041
+  u_rf/U_REG_0/CK (DFFR_X1)                                           0.03      0.01 &     0.08 r
+  u_rf/U_REG_0/Q (DFFR_X1)                                            0.07      0.40       0.48 f
+  u_rf/regs[0][0] (net)                              3    0.0058
+  u_rf/U5/A (MUX2_X1)                                                 0.07      0.04 &     0.52 f
+  u_rf/U5/Y (MUX2_X1)                                                 0.06      0.22       0.74 f
+  op_a[0] (net)                                      4    0.0075
+  u_alu/u_add/0/A (FA_X1)                                             0.08      0.05 &     0.79 f
+  u_alu/u_add/0/S (FA_X1)                                             0.09      0.75       1.54 r
+  u_alu/sum[0] (net)                                 1    0.0020
+  u_alu/U_MUX_0/A (MUX2_X1)                                           0.09      0.03 &     1.57 r
+  u_alu/U_MUX_0/Y (MUX2_X1)                                           0.05      0.22       1.79 r
+  u_alu/n1 (net)                                     1    0.0019
+  u_alu/U5/A (MUX2_X1)                                                0.05      0.02 &     1.81 r
+  u_alu/U5/Y (MUX2_X1)                                                0.08      0.22       2.03 r
+  alu_result[0] (net)                                4    0.0079
+  u_rf/U4/B (MUX2_X1)                                                 0.09      0.06 &     2.09 r
+  u_rf/U4/Y (MUX2_X1)                                                 0.04      0.22       2.31 r
+  u_rf/n1 (net)                                      1    0.0014
+  u_rf/U_REG_1/D (DFFR_X1)                                            0.04      0.04 &     2.35 r
+  data arrival time                                                                        2.35
+
+  clock clk (rise edge)                                                         2.00       2.00
+  clock source latency                                                          0.02       2.02
+  clk (in)                                                            0.00      0.00       2.02 r
+  cts_buf_0/A (CLKBUF_X2)                                             0.01      0.01 &     2.03 r
+  cts_buf_0/Y (CLKBUF_X2)                                             0.03      0.04       2.07 r
+  cts_n0 (net)                                       2    0.0041
+  cts_buf_1/A (CLKBUF_X1)                                             0.03      0.01 &     2.08 r
+  cts_buf_1/Y (CLKBUF_X1)                                             0.04      0.04       2.12 r
+  cts_n1 (net)                                       1    0.0022
+  u_rf/U_REG_1/CK (DFFR_X1)                                           0.04      0.01 &     2.13 r
+  clock reconvergence pessimism                                                 0.00       2.13
+  clock uncertainty                                                            -0.05       2.08
+  library setup time                                                           -0.15       1.93
+  data required time                                                                       1.93
+  ---------------------------------------------------------------------------------------------
+  data required time                                                                       1.93
+  data arrival time                                                                       -2.35
+  ---------------------------------------------------------------------------------------------
+  slack (VIOLATED)                                                                        -0.42
+
+  Startpoint: u_rf/U_REG_1
+               (rising edge-triggered flip-flop clocked by clk)
+  Endpoint: u_rf/U_REG_0
+               (rising edge-triggered flip-flop clocked by clk)
+  Path Group: clk
+  Path Type: min
+
+  Point                                         Fanout       Cap     Trans      Incr       Path
+  ---------------------------------------------------------------------------------------------
+  clock clk (rise edge)                                                         0.00       0.00
+  clock source latency                                                          0.02       0.02
+  clk (in)                                                            0.00      0.00       0.02 r
+  cts_buf_0/A (CLKBUF_X2)                                             0.01      0.01 &     0.03 r
+  cts_buf_0/Y (CLKBUF_X2)                                             0.03      0.03       0.06 r
+  cts_n0 (net)                                       2    0.0041
+  cts_buf_1/A (CLKBUF_X1)                                             0.03      0.01 &     0.07 r
+  cts_buf_1/Y (CLKBUF_X1)                                             0.04      0.03       0.10 r
+  cts_n1 (net)                                       1    0.0022
+  u_rf/U_REG_1/CK (DFFR_X1)                                           0.04      0.01 &     0.11 r
+  u_rf/U_REG_1/Q (DFFR_X1)                                            0.03      0.09       0.20 f
+  u_rf/regs[1][0] (net)                              3    0.0059
+  u_rf/U5/B (MUX2_X1)                                                 0.03      0.01 &     0.21 f
+  u_rf/U5/Y (MUX2_X1)                                                 0.03      0.08       0.29 f
+  op_a[0] (net)                                      4    0.0075
+  u_alu/U2/A (XOR2_X1)                                                0.03      0.01 &     0.30 f
+  u_alu/U2/Y (XOR2_X1)                                                0.03      0.07       0.37 r
+  u_alu/xor[0] (net)                                 2    0.0031
+  u_alu/U_MUX_1/B (MUX2_X1)                                           0.03      0.01 &     0.38 r
+  u_alu/U_MUX_1/Y (MUX2_X1)                                           0.03      0.07       0.45 r
+  u_alu/n2 (net)                                     1    0.0019
+  u_alu/U5/B (MUX2_X1)                                                0.03      0.01 &     0.46 r
+  u_alu/U5/Y (MUX2_X1)                                                0.04      0.07       0.53 r
+  alu_result[0] (net)                                4    0.0079
+  u_rf/U3/B (MUX2_X1)                                                 0.04      0.02 &     0.55 r
+  u_rf/U3/Y (MUX2_X1)                                                 0.02      0.07       0.62 r
+  u_rf/n0 (net)                                      1    0.0014
+  u_rf/U_REG_0/D (DFFR_X1)                                            0.02      0.01 &     0.63 r
+  data arrival time                                                                        0.63
+
+  clock clk (rise edge)                                                         0.00       0.00
+  clock source latency                                                          0.02       0.02
+  clk (in)                                                            0.00      0.00       0.02 r
+  cts_buf_0/A (CLKBUF_X2)                                             0.01      0.01 &     0.03 r
+  cts_buf_0/Y (CLKBUF_X2)                                             0.03      0.04       0.07 r
+  cts_n0 (net)                                       2    0.0041
+  u_rf/U_REG_0/CK (DFFR_X1)                                           0.03      0.02 &     0.09 r
+  clock reconvergence pessimism                                                -0.01       0.08
+  clock uncertainty                                                             0.03       0.11
+  library hold time                                                             0.05       0.16
+  data required time                                                                       0.16
+  ---------------------------------------------------------------------------------------------
+  data arrival time                                                                        0.63
+  data required time                                                                      -0.16
+  ---------------------------------------------------------------------------------------------
+  slack (MET)                                                                              0.47
+
+1
