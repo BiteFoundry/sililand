@@ -9,6 +9,7 @@ mod inspector;
 mod modals;
 mod pnr_session;
 mod ruler;
+mod sandbox;
 mod search;
 mod sta_state;
 mod view;
@@ -51,9 +52,10 @@ use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout,
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
 };
+use crate::sim::SimMetadata;
 use crate::sta::StaBundle;
 use crate::vcd::VcdData;
-use crate::verilog::{ParseOptions, parse_verilog_with_lib};
+use crate::verilog::ParseOptions;
 use crate::yosys;
 
 /// Input selection shared by the viewer, `schematic` and `export`, kept by
@@ -107,10 +109,18 @@ impl LoadConfig {
     /// through `yosys` with `--yosys` or the built-in parser without. With
     /// `--lib`, cells the Liberty files describe become standard cells.
     pub fn load(&self) -> Result<Design> {
+        self.load_with_sim_meta().map(|(design, _)| design)
+    }
+
+    /// [`Self::load`] plus the [`SimMetadata`] the logic sandbox needs.
+    pub fn load_with_sim_meta(&self) -> Result<(Design, SimMetadata)> {
+        let mut meta = SimMetadata::default();
         let lib = if self.lib.is_empty() {
             None
         } else {
-            Some(crate::liberty::load_liberty(&self.lib).map(Arc::new)?)
+            let (lib, seq) = crate::liberty::load_liberty_with_seq(&self.lib)?;
+            meta.seq_cells = seq;
+            Some(Arc::new(lib))
         };
         let with_lib = |mut design: Design| {
             if let Some(lib) = &lib {
@@ -124,7 +134,9 @@ impl LoadConfig {
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            return yosys::parse_yosys_json(path, self.top.as_deref()).map(with_lib);
+            let design =
+                yosys::parse_yosys_json_with_sim_meta(path, self.top.as_deref(), &mut meta);
+            return Ok((with_lib(design?), meta));
         }
         let opts = ParseOptions {
             paths: self.paths.clone(),
@@ -132,11 +144,12 @@ impl LoadConfig {
             defines: self.defines.clone(),
             top: self.top.clone(),
         };
-        if self.yosys {
-            yosys::run_yosys_verilog(&opts).map(with_lib)
+        let design = if self.yosys {
+            with_lib(yosys::run_yosys_verilog_with_sim_meta(&opts, &mut meta)?)
         } else {
-            parse_verilog_with_lib(&opts, lib)
-        }
+            crate::verilog::parse_verilog_with_sim_meta(&opts, lib, &mut meta)?
+        };
+        Ok((design, meta))
     }
 }
 
@@ -162,6 +175,22 @@ pub fn run_with_options(
     watch: bool,
     opts: ViewerOptions,
 ) -> Result<()> {
+    let none = SimMetadata::default;
+    run_with_sim_meta(design, config, surface, watch, opts, none(), none())
+}
+
+/// [`run_with_options`] with what the loaders of the design and of the
+/// `--compare` netlist found for the sandbox (`S`); `--watch` reloads both
+/// the design and its metadata.
+pub fn run_with_sim_meta(
+    design: Design,
+    config: &LoadConfig,
+    surface: SurfaceArg,
+    watch: bool,
+    opts: ViewerOptions,
+    sim_meta: SimMetadata,
+    compare_sim_meta: SimMetadata,
+) -> Result<()> {
     // Both happen before the alternate screen: the probe reads the terminal's
     // replies from stdin, and a surface error prints as a plain message.
     let caps = TerminalCaps::for_surface(surface);
@@ -169,9 +198,12 @@ pub fn run_with_options(
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
     let mut app = App::with_surface(design, caps, surface);
     app.apply_options(opts);
+    app.set_sim_metadata(sim_meta);
+    app.set_compare_sim_metadata(compare_sim_meta);
     let reloads = watcher.map(|(watcher, events)| {
         let config = config.clone();
-        (watcher, spawn_loader(events, move || config.load()))
+        let load = move || config.load_with_sim_meta().map(|(d, meta)| (d, Some(meta)));
+        (watcher, spawn_loader(events, load))
     });
     run_app(app, reloads.as_ref().map(|(_, designs)| designs))
 }
@@ -411,7 +443,7 @@ fn restore_terminal() {
     let _ = ratatui::try_restore();
 }
 
-fn run_app(mut app: App, reloads: Option<&Receiver<Result<Design>>>) -> Result<()> {
+fn run_app(mut app: App, reloads: Option<&Receiver<Result<Reloaded>>>) -> Result<()> {
     app.set_smooth_camera(true);
     // Single panic hook installed before raw mode (no stacked `ratatui::init`
     // hook), always closing synchronized update, mouse capture, cursor, and alt screen.
@@ -509,7 +541,7 @@ fn event_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<FrameSink<W>>>,
     sink: &FrameSink<W>,
     app: &mut App,
-    reloads: Option<&Receiver<Result<Design>>>,
+    reloads: Option<&Receiver<Result<Reloaded>>>,
 ) -> Result<()> {
     draw_frame(terminal, sink, app)?;
     // P&R/Flow and VCD playback keep their own clocks, so neither paces the other.
@@ -569,7 +601,7 @@ fn event_loop<W: Write>(
             }
         }
         if let Some(result) = reloads.and_then(|rx| rx.try_iter().last()) {
-            app.reload(result);
+            app.reload_with_sim_meta(result);
             redraw = true;
         }
         // A replay or resume shows its first frame for a whole interval; due
@@ -625,13 +657,16 @@ fn restarted(before: Option<(usize, bool)>, after: Option<(usize, bool)>) -> boo
     matches!((before, after), (Some((c0, p0)), Some((c1, true))) if !p0 || c1 < c0)
 }
 
+/// A design loaded again by `--watch`, with its sandbox metadata.
+type Reloaded = (Design, Option<SimMetadata>);
+
 /// Loads the design again after its inputs change, off the UI thread. Saves
 /// less than [`RELOAD_SETTLE`] apart load once, and a save during a load
 /// drops that load's result for a fresh one.
-fn spawn_loader(
+fn spawn_loader<T: Send + 'static>(
     events: WatchEvents,
-    mut load: impl FnMut() -> Result<Design> + Send + 'static,
-) -> Receiver<Result<Design>> {
+    mut load: impl FnMut() -> Result<T> + Send + 'static,
+) -> Receiver<Result<T>> {
     let (tx, rx) = mpsc::channel();
     let changed = |e: &notify::Result<notify::Event>| e.as_ref().is_ok_and(is_reload_event);
     thread::spawn(move || {

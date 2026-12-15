@@ -24,6 +24,7 @@ use crate::ir::{
     AssignEdge, BitRange, Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind,
     Net, NetId, NetKind, Port, PortConn, PortDir, PortId, SourceSpan,
 };
+use crate::sim::SimMetadata;
 use crate::verilog::ParseOptions;
 
 #[derive(Deserialize)]
@@ -48,6 +49,10 @@ struct JsonModule {
 struct JsonPort {
     direction: JsonPortDir,
     bits: Vec<Bit>,
+    #[serde(default)]
+    offset: i64,
+    #[serde(default)]
+    upto: u8,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +65,48 @@ struct JsonCell {
     port_directions: BTreeMap<String, JsonPortDir>,
     #[serde(default)]
     connections: BTreeMap<String, Vec<Bit>>,
+    #[serde(default)]
+    parameters: BTreeMap<String, Value>,
+}
+
+/// Cell parameters the simulator reads.
+const SIM_PARAMS: [&str; 8] = [
+    "CLK_POLARITY",
+    "ARST_POLARITY",
+    "ARST_VALUE",
+    "EN_POLARITY",
+    "A_SIGNED",
+    "B_SIGNED",
+    "SRST_POLARITY",
+    "SRST_VALUE",
+];
+
+/// Records `m`'s simulation parameters in `meta` as MSB-first binary text
+/// (JSON numbers are converted), and non-default port `offset`/`upto`.
+fn record_sim_params(module: &str, m: &JsonModule, meta: &mut SimMetadata) {
+    let text = |v: &Value| match v {
+        Value::Number(n) => n.as_u64().map(|n| format_smolstr!("{n:b}")),
+        Value::String(s) => Some(s.trim_end().into()),
+        _ => None,
+    };
+    for (cell_name, cell) in &m.cells {
+        let params: HashMap<SmolStr, SmolStr> = SIM_PARAMS
+            .iter()
+            .filter_map(|&k| Some((k.into(), text(cell.parameters.get(k)?)?)))
+            .collect();
+        if !params.is_empty() {
+            meta.yosys_cell_params
+                .insert((module.into(), cell_name.into()), params);
+        }
+    }
+    for (port_name, p) in m.ports.iter().filter(|(_, p)| p.offset != 0 || p.upto != 0) {
+        let params = HashMap::from([
+            ("PORT_OFFSET".into(), format_smolstr!("{}", p.offset)),
+            ("PORT_UPTO".into(), format_smolstr!("{}", p.upto)),
+        ]);
+        meta.yosys_cell_params
+            .insert((module.into(), port_name.into()), params);
+    }
 }
 
 #[derive(Deserialize)]
@@ -128,6 +175,16 @@ impl<'de> Deserialize<'de> for Bit {
 /// modules marked with the Yosys `top` attribute, else the modules no other
 /// module instantiates.
 pub fn parse_yosys_json(path: &Path, top: Option<&str>) -> Result<Design> {
+    parse_yosys_json_with_sim_meta(path, top, &mut SimMetadata::default())
+}
+
+/// [`parse_yosys_json`], also keeping the cell parameters and port bit order
+/// the simulator needs in `meta.yosys_cell_params`.
+pub fn parse_yosys_json_with_sim_meta(
+    path: &Path,
+    top: Option<&str>,
+    meta: &mut SimMetadata,
+) -> Result<Design> {
     let text =
         fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     let json: JsonDesign = serde_json::from_str(&text)
@@ -152,6 +209,7 @@ pub fn parse_yosys_json(path: &Path, top: Option<&str>) -> Result<Design> {
     for (i, (name, m)) in json.modules.iter().enumerate() {
         let module = build_module(ModuleId(i as u32), name, m, &ids, &mut leaves, &mut files);
         design.modules.push(module);
+        record_sim_params(name, m, meta);
     }
     design.modules.extend(leaves.modules);
     design.top_modules = select_tops(&design, &json.modules, top)?;
@@ -594,6 +652,14 @@ static RUNS: AtomicUsize = AtomicUsize::new(0);
 /// with `yosys` (`prep`, generic RTL cells) and reads the netlist it writes to
 /// a temporary JSON file.
 pub fn run_yosys_verilog(opts: &ParseOptions) -> Result<Design> {
+    run_yosys_verilog_with_sim_meta(opts, &mut SimMetadata::default())
+}
+
+/// [`run_yosys_verilog`], also keeping the simulator's cell parameters in `meta`.
+pub fn run_yosys_verilog_with_sim_meta(
+    opts: &ParseOptions,
+    meta: &mut SimMetadata,
+) -> Result<Design> {
     // The top name goes into the yosys script.
     if let Some(top) = &opts.top
         && (top.is_empty()
@@ -615,7 +681,7 @@ pub fn run_yosys_verilog(opts: &ParseOptions) -> Result<Design> {
     fs::File::create_new(&json).with_context(|| format!("cannot create {}", json.display()))?;
     let result = yosys_command(opts, &json)
         .and_then(run_yosys)
-        .and_then(|()| parse_yosys_json(&json, opts.top.as_deref()));
+        .and_then(|()| parse_yosys_json_with_sim_meta(&json, opts.top.as_deref(), meta));
     let _ = fs::remove_file(&json);
     result
 }

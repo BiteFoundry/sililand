@@ -7,6 +7,7 @@ pub mod pnr;
 pub mod render;
 pub mod scene;
 pub mod schematic;
+pub mod sim;
 pub mod sta;
 pub mod tui;
 pub mod vcd;

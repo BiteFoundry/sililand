@@ -17,6 +17,7 @@ use crate::ir::{
     ModuleId, ModuleKind, Net, NetId, NetKind, Parameter, Port, PortConn, PortDir, PortId,
     SourceSpan,
 };
+use crate::sim::SimMetadata;
 
 mod fast;
 
@@ -46,9 +47,29 @@ pub fn parse_verilog_with_lib(
     parse_files(opts, lib, true)
 }
 
-/// [`parse_verilog_with_lib`], trying the [`fast`] path on each file first
-/// when `fast` and no macro is defined.
+/// [`parse_verilog_with_lib`], also recording in `meta.behavioral_modules` the
+/// modules with `always`/`initial` code, which the simulator refuses.
+pub fn parse_verilog_with_sim_meta(
+    opts: &ParseOptions,
+    lib: Option<Arc<CellLibrary>>,
+    meta: &mut SimMetadata,
+) -> Result<Design> {
+    parse_files_meta(opts, lib, true, &mut meta.behavioral_modules)
+}
+
 fn parse_files(opts: &ParseOptions, lib: Option<Arc<CellLibrary>>, fast: bool) -> Result<Design> {
+    parse_files_meta(opts, lib, fast, &mut HashSet::new())
+}
+
+/// [`parse_verilog_with_lib`], trying the [`fast`] path on each file first
+/// when `fast` and no macro is defined. The fast path never accepts
+/// `always`/`initial`, so only sv-parser runs add to `behavioral`.
+fn parse_files_meta(
+    opts: &ParseOptions,
+    lib: Option<Arc<CellLibrary>>,
+    fast: bool,
+    behavioral: &mut HashSet<SmolStr>,
+) -> Result<Design> {
     let mut defines: Defines = opts
         .defines
         .iter()
@@ -77,7 +98,8 @@ fn parse_files(opts: &ParseOptions, lib: Option<Arc<CellLibrary>>, fast: bool) -
             Ok((tree, file_defines)) => {
                 // Macros persist across files, as in a single compilation unit.
                 defines = file_defines;
-                extract_modules(&tree, &mut sources, &mut design.modules, &mut wildcards);
+                let modules = &mut design.modules;
+                extract_modules(&tree, &mut sources, modules, &mut wildcards, behavioral);
             }
             Err(err) => design
                 .diagnostics
@@ -112,8 +134,28 @@ pub fn parse_verilog_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>) -
     parse_str(src, name, lib, true)
 }
 
-/// [`parse_verilog_str`], trying the [`fast`] path first when `fast`.
+/// [`parse_verilog_str`], also recording behavioral modules in `meta`.
+pub fn parse_verilog_str_with_sim_meta(
+    src: &str,
+    name: &str,
+    lib: Option<Arc<CellLibrary>>,
+    meta: &mut SimMetadata,
+) -> Result<Design> {
+    parse_str_meta(src, name, lib, true, &mut meta.behavioral_modules)
+}
+
 fn parse_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>, fast: bool) -> Result<Design> {
+    parse_str_meta(src, name, lib, fast, &mut HashSet::new())
+}
+
+/// [`parse_verilog_str`], trying the [`fast`] path first when `fast`.
+fn parse_str_meta(
+    src: &str,
+    name: &str,
+    lib: Option<Arc<CellLibrary>>,
+    fast: bool,
+    behavioral: &mut HashSet<SmolStr>,
+) -> Result<Design> {
     let mut design = Design::default();
     let mut wildcards = Vec::new();
     let path = Path::new(name);
@@ -128,7 +170,8 @@ fn parse_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>, fast: bool) -
             sv_parser::parse_sv_str(src, path, &HashMap::new(), &[] as &[PathBuf], true, false);
         match parsed {
             Ok((tree, _)) => {
-                extract_modules(&tree, &mut sources, &mut design.modules, &mut wildcards);
+                let modules = &mut design.modules;
+                extract_modules(&tree, &mut sources, modules, &mut wildcards, behavioral);
                 drop(tree);
                 clear_packrat_cache();
             }
@@ -443,6 +486,7 @@ fn extract_modules(
     sources: &mut Sources,
     modules: &mut Vec<Module>,
     wildcards: &mut Vec<(ModuleId, InstanceId)>,
+    behavioral: &mut HashSet<SmolStr>,
 ) {
     // Only top-level declarations are modules of the design; a nested one
     // is local to its parent.
@@ -474,6 +518,15 @@ fn extract_modules(
             ident(tree, name),
             sources.span(tree, unwrap_locate!(keyword)),
         );
+        let procedural = |n| {
+            matches!(
+                n,
+                RefNode::AlwaysConstruct(_) | RefNode::InitialConstruct(_)
+            )
+        };
+        if node.clone().into_iter().any(procedural) {
+            behavioral.insert(builder.module.name.clone());
+        }
         let later = builder.declarations(node);
         if let Some(list) = port_list {
             builder.order_ports(list);

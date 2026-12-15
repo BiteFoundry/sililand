@@ -419,7 +419,12 @@ impl App {
         let (Some(vcd), Some(design)) = (&self.vcd, &self.design) else {
             return;
         };
-        let rtl = VcdDesignLink::match_module(&vcd.data, design, self.top, &self.path);
+        // Compare's sandbox runs the Gate netlist: nothing of it is the RTL's.
+        let rtl = if self.sandbox.as_ref().is_some_and(|sb| sb.gate) {
+            VcdDesignLink::default()
+        } else {
+            VcdDesignLink::match_module(&vcd.data, design, self.top, &self.path)
+        };
         let gate = (self.compare.as_ref()).map(|c| {
             VcdDesignLink::match_module(&vcd.data, &c.design, c.top, &HierarchyPath::default())
         });
@@ -516,16 +521,21 @@ impl App {
     }
 
     /// The panel lists the design of the schematic focused last.
+    /// Compare's sandbox keeps it on the Gate netlist it runs.
     pub(super) fn sync_vcd_side(&mut self) {
-        let right = match self.focus {
-            Focus::Canvas => false,
-            Focus::RightCanvas => true,
-            _ => return,
+        let gate = if self.sandbox.as_ref().is_some_and(|sb| sb.gate) {
+            true
+        } else {
+            let right = match self.focus {
+                Focus::Canvas => false,
+                Focus::RightCanvas => true,
+                _ => return,
+            };
+            if !self.schematic_shown(right) {
+                return;
+            }
+            self.is_gate_pane(right)
         };
-        if !self.schematic_shown(right) {
-            return;
-        }
-        let gate = self.is_gate_pane(right);
         if let Some(vcd) = &mut self.vcd
             && vcd.active_is_gate != gate
         {

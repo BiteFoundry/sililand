@@ -110,6 +110,10 @@ impl App {
             }
             None => {}
         }
+        if self.sandbox.as_ref().is_some_and(|sb| sb.edit.is_some()) {
+            self.sandbox_edit_key(key.code);
+            return true;
+        }
         if self.focus == Focus::Inspector && self.inspector_scroll.key(key.code) {
             return true;
         }
@@ -125,7 +129,15 @@ impl App {
         if self.focus == Focus::CrossSection && self.xsec_key(key.code) {
             return true;
         }
+        if self.focus == Focus::Sandbox && self.sandbox_key(key.code) {
+            return true;
+        }
         let right = self.right_active();
+        if matches!(self.focus, Focus::Canvas | Focus::RightCanvas)
+            && self.sandbox_canvas_key(key.code, right)
+        {
+            return true;
+        }
         let changed = if let Some((dx, dy)) = pan_step(key.code) {
             let pane = self.pane_mut(right);
             pane.record(true);
@@ -211,7 +223,11 @@ impl App {
             {
                 self.step_stage(code == KeyCode::Char(']'));
             }
+            KeyCode::Char('.') if self.sandbox.is_some() && !self.pnr_shown() => {
+                self.sandbox_pulse();
+            }
             KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => return self.playback_key(code),
+            KeyCode::Char('S') if self.design.is_some() => self.toggle_sandbox(),
             KeyCode::Char('v') if self.design.is_some() => self.cycle_view(),
             KeyCode::Char('c') if self.compare.is_some() && self.view_mode == ViewMode::Split => {
                 self.center_opposite(right);
@@ -383,6 +399,9 @@ impl App {
             order.push(Focus::Layers);
         }
         order.push(Focus::Inspector);
+        if self.sandbox_shown() {
+            order.push(Focus::Sandbox);
+        }
         if self.waveform_shown() {
             order.push(Focus::Waveform);
         } else if self.xsec_shown() {
@@ -416,7 +435,7 @@ impl App {
         let pos = Position::new(mouse.column, mouse.row);
         // The waveform panel takes its presses before any canvas drag starts.
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-            && (self.waveform_click(pos) || self.xsec_click(pos))
+            && (self.waveform_click(pos) || self.xsec_click(pos) || self.sandbox_click(pos))
         {
             return true;
         }

@@ -24,6 +24,7 @@ use crate::ir::{
 use crate::lab::{LAB_LESSONS, LabGuide};
 use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::schematic::CompareSummary;
+use crate::sim::{BitSrc, conn_bits};
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
@@ -338,20 +339,18 @@ impl App {
         if let Some(id) = module.find_net(expr) {
             return net_value(id);
         }
-        // `name[i]` of the one net it connects.
-        let [id] = conn.net_ids.as_slice() else {
-            return None;
-        };
-        let (name, idx) = expr.strip_suffix(']')?.split_once('[')?;
-        let net = module.net(*id);
-        let idx: i32 = idx.trim().parse().ok()?;
-        let r = net.range.as_ref()?;
-        let (msb, lsb) = (r.msb?, r.lsb?);
-        if net.name != name.trim() || idx < msb.min(lsb) || idx > msb.max(lsb) {
-            return None;
+        // A bit, a slice or a concatenation; a constant such as `1'b1` has a
+        // value only in the sandbox, which drives it, never in a dump.
+        let bits = conn_bits(conn.expr.trim(), module).ok()?;
+        let mut text = String::new();
+        for b in bits.iter().rev() {
+            text.push(match *b {
+                BitSrc::Net(id, off) => net_value(id)?.bit_at(off)?.format_binary().pop()?,
+                BitSrc::K(k) if self.sandbox.is_some() => k.to_char(),
+                BitSrc::K(_) => return None,
+            });
         }
-        let bit = if msb >= lsb { idx - lsb } else { lsb - idx };
-        net_value(*id)?.bit_at(bit as u32)
+        (!bits.is_empty()).then(|| LogicVal::from_bits(&text, bits.len() as u32))
     }
 }
 

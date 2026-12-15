@@ -6,22 +6,41 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, anyhow};
 use smol_str::SmolStr;
 
 use crate::ir::{CellLibrary, CellMeta, CellPinMeta, GateKind, PortDir, SeqKind};
+use crate::sim::{ClearPresetAction, SeqMeta};
+
+/// Sequential (`ff`/`latch`) metadata by cell name, kept beside a [`CellLibrary`].
+pub type SeqCells = HashMap<SmolStr, SeqMeta>;
 
 /// Loads and merges one or more Liberty (`.lib`) files in order (later cells
 /// override earlier ones with the same name).
 pub fn load_liberty(paths: &[PathBuf]) -> Result<CellLibrary> {
-    let mut lib = CellLibrary::default();
+    load_liberty_with_seq(paths).map(|(lib, _)| lib)
+}
+
+/// [`load_liberty`] plus each sequential cell's `ff`/`latch` metadata. A later
+/// combinational cell of the same name drops the earlier sequential entry.
+pub fn load_liberty_with_seq(paths: &[PathBuf]) -> Result<(CellLibrary, SeqCells)> {
+    let (mut lib, mut seq) = (CellLibrary::default(), SeqCells::new());
     for path in paths {
         let file = File::open(path)
             .with_context(|| format!("cannot read Liberty file {}", path.display()))?;
-        let one = parse_liberty_reader(BufReader::new(file), &path.display().to_string())?;
+        let (one, mut one_seq) =
+            parse_liberty_reader_with_seq(BufReader::new(file), &path.display().to_string())?;
+        for name in one.cells.keys() {
+            match one_seq.remove(name) {
+                Some(meta) => seq.insert(name.clone(), meta),
+                None => seq.remove(name),
+            };
+        }
         lib.cells.extend(one.cells);
     }
-    Ok(lib)
+    Ok((lib, seq))
 }
 
 /// Parses a Liberty library from an in-memory string.
@@ -29,9 +48,22 @@ pub fn parse_liberty_str(src: &str, name: &str) -> Result<CellLibrary> {
     parse_liberty_reader(src.as_bytes(), name)
 }
 
+/// [`parse_liberty_str`] plus sequential cell metadata.
+pub fn parse_liberty_str_with_seq(src: &str, name: &str) -> Result<(CellLibrary, SeqCells)> {
+    parse_liberty_reader_with_seq(src.as_bytes(), name)
+}
+
 /// Streams a Liberty library from `reader` without loading the full file into
 /// memory. Errors read `name:line: message` with 1-based line numbers.
 pub fn parse_liberty_reader<R: BufRead>(reader: R, name: &str) -> Result<CellLibrary> {
+    parse_liberty_reader_with_seq(reader, name).map(|(lib, _)| lib)
+}
+
+/// [`parse_liberty_reader`] plus sequential cell metadata.
+pub fn parse_liberty_reader_with_seq<R: BufRead>(
+    reader: R,
+    name: &str,
+) -> Result<(CellLibrary, SeqCells)> {
     let mut p = Parser {
         r: reader,
         name,
@@ -42,15 +74,15 @@ pub fn parse_liberty_reader<R: BufRead>(reader: R, name: &str) -> Result<CellLib
         buf: Vec::new(),
         back: None,
     };
-    let mut lib = CellLibrary::default();
+    let (mut lib, mut seq) = (CellLibrary::default(), SeqCells::new());
     let mut found = false;
     loop {
         match p.stmt()? {
             Stmt::Group(n, _) if n == "library" => {
                 found = true;
-                p.library(&mut lib)?;
+                p.library(&mut lib, &mut seq)?;
             }
-            Stmt::Eof if found => return Ok(lib),
+            Stmt::Eof if found => return Ok((lib, seq)),
             Stmt::Eof => return Err(anyhow!("{name}: no `library` group found")),
             _ => return Err(p.err(p.stmt_line, "expected a `library` group")),
         }
@@ -307,7 +339,7 @@ impl<R: BufRead> Parser<'_, R> {
             .map_err(|_| self.err(self.stmt_line, format!("expected a number, found `{s}`")))
     }
 
-    fn library(&mut self, lib: &mut CellLibrary) -> Result<()> {
+    fn library(&mut self, lib: &mut CellLibrary, seq: &mut SeqCells) -> Result<()> {
         let mut unit_pf = 1.0;
         let mut cells = Vec::new();
         loop {
@@ -334,7 +366,11 @@ impl<R: BufRead> Parser<'_, R> {
             }
         }
         // The unit applies library-wide wherever it is declared.
-        for mut cell in cells {
+        for (mut cell, meta) in cells {
+            match meta {
+                Some(meta) => seq.insert(cell.name.clone(), meta),
+                None => seq.remove(&cell.name),
+            };
             for cap in cell
                 .pins
                 .iter_mut()
@@ -348,9 +384,9 @@ impl<R: BufRead> Parser<'_, R> {
         Ok(())
     }
 
-    fn cell(&mut self, name: String) -> Result<CellMeta> {
+    fn cell(&mut self, name: String) -> Result<(CellMeta, Option<SeqMeta>)> {
         let (mut pins, mut pg, mut clocks) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut area, mut seq) = (None, None);
+        let (mut area, mut seq, mut meta) = (None, None, None);
         loop {
             match self.stmt()? {
                 Stmt::Attr(n, v) if n == "area" => area = Some(self.num(&v)?),
@@ -372,15 +408,18 @@ impl<R: BufRead> Parser<'_, R> {
                         list.extend(named(&pin, names));
                     }
                 }
-                Stmt::Group(n, _)
+                Stmt::Group(n, args)
                     if matches!(n.as_str(), "ff" | "ff_bank" | "latch" | "latch_bank") =>
                 {
-                    seq = Some(if n.starts_with("ff") {
+                    let kind = if n.starts_with("ff") {
                         SeqKind::FlipFlop
                     } else {
                         SeqKind::Latch
-                    });
-                    self.seq(&mut clocks)?;
+                    };
+                    seq = Some(kind);
+                    let m = self.seq(&mut clocks, kind, args)?;
+                    // Banks drive bus outputs the simulator does not model.
+                    meta = (!n.ends_with("_bank")).then_some(m);
                 }
                 Stmt::Group(..) => self.skip()?,
                 Stmt::End | Stmt::Eof => break,
@@ -391,13 +430,14 @@ impl<R: BufRead> Parser<'_, R> {
             pin.is_clock |= clocks.iter().any(|c| pin.name == c.as_str());
         }
         pins.append(&mut pg);
-        Ok(CellMeta {
+        let cell = CellMeta {
             name: name.into(),
             area,
             gate_kind: GateKind::Other,
             seq,
             pins,
-        })
+        };
+        Ok((cell, meta))
     }
 
     /// Reads a `pin`/`bus`/`pg_pin` body into `pin` and returns whether it is
@@ -437,18 +477,51 @@ impl<R: BufRead> Parser<'_, R> {
         }
     }
 
-    /// Reads an `ff`/`latch` body, collecting the names its `clocked_on` and
-    /// `enable` expressions use as clock pins.
-    fn seq(&mut self, clocks: &mut Vec<String>) -> Result<()> {
+    /// Reads an `ff`/`latch` body (`args` are its `(IQ, IQN)` state variables)
+    /// into [`SeqMeta`], collecting the names its `clocked_on` and `enable`
+    /// expressions use as clock pins.
+    fn seq(
+        &mut self,
+        clocks: &mut Vec<String>,
+        kind: SeqKind,
+        args: Vec<String>,
+    ) -> Result<SeqMeta> {
+        let mut args = args.into_iter().map(SmolStr::from);
+        let mut m = SeqMeta {
+            kind,
+            state_var: args.next().unwrap_or_default(),
+            state_inv_var: args.next(),
+            clocked_on: None,
+            next_state: None,
+            enable: None,
+            data_in: None,
+            clear: None,
+            preset: None,
+            clear_preset: ClearPresetAction::default(),
+        };
         loop {
             match self.stmt()? {
-                Stmt::Attr(n, v) if n == "clocked_on" || n == "enable" => {
-                    let names = v.split(|c: char| !(c.is_ascii() && is_ident(c as u8)));
-                    clocks.extend(names.filter(|s| !s.is_empty()).map(String::from));
+                Stmt::Attr(n, v) => {
+                    if n == "clocked_on" || n == "enable" {
+                        let names = v.split(|c: char| !(c.is_ascii() && is_ident(c as u8)));
+                        clocks.extend(names.filter(|s| !s.is_empty()).map(String::from));
+                    }
+                    let slot = match n.as_str() {
+                        "clocked_on" => &mut m.clocked_on,
+                        "next_state" => &mut m.next_state,
+                        "enable" => &mut m.enable,
+                        "data_in" => &mut m.data_in,
+                        "clear" => &mut m.clear,
+                        "preset" => &mut m.preset,
+                        "clear_preset_var1" => &mut m.clear_preset.var1,
+                        "clear_preset_var2" => &mut m.clear_preset.var2,
+                        _ => continue,
+                    };
+                    *slot = Some(v.into());
                 }
                 Stmt::Group(..) => self.skip()?,
-                Stmt::End | Stmt::Eof => return Ok(()),
-                Stmt::Attr(..) | Stmt::Complex(..) => {}
+                Stmt::End | Stmt::Eof => return Ok(m),
+                Stmt::Complex(..) => {}
             }
         }
     }
@@ -571,21 +644,50 @@ fn is_ident(c: u8) -> bool {
 /// Evaluates a Liberty boolean `function` on the [`VARS`] columns of `vars`;
 /// `None` for unknown names or unsupported syntax.
 fn truth_table(src: &str, vars: &[&str]) -> Option<u64> {
+    fn eval(e: &LibExpr, vars: &[&str]) -> Option<u64> {
+        Some(match e {
+            LibExpr::Const(b) => 0u64.wrapping_sub(u64::from(*b)),
+            LibExpr::Var(w) => VARS[vars.iter().position(|v| *v == w.as_str())?],
+            LibExpr::Not(a) => !eval(a, vars)?,
+            LibExpr::And(a, b) => eval(a, vars)? & eval(b, vars)?,
+            LibExpr::Or(a, b) => eval(a, vars)? | eval(b, vars)?,
+            LibExpr::Xor(a, b) => eval(a, vars)? ^ eval(b, vars)?,
+        })
+    }
+    eval(&parse_lib_expr(src)?, vars)
+}
+
+/// A parsed Liberty boolean expression, shared by the `GateKind` classifier
+/// and the 4-state simulator so both read the same precedence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LibExpr {
+    Const(bool),
+    Var(SmolStr),
+    Not(Box<LibExpr>),
+    And(Box<LibExpr>, Box<LibExpr>),
+    Or(Box<LibExpr>, Box<LibExpr>),
+    Xor(Box<LibExpr>, Box<LibExpr>),
+}
+
+/// Parses a Liberty boolean `function`; `None` on unsupported syntax.
+pub(crate) fn parse_lib_expr(src: &str) -> Option<LibExpr> {
     let mut e = Expr {
         s: src.as_bytes(),
         i: 0,
-        vars,
     };
     let v = e.or()?;
     e.peek().is_none().then_some(v)
 }
 
-/// Recursive-descent evaluator, loosest first: `+`/`|`, `*`/`&`/adjacency,
+/// Recursive-descent parser, loosest first: `+`/`|`, `*`/`&`/adjacency,
 /// `^`, prefix `!`, postfix `'`.
 struct Expr<'a> {
     s: &'a [u8],
     i: usize,
-    vars: &'a [&'a str],
+}
+
+fn bin(op: fn(Box<LibExpr>, Box<LibExpr>) -> LibExpr, a: LibExpr, b: LibExpr) -> LibExpr {
+    op(Box::new(a), Box::new(b))
 }
 
 impl Expr<'_> {
@@ -602,46 +704,46 @@ impl Expr<'_> {
         hit
     }
 
-    fn or(&mut self) -> Option<u64> {
+    fn or(&mut self) -> Option<LibExpr> {
         let mut v = self.and()?;
         while self.eat(b"+|") {
-            v |= self.and()?;
+            v = bin(LibExpr::Or, v, self.and()?);
         }
         Some(v)
     }
 
-    fn and(&mut self) -> Option<u64> {
+    fn and(&mut self) -> Option<LibExpr> {
         let mut v = self.xor()?;
         while self.eat(b"*&")
             || self
                 .peek()
                 .is_some_and(|c| c == b'(' || c == b'!' || is_ident(c))
         {
-            v &= self.xor()?;
+            v = bin(LibExpr::And, v, self.xor()?);
         }
         Some(v)
     }
 
-    fn xor(&mut self) -> Option<u64> {
+    fn xor(&mut self) -> Option<LibExpr> {
         let mut v = self.unary()?;
         while self.eat(b"^") {
-            v ^= self.unary()?;
+            v = bin(LibExpr::Xor, v, self.unary()?);
         }
         Some(v)
     }
 
-    fn unary(&mut self) -> Option<u64> {
+    fn unary(&mut self) -> Option<LibExpr> {
         if self.eat(b"!") {
-            return self.unary().map(|v| !v);
+            return self.unary().map(|v| LibExpr::Not(Box::new(v)));
         }
         let mut v = self.primary()?;
         while self.eat(b"'") {
-            v = !v;
+            v = LibExpr::Not(Box::new(v));
         }
         Some(v)
     }
 
-    fn primary(&mut self) -> Option<u64> {
+    fn primary(&mut self) -> Option<LibExpr> {
         if self.eat(b"(") {
             let v = self.or()?;
             return self.eat(b")").then_some(v);
@@ -652,13 +754,9 @@ impl Expr<'_> {
         }
         match &self.s[start..self.i] {
             b"" => None,
-            b"0" => Some(0),
-            b"1" => Some(u64::MAX),
-            w => self
-                .vars
-                .iter()
-                .position(|v| v.as_bytes() == w)
-                .map(|i| VARS[i]),
+            b"0" => Some(LibExpr::Const(false)),
+            b"1" => Some(LibExpr::Const(true)),
+            w => Some(LibExpr::Var(String::from_utf8_lossy(w).into())),
         }
     }
 }

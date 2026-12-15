@@ -20,6 +20,7 @@ use sililand::phys::{
 use sililand::pnr::{self, PnrConfig};
 use sililand::render::SurfaceArg;
 use sililand::schematic;
+use sililand::sim::SimMetadata;
 use sililand::sta::{
     StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic, apply_timing_to_layout,
     apply_timing_to_schematic,
@@ -679,13 +680,14 @@ fn open(view: ViewArgs) -> Result<()> {
     let sta = view.sta.load()?;
     let spef = view.spef.as_deref().map(load_spef).transpose()?;
     let vcd = view.vcd.as_deref().map(load_vcd).transpose()?;
-    let design = load_design(&view.load)?;
-    let compare = if view.compare.is_empty() {
-        None
+    let (design, sim_meta) = load_design_with_sim_meta(&view.load)?;
+    let (compare, compare_sim_meta) = if view.compare.is_empty() {
+        (None, SimMetadata::default())
     } else {
-        Some(load_compare(&view, &design)?)
+        let (gate, top, meta) = load_compare(&view, &design)?;
+        (Some((gate, top)), meta)
     };
-    tui::run_with_options(
+    tui::run_with_sim_meta(
         design,
         &view.load,
         view.surface,
@@ -698,14 +700,16 @@ fn open(view: ViewArgs) -> Result<()> {
             vcd,
             ..ViewerOptions::default()
         },
+        sim_meta,
+        compare_sim_meta,
     )
 }
 
 /// The `--compare` netlist, read with the RTL's `-I`, `-D` and `--lib`,
 /// and its top: `--compare-top`, else its design module named like the RTL
 /// top, else its first top. Any parse diagnostic fails it.
-fn load_compare(view: &ViewArgs, rtl: &Design) -> Result<(Design, ModuleId)> {
-    let gate = LoadConfig {
+fn load_compare(view: &ViewArgs, rtl: &Design) -> Result<(Design, ModuleId, SimMetadata)> {
+    let (gate, meta) = LoadConfig {
         paths: view.compare.clone(),
         top: view.compare_top.clone(),
         include_dirs: view.load.include_dirs.clone(),
@@ -713,7 +717,7 @@ fn load_compare(view: &ViewArgs, rtl: &Design) -> Result<(Design, ModuleId)> {
         yosys: false,
         lib: view.load.lib.clone(),
     }
-    .load()?;
+    .load_with_sim_meta()?;
     if let Some(d) = gate.diagnostics.first() {
         bail!(
             "--compare netlist has {} parse diagnostics: {}",
@@ -729,7 +733,7 @@ fn load_compare(view: &ViewArgs, rtl: &Design) -> Result<(Design, ModuleId)> {
     let top = named
         .or_else(|| gate.primary_top())
         .context("the --compare netlist has no module")?;
-    Ok((gate, top))
+    Ok((gate, top, meta))
 }
 
 fn open_layout(args: LayoutArgs) -> Result<()> {
@@ -986,11 +990,15 @@ fn load_layout(
 }
 
 fn load_design(config: &LoadConfig) -> Result<Design> {
-    let design = config.load()?;
+    load_design_with_sim_meta(config).map(|(design, _)| design)
+}
+
+fn load_design_with_sim_meta(config: &LoadConfig) -> Result<(Design, SimMetadata)> {
+    let (design, meta) = config.load_with_sim_meta()?;
     for d in &design.diagnostics {
         eprintln!("warning: {}", tui::describe(d));
     }
-    Ok(design)
+    Ok((design, meta))
 }
 
 #[cfg(test)]

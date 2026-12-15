@@ -21,7 +21,7 @@ pub enum Modal {
     },
 }
 
-const HELP: [(&str, &str); 46] = [
+const HELP: [(&str, &str); 47] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -47,6 +47,7 @@ const HELP: [(&str, &str); 46] = [
     ("r", "P&R: replay from the first frame"),
     ("t", "P&R: toggle congestion heatmap"),
     ("X", "Layout: cross-section stack view"),
+    ("S", "Schematic: live logic sandbox"),
     ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
     ("m", "Toggle minimap"),
     ("B / F", "Schematic: toggle fanin / fanout logic cone"),

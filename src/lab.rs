@@ -11,16 +11,17 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::ir::{Design, ModuleId};
-use crate::liberty::parse_liberty_str;
+use crate::liberty::{parse_liberty_str, parse_liberty_str_with_seq};
 use crate::phys::techmap::{from_map, from_tf};
 use crate::phys::{
     CrossProbeMap, PhysicalLayout, parse_def_with_stack, parse_drc, parse_lef_str,
     parse_oasis_with_stack, parse_spef,
 };
+use crate::sim::SimMetadata;
 use crate::sta::{StaBundle, parse_sdc, parse_sdf, parse_timing};
 use crate::tui::ViewerOptions;
 use crate::vcd::{VcdData, parse_vcd};
-use crate::verilog::parse_verilog_str;
+use crate::verilog::{parse_verilog_str, parse_verilog_str_with_sim_meta};
 
 const ALU_RTL_V: &str = include_str!("../fixtures/verilog/02_alu_hier.v");
 const ALU_SYN_VG: &str = include_str!("../fixtures/synopsys/alu_syn.vg");
@@ -293,6 +294,21 @@ pub fn load_lesson(id: u8) -> Result<LoadedLesson> {
         payload,
         options,
     })
+}
+
+/// What the sandbox (`S`) needs to know of lesson `id`'s designs: the
+/// behavioral modules of the RTL, and the flip-flops of the cell library.
+pub fn lesson_sim_metadata(id: u8) -> SimMetadata {
+    let mut meta = SimMetadata::default();
+    match id {
+        1 => _ = parse_verilog_str_with_sim_meta(ALU_RTL_V, "02_alu_hier.v", None, &mut meta),
+        2..=4 | 6 => {
+            let lib = parse_liberty_str_with_seq(MINI_STDCELL_LIB, "mini_stdcell.lib");
+            meta.seq_cells = lib.map(|(_, seq)| seq).unwrap_or_default();
+        }
+        _ => {}
+    }
+    meta
 }
 
 fn alu_rtl() -> Result<Design> {

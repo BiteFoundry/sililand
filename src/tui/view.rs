@@ -46,6 +46,8 @@ pub(super) struct Regions {
     /// The docked panel under the canvases, waveform or cross-section;
     /// empty while hidden.
     pub(super) dock: Rect,
+    /// The sandbox's input strip above the dock; empty while hidden.
+    pub(super) sandbox_bar: Rect,
 }
 
 impl App {
@@ -63,6 +65,7 @@ impl App {
             info,
             bottom,
             dock,
+            sandbox_bar,
         } = self.regions(frame.area());
         let split = self.view_mode == ViewMode::Split;
         let (canvas, right_canvas) = (self.left.canvas, self.right.canvas);
@@ -154,6 +157,9 @@ impl App {
             Some(BottomDock::CrossSection) => self.render_cross_section(frame, dock),
             None => {}
         }
+        if !sandbox_bar.is_empty() {
+            self.render_sandbox(frame, sandbox_bar);
+        }
         frame.render_widget(Paragraph::new(self.top_line()), top);
         if !side.is_empty() {
             self.render_sidebar(frame, side);
@@ -219,7 +225,7 @@ impl App {
         // The waveform panel takes 30% of the canvases' height, 6 to 12 rows,
         // while it leaves them at least 4. The cross-section takes 40%, 12 to
         // 16 rows from 28 up, at least 6 below, also leaving the canvases 4.
-        let dock_h = match self.active_dock() {
+        let mut dock_h = match self.active_dock() {
             Some(BottomDock::Waveform) if main.height >= 10 => {
                 (u32::from(main.height) * 30 / 100).clamp(6, 12) as u16
             }
@@ -236,8 +242,28 @@ impl App {
             }
             _ => 0,
         };
-        let [main, dock] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(dock_h)]).areas(main);
+        // The sandbox strip takes 3 rows, or 1 when short of room; that one
+        // row comes before the dock, and the canvases still keep 4.
+        let mut bar_h = 0;
+        if self.sandbox.is_some() {
+            let spare = main.height.saturating_sub(4);
+            if dock_h >= spare {
+                dock_h = Some(spare.saturating_sub(1))
+                    .filter(|&h| h >= 6)
+                    .unwrap_or(0);
+            }
+            bar_h = match spare - dock_h {
+                0 => 0,
+                1 | 2 => 1,
+                _ => 3,
+            };
+        }
+        let [main, sandbox_bar, dock] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(bar_h),
+            Constraint::Length(dock_h),
+        ])
+        .areas(main);
         let [left, right] = if self.view_mode == ViewMode::Split {
             Layout::horizontal([Constraint::Fill(1); 2]).areas(main)
         } else {
@@ -251,6 +277,7 @@ impl App {
             info,
             bottom,
             dock,
+            sandbox_bar,
         }
     }
 
@@ -265,6 +292,11 @@ impl App {
         self.dock_shown() == Some(BottomDock::Waveform)
     }
 
+    /// Whether the sandbox strip shows in the last frame's area.
+    pub(super) fn sandbox_shown(&self) -> bool {
+        self.sandbox.is_some() && !self.regions(self.area).sandbox_bar.is_empty()
+    }
+
     /// Whether the cross-section dock shows in the last frame's area.
     pub(super) fn xsec_shown(&self) -> bool {
         self.dock_shown() == Some(BottomDock::CrossSection)
@@ -276,6 +308,9 @@ impl App {
         let inner = |rect: Rect| Block::bordered().inner(rect);
         self.set_canvases(inner(r.left), inner(r.right));
         // A hidden panel takes no clicks, and gives its focus back.
+        if r.sandbox_bar.is_empty() && self.focus == Focus::Sandbox {
+            self.set_focus(Focus::Canvas);
+        }
         let dock = self.active_dock().filter(|_| !r.dock.is_empty());
         if dock != Some(BottomDock::Waveform) {
             if let Some(vcd) = &mut self.vcd {

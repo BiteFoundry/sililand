@@ -16,6 +16,7 @@ use super::inspector::InspectorKey;
 use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
+use super::sandbox::SandboxState;
 use super::sta_state::StaState;
 use super::waveform::VcdState;
 use crate::export::svg::{SvgTheme, export_svg};
@@ -36,6 +37,7 @@ use crate::schematic::{
     CompareMap, ConeDir, ConeResult, append_compare_highlights, apply_cone_overlay, compute_cone,
     layout_module_with_pg, strip_cone_overlay,
 };
+use crate::sim::SimMetadata;
 use crate::sta::{
     OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
     apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
@@ -66,6 +68,8 @@ pub enum Focus {
     /// The layer list of a physical layout.
     Layers,
     Inspector,
+    /// The input strip of the live logic sandbox (`S`).
+    Sandbox,
     /// The docked VCD waveform panel.
     Waveform,
     /// The docked cross-section stack (`X`).
@@ -284,6 +288,11 @@ pub struct App {
     pub compare: Option<CompareState>,
     /// The `--vcd` waveform, its panel and where it matches each design.
     pub(super) vcd: Option<VcdState>,
+    /// What the loaders of the RTL and of `--compare` found for the sandbox.
+    pub(super) sim_meta: SimMetadata,
+    pub(super) compare_sim_meta: SimMetadata,
+    /// The live logic sandbox (`S`), while it runs.
+    pub(super) sandbox: Option<Box<SandboxState>>,
     /// The built-in lab lesson shown (`sililand lab`); `None` outside the lab.
     pub lab_guide: Option<&'static LabGuide>,
     /// The `--surface` of `sililand lab`, resolved again for each lesson.
@@ -408,6 +417,9 @@ impl App {
             cone: None,
             compare: None,
             vcd: None,
+            sim_meta: SimMetadata::default(),
+            compare_sim_meta: SimMetadata::default(),
+            sandbox: None,
             lab_guide: None,
             lab_surface_arg: SurfaceArg::Auto,
             needs_terminal_clear: false,
@@ -432,7 +444,20 @@ impl App {
         app.lab_guide = Some(&loaded.lesson.guide);
         app.lab_surface_arg = surface_arg;
         app.apply_options(loaded.options);
+        let meta = crate::lab::lesson_sim_metadata(loaded.lesson.guide.id);
+        app.set_compare_sim_metadata(meta.clone());
+        app.set_sim_metadata(meta);
         Ok(app)
+    }
+
+    /// What the RTL design's loader found for the sandbox (`S`).
+    pub fn set_sim_metadata(&mut self, meta: SimMetadata) {
+        self.sim_meta = meta;
+    }
+
+    /// What the `--compare` netlist's loader found for the sandbox (`S`).
+    pub fn set_compare_sim_metadata(&mut self, meta: SimMetadata) {
+        self.compare_sim_meta = meta;
     }
 
     /// `M`: the lesson picker, on the lesson shown.
@@ -1117,7 +1142,7 @@ impl App {
                 Focus::RightCanvas | Focus::Layers => true,
                 Focus::Hierarchy | Focus::Inspector => self.last_canvas_right,
                 // The panel acts on the schematic of the design it lists.
-                Focus::Waveform => {
+                Focus::Waveform | Focus::Sandbox => {
                     self.vcd.as_ref().is_some_and(|v| v.active_is_gate) && self.is_gate_pane(true)
                 }
                 // The cut line is over the layout, the right pane of Split.
@@ -1463,9 +1488,15 @@ impl App {
     /// keeps the current view; a clean one reopens the same instance path by
     /// name with the same camera, or the top when that path is gone.
     pub fn reload(&mut self, result: Result<Design>) {
-        let design = match result {
-            Ok(design) if design.diagnostics.is_empty() => design,
-            Ok(design) => {
+        self.reload_with_sim_meta(result.map(|design| (design, None)));
+    }
+
+    /// [`Self::reload`] that also takes the new sandbox metadata. A clean
+    /// reload stops the sandbox; one that keeps the view keeps it running.
+    pub fn reload_with_sim_meta(&mut self, result: Result<(Design, Option<SimMetadata>)>) {
+        let (design, meta) = match result {
+            Ok((design, meta)) if design.diagnostics.is_empty() => (design, meta),
+            Ok((design, _)) => {
                 self.status = format!(
                     "Reload skipped, {} parse diagnostics: {}",
                     design.diagnostics.len(),
@@ -1498,6 +1529,10 @@ impl App {
             })
             .collect();
 
+        self.exit_sandbox();
+        if let Some(meta) = meta {
+            self.sim_meta = meta;
+        }
         if let Some(cmp) = &mut self.compare {
             cmp.map = CompareMap::build(&design, top, &cmp.design, cmp.top);
             cmp.selected_is_gate = false;
@@ -1561,6 +1596,9 @@ impl App {
         // The cut line moves with the layout between Split and Layout.
         if !self.layout_shown() {
             self.close_cross_section();
+        }
+        if (self.sandbox.as_ref()).is_some_and(|sb| !self.sandbox_owner_shown(sb.gate)) {
+            self.exit_sandbox();
         }
         if !self.focus_order().contains(&self.focus) {
             self.set_focus(Focus::Canvas);
