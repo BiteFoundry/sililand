@@ -5,11 +5,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Sparkline};
 
 use super::app::{App, DieViewMode, Focus, ViewMode};
+use super::cross_section::BottomDock;
 use super::flow_session::FlowSession;
 use super::inspector::log_tail;
 use super::modals::{Modal, render_help, render_lab_picker};
 use super::pnr_session::{PnrSession, SPEEDS_MS};
-use super::ruler::{draw_ruler, overlay_key as ruler_overlay_key};
+use super::ruler::draw_ruler;
 use super::sta_state::verdict;
 use crate::ir::{DesignRef, InstanceId};
 use crate::phys::die_blend;
@@ -35,15 +36,16 @@ const MINIMAP_HEIGHT: u16 = 10;
 const MINIMAP_MIN_COLUMN: u16 = 14;
 
 /// Screen regions of one frame.
-struct Regions {
+pub(super) struct Regions {
     top: Rect,
     side: Rect,
     left: Rect,
     right: Rect,
     info: Rect,
     bottom: Rect,
-    /// The docked VCD waveform panel under the canvases; empty while hidden.
-    waveform: Rect,
+    /// The docked panel under the canvases, waveform or cross-section;
+    /// empty while hidden.
+    pub(super) dock: Rect,
 }
 
 impl App {
@@ -60,10 +62,15 @@ impl App {
             right,
             info,
             bottom,
-            waveform,
+            dock,
         } = self.regions(frame.area());
         let split = self.view_mode == ViewMode::Split;
         let (canvas, right_canvas) = (self.left.canvas, self.right.canvas);
+        let cameras = [false, true].map(|right| self.render_camera(right));
+        let (left_overlay, right_overlay) = (
+            self.overlay_key(false, &cameras[0]),
+            self.overlay_key(true, &cameras[1]),
+        );
         frame.render_widget(self.canvas_block(false), left);
         if split {
             frame.render_widget(self.canvas_block(true), right);
@@ -88,17 +95,9 @@ impl App {
         };
         let ((left_camera, left_ctx, left_highlight), (right_camera, right_ctx, right_highlight)) =
             (frame_of(false), frame_of(true));
-        let ruler_key = |right: bool, cam: &crate::scene::Camera| {
-            self.ruler
-                .filter(|r| r.right == right)
-                .and_then(|r| Some(ruler_overlay_key(cam, r.a?, r.b.unwrap_or(r.a?))))
-        };
-        let (left_ruler, right_ruler) = (
-            ruler_key(false, &left_camera),
-            ruler_key(true, &right_camera),
-        );
+        let mut redrew = [false; 2];
         if waiting.is_none() || split {
-            self.left.surface.set_text_overlay(left_ruler);
+            self.left.surface.set_text_overlay(left_overlay);
             self.left.surface.render(
                 &self.left.scene,
                 &left_camera,
@@ -107,9 +106,10 @@ impl App {
                 frame.buffer_mut(),
                 left_ctx,
             );
+            redrew[0] = self.left.surface.redrew();
         }
         if split && waiting.is_none() {
-            self.right.surface.set_text_overlay(right_ruler);
+            self.right.surface.set_text_overlay(right_overlay);
             self.right.surface.render(
                 &self.right.scene,
                 &right_camera,
@@ -118,6 +118,7 @@ impl App {
                 frame.buffer_mut(),
                 right_ctx,
             );
+            redrew[1] = self.right.surface.redrew();
         }
         if let Some(flow) = waiting {
             let area = if split { right_canvas } else { canvas };
@@ -137,14 +138,21 @@ impl App {
                 b,
             );
         }
+        if let Some(right) = self.xsec_pane() {
+            self.draw_cut_overlay(frame.buffer_mut(), right, redrew[usize::from(right)]);
+        }
 
-        if !waveform.is_empty() {
-            let focused = self.focus == Focus::Waveform;
-            let compare = self.compare.is_some();
-            if let Some(vcd) = &mut self.vcd {
-                let side = compare.then_some(if vcd.active_is_gate { "Gate" } else { "RTL" });
-                vcd.render(frame, waveform, focused, side);
+        match self.active_dock().filter(|_| !dock.is_empty()) {
+            Some(BottomDock::Waveform) => {
+                let focused = self.focus == Focus::Waveform;
+                let compare = self.compare.is_some();
+                if let Some(vcd) = &mut self.vcd {
+                    let side = compare.then_some(if vcd.active_is_gate { "Gate" } else { "RTL" });
+                    vcd.render(frame, dock, focused, side);
+                }
             }
+            Some(BottomDock::CrossSection) => self.render_cross_section(frame, dock),
+            None => {}
         }
         frame.render_widget(Paragraph::new(self.top_line()), top);
         if !side.is_empty() {
@@ -182,7 +190,7 @@ impl App {
 
     /// Lays a frame out. Below 110 columns the side columns narrow; below 80
     /// they fold away, each back while one of its panels has focus.
-    fn regions(&self, area: Rect) -> Regions {
+    pub(super) fn regions(&self, area: Rect) -> Regions {
         let [top, body, bottom] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
@@ -209,16 +217,26 @@ impl App {
         ])
         .areas(body);
         // The waveform panel takes 30% of the canvases' height, 6 to 12 rows,
-        // while it leaves them at least 4.
-        let docked = self.vcd.as_ref().is_some_and(|v| v.visible)
-            && self.design.is_some()
-            && main.height >= 10;
-        let dock_h = if docked {
-            (u32::from(main.height) * 30 / 100).clamp(6, 12) as u16
-        } else {
-            0
+        // while it leaves them at least 4. The cross-section takes 40%, 12 to
+        // 16 rows from 28 up, at least 6 below, also leaving the canvases 4.
+        let dock_h = match self.active_dock() {
+            Some(BottomDock::Waveform) if main.height >= 10 => {
+                (u32::from(main.height) * 30 / 100).clamp(6, 12) as u16
+            }
+            Some(BottomDock::CrossSection) => {
+                let share = main.height * 2 / 5;
+                let h = if main.height >= 28 {
+                    share.clamp(12, 16)
+                } else {
+                    share.max(6)
+                };
+                Some(h.min(main.height.saturating_sub(4)))
+                    .filter(|&h| h >= 6)
+                    .unwrap_or(0)
+            }
+            _ => 0,
         };
-        let [main, waveform] =
+        let [main, dock] =
             Layout::vertical([Constraint::Min(0), Constraint::Length(dock_h)]).areas(main);
         let [left, right] = if self.view_mode == ViewMode::Split {
             Layout::horizontal([Constraint::Fill(1); 2]).areas(main)
@@ -232,13 +250,24 @@ impl App {
             right,
             info,
             bottom,
-            waveform,
+            dock,
         }
+    }
+
+    /// The panel docked in the last frame's area, when it has room.
+    fn dock_shown(&self) -> Option<BottomDock> {
+        self.active_dock()
+            .filter(|_| !self.regions(self.area).dock.is_empty())
     }
 
     /// Whether the waveform panel shows in the last frame's area.
     pub(super) fn waveform_shown(&self) -> bool {
-        !self.regions(self.area).waveform.is_empty()
+        self.dock_shown() == Some(BottomDock::Waveform)
+    }
+
+    /// Whether the cross-section dock shows in the last frame's area.
+    pub(super) fn xsec_shown(&self) -> bool {
+        self.dock_shown() == Some(BottomDock::CrossSection)
     }
 
     /// Sets the canvases for the last frame's area in the current view.
@@ -247,11 +276,20 @@ impl App {
         let inner = |rect: Rect| Block::bordered().inner(rect);
         self.set_canvases(inner(r.left), inner(r.right));
         // A hidden panel takes no clicks, and gives its focus back.
-        if r.waveform.is_empty() {
+        let dock = self.active_dock().filter(|_| !r.dock.is_empty());
+        if dock != Some(BottomDock::Waveform) {
             if let Some(vcd) = &mut self.vcd {
                 (vcd.area, vcd.track_area) = (Rect::default(), Rect::default());
             }
             if self.focus == Focus::Waveform {
+                self.set_focus(Focus::Canvas);
+            }
+        }
+        if dock != Some(BottomDock::CrossSection) {
+            if let Some(cs) = &mut self.cross_section {
+                (cs.area, cs.plot_area) = (Rect::default(), Rect::default());
+            }
+            if self.focus == Focus::CrossSection {
                 self.set_focus(Focus::Canvas);
             }
         }

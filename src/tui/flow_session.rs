@@ -362,6 +362,8 @@ impl App {
                     .min(layout.layers.len().saturating_sub(1))
             });
         self.selected = carry_selection(self.selected, self.layout.phys.as_ref(), &layout);
+        // A cut line over another chip means nothing on this one.
+        self.close_cross_section();
         self.layout.xprobe = self
             .design
             .as_ref()

@@ -28,9 +28,7 @@ use sililand::phys::{FlowConfig, FlowEvent, FlowRun, FlowStage, FlowTool, PdkPre
 use sililand::render::{HalfBlockSurface, TerminalCaps};
 #[cfg(unix)]
 use sililand::scene::{Aabb, Camera};
-#[cfg(unix)]
-use sililand::tui::Focus;
-use sililand::tui::{App, ViewMode};
+use sililand::tui::{App, Focus, ViewMode};
 #[cfg(unix)]
 use sililand::verilog::{ParseOptions, parse_verilog};
 
@@ -1167,6 +1165,9 @@ fn a_run_keeps_two_layouts_and_reads_the_others_back_in_the_background() {
     )
     .unwrap();
     let mut h = Harness::new(app);
+    // No cut line on the screen that waits for the first stage.
+    h.key('X');
+    assert!(h.app.cross_section().is_none());
 
     // Five stages arrive faster than the ticks take them; the viewer never
     // holds more than the one on screen and one more.
@@ -1225,11 +1226,17 @@ fn a_run_keeps_two_layouts_and_reads_the_others_back_in_the_background() {
     );
 
     // ] to the route at once, ] to the GDS once read: following the run again.
+    // A cut line over the route closes with its dock when the GDS comes.
     h.key(']');
     assert_eq!(h.app.flow().unwrap().cursor, 3);
+    h.key('X');
+    assert!(h.app.cross_section().is_some());
+    assert_eq!(h.app.focus, Focus::CrossSection);
     h.key(']');
     h.tick_until("the GDS", |app| app.flow().unwrap().cursor == 4);
     assert!(h.app.flow().unwrap().follow);
+    assert!(h.app.cross_section().is_none());
+    assert_eq!(h.app.focus, Focus::Canvas);
 
     // After the run, a read still keeps the viewer ticking until it lands.
     fs::write(dir.join("go"), "").unwrap();

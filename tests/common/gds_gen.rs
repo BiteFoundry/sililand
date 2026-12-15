@@ -25,7 +25,7 @@ fn box_nm(layer: i16, datatype: i16, x0: i32, y0: i32, x1: i32, y1: i32) -> GdsE
 
 /// 260 sky130 polygons of a 100 um tile at (dx, dy) nm: 20 met1 and 20 met2
 /// wires, 200 vias and 20 L-shaped poly gates.
-fn tile_elems(dx: i32, dy: i32) -> Vec<GdsElement> {
+pub fn tile_elems(dx: i32, dy: i32) -> Vec<GdsElement> {
     let mut elems = Vec::with_capacity(260);
     let len = TILE_UM * NM;
     let track = |i: i32| 2_500 + i * 5_000;

@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use super::app::{App, Focus};
+use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
 use crate::ir::HierarchyPath;
 use crate::scene::{LayerId, Rgba, Scene};
@@ -489,9 +490,14 @@ impl App {
 
     /// `W`: shows or hides the waveform panel, focus leaving it with it.
     pub(super) fn toggle_waveform(&mut self) {
+        // Behind the cross-section, it comes to the front instead.
+        let behind = self.active_dock() == Some(BottomDock::CrossSection);
         let Some(vcd) = &mut self.vcd else { return };
-        vcd.visible = !vcd.visible;
+        vcd.visible = behind || !vcd.visible;
         let shown = vcd.visible;
+        if shown {
+            self.dock_front = BottomDock::Waveform;
+        }
         self.status = format!("Waveform panel: {}", if shown { "shown" } else { "hidden" });
         if !shown && self.focus == Focus::Waveform {
             self.set_focus(Focus::Canvas);

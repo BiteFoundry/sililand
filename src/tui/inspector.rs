@@ -91,6 +91,8 @@ impl App {
             .inspector_cache
             .as_ref()
             .map_or_else(Vec::new, |(_, lines)| lines.clone());
+        // The cross-section follows its cursor without a new cache.
+        out.extend(self.xsec_lines());
         if let Some(flow) = &self.flow {
             out.extend(flow_lines(flow, self.layout.phys.is_some()));
         }

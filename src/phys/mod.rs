@@ -2,6 +2,7 @@
 //! hierarchical BVH/LOD viewport queries, and RTL cross-probing.
 
 pub mod cross_probe;
+pub mod cross_section;
 pub mod def_lef;
 pub mod die_map;
 pub mod drc;
@@ -20,6 +21,9 @@ use smol_str::SmolStr;
 use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
 
 pub use cross_probe::CrossProbeMap;
+pub use cross_section::{
+    CrossSection, CrossSpan, StackLayer, StackRole, VIA_HALF_UM, classify_stack,
+};
 pub use def_lef::{
     LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
     load_lef, parse_def_with_stack, parse_lef_str,
@@ -435,6 +439,35 @@ impl FlatBvh {
         item: &mut impl FnMut(u32),
     ) {
         self.query_node(root, Aabb32::enclosing(view), big, item);
+    }
+
+    /// Like `query` with no size test, entering only the nodes whose boxes
+    /// (which enclose their items) `meets` accepts.
+    pub(crate) fn query_by(
+        &self,
+        root: u32,
+        meets: &impl Fn(Aabb) -> bool,
+        item: &mut impl FnMut(u32),
+    ) {
+        let n = self.nodes[root as usize];
+        let b = n.bbox;
+        let bbox = Aabb::new(
+            f64::from(b.min_x),
+            f64::from(b.min_y),
+            f64::from(b.max_x),
+            f64::from(b.max_y),
+        );
+        if !meets(bbox) {
+            return;
+        }
+        if n.count == 0 {
+            self.query_by(root + 1, meets, item);
+            self.query_by(n.start, meets, item);
+        } else {
+            for &i in &self.indices[n.start as usize..][..n.count as usize] {
+                item(i);
+            }
+        }
     }
 
     fn query_node(

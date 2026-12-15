@@ -98,6 +98,13 @@ pub trait RenderSurface {
     /// cell-clear prefix and refreshes its origin once when the overlay
     /// appears, moves, or ends.
     fn set_text_overlay(&mut self, _key: Option<[u64; 4]>) {}
+
+    /// Whether the last [`RenderSurface::render`] sent the pane's image
+    /// again from its first cell, painting over text drawn on the canvas in
+    /// earlier frames, which must then be sent again too.
+    fn redrew(&self) -> bool {
+        false
+    }
 }
 
 /// Keeps its wire cells and visible-item list from frame to frame.

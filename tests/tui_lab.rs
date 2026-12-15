@@ -569,7 +569,7 @@ fn lab_help_lists_m_after_z_and_its_last_page_keeps_p_m_and_search() {
     assert_eq!(help_row(&rows, "Lab: open lesson picker"), z + 1);
     assert_eq!(help_row(&rows, "Scroll Inspector focus"), z + 2);
     let first = help_row(&rows, "Pan (k pans up)");
-    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 45);
+    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 46);
 
     let mut lab = Lab::lesson(1, 80, 24);
     lab.press('?');
@@ -591,6 +591,6 @@ fn help_outside_the_lab_keeps_its_45_rows_without_m() {
     plain.press('?');
     let rows = plain.rows();
     let first = help_row(&rows, "Pan (k pans up)");
-    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 44);
+    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 45);
     assert!(!rows.join("\n").contains("Lab: open lesson picker"));
 }

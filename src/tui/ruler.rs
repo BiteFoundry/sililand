@@ -119,7 +119,7 @@ pub(super) fn draw_ruler(
 
 /// Liang-Barsky: the parameters `t0 <= t1` in `[0, 1]` of the part of
 /// `(x, y) + t (dx, dy)` inside `[0, w] × [0, h]`, or `None` when it misses.
-fn clip_segment(x: f64, y: f64, dx: f64, dy: f64, w: f64, h: f64) -> Option<(f64, f64)> {
+pub(super) fn clip_segment(x: f64, y: f64, dx: f64, dy: f64, w: f64, h: f64) -> Option<(f64, f64)> {
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
     for (p, q) in [(-dx, x), (dx, w - x), (-dy, y), (dy, h - y)] {
         if p == 0.0 {

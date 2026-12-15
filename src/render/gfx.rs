@@ -85,6 +85,13 @@ pub struct GfxSurface {
     pending_overlay: Option<[u64; 4]>,
     /// Text overlay key drawn on the previous non-frozen Sixel frame.
     prev_overlay: Option<[u64; 4]>,
+    /// Sixel images encoded so far, naming the one emitted.
+    encoded: u64,
+    /// Area, `clear_area`, image and origin mark of the last Sixel emitted:
+    /// the origin cell's bytes.
+    emitted: Option<(Rect, bool, u64, bool)>,
+    /// Whether the last render emitted other origin bytes than the one before.
+    redrew: bool,
     /// What the terminal now holds from the last frame.
     last: Option<GfxCache>,
     /// The Kitty image id this surface last sent.
@@ -137,6 +144,9 @@ impl GfxSurface {
             last_sixel_stripped: false,
             pending_overlay: None,
             prev_overlay: None,
+            encoded: 0,
+            emitted: None,
+            redrew: false,
             last: None,
             shown_id: None,
             stale_ids: Vec::new(),
@@ -217,6 +227,7 @@ impl GfxSurface {
         let pm = self.scratch.pixmap.insert(pixmap);
         self.sixel_scratch
             .encode(pm.data(), pm.width() as usize, pm.height() as usize);
+        self.encoded += 1;
         let needs_clear = ctx.scene_gen == 0
             || ctx.obscured
             || uncovered
@@ -234,6 +245,8 @@ impl GfxSurface {
     /// in front when `clear`, and skips the rest of `area`.
     fn emit_sixel(&mut self, area: Rect, buf: &mut Buffer, clear: bool) {
         let symbol = self.sixel_scratch.frame(area, clear, self.in_tmux);
+        let emitted = Some((area, clear, self.encoded, self.origin_mark));
+        self.redrew = std::mem::replace(&mut self.emitted, emitted) != emitted;
         let origin = (area.x, area.y);
         if let Some(cell) = buf.cell_mut(origin) {
             cell.set_symbol(symbol)
@@ -306,6 +319,7 @@ impl RenderSurface for GfxSurface {
         ctx: FrameContext,
     ) {
         let overlay_now = self.pending_overlay.take();
+        self.redrew = false;
         if area.is_empty() {
             return;
         }
@@ -421,6 +435,10 @@ impl RenderSurface for GfxSurface {
         }
     }
 
+    fn redrew(&self) -> bool {
+        self.redrew
+    }
+
     fn clear_graphics(&mut self) {
         self.last = None;
         self.scratch.pixmap = None;
@@ -429,6 +447,7 @@ impl RenderSurface for GfxSurface {
         self.last_sixel_stripped = false;
         self.pending_overlay = None;
         self.prev_overlay = None;
+        self.emitted = None;
         let ids: Vec<u32> = self
             .shown_id
             .take()

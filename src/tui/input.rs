@@ -8,6 +8,7 @@ use crossterm::event::{
 use ratatui::layout::Position;
 
 use super::app::{App, Focus, Scroll, ViewMode};
+use super::cross_section::CutPick;
 use super::modals::Modal;
 use super::ruler::Ruler;
 use super::search::Search;
@@ -121,6 +122,9 @@ impl App {
         if self.focus == Focus::Waveform && self.waveform_key(key.code) {
             return true;
         }
+        if self.focus == Focus::CrossSection && self.xsec_key(key.code) {
+            return true;
+        }
         let right = self.right_active();
         let changed = if let Some((dx, dy)) = pan_step(key.code) {
             let pane = self.pane_mut(right);
@@ -219,6 +223,10 @@ impl App {
             }
             KeyCode::Char('d') => {
                 let measurable = matches!(self.pane_view(right), ViewMode::Layout | ViewMode::Pnr);
+                // A ruler and a cut line do not wait for clicks together.
+                if let Some(cs) = &mut self.cross_section {
+                    cs.pick = CutPick::Idle;
+                }
                 self.ruler = match self.ruler {
                     None if measurable => Some(Ruler {
                         right,
@@ -244,6 +252,7 @@ impl App {
                     .filter(|&d| d < self.layout.phys_levels);
             }
             KeyCode::Char('D') if self.layout_shown() => self.toggle_die_view(),
+            KeyCode::Char('X') if self.layout_shown() => self.toggle_cross_section(),
             KeyCode::Char('T') => self.cycle_label_mode(),
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
@@ -376,6 +385,8 @@ impl App {
         order.push(Focus::Inspector);
         if self.waveform_shown() {
             order.push(Focus::Waveform);
+        } else if self.xsec_shown() {
+            order.push(Focus::CrossSection);
         }
         order
     }
@@ -404,7 +415,9 @@ impl App {
         }
         let pos = Position::new(mouse.column, mouse.row);
         // The waveform panel takes its presses before any canvas drag starts.
-        if mouse.kind == MouseEventKind::Down(MouseButton::Left) && self.waveform_click(pos) {
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && (self.waveform_click(pos) || self.xsec_click(pos))
+        {
             return true;
         }
         let right = self.view_mode == ViewMode::Split && self.right.canvas.contains(pos);
@@ -415,11 +428,14 @@ impl App {
         let sy = f64::from(mouse.row) - f64::from(c.y) + 0.5;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if inside => {
-                self.set_focus(if right {
-                    Focus::RightCanvas
-                } else {
-                    Focus::Canvas
-                });
+                // Picking a cut line keeps the dock focused.
+                if !self.picking_on(right) {
+                    self.set_focus(if right {
+                        Focus::RightCanvas
+                    } else {
+                        Focus::Canvas
+                    });
+                }
                 self.drag = Some(Drag {
                     right,
                     at: (mouse.column, mouse.row),
@@ -457,6 +473,10 @@ impl App {
                 }
                 let camera = self.render_camera(right);
                 let world = camera.screen_to_world(sx, sy);
+                if self.picking_on(right) {
+                    self.pick_point(world);
+                    return true;
+                }
                 let hit = self.pane(right).scene.hit_test(world, 0.75 / camera.zoom);
                 match &mut self.ruler {
                     Some(ruler) if ruler.right == right => ruler.click(world),

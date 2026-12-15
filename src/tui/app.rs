@@ -9,6 +9,7 @@ use ratatui::text::Line;
 use smol_str::SmolStr;
 
 use super::ViewerOptions;
+use super::cross_section::{BottomDock, CrossSectionState, CutOverlay};
 use super::flow_session::FlowSession;
 use super::input::Drag;
 use super::inspector::InspectorKey;
@@ -67,6 +68,8 @@ pub enum Focus {
     Inspector,
     /// The docked VCD waveform panel.
     Waveform,
+    /// The docked cross-section stack (`X`).
+    CrossSection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +245,12 @@ pub struct App {
     pub(super) pnr_layers: Vec<bool>,
     /// Distance measurement (`d`).
     pub ruler: Option<Ruler>,
+    /// The cut line over the layout pane and its dock (`X`).
+    pub(super) cross_section: Option<CrossSectionState>,
+    /// The dock in front while the waveform and the cross-section both show.
+    pub(super) dock_front: BottomDock,
+    /// Where each pane's cut line was drawn, left then right.
+    pub(super) cut_overlays: [CutOverlay; 2],
     /// The LibreLane / OpenROAD run whose stages `layout.phys` shows.
     pub(super) flow: Option<FlowSession>,
     /// Source of the scene generations of both panes and the overview, shared
@@ -379,6 +388,9 @@ impl App {
             schematic_layers: visibility(Layer::default_schematic_layers()),
             pnr_layers: visibility(Layer::default_pnr_layers()),
             ruler: None,
+            cross_section: None,
+            dock_front: BottomDock::Waveform,
+            cut_overlays: Default::default(),
             flow: None,
             next_gen: 4,
             minimap_cache: MinimapCache::default(),
@@ -643,6 +655,9 @@ impl App {
         self.layout.drc_visible = true;
         self.layout.drc_cursor = (!report.violations.is_empty()).then_some(0);
         self.layout.drc = Some(report);
+        if let Some(cs) = &mut self.cross_section {
+            cs.invalidate();
+        }
         self.bump_overlay();
         self.requery();
     }
@@ -1105,6 +1120,8 @@ impl App {
                 Focus::Waveform => {
                     self.vcd.as_ref().is_some_and(|v| v.active_is_gate) && self.is_gate_pane(true)
                 }
+                // The cut line is over the layout, the right pane of Split.
+                Focus::CrossSection => true,
             }
     }
 
@@ -1517,6 +1534,9 @@ impl App {
         if let Some(phys) = &self.layout.phys {
             self.layout.xprobe = Some(CrossProbeMap::build(self.rtl(), self.top, phys));
             self.layout.last_query = None;
+            if let Some(cs) = &mut self.cross_section {
+                cs.invalidate();
+            }
         }
         self.relayout();
         self.snap_displays();
@@ -1538,6 +1558,10 @@ impl App {
         }
         self.view_mode = mode;
         self.ruler = None;
+        // The cut line moves with the layout between Split and Layout.
+        if !self.layout_shown() {
+            self.close_cross_section();
+        }
         if !self.focus_order().contains(&self.focus) {
             self.set_focus(Focus::Canvas);
         }

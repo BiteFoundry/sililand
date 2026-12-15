@@ -2,6 +2,7 @@
 //! handling so it can be driven headlessly; [`run`] owns the terminal.
 
 mod app;
+mod cross_section;
 mod flow_session;
 mod input;
 mod inspector;
@@ -35,6 +36,7 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 
 pub use app::{App, CompareState, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
+pub use cross_section::{BottomDock, CrossSectionState, CutPick};
 pub use flow_session::{FlowSession, FlowStageEntry};
 pub use modals::Modal;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
