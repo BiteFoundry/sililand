@@ -25,11 +25,13 @@ const LABEL_PILL_BG: Rgba = Rgba {
     a: 185,
 };
 
-/// What [`rasterize_scene_into`] reuses from frame to frame.
+/// What [`rasterize_to_pixmap`] reuses from frame to frame.
 #[derive(Debug, Default)]
 pub(super) struct RasterScratch {
     pub visible: Vec<(i32, usize)>,
     pub placer: LabelPlacer,
+    /// The last frame's pixels, for a surface that hands its pixmap back.
+    pub pixmap: Option<Pixmap>,
 }
 
 /// Renders the items visible through `camera` on a canvas of `area`'s size
@@ -68,39 +70,60 @@ pub fn rasterize_scene_with_context(
     font_size: (u16, u16),
     ctx: FrameContext,
 ) -> DynamicImage {
-    rasterize_scene_into(
+    into_image(rasterize_to_pixmap(
         scene,
         camera,
         highlight,
         area,
         font_size,
         ctx,
+        None,
         &mut RasterScratch::default(),
-    )
+    ))
 }
 
-/// [`rasterize_scene_with_context`] with `scratch` holding the visible item
-/// list and the label placer, so a surface can keep them from frame to frame.
-/// Labels go on last, each over a [`LABEL_PILL_BG`] pill confined to its
-/// cells.
+/// `pixmap`'s pixels as an image, without a copy.
+pub(super) fn into_image(pixmap: Pixmap) -> DynamicImage {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    // Every pixel is opaque (the background is), so premultiplied RGBA is
+    // already plain RGBA.
+    let rgba =
+        RgbaImage::from_raw(w, h, pixmap.take()).expect("pixmap holds width * height RGBA pixels");
+    DynamicImage::ImageRgba8(rgba)
+}
+
+/// [`rasterize_scene_with_context`] drawn into `pixmap` when it has this
+/// frame's size (a new one otherwise), with `scratch` holding the visible
+/// item list and the label placer, so a surface can keep them from frame to
+/// frame. Labels go on last, each over a [`LABEL_PILL_BG`] pill confined to
+/// its cells.
 ///
 /// Physical filled shapes under 2 px across drop their outline, fading it
 /// back in up to 6 px; a thin one whose fill would round away leaves a
 /// one-pixel trace instead. Schematic buses, wires and gate outlines thicken
 /// with the zoom above 1 and thin below it.
-pub(super) fn rasterize_scene_into(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn rasterize_to_pixmap(
     scene: &Scene,
     camera: &Camera,
     highlight: Option<DesignRef>,
     area: Rect,
     font_size: (u16, u16),
     ctx: FrameContext,
+    pixmap: Option<Pixmap>,
     scratch: &mut RasterScratch,
-) -> DynamicImage {
+) -> Pixmap {
     let (fw, fh) = (f64::from(font_size.0), f64::from(font_size.1));
     let width = (u32::from(area.width) * u32::from(font_size.0)).max(1);
     let height = (u32::from(area.height) * u32::from(font_size.1)).max(1);
-    let mut pixmap = Pixmap::new(width, height).expect("non-zero pixmap size");
+    let mut pixmap = match pixmap {
+        Some(p) if (p.width(), p.height()) == (width, height) => p,
+        other => {
+            // The old frame goes before the new one is allocated.
+            drop(other);
+            Pixmap::new(width, height).expect("non-zero pixmap size")
+        }
+    };
     pixmap.fill(color(BACKGROUND));
 
     let mut r = Raster {
@@ -279,12 +302,7 @@ pub(super) fn rasterize_scene_into(
         }
         r.text((p.col, p.row), text, p.color);
     }
-    let (w, h) = (r.pixmap.width(), r.pixmap.height());
-    // Every pixel is opaque (the background is), so premultiplied RGBA is
-    // already plain RGBA.
-    let rgba = RgbaImage::from_raw(w, h, r.pixmap.take())
-        .expect("pixmap holds width * height RGBA pixels");
-    DynamicImage::ImageRgba8(rgba)
+    r.pixmap
 }
 
 struct Raster<'a> {

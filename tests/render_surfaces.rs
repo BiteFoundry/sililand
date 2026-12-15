@@ -1666,3 +1666,68 @@ fn sixel_appends_cup_after_dcs_so_adjacent_first_row_ruler_lands_on_row_zero() {
         "expected DCS ST < CUP < adjacent mark"
     );
 }
+
+#[test]
+fn sixel_tmux_and_non_tmux_framing_and_cup_outside_passthrough() {
+    use ratatui::backend::{Backend, CrosstermBackend};
+    use ratatui::buffer::CellDiffOption;
+    let scene = filled_fixture();
+    let (still, mut panned) = (Camera::default(), Camera::default());
+    panned.pan(2.0, 1.0);
+    let ctx = FrameContext {
+        scene_gen: 1,
+        ..FrameContext::default()
+    };
+    // Cells at (4, 2), 10×20 px each: CUP to (5, 2) is 1-based row 3, col 6.
+    let area = Rect::new(4, 2, 30, 10);
+    let (header, cup) = ("P9;1;0q\"1;1;300;200#0;2;", "\x1b[3;6H");
+    for in_tmux in [false, true] {
+        let mut sixel = create_surface(SurfaceKind::Sixel, &caps(in_tmux, false, true)).unwrap();
+        let (start, e, end) = if in_tmux {
+            ("\x1bPtmux;", "\x1b\x1b", "\x1b\\")
+        } else {
+            ("", "\x1b", "")
+        };
+        let clear = format!("{}{e}[10A", format!("{e}[30X{e}[1B").repeat(10));
+        for (camera, with_clear) in [(still, true), (panned, false)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 40, 14));
+            sixel.render(&scene, &camera, None, area, &mut buf, ctx);
+            let sym = buf[(4, 2)].symbol().to_string();
+            let what = format!("in_tmux={in_tmux}, clear={with_clear}");
+            let head = format!("{start}{}{e}{header}", if with_clear { &clear } else { "" });
+            let tail = format!("{e}\\{end}{cup}");
+            assert!(sym.starts_with(&head), "{what}: {:?}", &sym[..80]);
+            assert!(sym.ends_with(&tail), "{what}: {:?}", &sym[sym.len() - 40..]);
+            // Nothing in the body could end the DCS or the tmux wrapper early.
+            let body = &sym[head.len()..sym.len() - tail.len()];
+            assert!(!body.contains('\x1b'), "{what}");
+            assert_eq!(sym.matches(cup).count(), 1, "{what}");
+            for y in area.top()..area.bottom() {
+                for x in area.left()..area.right() {
+                    let want = if (x, y) == (4, 2) {
+                        CellDiffOption::ForcedWidth(std::num::NonZeroU16::MIN)
+                    } else {
+                        CellDiffOption::Skip
+                    };
+                    assert_eq!(buf[(x, y)].diff_option, want, "{what}: ({x}, {y})");
+                }
+            }
+
+            // On the wire: the wrapper closes, then CUP, then the first-row
+            // mark right of the origin.
+            buf[(5, 2)]
+                .set_symbol("◆")
+                .set_diff_option(CellDiffOption::AlwaysUpdate);
+            let mut out = Vec::new();
+            CrosstermBackend::new(&mut out)
+                .draw(Buffer::empty(buf.area).diff(&buf).into_iter())
+                .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            let closed = text
+                .find(&tail)
+                .expect("DCS ST, wrapper end and CUP together");
+            let mark = text.find('◆').expect("adjacent mark");
+            assert!(closed + tail.len() <= mark, "{what}: mark before CUP");
+        }
+    }
+}

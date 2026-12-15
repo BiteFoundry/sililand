@@ -339,10 +339,27 @@ impl<W: Write> FrameSink<W> {
             return Ok(());
         }
         queue!(&mut b.buf, EndSynchronizedUpdate)?;
-        let res = b.inner.write_all(&b.buf).and_then(|()| b.inner.flush());
-        b.buf.clear();
+        let res = b.flush_batch();
         if res.is_ok() {
             b.cursor_hidden = true;
+        }
+        res
+    }
+}
+
+impl<W: Write> FrameBuffer<W> {
+    /// Writes the batch in one `write_all` and empties it. A batch buffer
+    /// grown by a large frame (a Kitty transmission) shrinks back once frames
+    /// are small again instead of holding megabytes.
+    fn flush_batch(&mut self) -> io::Result<()> {
+        let written = self.buf.len();
+        let res = self
+            .inner
+            .write_all(&self.buf)
+            .and_then(|()| self.inner.flush());
+        self.buf.clear();
+        if self.buf.capacity() > 512 * 1024 && self.buf.capacity() > written.saturating_mul(4) {
+            self.buf.shrink_to(256 * 1024);
         }
         res
     }
@@ -1064,6 +1081,49 @@ mod tests {
         assert_eq!(spy.flushes(), 2);
         assert!(writes[1].starts_with(b"\x1b[?2026h"));
         assert!(writes[1].ends_with(b"\x1b[?2026l"));
+    }
+
+    #[test]
+    fn frame_sink_shrinks_after_large_burst_and_keeps_idle_zero_write() {
+        let spy = SpyWriter::default();
+        let mut sink = FrameSink::new(spy.clone());
+        let capacity = |sink: &FrameSink<SpyWriter>| sink.0.borrow().buf.capacity();
+        let frame = |sink: &mut FrameSink<SpyWriter>, body: &[u8]| {
+            let begin_len = sink.begin_frame();
+            sink.write_all(body).unwrap();
+            sink.finish_frame(begin_len, true).unwrap();
+        };
+
+        // A 2 MiB burst (an uncompressed Kitty frame) goes out whole and its
+        // buffer is kept while frames stay that large.
+        let burst = vec![b'k'; 2 << 20];
+        frame(&mut sink, &burst);
+        let writes = spy.writes();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].len(), burst.len() + 16, "BSU + body + ESU");
+        assert!(capacity(&sink) >= 2 << 20);
+        frame(&mut sink, &burst);
+        assert!(capacity(&sink) >= 2 << 20, "shrank under a steady burst");
+
+        // The next small frame still goes out in one write, then the batch
+        // buffer returns to 256 KiB.
+        frame(&mut sink, b"small diff");
+        let writes = spy.writes();
+        assert_eq!(writes.len(), 3);
+        assert!(writes[2].ends_with(b"small diff\x1b[?2026l"));
+        let shrunk = capacity(&sink);
+        assert!(
+            (256 * 1024..512 * 1024).contains(&shrunk),
+            "batch buffer kept {shrunk} bytes"
+        );
+
+        // Idle frames still write nothing, and a buffer at its floor stays.
+        frame(&mut sink, b"");
+        assert_eq!(spy.writes().len(), 3, "idle frame wrote to terminal");
+        assert_eq!(spy.flushes(), 3, "idle frame flushed terminal");
+        frame(&mut sink, b"small diff");
+        assert_eq!(spy.writes().len(), 4);
+        assert_eq!(capacity(&sink), shrunk);
     }
 
     #[test]

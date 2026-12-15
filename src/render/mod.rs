@@ -7,6 +7,7 @@ mod labels;
 pub mod minimap;
 mod pixel;
 pub mod raster;
+mod sixel;
 
 use anyhow::{Result, bail};
 use ratatui::buffer::Buffer;
