@@ -172,7 +172,7 @@ impl H {
                 .unwrap_or_else(|| panic!("no signal {name}"));
             v.data.value_at(sig.series, v.cursor_time())
         };
-        (at("u_rf/regs[0][0]"), at("u_rf/regs[1][0]"))
+        (at("\\u_rf/regs[0][0]"), at("\\u_rf/regs[1][0]"))
     }
 
     /// Types `hex` into the selected sandbox input, then one clock cycle.

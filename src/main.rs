@@ -4,16 +4,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use sililand::export::cross_section::write_cross_section_svg;
 use sililand::export::svg::{SvgTheme, write_svg};
 use sililand::io::{create_maybe_gz, effective_extension};
 use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::lab;
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
-    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, load_def,
-    load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc, load_gds,
-    load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef, load_oasis,
-    load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack, load_spef,
+    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, chip_to_world,
+    load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc,
+    load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
+    load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
+    load_spef,
     spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
@@ -22,6 +24,7 @@ use sililand::power::{
     load_report_power, load_saif,
 };
 use sililand::render::SurfaceArg;
+use sililand::scene::Point;
 use sililand::schematic;
 use sililand::sim::SimMetadata;
 use sililand::sta::{
@@ -91,7 +94,7 @@ struct ViewArgs {
 enum Command {
     /// Open the interactive schematic viewer (the default without a subcommand)
     Schematic(ViewArgs),
-    /// Open the built-in ASIC learning lab: eight lessons, no files needed
+    /// Open the built-in ASIC learning lab: ten lessons, no files needed
     Lab(LabArgs),
     /// Place and route the top module and watch it live
     Pnr(PnrArgs),
@@ -99,7 +102,7 @@ enum Command {
     Layout(LayoutArgs),
     /// Run LibreLane, OpenROAD or a Synopsys Tcl shell in the background and watch each stage's layout live
     Flow(FlowArgs),
-    /// Export the schematic, the P&R layout (SVG or `.def`) or a GDSII/DEF/OASIS layout to SVG, gzip-compressed when -o ends in .gz
+    /// Export the schematic, the P&R layout (SVG or `.def`), or a GDSII/DEF/OASIS layout or its cross-section to SVG, gzip-compressed when -o ends in .gz
     Export {
         #[command(flatten)]
         load: LoadConfig,
@@ -137,20 +140,23 @@ enum Command {
         vcd_time: Option<u64>,
         #[command(flatten)]
         activity: ActivityArgs,
+        /// Export the layout's cross-section under the cut line between two chip points (µm, negatives allowed) instead of its top view
+        #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true, value_parser = parse_cut_line)]
+        cross_section: Option<(Point, Point)>,
     },
 }
 
 #[derive(Debug, Args)]
 struct LabArgs {
-    /// Lesson number (1-8) or slug (rtl-sim, compare, sta, rc, tapeout, full, sandbox, xsec); opens the picker when omitted
+    /// Lesson number (1-10) or slug (rtl-sim, compare, sta, rc, tapeout, full, sandbox, xsec, rv32i, pnr); opens the picker when omitted
     #[arg(value_name = "LESSON")]
     lesson: Option<String>,
 
-    /// Print the 8 built-in learning lessons and exit
+    /// Print the 10 built-in learning lessons and exit
     #[arg(long, conflicts_with = "lesson")]
     list: bool,
 
-    /// Canvas drawing surface (`auto` picks Box for schematics and HalfBlock for physical layouts)
+    /// Canvas drawing surface (`auto` picks Box for schematics and HalfBlock for physical layouts and P&R)
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
     surface: SurfaceArg,
 }
@@ -494,6 +500,7 @@ fn main() -> Result<()> {
             vcd,
             vcd_time,
             activity,
+            cross_section,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             if vcd_time.is_some() && vcd.is_none() {
@@ -537,6 +544,7 @@ fn main() -> Result<()> {
                             ("--lef", !pdk.lef.is_empty()),
                             ("--layer-map", pdk.layer_map.is_some()),
                             ("--drc", drc.is_some()),
+                            ("--cross-section", cross_section.is_some()),
                         ],
                         "to Verilog or Yosys JSON input, only to a GDSII/DEF/OASIS layout",
                     )?;
@@ -559,6 +567,40 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+            }
+            if layout.is_some() && cross_section.is_some() {
+                let analysis = sta.given().into_iter().chain(activity.given());
+                reject(
+                    analysis.chain([("--spef", spef.is_some())]),
+                    "with --cross-section",
+                )?;
+            }
+            let theme = match theme {
+                ThemeArg::Dark => SvgTheme::Dark,
+                ThemeArg::Light => SvgTheme::Light,
+                ThemeArg::Plotter => SvgTheme::Plotter,
+            };
+            let writing = || format!("writing {}", output.display());
+            if let (Some(file), Some((a, b))) = (layout, cross_section) {
+                let mut phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
+                if !layers.is_empty() {
+                    phys.layers = phys.filter_layers(&layers)?;
+                }
+                let drc_report = drc.as_deref().map(load_drc).transpose()?;
+                let (a, b) = (chip_to_world(a), chip_to_world(b));
+                let section = phys.slice_cross_section(a, b, None, None, drc_report.as_ref());
+                let mut out = create_maybe_gz(&output).with_context(writing)?;
+                write_cross_section_svg(&section, theme, drc_report.is_some(), &mut out)
+                    .with_context(writing)?;
+                out.finish().with_context(writing)?;
+                println!(
+                    "Exported the cross-section of {} to {} ({} layers, L={:.2} µm)",
+                    phys.title,
+                    output.display(),
+                    section.stack.len(),
+                    section.length_um
+                );
+                return Ok(());
             }
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
@@ -646,7 +688,6 @@ fn main() -> Result<()> {
                         let r = done.routing.as_ref().expect("the final frame is routed");
                         let routed = format!(", routed {}/{} nets", r.routed_nets, r.total_nets);
                         if def_out {
-                            let writing = || format!("writing {}", output.display());
                             let mut out = create_maybe_gz(&output).with_context(writing)?;
                             pnr::def_export::write_def(&netlist, &floorplan, &done, &mut out)
                                 .with_context(writing)?;
@@ -663,12 +704,6 @@ fn main() -> Result<()> {
                     }
                 }
             };
-            let theme = match theme {
-                ThemeArg::Dark => SvgTheme::Dark,
-                ThemeArg::Light => SvgTheme::Light,
-                ThemeArg::Plotter => SvgTheme::Plotter,
-            };
-            let writing = || format!("writing {}", output.display());
             let mut out = create_maybe_gz(&output).with_context(writing)?;
             write_svg(&scene, theme, &mut out).with_context(writing)?;
             out.finish().with_context(writing)?;
@@ -1076,6 +1111,24 @@ fn flow_setup(args: FlowArgs) -> Result<(FlowConfig, Option<Design>)> {
         path_env: None,
     };
     Ok((config, design))
+}
+
+/// `X0,Y0,X1,Y1` of `export --cross-section`: two distinct chip points of
+/// four finite numbers.
+fn parse_cut_line(s: &str) -> Result<(Point, Point), String> {
+    let nums: Vec<f64> = (s.split(','))
+        .map(|n| n.trim().parse().map_err(|e| format!("`{n}`: {e}")))
+        .collect::<Result<_, _>>()?;
+    let &[x0, y0, x1, y1] = nums.as_slice() else {
+        return Err(format!("expected X0,Y0,X1,Y1, got {} numbers", nums.len()));
+    };
+    if !nums.iter().all(|n| n.is_finite()) {
+        return Err("the coordinates must be finite numbers".into());
+    }
+    if (x1 - x0).hypot(y1 - y0) < 1e-9 {
+        return Err("the two points of the cut line are the same".into());
+    }
+    Ok((Point::new(x0, y0), Point::new(x1, y1)))
 }
 
 /// Fails on the given `options` (name, given), saying they do not apply

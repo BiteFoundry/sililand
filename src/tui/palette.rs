@@ -37,6 +37,7 @@ pub(super) enum CommandId {
     PrevDrc,
     Die,
     CrossSection,
+    SaveCrossSection,
     LessDepth,
     MoreDepth,
     Congestion,
@@ -47,6 +48,7 @@ pub(super) enum CommandId {
     Fanout,
     Ruler,
     Waveform,
+    SaveVcd,
     VcdNext,
     VcdPrev,
     Sandbox,
@@ -73,6 +75,7 @@ enum Needs {
     Clocks,
     Spef,
     Drc,
+    CrossSection,
     Vcd,
     Wave,
     Sandbox,
@@ -98,6 +101,7 @@ impl Needs {
             Self::Clocks => sta.is_some_and(|s| s.has_clocks()),
             Self::Spef => app.spef.is_some(),
             Self::Drc => app.layout.drc.is_some() && app.layout_shown(),
+            Self::CrossSection => app.cross_section.is_some(),
             Self::Vcd => app.vcd.is_some(),
             Self::Wave => app.vcd.is_some() && app.design.is_some(),
             Self::Sandbox => app.sandbox.is_some() && !app.pnr_shown(),
@@ -121,6 +125,7 @@ impl Needs {
             Self::Clocks => "needs SDC clocks (--sdc)",
             Self::Spef => "needs a SPEF (--spef)",
             Self::Drc => "needs a DRC report (--drc) on a layout on screen",
+            Self::CrossSection => "open the cross-section (X) first",
             Self::Vcd => "needs a VCD (--vcd) or the sandbox (S)",
             Self::Wave => "needs a VCD (--vcd) on a schematic design",
             Self::Sandbox => "start the sandbox (S) first",
@@ -162,7 +167,7 @@ use CommandId as C;
 use Needs as N;
 
 #[rustfmt::skip]
-pub(super) const COMMANDS: [CommandSpec; 41] = [
+pub(super) const COMMANDS: [CommandSpec; 43] = [
     cmd(C::CycleView, "View", "Cycle View Mode", "v", "schematic split layout p&r gate rtl", N::Design),
     cmd(C::Fit, "View", "Fit to View", "f", "zoom whole reset", N::Nothing),
     cmd(C::Minimap, "View", "Toggle Minimap", "m", "overview braille", N::Nothing),
@@ -187,6 +192,7 @@ pub(super) const COMMANDS: [CommandSpec; 41] = [
     cmd(C::PrevDrc, "Analysis", "Previous DRC Violation", "(", "jump rule error", N::Drc),
     cmd(C::Die, "Analysis", "Toggle Optical Die / CAD", "D", "chip photo view", N::Layout),
     cmd(C::CrossSection, "Analysis", "Toggle Cross-Section Cutline", "X", "xsec stack metal via slice 3d", N::Layout),
+    cmd(C::SaveCrossSection, "Export", "Save Cross-Section as SVG", "", "export xsec cutline svg", N::CrossSection),
     cmd(C::LessDepth, "Analysis", "Less Cell Depth", "<", "hierarchy gds level", N::Layout),
     cmd(C::MoreDepth, "Analysis", "More Cell Depth", ">", "hierarchy gds level", N::Layout),
     cmd(C::Congestion, "Analysis", "Toggle Routing Congestion Map", "C", "congestion gcell routing density utilization", N::Layout),
@@ -197,6 +203,7 @@ pub(super) const COMMANDS: [CommandSpec; 41] = [
     cmd(C::Fanout, "Analysis", "Fanout Logic Cone", "F", "trace forward loads", N::Schematic),
     cmd(C::Ruler, "Analysis", "Measure Distance (Ruler)", "d", "measure um length", N::Measurable),
     cmd(C::Waveform, "Simulate", "Toggle Waveform Panel", "W", "vcd wave signals dock", N::Wave),
+    cmd(C::SaveVcd, "Export", "Save Waveform as VCD", "", "export vcd dump", N::Vcd),
     cmd(C::VcdNext, "Simulate", "Next VCD Timestamp", ";", "time step forward", N::Vcd),
     cmd(C::VcdPrev, "Simulate", "Previous VCD Timestamp", ",", "time step back", N::Vcd),
     cmd(C::Sandbox, "Simulate", "Toggle Live Logic Sandbox", "S", "sim simulate gate inputs 4-state", N::Design),

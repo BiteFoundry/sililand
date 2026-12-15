@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920.0 360.0" width="920.0" height="360.0" font-family="monospace" font-size="12">
+  <rect x="0.0" y="0.0" width="920.0" height="360.0" fill="#11151c"/>
+  <text x="88.0" y="26.0" fill="#d0d4dc">Cross-Section (56.00, 14.12) -&gt; (32.00, 40.38) µm  L=35.57 µm</text>
+  <rect x="88.0" y="44.0" width="800.0" height="276.0" fill="none" stroke="#6b7280" stroke-width="0.6"/>
+  <g id="layer-si">
+    <rect x="88.0" y="296.0" width="800.0" height="24.0" fill="#4b505c" stroke="#4b505c" stroke-width="0.6"/>
+    <text x="80.0" y="312.0" text-anchor="end" fill="#d0d4dc">Si</text>
+  </g>
+  <g id="layer-phys-102">
+    <text x="80.0" y="286.0" text-anchor="end" fill="#d0d4dc">POLY</text>
+  </g>
+  <g id="layer-phys-103">
+    <text x="80.0" y="258.0" text-anchor="end" fill="#d0d4dc">LI1</text>
+  </g>
+  <g id="layer-phys-104">
+    <text x="80.0" y="230.0" text-anchor="end" fill="#d0d4dc">M1</text>
+    <rect x="218.3" y="219.0" width="6.1" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+    <rect x="264.0" y="219.0" width="6.1" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+    <rect x="385.9" y="219.0" width="6.1" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+    <rect x="625.4" y="219.0" width="14.6" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+    <rect x="708.3" y="219.0" width="14.6" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+    <rect x="791.2" y="219.0" width="14.6" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+    <rect x="874.1" y="219.0" width="13.9" height="14.0" fill="#4ea8de" stroke="#4ea8de" stroke-width="0.6"/>
+  </g>
+  <g id="layer-phys-105">
+    <text x="80.0" y="202.0" text-anchor="end" fill="#d0d4dc">VIA</text>
+    <rect x="219.0" y="191.0" width="4.6" height="14.0" fill="#ffd43b" stroke="#ffd43b" stroke-width="0.6"/>
+    <rect x="219.0" y="177.0" width="4.6" height="42.0" fill="#ffd43b" stroke="#ffd43b" stroke-width="0.6"/>
+  </g>
+  <g id="layer-phys-106">
+    <text x="80.0" y="174.0" text-anchor="end" fill="#d0d4dc">M2</text>
+    <rect x="218.0" y="163.0" width="6.7" height="14.0" fill="#ff6b6b" stroke="#ff6b6b" stroke-width="0.6"/>
+    <rect x="751.3" y="163.0" width="6.4" height="14.0" fill="#ff6b6b" stroke="#ff6b6b" stroke-width="0.6"/>
+  </g>
+  <g id="layer-phys-107">
+    <text x="80.0" y="146.0" text-anchor="end" fill="#d0d4dc">V2</text>
+    <rect x="751.3" y="135.0" width="6.7" height="14.0" fill="#ffaa3c" stroke="#ffaa3c" stroke-width="0.6"/>
+    <rect x="751.6" y="121.0" width="6.1" height="42.0" fill="#ffaa3c" stroke="#ffaa3c" stroke-width="0.6"/>
+  </g>
+  <g id="layer-phys-108">
+    <text x="80.0" y="118.0" text-anchor="end" fill="#d0d4dc">M3</text>
+    <rect x="751.6" y="107.0" width="6.1" height="14.0" fill="#51cf66" stroke="#51cf66" stroke-width="0.6"/>
+  </g>
+  <g id="layer-phys-109">
+    <text x="80.0" y="90.0" text-anchor="end" fill="#d0d4dc">V3</text>
+  </g>
+  <g id="layer-phys-110">
+    <text x="80.0" y="62.0" text-anchor="end" fill="#d0d4dc">M4</text>
+    <rect x="148.0" y="51.0" width="80.0" height="14.0" fill="#c878ff" stroke="#c878ff" stroke-width="0.6"/>
+    <rect x="248.0" y="51.0" width="80.0" height="14.0" fill="#c878ff" stroke="#c878ff" stroke-width="0.6"/>
+  </g>
+  <g id="layer-drc">
+    <rect x="541.3" y="44.0" width="3.0" height="276.0" fill="#ef4444" fill-opacity="0.22" stroke="#ef4444" stroke-width="0.6"/>
+    <text x="541.3" y="352.0" fill="#ef4444">!DRC</text>
+  </g>
+  <text x="88.0" y="336.0" fill="#d0d4dc">0</text>
+  <text x="888.0" y="336.0" text-anchor="end" fill="#d0d4dc">35.57 µm</text>
+</svg>

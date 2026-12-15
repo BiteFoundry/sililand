@@ -11,14 +11,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 use smol_str::SmolStr;
 
-use super::app::{App, Focus};
+use super::app::{App, Focus, file_stem, save_unique};
 use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
 use super::waveform::VcdState;
 use crate::ir::{DesignRef, PortDir};
 use crate::lab::MissionGoal;
 use crate::sim::{Bit4, MAX_DELTA_CYCLES, SimSession, to_logic};
-use crate::vcd::VcdData;
+use crate::vcd::{VcdData, write_vcd};
 
 /// A running sandbox.
 pub(super) struct SandboxState {
@@ -195,6 +195,7 @@ impl App {
                 self.drive_bit(port, bit, Bit4::from_char(c));
             }
             KeyCode::Char('.' | 's') => self.sandbox_pulse(),
+            KeyCode::Char('e') => self.export_vcd(),
             KeyCode::Char(c @ ('r' | 'R')) => {
                 self.sim_step(|s, vcd| {
                     s.reset(c == 'R', vcd);
@@ -208,6 +209,29 @@ impl App {
             sb.bit = sb.bit.min(width - 1);
         }
         true
+    }
+
+    /// `e` in the strip, or the palette: the waveform shown, the sandbox's or
+    /// `--vcd`'s, as `<top>.vcd` (`<top>.gate.vcd` for Compare's Gate
+    /// sandbox) in the export folder, numbered past existing files.
+    pub(super) fn export_vcd(&mut self) {
+        let Some(vcd) = &self.vcd else {
+            return;
+        };
+        let gate = self.sandbox.as_ref().is_some_and(|sb| sb.gate);
+        let (name, ext) = match &self.compare {
+            Some(c) if gate => (c.design.module(c.top).name.as_str(), "gate.vcd"),
+            _ => {
+                let design = self.design.as_ref();
+                (
+                    design.map_or("waveform", |d| d.module(self.top).name.as_str()),
+                    "vcd",
+                )
+            }
+        };
+        self.status = save_unique(&self.export_dir, &file_stem(name), ext, |w| {
+            write_vcd(&vcd.data, w)
+        });
     }
 
     /// A value being typed takes every key (`Ctrl+C` aside): `Enter` sets it,

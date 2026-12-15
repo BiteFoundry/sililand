@@ -11,9 +11,11 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::Line;
 use ratatui::widgets::Block;
 
-use super::app::{App, Focus, ViewMode};
+use super::app::{App, Focus, ViewMode, file_stem, save_unique};
 use super::ruler::clip_segment;
 use super::view::{MUTED, field, heading};
+use crate::export::cross_section::write_cross_section_svg;
+use crate::export::svg::SvgTheme;
 use crate::lab::MissionGoal;
 use crate::phys::{CrossSection, CrossSpan, PhysRef, PhysicalLayout, StackRole};
 use crate::render::SurfaceKind;
@@ -312,9 +314,28 @@ impl App {
             KeyCode::PageUp => cs.scroll_row += 1,
             KeyCode::PageDown => cs.scroll_row = cs.scroll_row.saturating_sub(1),
             KeyCode::Enter => self.select_at_cursor(),
+            KeyCode::Char('e') => self.export_cross_section(),
             _ => return false,
         }
         true
+    }
+
+    /// `e` in the dock, or the palette: the cut line's section as
+    /// `<layout>.xsec.svg` in the export folder, its DRC as shown,
+    /// numbered past existing files.
+    pub(super) fn export_cross_section(&mut self) {
+        self.xsec_slice();
+        let section = self
+            .cross_section
+            .as_ref()
+            .and_then(CrossSectionState::section);
+        let (Some(phys), Some(section)) = (&self.layout.phys, section) else {
+            return;
+        };
+        let drc = self.layout.drc_visible;
+        self.status = save_unique(&self.export_dir, &file_stem(&phys.title), "xsec.svg", |w| {
+            write_cross_section_svg(section, SvgTheme::Dark, drc, w)
+        });
     }
 
     /// Enter: selects the topmost named item under the cursor.

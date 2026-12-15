@@ -4,8 +4,9 @@ mod pane;
 #[cfg(test)]
 mod tests;
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -821,6 +822,49 @@ pub(in crate::tui) fn file_stem(title: &str) -> String {
         format!("_{stem}")
     } else {
         stem
+    }
+}
+
+/// Creates `{stem}.{ext}` in `dir`, or `{stem}_1.{ext}`, `{stem}_2.{ext}`, …
+/// past the names taken, so a save never replaces a file (a `--vcd` among them).
+pub(in crate::tui) fn create_unique(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> io::Result<(PathBuf, File)> {
+    let mut n = 0;
+    loop {
+        let name = match n {
+            0 => format!("{stem}.{ext}"),
+            _ => format!("{stem}_{n}.{ext}"),
+        };
+        let path = dir.join(name);
+        match File::create_new(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            created => return created.map(|file| (path, file)),
+        }
+    }
+}
+
+/// Writes a new file from [`create_unique`] through `write`; the status line
+/// naming it, or why it failed.
+pub(in crate::tui) fn save_unique(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+) -> String {
+    let (path, file) = match create_unique(dir, stem, ext) {
+        Ok(created) => created,
+        Err(err) => {
+            let path = dir.join(format!("{stem}.{ext}"));
+            return format!("Export failed: {}: {err}", path.display());
+        }
+    };
+    let mut out = BufWriter::new(file);
+    match write(&mut out).and_then(|()| out.flush()) {
+        Ok(()) => format!("Saved {}", path.display()),
+        Err(err) => format!("Export failed: {}: {err}", path.display()),
     }
 }
 

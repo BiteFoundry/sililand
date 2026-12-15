@@ -2,18 +2,18 @@
 
 **Silicon + Land** — a terminal EDA schematic, built-in mini P&R, and physical IC layout (`GDSII` / `OASIS` / `DEF` / `LEF`) viewer in pure Rust (`unsafe_code = "forbid"` in `sililand`; OASIS `C-BLOCK` DEFLATE uses `flate2`'s pure-Rust `miniz_oxide` backend for static `musl` / AlmaLinux 8 builds).
 
-Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand` renders schematics, gate netlists, live place-and-route runs, and 100k+ polygon physical layouts through one layered 2D `Scene` pipeline onto Box-Drawing, Braille, Half-Block, Kitty/Sixel terminal graphics, layered/plotter SVG, and DEF 5.8.
+Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand` renders schematics, gate netlists, live place-and-route runs, and 100k+ polygon physical layouts through one layered 2D `Scene` pipeline onto Box-Drawing, Braille, Half-Block, Kitty/Sixel terminal graphics, layered/plotter and metal-stack cross-section SVG, and DEF 5.8, and writes simulated waveforms back out as VCD.
 
 ## Features
 
-- **Zero-Setup Built-In ASIC Learning Studio (`sililand lab`)**: Eight curated lessons embedded purely in memory with zero temporary files or external `fixtures/` directory (`rtl-sim`, `compare`, `sta`, `rc`, `tapeout`, `full`, `sandbox`, `xsec`) — launch immediately after `npm install -g sililand` or `cargo install`, switch lessons live inside the TUI with `M` (`Modal::LabPicker`), follow the compact Inspector **Lab Guide** card with checkable `[ ]`/`[✓]` missions that tick off as you actually perform them, run any action by name from the `:` / `Ctrl+P` command palette, and see active-feature keys in a dynamic context footer (wrapping cleanly to 2 lines in Lab mode when multiple overlays coexist).
+- **Zero-Setup Built-In ASIC Learning Studio (`sililand lab`)**: Ten curated lessons embedded purely in memory with zero temporary files or external `fixtures/` directory (`rtl-sim`, `compare`, `sta`, `rc`, `tapeout`, `full`, `sandbox`, `xsec`, `rv32i`, `pnr`) — launch immediately after `npm install -g sililand` or `cargo install`, switch lessons live inside the TUI with `M` (`Modal::LabPicker`, keys `1`–`9` and `0` for Lesson 10), save the sandbox waveform as VCD and the cut line as SVG with `e`, follow the compact Inspector **Lab Guide** card with checkable `[ ]`/`[✓]` missions that tick off as you actually perform them, run any action by name from the `:` / `Ctrl+P` command palette, and see active-feature keys in a dynamic context footer (wrapping cleanly to 2 lines in Lab mode when multiple overlays coexist).
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), interactive combinational **Fanin / Fanout Logic Cone** tracing (`B` / `F`, stopping cleanly at sequential `[FF]` boundaries without bridging power/clock rails), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
-- **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
-- **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, and live pin bit-slice values in the Inspector.
+- **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal), gzip-compressed when `-o` ends in `.gz`.
+- **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, live pin bit-slice values in the Inspector, and a streaming VCD writer (`e` in Sandbox focus or `:` → `Save Waveform as VCD`) whose dumps the reader reads back value for value, flattened bits such as `\u_rf/regs[0][0]` kept as escaped names.
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
 - **Routing Congestion, Activity / Power & CTS Clock Skew Overlays**: GCell metal-density congestion map on any physical layout (`C`, max % and hotspots in the Inspector), switching activity and power from a PrimeTime PX `report_power` (`--power`), a backward SAIF (`--saif`) or the loaded VCD / live sandbox window (`A` cycles `Power` → `SAIF` → `VCD` → `OFF` over what is loaded) on schematics, Compare and layouts, and CTS clock latencies / launch-capture skew read from the same `--timing` report (`-path_type full_clock_expanded`; `Y`). All three are independent of `--sdc`/STA, sit above the other overlays, and follow every zoom, reload and `e` export.
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
-- **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
+- **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), isotropic `--layers` SVG export, and metal-stack cross-section SVG under any cut line (`X` then `e` in the viewer, `export --cross-section X0,Y0,X1,Y1` on the command line).
 - **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout`, `Schematic | P&R`, and **RTL ↔ Synthesized Gate-Level Compare** (`--compare <GATE>` with `--lib`) views (`v`) with shared selection, 1→N gold multi-cell gate highlights, per-block gate/area breakdown in Inspector, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
 - **Background LibreLane, OpenROAD & Synopsys Tcl Flow Runner**: Streams `Floorplan → Place → CTS → Route → GDS` stage snapshots (`.def`, `.gds`/`.gds2`/`.gdsii`, `.oas`/`.oasis`) into the TUI live (`sililand flow --tool auto|librelane|openroad|fc_shell|icc2_shell|dc_shell`, including Verilog directory inputs) with `[`/`]` stage stepping, bounded stage memory with async reload, and clean process-group / Windows job-tree teardown on exit.
 
@@ -28,6 +28,22 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 | Built-in Mini P&R (`alu_top`, 12/12 routed) | SKY130 Physical DEF/LEF (`alu_top`) |
 |---|---|
 | ![ALU Mini P&R](docs/assets/alu_pnr.svg) | ![SKY130 Physical Layout](docs/assets/alu_sky130_layout.svg) |
+
+### Generated Showcase (`cargo test --release --test doc_assets -- --ignored`)
+
+Regenerated by the ignored tests of `tests/doc_assets.rs`: `alu_power_sta.svg` runs `sililand export` itself, the cross-section and die PNG come from the library (`export_cross_section_svg`, `rasterize_scene`), and the three TUI frames are headless `120×34` renders converted cell by cell to SVG.
+
+| Metal-Stack Cross-Section (Lab 8 cut line, DRC marker) | Power + CTS Timing Overlays (`export --power --timing --sdc`) |
+|---|---|
+| ![ALU Cross-Section](docs/assets/alu_xsec.svg) | ![ALU Power and STA](docs/assets/alu_power_sta.svg) |
+
+| Optical Die View (`DieMap`, `800×480` PNG) | TUI: Live Gate-Level Sandbox (Lab 7, ADDI + one clock) |
+|---|---|
+| ![ALU Optical Die](docs/assets/alu_die_optical.png) | ![TUI Sandbox](docs/assets/tui_sandbox.svg) |
+
+| TUI: Command Palette (Lab 6, `:`) | TUI: Congestion + Power + CTS Skew (`C`, `A`, `Y`) |
+|---|---|
+| ![TUI Command Palette](docs/assets/tui_palette.svg) | ![TUI Analysis Overlays](docs/assets/tui_analysis.svg) |
 
 ### Terminal TUI Capture (`sililand fixtures/verilog/02_alu_hier.v --surface box`)
 
@@ -80,12 +96,14 @@ cargo build --release --target x86_64-unknown-linux-musl
 Run immediately after `npm install -g sililand` or `cargo install` from **any working directory** — no git clone, external `fixtures/`, or temporary files required:
 
 ```bash
-sililand lab         # Open Lesson 1 with the interactive 8-lesson picker (M inside TUI to switch anytime)
-sililand lab --list  # List all 8 built-in lessons (rtl-sim, compare, sta, rc, tapeout, full, sandbox, xsec)
+sililand lab         # Open Lesson 1 with the interactive 10-lesson picker (M inside TUI to switch anytime; 1-9, 0 = Lesson 10)
+sililand lab --list  # List all 10 built-in lessons (rtl-sim, compare, sta, rc, tapeout, full, sandbox, xsec, rv32i, pnr)
 sililand lab 1       # Jump straight to Lesson 1: RTL Schematic & Live VCD
 sililand lab full    # Jump straight to Lesson 6: Full-Stack ASIC Overlays (DEF + RTL + STA + RC + DRC + VCD)
-sililand lab sandbox # Lesson 7: drive inputs and step the clock of a live 4-state gate-level sandbox (S)
-sililand lab xsec    # Lesson 8: slide a cutline through the M1-Via-M2-Via2-M3 metal stack (X) with SPEF RC
+sililand lab sandbox # Lesson 7: drive inputs and step the clock of a live 4-state gate-level sandbox (S; e saves alu_top.vcd)
+sililand lab xsec    # Lesson 8: slide a cutline through the M1-Via-M2-Via2-M3 metal stack (X) with SPEF RC (e saves alu_top.xsec.svg)
+sililand lab rv32i   # Lesson 9: drill through the 4-level RV32I mini CPU RTL hierarchy and its logic cones
+sililand lab pnr     # Lesson 10: watch the built-in mini P&R place (SA) and route (A*) alu_top live
 ```
 
 > **Note**: Lesson 6 (`full`) opens a pre-loaded full-stack Split view with embedded DEF/RTL/STA/SPEF/DRC/VCD overlays for instant exploration; to run an external EDA tool (`librelane`, `openroad`, `fc_shell`, `icc2_shell`, `dc_shell`) live in the background, use `sililand flow` below.
@@ -136,7 +154,14 @@ sililand export fixtures/layout/sample_chip.gds --layers met1,via -o chip_m1.svg
 sililand export fixtures/synopsys/alu_top.oas --layer-map fixtures/synopsys/mini_pdk.map \
   --drc fixtures/synopsys/alu_drc.rve -o alu_tapeout_drc.svg
 
-# 7. Activity / power (A), CTS skew (Y) and routing congestion (C); gzip-compressed inputs read as-is
+# 7. Metal-stack cross-section SVG under a cut line in chip µm (negatives allowed; --layers / --drc / --theme apply)
+sililand export fixtures/synopsys/alu_icc2.def --lef fixtures/layout/alu_sky130.lef \
+  --layer-map fixtures/synopsys/mini_pdk.tf --drc fixtures/synopsys/alu_drc.rve \
+  --cross-section 56,14.125,32,40.375 -o alu_xsec.svg
+sililand export fixtures/layout/sample_chip.gds --layers met1,via --theme plotter \
+  --cross-section=-2,5,60,5 -o chip_xsec.svg.gz
+
+# 8. Activity / power (A), CTS skew (Y) and routing congestion (C); gzip-compressed inputs read as-is
 sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
   --power fixtures/synopsys/alu_power.rpt --saif fixtures/synopsys/alu.saif \
   --timing fixtures/synopsys/alu_cts_timing.rpt --vcd fixtures/synopsys/alu_sim.vcd
@@ -146,9 +171,9 @@ sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcel
   --saif fixtures/synopsys/alu.saif --power fixtures/synopsys/alu_power.rpt -o alu_power.svg
 ```
 
-Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--saif`/`--power`/`--vcd`/`--show-pg` on `export --mode pnr`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.saif`/`.rve` auxiliary files.
+Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--saif`/`--power`/`--vcd`/`--show-pg` on `export --mode pnr`, `--cross-section` on RTL/Yosys JSON input or with `--timing`/`--sdc`/`--sdf`/`--saif`/`--power`/`--spef`, a cut line that is not four finite numbers or whose two points coincide, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.saif`/`.rve` auxiliary files.
 
-`--saif` and `--power` apply to the schematic, Compare and layout viewers and to `export`; when both are given, `export` draws `--power` (the viewer cycles them with `A`). Every input also reads gzip-compressed files by their inner extension (`.v.gz`, `.vg.gz`, `.json.gz` as Yosys JSON without `--yosys`, `.def.gz`, `.gds.gz`, `.vcd.gz`, `.rpt.gz`, `.saif.gz`, …); `--compare` still takes a single Yosys JSON file. Output is never compressed: `export -o out.svg.gz` / `-o out.def.gz` write plain SVG / DEF under that name. Viewer inputs of 4 MiB or more in total load behind a spinner (`Esc` / `q` / `Ctrl+C` cancels).
+`--saif` and `--power` apply to the schematic, Compare and layout viewers and to `export`; when both are given, `export` draws `--power` (the viewer cycles them with `A`). Every input also reads gzip-compressed files by their inner extension (`.v.gz`, `.vg.gz`, `.json.gz` as Yosys JSON without `--yosys`, `.def.gz`, `.gds.gz`, `.vcd.gz`, `.rpt.gz`, `.saif.gz`, …); `--compare` still takes a single Yosys JSON file. `export` output is gzip-compressed (one gzip member, read back by every input above) when `-o` ends in `.gz`: `-o out.svg.gz` for any SVG, `--mode pnr -o out.def.gz` for the P&R DEF, and `--cross-section ... -o out.svg.gz`. Viewer inputs of 4 MiB or more in total load behind a spinner card showing the bytes read so far against an estimate of what loading reads (`3.0 / 6.0 MiB (50%)` and a bar); because files can be re-opened and directories or includes add to it, the estimate can reach 100% while parsing and indexing go on, with the elapsed time and spinner still moving (`Esc` / `q` / `Ctrl+C` cancels).
 
 ### ASIC Learning Lab (`fixtures/synopsys/`)
 
@@ -183,7 +208,7 @@ sililand export fixtures/synopsys/alu_top.oas \
   --drc fixtures/synopsys/alu_drc.rve -o alu_top_drc.svg
 ```
 
-Inside the viewer, toggle PG pins (`P`), cycle STA critical paths (`t`, `{`/`}`), overlay SDC clocks (`x`), toggle SPEF RC heatmaps (`w`), and step through DRC violations (`V`, `(`/`)` — pressing `)` in Split view shifts focus to the physical pane, centers the violation while keeping zoom, and lets `z` undo or `e` export the physical SVG).
+Inside the viewer, toggle PG pins (`P`), cycle STA critical paths (`t`, `{`/`}`), overlay SDC clocks (`x`), toggle SPEF RC heatmaps (`w`), and step through DRC violations (`V`, `(`/`)` — pressing `)` in Split view shifts focus to the physical pane, centers the violation while keeping zoom, and lets `z` undo or `e` export the physical SVG). `e` saves the focused view as `<module>.svg` (Waveform focus included) except in two docks: Sandbox focus (`S`) saves the waveform as `<module>.vcd` (Compare's Gate sandbox: `<module>.gate.vcd`), and the cross-section dock (`X`) saves the cut line as `<chip>.xsec.svg`; both take the next free name (`_1`, `_2`, …) rather than replace a file, and the `:` palette runs them as `save vcd` and `save xsec`.
 
 ### Background Flow Runner (`sililand flow`)
 
@@ -228,7 +253,7 @@ publish_stage route
 
 ## Keybindings
 
-Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 51 keys; 52 rows in a Lab with `M`); the `:` / `Ctrl+P` palette runs the same 41 commands by name:
+Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 53 rows; 54 in a Lab with `M`); the `:` / `Ctrl+P` palette runs 43 commands by name, `Save Waveform as VCD` and `Save Cross-Section as SVG` included:
 
 | Key | Action |
 |---|---|
@@ -256,8 +281,8 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 51 keys; 52 rows i
 | `[` / `]` | Flow: previous / next completed stage |
 | `r` | P&R: replay from the first frame |
 | `t` | P&R: toggle congestion heatmap |
-| `X` | Layout: cross-section stack view |
-| `S` | Schematic: live logic sandbox |
+| `X` | Layout: cross-section stack view (`e` saves it as SVG) |
+| `S` | Schematic: live logic sandbox (`e` saves its waveform as VCD) |
 | `:`, `Ctrl+P` | Command palette: run any action by name |
 | `C` | Layout: toggle routing congestion map |
 | `A` | Activity overlay: `OFF` / `Power` / `SAIF` / `VCD` |
@@ -278,11 +303,13 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 51 keys; 52 rows i
 | `Esc` | Close modal / clear selection / exit ruler |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
 | `z` / `Z` | Undo / redo a view change |
-| `M` | Lab: open lesson picker (available in `sililand lab`) |
+| `M` | Lab: open lesson picker (available in `sililand lab`; `1`–`9`, `0` for Lesson 10) |
 | `j k PgUp PgDn` | Scroll Inspector focus and the `?` help modal |
 | `W` | Toggle VCD waveform panel |
 | `,` / `;` | VCD: previous / next timestamp |
 | Waveform focus | `h`/`l` step, `j`/`k` signal, `+`/`-` zoom, `Space` play/pause, `f` fit, `r` rewind |
+| Sandbox focus | `e` save VCD (`<module>.vcd`, Compare Gate `<module>.gate.vcd`; numbered `_1`, `_2`, … beside an existing file) |
+| X-Section focus | `e` save SVG (`<chip>.xsec.svg`, numbered the same way) |
 | `/` on a layout | Search its cells and nets |
 
 ## Benchmarks
@@ -325,17 +352,17 @@ Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>()
 ## Architecture
 
 ```text
-Built-in lab/ (8 in-memory lessons) ───┐
+Built-in lab/ (10 in-memory lessons) ──┐
 Verilog/SV/VG + Liberty (.lib) ────────┤
 Yosys JSON / --yosys           ────────┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
 STA (.rpt/.sdc/.sdf) + SPEF    ────────┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-VCD (.vcd streaming parser)    ────────┘   │                                                │                  └──▶ export/svg.rs (Dark, Light, Plotter, Isotropic)
+VCD (vcd/{parser,writer}.rs)   ────────┘   │                                                │                  └──▶ export/{svg,cross_section}.rs (Dark, Light, Plotter, Isotropic)
 GDSII / OASIS / DEF+LEF + DRC  ────────────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────┘
                                                   ▲  └─ CrossProbeMap ◀──▶ DesignRef
                                                   └── pnr::export_def / to_physical_layout
 ```
 
-Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`.
+Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
 
 > **Library API note**: `RenderSurface::render` takes an explicit 5-field `FrameContext { scene_gen: 0, obscured: false, interactive: false, die_view: false, label_mode: LabelMode::Auto }` (`Default` values shown; 5-argument `rasterize_scene` defaults to `die_view: true` while 6-argument `rasterize_scene_with_context` takes an explicit `FrameContext`), `Primitive::Symbol(Box<SymbolData>)` keeps `SceneItem <= 64 B`, and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`).
 

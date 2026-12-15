@@ -28,7 +28,7 @@ pub enum Modal {
     },
 }
 
-const HELP: [(&str, &str); 51] = [
+const HELP: [(&str, &str); 53] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -79,6 +79,8 @@ const HELP: [(&str, &str); 51] = [
     ("W", "Toggle VCD waveform panel"),
     (", / ;", "VCD: prev / next timestamp"),
     ("Waveform focus", "h/l step, j/k sig, +/- zoom, Space, f, r"),
+    ("Sandbox focus", "e save VCD"),
+    ("X-Section focus", "e save SVG"),
     ("/ on a layout", "Search its cells and nets"),
 ];
 

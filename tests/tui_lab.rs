@@ -612,8 +612,8 @@ fn help_row(rows: &[String], what: &str) -> usize {
 
 #[test]
 fn lab_help_lists_m_after_z_and_its_last_page_keeps_p_m_and_search() {
-    // 52 rows and the border show whole from 54 rows.
-    let mut lab = Lab::lesson(1, 120, 54);
+    // 54 rows and the border show whole from 56 rows.
+    let mut lab = Lab::lesson(1, 120, 56);
     lab.press('?');
     let rows = lab.rows();
     let z = help_row(&rows, "Undo / redo a view change");
@@ -629,7 +629,7 @@ fn lab_help_lists_m_after_z_and_its_last_page_keeps_p_m_and_search() {
     assert_eq!(help_row(&rows, "Toggle CTS clock skew overlay"), s + 4);
     assert_eq!(help_row(&rows, "Cycle surface"), s + 5);
     let first = help_row(&rows, "Pan (k pans up)");
-    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 51);
+    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 53);
 
     for (w, h) in [(120, 50), (80, 24)] {
         let mut lab = Lab::lesson(1, w, h);
@@ -649,11 +649,11 @@ fn lab_help_lists_m_after_z_and_its_last_page_keeps_p_m_and_search() {
 }
 
 #[test]
-fn help_outside_the_lab_keeps_its_45_rows_without_m() {
-    let mut plain = Lab::new(App::new(design(&[RTL], &[])), 120, 53);
+fn help_outside_the_lab_keeps_its_53_rows_without_m() {
+    let mut plain = Lab::new(App::new(design(&[RTL], &[])), 120, 55);
     plain.press('?');
     let rows = plain.rows();
     let first = help_row(&rows, "Pan (k pans up)");
-    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 50);
+    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 52);
     assert!(!rows.join("\n").contains("Lab: open lesson picker"));
 }

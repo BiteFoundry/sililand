@@ -321,3 +321,32 @@ fn vcd_writer_sandbox_alu_waveform_round_trips_values_and_link() {
         link
     );
 }
+
+#[test]
+fn vcd_writer_seeded_sandbox_waveform_round_trips_exactly() {
+    let (design, meta) = LoadConfig {
+        paths: vec![fixture("fixtures/synopsys/alu_syn.vg")],
+        lib: vec![fixture("fixtures/synopsys/mini_stdcell.lib")],
+        ..LoadConfig::default()
+    }
+    .load_with_sim_meta()
+    .unwrap();
+    let top = design.primary_top().unwrap();
+    let seed = vec![("u_rf/U_REG_0".into(), Bit4::One)];
+    let (mut s, mut vcd) = SimSession::build_seeded(&design, top, &meta, seed).unwrap();
+    let instr = s.ports().iter().position(|p| p.name == "instr").unwrap();
+    for word in [0x2004_2001, 0x0088_A001, 0x1008_E001] {
+        s.set_input(instr, &bits(word, 32), &mut vcd);
+        s.pulse(&mut vcd);
+    }
+    s.reset(false, &mut vcd);
+    s.reset(true, &mut vcd);
+
+    // Flattened bits keep their `\` so `[0]` is no bit index.
+    let regs = (vcd.signals.iter()).find(|s| s.name.ends_with("regs[0][0]"));
+    assert_eq!(regs.unwrap().name, "\\u_rf/regs[0][0]");
+    assert_eq!(s.net_value("u_rf/regs[0][0]").map(|v| v.len()), Some(1));
+    let (text, back) = round_trip(&vcd);
+    assert!(text.contains(" \\u_rf/regs[0][0] $end\n"), "{text}");
+    assert_eq!(back, vcd);
+}

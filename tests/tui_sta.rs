@@ -580,7 +580,7 @@ fn the_badge_and_key_hints_come_first_on_80_columns() {
 #[test]
 fn help_lists_the_sta_keys_after_p() {
     let mut app = App::new(alu());
-    let mut t = term(120, 53);
+    let mut t = term(120, 55);
     press(&mut app, '?');
     let screen = draw(&mut app, &mut t);
     let y = |what: &str| {

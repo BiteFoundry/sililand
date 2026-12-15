@@ -140,7 +140,8 @@ impl SimSession {
     ) -> Result<(Self, VcdData), NotSimulatable> {
         let built = circuit::build(design, top, meta).map_err(NotSimulatable)?;
         let (ports, port_slots) = built.ports.into_iter().unzip();
-        let (signals, series_nodes): (Vec<_>, Vec<Vec<u32>>) = built.signals.into_iter().unzip();
+        let (mut signals, series_nodes): (Vec<VcdSignal>, Vec<Vec<u32>>) =
+            built.signals.into_iter().unzip();
         let mut node_series = vec![Vec::new(); built.circuit.node_val.len()];
         for (i, nodes) in series_nodes.iter().enumerate() {
             for &n in nodes {
@@ -152,11 +153,23 @@ impl SimSession {
             SmolStr::from(names.map(SmolStr::as_str).collect::<Vec<_>>().join("/"))
         };
         let by_path = signals.iter().enumerate().map(|(i, s)| (path(s), i));
+        let by_path = by_path.collect();
+        // A flattened bit (`u_rf/regs[0][0]`) is one escaped name: without its
+        // `\` a VCD reader splits `[0]` off as a bit index.
+        for s in &mut signals {
+            if s.bit_range.is_none()
+                && !s.name.starts_with('\\')
+                && s.name.ends_with(']')
+                && s.name.contains('[')
+            {
+                s.name = format!("\\{}", s.name).into();
+            }
+        }
         let mut session = SimSession {
             circuit: built.circuit,
             ports,
             port_slots,
-            by_path: by_path.collect(),
+            by_path,
             series_nodes,
             node_series,
             ff_paths: built.ff_paths,
