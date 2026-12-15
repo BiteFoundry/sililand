@@ -28,7 +28,7 @@ pub enum Modal {
     },
 }
 
-const HELP: [(&str, &str); 48] = [
+const HELP: [(&str, &str); 51] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -56,6 +56,9 @@ const HELP: [(&str, &str); 48] = [
     ("X", "Layout: cross-section stack view"),
     ("S", "Schematic: live logic sandbox"),
     (":, Ctrl+P", "Command palette"),
+    ("C", "Layout: toggle congestion map"),
+    ("A", "Activity overlay: Off/Power/SAIF/VCD"),
+    ("Y", "Toggle CTS clock skew overlay"),
     ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
     ("m", "Toggle minimap"),
     ("B / F", "Schematic: toggle fanin / fanout logic cone"),

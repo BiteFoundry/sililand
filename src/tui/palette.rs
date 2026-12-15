@@ -39,6 +39,9 @@ pub(super) enum CommandId {
     CrossSection,
     LessDepth,
     MoreDepth,
+    Congestion,
+    Activity,
+    CtsSkew,
     Pg,
     Fanin,
     Fanout,
@@ -159,7 +162,7 @@ use CommandId as C;
 use Needs as N;
 
 #[rustfmt::skip]
-pub(super) const COMMANDS: [CommandSpec; 38] = [
+pub(super) const COMMANDS: [CommandSpec; 41] = [
     cmd(C::CycleView, "View", "Cycle View Mode", "v", "schematic split layout p&r gate rtl", N::Design),
     cmd(C::Fit, "View", "Fit to View", "f", "zoom whole reset", N::Nothing),
     cmd(C::Minimap, "View", "Toggle Minimap", "m", "overview braille", N::Nothing),
@@ -186,6 +189,9 @@ pub(super) const COMMANDS: [CommandSpec; 38] = [
     cmd(C::CrossSection, "Analysis", "Toggle Cross-Section Cutline", "X", "xsec stack metal via slice 3d", N::Layout),
     cmd(C::LessDepth, "Analysis", "Less Cell Depth", "<", "hierarchy gds level", N::Layout),
     cmd(C::MoreDepth, "Analysis", "More Cell Depth", ">", "hierarchy gds level", N::Layout),
+    cmd(C::Congestion, "Analysis", "Toggle Routing Congestion Map", "C", "congestion gcell routing density utilization", N::Layout),
+    cmd(C::Activity, "Analysis", "Cycle Activity / Power Overlay", "A", "power activity saif vcd toggle switching", N::Searchable),
+    cmd(C::CtsSkew, "Analysis", "Toggle CTS Clock Skew Overlay", "Y", "cts skew clock tree latency", N::Searchable),
     cmd(C::Pg, "Analysis", "Toggle PG Pins", "P", "power ground vdd vss", N::Design),
     cmd(C::Fanin, "Analysis", "Fanin Logic Cone", "B", "trace backward drivers", N::Schematic),
     cmd(C::Fanout, "Analysis", "Fanout Logic Cone", "F", "trace forward loads", N::Schematic),
@@ -199,6 +205,13 @@ pub(super) const COMMANDS: [CommandSpec; 38] = [
     cmd(C::Export, "Export", "Save View as SVG", "e", "export file image", N::Nothing),
     cmd(C::Quit, "App", "Quit", "q", "exit close", N::Nothing),
 ];
+
+impl App {
+    /// Whether the command `id` can run here; its key checks the same.
+    pub(super) fn can_run(&self, id: CommandId) -> bool {
+        COMMANDS.iter().any(|c| c.id == id && c.available(self))
+    }
+}
 
 impl CommandSpec {
     pub(super) fn available(&self, app: &App) -> bool {
@@ -222,6 +235,9 @@ impl CommandSpec {
             C::Timing => on(app.sta.as_ref().is_some_and(|s| s.show_timing)),
             C::Clock => on(app.sta.as_ref().is_some_and(|s| s.show_clocks)),
             C::Rc => on(app.show_rc_heatmap),
+            C::Congestion => on(app.show_congestion),
+            C::Activity => Some(format!("[{}]", app.activity_mode.label()).into()),
+            C::CtsSkew => on(app.show_cts_skew),
             C::Drc => on(app.layout.drc_visible),
             C::CrossSection => on(app.cross_section.is_some()),
             C::Waveform => on(app.vcd.as_ref().is_some_and(|v| v.visible)),

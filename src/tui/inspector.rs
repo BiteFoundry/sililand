@@ -89,6 +89,7 @@ impl App {
             lines.extend(self.rc_lines());
             lines.extend(self.sta_lines());
             lines.extend(self.drc_lines());
+            lines.extend(self.analysis_lines());
             self.inspector_cache = Some((key, lines));
         }
         let mut out = self
@@ -597,7 +598,7 @@ impl App {
 impl App {
     /// Whether the Inspector reads the Gate netlist: for its selection, or
     /// with nothing selected, while the active pane shows it.
-    fn inspect_gate(&self) -> bool {
+    pub(super) fn inspect_gate(&self) -> bool {
         self.compare.as_ref().is_some_and(|c| match self.selected {
             Some(_) => c.selected_is_gate,
             None => self.is_gate_pane(self.right_active()),

@@ -279,6 +279,9 @@ impl App {
             {
                 self.toggle_cone(right, c == 'B');
             }
+            KeyCode::Char('C') if self.can_run(CommandId::Congestion) => self.toggle_congestion(),
+            KeyCode::Char('A') if self.can_run(CommandId::Activity) => self.cycle_activity(),
+            KeyCode::Char('Y') if self.can_run(CommandId::CtsSkew) => self.toggle_cts_skew(),
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('M') if self.lab_guide.is_some() => self.open_lab_picker(),
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
@@ -318,6 +321,9 @@ impl App {
             CommandId::CrossSection => self.toggle_cross_section(),
             CommandId::LessDepth => self.step_depth(false),
             CommandId::MoreDepth => self.step_depth(true),
+            CommandId::Congestion => self.toggle_congestion(),
+            CommandId::Activity => self.cycle_activity(),
+            CommandId::CtsSkew => self.toggle_cts_skew(),
             CommandId::Pg => self.toggle_pg(),
             CommandId::Fanin => self.toggle_cone(right, true),
             CommandId::Fanout => self.toggle_cone(right, false),
@@ -654,6 +660,8 @@ impl App {
                 Some(LayerId::CLOCK_TREE) => return self.toggle_clock_overlay(),
                 Some(LayerId::PARASITIC_RC) => return self.toggle_rc_heatmap(),
                 Some(LayerId::WAVEFORM) => return self.toggle_vcd_overlay(),
+                Some(LayerId::ACTIVITY_POWER) => return self.cycle_activity(),
+                Some(LayerId::CLOCK_SKEW) => return self.toggle_cts_skew(),
                 Some(LayerId::LOGIC_CONE) => {
                     *self.cone_slot(self.is_gate_pane(right)) = None;
                     self.sync_cone_layer(right);

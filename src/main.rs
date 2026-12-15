@@ -19,14 +19,18 @@ use sililand::phys::{
     spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
+use sililand::power::{
+    ActivityMap, apply_layout_activity_overlay, apply_schematic_activity_overlay,
+    load_report_power, load_saif,
+};
 use sililand::render::SurfaceArg;
 use sililand::schematic;
 use sililand::sim::SimMetadata;
 use sililand::sta::{
-    StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic, apply_timing_to_layout,
-    apply_timing_to_schematic,
+    CtsReport, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
+    apply_timing_to_layout, apply_timing_to_schematic, parse_timing_with_cts,
 };
-use sililand::tui::{self, LoadConfig, ViewerOptions, parse_define};
+use sililand::tui::{self, LoadConfig, LoadOutcome, ViewerAnalysis, ViewerOptions, parse_define};
 use sililand::vcd::{apply_vcd_to_schematic, load_vcd};
 
 #[derive(Debug, Parser)]
@@ -80,6 +84,9 @@ struct ViewArgs {
     /// VCD waveform dump: its values over the schematics and in a docked waveform panel (W)
     #[arg(long, value_name = "FILE")]
     vcd: Option<PathBuf>,
+
+    #[command(flatten)]
+    activity: ActivityArgs,
 }
 
 #[derive(Debug, Subcommand)]
@@ -130,6 +137,8 @@ enum Command {
         /// Raw VCD timestamp tick to sample (requires --vcd; default: its first timestamp)
         #[arg(long, value_name = "TICK")]
         vcd_time: Option<u64>,
+        #[command(flatten)]
+        activity: ActivityArgs,
     },
 }
 
@@ -178,6 +187,9 @@ struct LayoutArgs {
     /// VCD waveform dump shown over the --rtl schematic and in a docked waveform panel (W)
     #[arg(long, value_name = "FILE")]
     vcd: Option<PathBuf>,
+
+    #[command(flatten)]
+    activity: ActivityArgs,
 
     /// Canvas drawing surface; `auto` falls back to halfblock
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
@@ -264,14 +276,18 @@ impl RtlArgs {
 
     /// The Split view's design: `paths` read with these options for `top`.
     fn load(&self, paths: Vec<PathBuf>, top: Option<String>) -> Result<Design> {
-        load_design(&LoadConfig {
+        load_design(&self.config(paths, top))
+    }
+
+    fn config(&self, paths: Vec<PathBuf>, top: Option<String>) -> LoadConfig {
+        LoadConfig {
             paths,
             top,
             include_dirs: self.include_dirs.clone(),
             defines: self.defines.clone(),
             yosys: self.yosys,
             lib: self.lib.clone(),
-        })
+        }
     }
 }
 
@@ -301,13 +317,66 @@ impl StaArgs {
         ]
     }
 
-    fn load(&self) -> Result<Option<StaBundle>> {
-        let bundle = StaBundle::load(
-            self.timing.as_deref(),
-            self.sdc.as_deref(),
-            self.sdf.as_deref(),
-        )?;
-        Ok((!bundle.is_empty()).then_some(bundle))
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        [&self.timing, &self.sdc, &self.sdf]
+            .into_iter()
+            .filter_map(Option::as_deref)
+    }
+
+    /// The bundle, and the clock latencies of `--timing` from the same read.
+    fn load(&self) -> Result<(Option<StaBundle>, Option<CtsReport>)> {
+        let (timing, cts) = match &self.timing {
+            Some(path) => {
+                let src = sililand::io::read_to_string_maybe_gz(path)
+                    .with_context(|| format!("cannot read timing report {}", path.display()))?;
+                let (timing, cts) = parse_timing_with_cts(&src, &path.display().to_string())?;
+                (Some(timing), Some(cts))
+            }
+            None => (None, None),
+        };
+        let mut bundle = StaBundle::load(None, self.sdc.as_deref(), self.sdf.as_deref())?;
+        bundle.timing = timing;
+        Ok(((!bundle.is_empty()).then_some(bundle), cts))
+    }
+}
+
+/// Switching activity (`--saif`) and power (`--power`) for the `A` overlay.
+#[derive(Debug, Clone, Default, Args)]
+struct ActivityArgs {
+    /// SAIF switching activity file (TC, T0/T1 duty) for the activity overlay (A)
+    #[arg(long, value_name = "FILE")]
+    saif: Option<PathBuf>,
+
+    /// PrimeTime / DC / ICC2 `report_power` file for the power overlay (A; export prefers it over --saif)
+    #[arg(long, value_name = "FILE")]
+    power: Option<PathBuf>,
+}
+
+impl ActivityArgs {
+    fn given(&self) -> [(&'static str, bool); 2] {
+        [
+            ("--saif", self.saif.is_some()),
+            ("--power", self.power.is_some()),
+        ]
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        [&self.saif, &self.power]
+            .into_iter()
+            .filter_map(Option::as_deref)
+    }
+
+    /// The SAIF, then the `report_power`, maps given.
+    fn load(&self) -> Result<(Option<ActivityMap>, Option<ActivityMap>)> {
+        let saif = self.saif.as_deref().map(load_saif).transpose()?;
+        let power = self.power.as_deref().map(load_report_power).transpose()?;
+        Ok((saif, power))
+    }
+
+    /// The map `export` draws: `--power` over `--saif`, both read.
+    fn preferred(&self) -> Result<Option<ActivityMap>> {
+        let (saif, power) = self.load()?;
+        Ok(power.or(saif))
     }
 }
 
@@ -426,6 +495,7 @@ fn main() -> Result<()> {
             drc,
             vcd,
             vcd_time,
+            activity,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             if vcd_time.is_some() && vcd.is_none() {
@@ -476,7 +546,7 @@ fn main() -> Result<()> {
                         bail!("exporting to .def requires --mode pnr");
                     }
                     if matches!(mode, ModeArg::Pnr) {
-                        let analysis = sta.given().into_iter().chain([
+                        let analysis = sta.given().into_iter().chain(activity.given()).chain([
                             ("--spef", spef.is_some()),
                             ("--vcd", vcd.is_some()),
                             ("--vcd-time", vcd_time.is_some()),
@@ -494,9 +564,10 @@ fn main() -> Result<()> {
             }
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
-                let sta_bundle = sta.load()?;
+                let (sta_bundle, _) = sta.load()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
                 let drc_report = drc.as_deref().map(load_drc).transpose()?;
+                let activity_map = activity.preferred()?;
                 let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 let mut scene = phys.export_scene(filter)?;
@@ -519,14 +590,16 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                apply_layout_activity_overlay(&mut scene, activity_map.as_ref(), &phys, None, None);
                 if let Some(drc) = &drc_report {
                     drc.append_to_scene(&mut scene, None, None);
                 }
                 (scene, String::new())
             } else {
-                let sta_bundle = sta.load()?;
+                let (sta_bundle, _) = sta.load()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
                 let vcd_data = vcd.as_deref().map(load_vcd).transpose()?;
+                let activity_map = activity.preferred()?;
                 let design = load_design(&load)?;
                 let top = design
                     .primary_top()
@@ -562,6 +635,8 @@ fn main() -> Result<()> {
                                 true,
                             );
                         }
+                        let map = activity_map.as_ref();
+                        apply_schematic_activity_overlay(&mut scene, map, &design, top, "", None);
                         (scene, String::new())
                     }
                     ModeArg::Pnr => {
@@ -653,19 +728,37 @@ fn open(view: ViewArgs) -> Result<()> {
             ]),
             not_verilog(file),
         )?;
-        let sta = view.sta.load()?;
-        let spef = view.spef.as_deref().map(load_spef).transpose()?;
-        let phys = load_layout(file, &PdkArgs::default(), view.load.top.as_deref(), true)?;
-        return tui::run_layout_with_options(
-            phys,
-            None,
-            view.surface,
-            ViewerOptions {
+        let file = file.to_path_buf();
+        let bytes = input_bytes(
+            once(file.as_path())
+                .chain(view.sta.paths())
+                .chain(view.spef.as_deref())
+                .chain(view.activity.paths()),
+        );
+        let ViewArgs {
+            load,
+            surface,
+            sta,
+            spef,
+            activity,
+            ..
+        } = view;
+        let loaded = load_for_viewer(bytes, false, surface, true, move || {
+            let (sta, cts) = sta.load()?;
+            let spef = spef.as_deref().map(load_spef).transpose()?;
+            let (saif, power) = activity.load()?;
+            let phys = load_layout(&file, &PdkArgs::default(), load.top.as_deref(), true)?;
+            let opts = ViewerOptions {
                 sta,
                 spef,
                 ..ViewerOptions::default()
-            },
-        );
+            };
+            Ok((phys, opts, ViewerAnalysis { saif, power, cts }))
+        })?;
+        let Some(((phys, opts, analysis), screen)) = loaded else {
+            return Ok(());
+        };
+        return tui::run_layout_with_analysis(phys, None, screen, opts, analysis);
     }
     if view.compare.is_empty() {
         reject(
@@ -682,32 +775,83 @@ fn open(view: ViewArgs) -> Result<()> {
     if view.compare.len() > 1 && view.compare.iter().any(json) {
         bail!("--compare accepts a single Yosys JSON netlist file (cannot mix with other files)");
     }
-    let sta = view.sta.load()?;
-    let spef = view.spef.as_deref().map(load_spef).transpose()?;
-    let vcd = view.vcd.as_deref().map(load_vcd).transpose()?;
-    let (design, sim_meta) = load_design_with_sim_meta(&view.load)?;
-    let (compare, compare_sim_meta) = if view.compare.is_empty() {
-        (None, SimMetadata::default())
-    } else {
-        let (gate, top, meta) = load_compare(&view, &design)?;
-        (Some((gate, top)), meta)
-    };
-    tui::run_with_sim_meta(
-        design,
-        &view.load,
-        view.surface,
-        view.watch,
-        ViewerOptions {
+    let files = (view.load.paths.iter())
+        .chain(&view.compare)
+        .chain(&view.load.lib)
+        .chain(&view.spef)
+        .chain(&view.vcd);
+    let bytes = input_bytes(
+        files
+            .map(PathBuf::as_path)
+            .chain(view.sta.paths())
+            .chain(view.activity.paths()),
+    );
+    // `--watch` reloads through the same inputs on the main thread.
+    let (config, surface, watch) = (view.load.clone(), view.surface, view.watch);
+    let loaded = load_for_viewer(bytes, config.yosys, surface, false, move || {
+        let (sta, cts) = view.sta.load()?;
+        let spef = view.spef.as_deref().map(load_spef).transpose()?;
+        let vcd = view.vcd.as_deref().map(load_vcd).transpose()?;
+        let (saif, power) = view.activity.load()?;
+        let (design, sim_meta) = view.load.load_with_sim_meta()?;
+        let compare = if view.compare.is_empty() {
+            None
+        } else {
+            Some(load_compare(&view, &design)?)
+        };
+        let opts = ViewerOptions {
             show_pg: view.show_pg,
             sta,
             spef,
-            compare,
             vcd,
             ..ViewerOptions::default()
-        },
-        sim_meta,
-        compare_sim_meta,
-    )
+        };
+        let analysis = ViewerAnalysis { saif, power, cts };
+        Ok((design, sim_meta, compare, opts, analysis))
+    })?;
+    let Some(((design, sim_meta, compare, mut opts, analysis), screen)) = loaded else {
+        return Ok(());
+    };
+    warn_diagnostics(&design);
+    let compare_sim_meta = match compare {
+        Some((gate, top, meta)) => {
+            opts.compare = Some((gate, top));
+            meta
+        }
+        None => SimMetadata::default(),
+    };
+    let meta = (sim_meta, compare_sim_meta);
+    tui::run_with_analysis(design, &config, screen, watch, opts, meta, analysis)
+}
+
+/// Runs `load` behind the loading spinner when the files it reads total at
+/// least [`tui::ASYNC_LOAD_MIN_BYTES`] and `yosys` (whose own output shows)
+/// is off, else in place. Either way the terminal is probed once for the
+/// viewer, before the spinner takes it. `None` when the spinner was cancelled.
+fn load_for_viewer<T: Send + 'static>(
+    bytes: u64,
+    yosys: bool,
+    surface: SurfaceArg,
+    layout: bool,
+    load: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<Option<(T, tui::Screen)>> {
+    if yosys || bytes < tui::ASYNC_LOAD_MIN_BYTES {
+        let loaded = load()?;
+        return Ok(Some((loaded, tui::Screen::probe(surface, layout)?)));
+    }
+    let screen = tui::Screen::probe(surface, layout)?;
+    match tui::run_with_spinner("Loading design", Some(bytes), load) {
+        LoadOutcome::Cancelled => Ok(None),
+        LoadOutcome::Ready(loaded) => Ok(Some((loaded?, screen))),
+    }
+}
+
+/// The bytes of the files named on the command line, for the spinner: no
+/// directory walk and no decompression.
+fn input_bytes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> u64 {
+    (paths.into_iter())
+        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum()
 }
 
 /// The `--compare` netlist, read with the RTL's `-I`, `-D` and `--lib`,
@@ -751,6 +895,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         spef,
         drc,
         vcd,
+        activity,
         surface,
     } = args;
     if !is_layout(&file) {
@@ -766,34 +911,57 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         )?;
     }
     let show_pg = rtl.show_pg;
-    let sta = sta.load()?;
-    let spef = spef.as_deref().map(load_spef).transpose()?;
-    let drc = drc.as_deref().map(load_drc).transpose()?;
-    let vcd = vcd.as_deref().map(load_vcd).transpose()?;
-    let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
-    let rtl = if rtl.rtl.is_empty() {
-        None
-    } else {
-        let design = rtl.load(rtl.rtl.clone(), rtl.rtl_top.clone())?;
-        let top = design
-            .primary_top()
-            .context("the RTL has no module to cross-probe")?;
-        let xprobe = CrossProbeMap::build(&design, top, &phys);
-        Some((design, xprobe))
-    };
-    tui::run_layout_with_options(
-        phys,
-        rtl,
-        surface,
-        ViewerOptions {
+    let files = [
+        Some(&file),
+        pdk.layer_map.as_ref(),
+        spef.as_ref(),
+        drc.as_ref(),
+        vcd.as_ref(),
+    ];
+    let files = (files.into_iter().flatten())
+        .chain(&rtl.rtl)
+        .chain(&rtl.lib)
+        .chain(&pdk.lef);
+    let bytes = input_bytes(
+        files
+            .map(PathBuf::as_path)
+            .chain(sta.paths())
+            .chain(activity.paths()),
+    );
+    let loaded = load_for_viewer(bytes, rtl.yosys, surface, true, move || {
+        let (sta, cts) = sta.load()?;
+        let spef = spef.as_deref().map(load_spef).transpose()?;
+        let drc = drc.as_deref().map(load_drc).transpose()?;
+        let vcd = vcd.as_deref().map(load_vcd).transpose()?;
+        let (saif, power) = activity.load()?;
+        let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
+        let rtl = if rtl.rtl.is_empty() {
+            None
+        } else {
+            let design = rtl.config(rtl.rtl.clone(), rtl.rtl_top.clone()).load()?;
+            let top = design
+                .primary_top()
+                .context("the RTL has no module to cross-probe")?;
+            let xprobe = CrossProbeMap::build(&design, top, &phys);
+            Some((design, xprobe))
+        };
+        let opts = ViewerOptions {
             show_pg,
             sta,
             spef,
             drc,
             vcd,
             ..ViewerOptions::default()
-        },
-    )
+        };
+        Ok((phys, rtl, opts, ViewerAnalysis { saif, power, cts }))
+    })?;
+    let Some(((phys, rtl, opts, analysis), screen)) = loaded else {
+        return Ok(());
+    };
+    if let Some((design, _)) = &rtl {
+        warn_diagnostics(design);
+    }
+    tui::run_layout_with_analysis(phys, rtl, screen, opts, analysis)
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
@@ -997,10 +1165,15 @@ fn load_design(config: &LoadConfig) -> Result<Design> {
 
 fn load_design_with_sim_meta(config: &LoadConfig) -> Result<(Design, SimMetadata)> {
     let (design, meta) = config.load_with_sim_meta()?;
+    warn_diagnostics(&design);
+    Ok((design, meta))
+}
+
+/// Prints the design's parse diagnostics as warnings, outside the viewer.
+fn warn_diagnostics(design: &Design) {
     for d in &design.diagnostics {
         eprintln!("warning: {}", tui::describe(d));
     }
-    Ok((design, meta))
 }
 
 #[cfg(test)]

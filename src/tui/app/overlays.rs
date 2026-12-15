@@ -84,6 +84,8 @@ impl App {
     /// and draws its overlays on the panes on screen, from the first frame.
     pub fn set_sta(&mut self, sta: StaBundle) {
         self.sta = (!sta.is_empty()).then(|| StaState::from_bundle(sta));
+        // Clock latencies belong to the timing report they came with.
+        self.cts = None;
         self.refresh_overlays();
     }
 
@@ -262,15 +264,18 @@ impl App {
         ))
     }
 
-    /// Shows a schematic in a pane with its RC, clock, VCD, timing, then cone
-    /// overlays; the main pane's timing summary is the one kept.
+    /// Shows a schematic in a pane with its RC, clock, VCD, timing, cone, then
+    /// activity and clock skew overlays; the main pane's timing summary is
+    /// the one kept.
     pub(super) fn put_schematic(&mut self, right: bool, mut scene: Scene) {
+        self.ensure_vcd_activity();
         self.schematic_rc(&mut scene, right);
         let summary = self.schematic_overlays(&mut scene, right);
         if !right && let Some(sta) = &mut self.sta {
             sta.schematic_summary = summary;
         }
         self.cone_overlay(right, &mut scene);
+        self.schematic_analysis(&mut scene, right);
         self.put_scene(right, scene);
     }
 
@@ -297,6 +302,7 @@ impl App {
     pub(in crate::tui) fn sync_cone_layer(&mut self, right: bool) {
         let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
         self.cone_overlay(right, &mut scene);
+        analysis_layers_last(&mut scene);
         self.pane_mut(right).scene = scene;
         self.touch(right);
     }

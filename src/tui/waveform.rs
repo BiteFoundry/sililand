@@ -399,6 +399,7 @@ impl App {
     /// in the waveform panel, from the first frame.
     pub fn set_vcd(&mut self, data: VcdData) {
         self.vcd = Some(VcdState::new(data));
+        self.bump_vcd_gen();
         self.inspector_cache = None;
         self.relink_vcd();
         self.sync_vcd_side();
@@ -457,7 +458,12 @@ impl App {
     /// Draws the VCD values of each schematic on screen again, in the slot
     /// of its Waveform layer, and nothing else: no other overlay, selection
     /// or layout query changes.
+    /// VCD activity (`A`) counted over another window or older data is
+    /// counted again, with every overlay redrawn and the layout queried.
     pub(super) fn apply_vcd_step(&mut self) {
+        if self.vcd_activity_stale() {
+            return self.refresh_overlays();
+        }
         for right in [false, true] {
             if !self.schematic_shown(right) {
                 continue;
@@ -577,6 +583,7 @@ impl App {
             return false;
         };
         let row = vcd.signal_cursor;
+        let window = (vcd.view_start, vcd.view_end);
         let moved = match code {
             KeyCode::Char('j') | KeyCode::Down => {
                 self.select_signal(row + 1);
@@ -612,6 +619,14 @@ impl App {
         if moved {
             self.mark_mission(MissionGoal::StepVcd);
             self.apply_vcd_step();
+        } else if self.vcd_activity_stale()
+            && self
+                .vcd
+                .as_ref()
+                .is_some_and(|v| (v.view_start, v.view_end) != window)
+        {
+            // A zoom or fit counts VCD activity over the new window.
+            self.refresh_overlays();
         }
         true
     }

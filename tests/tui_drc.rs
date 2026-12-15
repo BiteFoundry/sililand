@@ -473,11 +473,11 @@ fn the_inspector_shows_the_active_violation_beside_any_selection() {
 #[test]
 fn help_lists_the_drc_keys_after_w_and_still_scrolls_to_the_end() {
     let mut app = App::new_layout(icc2_def(), None);
-    let mut t = term(120, 50);
+    let mut t = term(120, 53);
     press(&mut app, '?');
     t.draw(|f| app.render(f)).unwrap();
     let buf = t.backend().buffer();
-    let rows: Vec<String> = (0..50)
+    let rows: Vec<String> = (0..53)
         .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect())
         .collect();
     let y = |what: &str| {

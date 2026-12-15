@@ -15,6 +15,7 @@ use ratatui::text::Line;
 use smol_str::SmolStr;
 
 use super::ViewerOptions;
+use super::analysis::{ActivityMode, VcdActivityKey, analysis_layers_last};
 use super::cross_section::{BottomDock, CrossSectionState, CutOverlay};
 use super::flow_session::FlowSession;
 use super::input::Drag;
@@ -32,8 +33,9 @@ use crate::ir::{
 use crate::lab::{LabGuide, LessonPayload, LoadedLesson, MissionGoal};
 use crate::phys::hier::VIEWPORT_ITEM_BUDGET;
 use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
-use crate::phys::{CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
+use crate::phys::{CongestionMap, CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
+use crate::power::ActivityMap;
 use crate::render::{
     BoxSurface, HalfBlockSurface, LabelMode, MinimapCache, RenderSurface, SurfaceArg, SurfaceKind,
     TerminalCaps, available_surfaces, create_surface,
@@ -45,7 +47,7 @@ use crate::schematic::{
 };
 use crate::sim::{Bit4, SimMetadata};
 use crate::sta::{
-    OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
+    CtsReport, OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
     apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
 };
 
@@ -250,6 +252,21 @@ pub struct App {
     pub spef: Option<SpefSummary>,
     /// Whether the SPEF RC heatmap shows over both panes (`w`).
     pub show_rc_heatmap: bool,
+    /// The GCell congestion map built for `layout.overview_gen`, `None`
+    /// inside when no metal showed, and whether it shows (`C`).
+    pub(super) congestion: Option<(u64, Option<CongestionMap>)>,
+    pub(super) show_congestion: bool,
+    /// `--saif` and `--power` activity, and the VCD's over the waveform window.
+    pub(super) activity_saif: Option<ActivityMap>,
+    pub(super) activity_power: Option<ActivityMap>,
+    pub(super) activity_vcd_cache: Option<(VcdActivityKey, ActivityMap)>,
+    /// The activity source drawn (`A`).
+    pub(super) activity_mode: ActivityMode,
+    /// The clock latencies of `--timing`, and whether their skew shows (`Y`).
+    pub(super) cts: Option<CtsReport>,
+    pub(super) show_cts_skew: bool,
+    /// Bumped when the VCD's values change: a new dump or a sandbox step.
+    pub(super) vcd_gen: u64,
     /// Whether panes glide to camera changes, stepped by [`App::advance_camera`].
     smooth_camera: bool,
     /// Label visibility of both panes (`T`).
@@ -386,6 +403,15 @@ impl App {
             sta: None,
             spef: None,
             show_rc_heatmap: false,
+            congestion: None,
+            show_congestion: false,
+            activity_saif: None,
+            activity_power: None,
+            activity_vcd_cache: None,
+            activity_mode: ActivityMode::Off,
+            cts: None,
+            show_cts_skew: false,
+            vcd_gen: 0,
             smooth_camera: false,
             label_mode: LabelMode::Auto,
             cone: None,
@@ -422,6 +448,9 @@ impl App {
         let meta = crate::lab::lesson_sim_metadata(loaded.lesson.guide.id);
         app.set_compare_sim_metadata(meta.clone());
         app.set_sim_metadata(meta);
+        if let Some(cts) = crate::lab::lesson_cts_report(loaded.lesson.guide.id) {
+            app.set_cts_report(cts);
+        }
         match loaded.lesson.guide.id {
             // The sandbox from the teaching seed (Q0, Q1) = (1, 0), its
             // waveform shown and its strip focused.
@@ -699,6 +728,9 @@ impl App {
             .collect();
 
         self.exit_sandbox();
+        // The VCD binds to the new design: its activity is counted again.
+        self.activity_vcd_cache = None;
+        self.bump_vcd_gen();
         if let Some(meta) = meta {
             self.sim_meta = meta;
         }

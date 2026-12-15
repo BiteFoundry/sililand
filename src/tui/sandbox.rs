@@ -106,6 +106,7 @@ impl App {
 
     /// The waveform's links, overlays, panels and focus after it changed hands.
     fn refresh_vcd_views(&mut self) {
+        self.bump_vcd_gen();
         self.inspector_cache = None;
         self.relink_vcd();
         self.sync_vcd_side();
@@ -147,6 +148,7 @@ impl App {
                 format!("Feedback loop still changing after {MAX_DELTA_CYCLES} rounds: forced X");
         }
         self.inspector_cache = None;
+        self.bump_vcd_gen();
         self.apply_vcd_step();
         true
     }

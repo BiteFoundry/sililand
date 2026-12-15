@@ -19,7 +19,7 @@ use crate::phys::{
     parse_oasis_with_stack, parse_spef,
 };
 use crate::sim::SimMetadata;
-use crate::sta::{StaBundle, parse_sdc, parse_sdf, parse_timing};
+use crate::sta::{CtsReport, StaBundle, parse_sdc, parse_sdf, parse_timing, parse_timing_with_cts};
 use crate::tui::ViewerOptions;
 use crate::vcd::{VcdData, parse_vcd};
 use crate::verilog::{parse_verilog_str, parse_verilog_str_with_sim_meta};
@@ -483,6 +483,15 @@ fn compare_top(rtl: &Design, gate: &Design) -> Result<ModuleId> {
         .map(|m| m.id)
         .or_else(|| gate.primary_top())
         .context("alu_syn.vg has no module")
+}
+
+/// The clock latencies of the timing report of lessons 3 and 6, for `Y`.
+pub fn lesson_cts_report(id: u8) -> Option<CtsReport> {
+    if !matches!(id, 3 | 6) {
+        return None;
+    }
+    let parsed = parse_timing_with_cts(ALU_TIMING_RPT, "alu_timing.rpt");
+    parsed.ok().map(|(_, cts)| cts)
 }
 
 fn alu_sta() -> Result<StaBundle> {

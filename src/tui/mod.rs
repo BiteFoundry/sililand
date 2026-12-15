@@ -1,6 +1,7 @@
 //! Interactive schematic viewer: [`App`] holds all state and input
 //! handling so it can be driven headlessly; [`run`] owns the terminal.
 
+mod analysis;
 mod app;
 mod cross_section;
 mod flow_session;
@@ -40,6 +41,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 
+pub use analysis::{ActivityMode, ViewerAnalysis};
 pub use app::{App, CompareState, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
 pub use cross_section::{BottomDock, CrossSectionState, CutPick};
 pub use flow_session::{FlowSession, FlowStageEntry};
@@ -135,9 +137,7 @@ impl LoadConfig {
         };
         if let [path] = self.paths.as_slice()
             && !self.yosys
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && crate::io::effective_extension(path).is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
             let design =
                 yosys::parse_yosys_json_with_sim_meta(path, self.top.as_deref(), &mut meta);
@@ -198,13 +198,47 @@ pub fn run_with_sim_meta(
 ) -> Result<()> {
     // Both happen before the alternate screen: the probe reads the terminal's
     // replies from stdin, and a surface error prints as a plain message.
-    let caps = TerminalCaps::for_surface(surface);
-    let surface = resolve_surface(surface, &caps)?;
+    let screen = Screen::probe(surface, false)?;
+    let none = ViewerAnalysis::default();
+    let meta = (sim_meta, compare_sim_meta);
+    run_with_analysis(design, config, screen, watch, opts, meta, none)
+}
+
+/// The terminal's capabilities and the surface resolved for them, probed
+/// once on the main thread, before a load behind [`run_with_spinner`].
+pub struct Screen {
+    caps: TerminalCaps,
+    surface: Box<dyn RenderSurface>,
+}
+
+impl Screen {
+    /// Probes for `arg`: a physical `layout` takes [`resolve_pnr_surface`]'s
+    /// colour fallback, a schematic [`resolve_surface`]'s.
+    pub fn probe(arg: SurfaceArg, layout: bool) -> Result<Self> {
+        let caps = TerminalCaps::for_surface(arg);
+        let surface = resolve_lab_surface(arg, layout, &caps)?;
+        Ok(Self { caps, surface })
+    }
+}
+
+/// [`run_with_sim_meta`] on a [`Screen`] probed beforehand, with the
+/// `--saif`, `--power` and CTS data of `analysis`; `sim_meta` holds the
+/// design's metadata, then the `--compare` netlist's.
+pub fn run_with_analysis(
+    design: Design,
+    config: &LoadConfig,
+    screen: Screen,
+    watch: bool,
+    opts: ViewerOptions,
+    sim_meta: (SimMetadata, SimMetadata),
+    analysis: ViewerAnalysis,
+) -> Result<()> {
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
-    let mut app = App::with_surface(design, caps, surface);
+    let mut app = App::with_surface(design, screen.caps, screen.surface);
     app.apply_options(opts);
-    app.set_sim_metadata(sim_meta);
-    app.set_compare_sim_metadata(compare_sim_meta);
+    app.set_sim_metadata(sim_meta.0);
+    app.set_compare_sim_metadata(sim_meta.1);
+    app.apply_analysis(analysis);
     let reloads = watcher.map(|(watcher, events)| {
         let config = config.clone();
         let load = move || config.load_with_sim_meta().map(|(d, meta)| (d, Some(meta)));
@@ -240,10 +274,22 @@ pub fn run_layout_with_options(
     surface: SurfaceArg,
     opts: ViewerOptions,
 ) -> Result<()> {
-    let caps = TerminalCaps::for_surface(surface);
-    let surface = resolve_pnr_surface(surface, &caps)?;
-    let mut app = App::layout_with_surface(phys, rtl, caps, surface);
+    let screen = Screen::probe(surface, true)?;
+    run_layout_with_analysis(phys, rtl, screen, opts, ViewerAnalysis::default())
+}
+
+/// [`run_layout_with_options`] on a [`Screen`] probed beforehand, with the
+/// `--saif`, `--power` and CTS data of `analysis`.
+pub fn run_layout_with_analysis(
+    phys: PhysicalLayout,
+    rtl: Option<(Design, CrossProbeMap)>,
+    screen: Screen,
+    opts: ViewerOptions,
+    analysis: ViewerAnalysis,
+) -> Result<()> {
+    let mut app = App::layout_with_surface(phys, rtl, screen.caps, screen.surface);
     app.apply_options(opts);
+    app.apply_analysis(analysis);
     run_app(app, None)
 }
 
@@ -842,7 +888,7 @@ fn watch_dirs(config: &LoadConfig) -> BTreeMap<&Path, RecursiveMode> {
 }
 
 /// Whether a watch event should reload: a change to any file but the `.svg`
-/// files `e` writes next to the sources, notes (`.md`), and editor swap,
+/// (and `.svg.gz`) files `e` and `export` write next to the sources, notes (`.md`), and editor swap,
 /// backup and temporary files. Either name of a rename counts, so a file
 /// saved by renaming a temporary one over it reloads. Opening a file is not a
 /// change, and the reload itself opens every input.
@@ -851,7 +897,7 @@ pub fn is_reload_event(event: &notify::Event) -> bool {
         && event.paths.iter().any(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             let name = name.to_ascii_lowercase();
-            let scratch = [".svg", ".md", ".swp", ".swx", ".tmp", "~"]
+            let scratch = [".svg", ".svg.gz", ".md", ".swp", ".swx", ".tmp", "~"]
                 .iter()
                 .any(|end| name.ends_with(end))
                 || name.starts_with(".#")

@@ -153,6 +153,8 @@ impl App {
             ViewMode::Split => true,
             _ => return,
         };
+        self.ensure_congestion();
+        self.ensure_vcd_activity();
         let Some(phys) = &self.layout.phys else {
             return;
         };
@@ -216,6 +218,7 @@ impl App {
         );
         self.layout_rc(&mut scene);
         let summary = self.layout_overlays(&mut scene);
+        self.layout_analysis(&mut scene);
         self.layout_drc(&mut scene, Some(area));
         // What the overlay matched depends on the area queried.
         if let Some(sta) = &mut self.sta
@@ -531,12 +534,15 @@ impl App {
     /// visible layers, with the RC, STA and every shown DRC marker.
     pub(in crate::tui) fn export(&mut self) {
         let right = self.right_active();
+        self.ensure_congestion();
+        self.ensure_vcd_activity();
         let whole;
         let scene = match (&self.layout.phys, self.pane_view(right)) {
             (Some(phys), ViewMode::Layout) => {
                 let mut scene = phys.export_scene(None).expect("no layer filter to reject");
                 self.layout_rc(&mut scene);
                 self.layout_overlays(&mut scene);
+                self.layout_analysis(&mut scene);
                 self.layout_drc(&mut scene, None);
                 whole = scene;
                 &whole

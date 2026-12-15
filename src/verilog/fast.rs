@@ -1164,6 +1164,21 @@ mod tests {
     }
 
     #[test]
+    fn gzipped_netlist_skips_sv_parser() {
+        let vg = fixture("fixtures/synopsys/alu_syn.vg");
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, &fs::read(&vg).unwrap()).unwrap();
+        let paths = temp_files("vggz", &[("alu_syn.vg.gz", &enc.finish().unwrap())]);
+        let (design, runs) = files_alike(&paths, None);
+        remove(&paths);
+        assert_eq!(runs, 0);
+        let plain = files_alike(&[vg], None).0;
+        let count = |d: &Design| d.modules.iter().map(|m| m.instances.len()).sum::<usize>();
+        assert_eq!(count(&design), count(&plain));
+        assert!(count(&design) > 0);
+    }
+
+    #[test]
     fn flat_netlists_skip_sv_parser() {
         let design = parsed_alike(&flat_netlist(2_000));
         assert_eq!(design.modules[0].instances.len(), 2_000);

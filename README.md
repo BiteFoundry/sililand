@@ -11,6 +11,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, and live pin bit-slice values in the Inspector.
 - **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
+- **Routing Congestion, Activity / Power & CTS Clock Skew Overlays**: GCell metal-density congestion map on any physical layout (`C`, max % and hotspots in the Inspector), switching activity and power from a PrimeTime PX `report_power` (`--power`), a backward SAIF (`--saif`) or the loaded VCD / live sandbox window (`A` cycles `Power` → `SAIF` → `VCD` → `OFF` over what is loaded) on schematics, Compare and layouts, and CTS clock latencies / launch-capture skew read from the same `--timing` report (`-path_type full_clock_expanded`; `Y`). All three are independent of `--sdc`/STA, sit above the other overlays, and follow every zoom, reload and `e` export.
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
 - **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), and isotropic `--layers` SVG export.
 - **Unified Split View & Bidirectional Cross-Probing**: Side-by-side `Schematic | Layout`, `Schematic | P&R`, and **RTL ↔ Synthesized Gate-Level Compare** (`--compare <GATE>` with `--lib`) views (`v`) with shared selection, 1→N gold multi-cell gate highlights, per-block gate/area breakdown in Inspector, bus/hierarchy matching, layout cell/net search (`/`), and off-screen opposite-pane centering (`c`).
@@ -134,9 +135,20 @@ sililand export fixtures/verilog/02_alu_hier.v --mode pnr -o alu_pnr.def
 sililand export fixtures/layout/sample_chip.gds --layers met1,via -o chip_m1.svg
 sililand export fixtures/synopsys/alu_top.oas --layer-map fixtures/synopsys/mini_pdk.map \
   --drc fixtures/synopsys/alu_drc.rve -o alu_tapeout_drc.svg
+
+# 7. Activity / power (A), CTS skew (Y) and routing congestion (C); gzip-compressed inputs read as-is
+sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --power fixtures/synopsys/alu_power.rpt --saif fixtures/synopsys/alu.saif \
+  --timing fixtures/synopsys/alu_cts_timing.rpt --vcd fixtures/synopsys/alu_sim.vcd
+sililand layout fixtures/synopsys/alu_icc2.def --lef fixtures/layout/alu_sky130.lef \
+  --layer-map fixtures/synopsys/mini_pdk.tf --power fixtures/synopsys/alu_power.rpt
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --saif fixtures/synopsys/alu.saif --power fixtures/synopsys/alu_power.rpt -o alu_power.svg
 ```
 
-Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--show-pg` on `export --mode pnr`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.rve` auxiliary files.
+Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--saif`/`--power`/`--vcd`/`--show-pg` on `export --mode pnr`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.saif`/`.rve` auxiliary files.
+
+`--saif` and `--power` apply to the schematic, Compare and layout viewers and to `export`; when both are given, `export` draws `--power` (the viewer cycles them with `A`). Every input also reads gzip-compressed files by their inner extension (`.v.gz`, `.vg.gz`, `.json.gz` as Yosys JSON without `--yosys`, `.def.gz`, `.gds.gz`, `.vcd.gz`, `.rpt.gz`, `.saif.gz`, …); `--compare` still takes a single Yosys JSON file. Output is never compressed: `export -o out.svg.gz` / `-o out.def.gz` write plain SVG / DEF under that name. Viewer inputs of 4 MiB or more in total load behind a spinner (`Esc` / `q` / `Ctrl+C` cancels).
 
 ### ASIC Learning Lab (`fixtures/synopsys/`)
 
@@ -216,7 +228,7 @@ publish_stage route
 
 ## Keybindings
 
-Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
+Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 51 keys; 52 rows in a Lab with `M`); the `:` / `Ctrl+P` palette runs the same 41 commands by name:
 
 | Key | Action |
 |---|---|
@@ -247,6 +259,9 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `X` | Layout: cross-section stack view |
 | `S` | Schematic: live logic sandbox |
 | `:`, `Ctrl+P` | Command palette: run any action by name |
+| `C` | Layout: toggle routing congestion map |
+| `A` | Activity overlay: `OFF` / `Power` / `SAIF` / `VCD` |
+| `Y` | Toggle CTS clock skew overlay (needs clock latencies from `--timing`) |
 | `g` | Cycle render surface (`Box`, `Braille`, `HalfBlock`, `Kitty`, `Sixel`) |
 | `m` | Toggle Braille minimap |
 | `B` / `F` | Schematic: toggle fanin / fanout logic cone |
