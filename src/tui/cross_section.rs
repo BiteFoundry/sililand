@@ -59,6 +59,8 @@ pub struct CrossSectionState {
     cached: Option<(SliceKey, CrossSection)>,
     /// How often the layout was sliced.
     slices: u64,
+    /// The first dock drawn scrolls to the layers under the cursor.
+    center_cursor_layer: bool,
 }
 
 impl CrossSectionState {
@@ -73,6 +75,7 @@ impl CrossSectionState {
             plot_area: Rect::default(),
             cached: None,
             slices: 0,
+            center_cursor_layer: false,
         }
     }
 
@@ -188,12 +191,14 @@ impl App {
     }
 
     /// The cut line from chip point `a` to `b` (µm, `+Y` up), its cursor at
-    /// `cursor_t`, docked in front and focused. It needs no canvas, so a
-    /// lesson opens it before its first frame.
+    /// `cursor_t`, docked in front and focused, its first dock scrolled to
+    /// the layers under the cursor. It needs no canvas, so a lesson opens it
+    /// before its first frame.
     pub(super) fn open_cross_section_at(&mut self, a: Point, b: Point, cursor_t: f64) {
         let world = |p: Point| Point::new(p.x, -p.y);
         let mut cs = CrossSectionState::new(world(a), world(b));
         cs.cursor_t = cursor_t;
+        cs.center_cursor_layer = true;
         self.cross_section = Some(cs);
         self.dock_front = BottomDock::CrossSection;
         self.set_focus(Focus::CrossSection);
@@ -503,6 +508,19 @@ impl App {
         // Bottom-up rows: the substrate, then each layer.
         let total = section.stack.len() + 1;
         let shown = usize::from(rows).min(total);
+        if std::mem::take(&mut cs.center_cursor_layer) {
+            let (t0, t1) = cs.cursor_range();
+            let hit: Vec<usize> = (section.spans_by_layer.iter().enumerate())
+                .filter(|(_, spans)| spans.iter().any(|s| s.t0 <= t1 && s.t1 >= t0))
+                .map(|(k, _)| k + 1)
+                .collect();
+            cs.scroll_row = match (hit.first(), hit.last()) {
+                (Some(lo), Some(hi)) => {
+                    ((lo + hi) / 2).saturating_sub(shown / 2).min(total - shown)
+                }
+                _ => 0,
+            };
+        }
         cs.scroll_row = cs.scroll_row.min(total - shown);
         let first = total - shown - cs.scroll_row;
         let grid = stack_grid(section, plot.width);
