@@ -141,26 +141,10 @@ impl PhysicalLayout {
     /// Every shape of the top cell on the requested layers (all when `None`),
     /// without screen LOD, for isotropic SVG export.
     pub fn export_scene(&self, layer_filter: Option<&[String]>) -> Result<Scene> {
-        let mut layers = self.layers.clone();
-        if let Some(names) = layer_filter {
-            let known = |n: &str| self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(n));
-            let unknown: Vec<&str> = names
-                .iter()
-                .map(String::as_str)
-                .filter(|n| !known(n))
-                .collect();
-            if !unknown.is_empty() {
-                let available: Vec<&str> = self.layers.iter().map(|l| l.name.as_str()).collect();
-                bail!(
-                    "unknown layer(s): {}; available layers: {}",
-                    unknown.join(", "),
-                    available.join(", ")
-                );
-            }
-            for l in &mut layers {
-                l.visible = names.iter().any(|n| l.name.eq_ignore_ascii_case(n));
-            }
-        }
+        let layers = match layer_filter {
+            Some(names) => self.filter_layers(names)?,
+            None => self.layers.clone(),
+        };
         let mut scene = Scene {
             title: self.title.clone(),
             layers,
@@ -171,6 +155,30 @@ impl PhysicalLayout {
         let mut walk = Walk::new(self, &scene.layers, None, &mut scene.items);
         walk.cell(self.top_cell, Affine2d::IDENTITY, 0, None);
         Ok(scene)
+    }
+
+    /// A copy of the layers with exactly `names` visible (ASCII case
+    /// insensitive); an unknown name is an error listing the available ones.
+    pub fn filter_layers(&self, names: &[String]) -> Result<Vec<Layer>> {
+        let known = |n: &str| self.layers.iter().any(|l| l.name.eq_ignore_ascii_case(n));
+        let unknown: Vec<&str> = names
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !known(n))
+            .collect();
+        if !unknown.is_empty() {
+            let available: Vec<&str> = self.layers.iter().map(|l| l.name.as_str()).collect();
+            bail!(
+                "unknown layer(s): {}; available layers: {}",
+                unknown.join(", "),
+                available.join(", ")
+            );
+        }
+        let mut layers = self.layers.clone();
+        for l in &mut layers {
+            l.visible = names.iter().any(|n| l.name.eq_ignore_ascii_case(n));
+        }
+        Ok(layers)
     }
 
     /// Full world bounding box of a component or net (union over all physical

@@ -4,6 +4,7 @@
 pub mod link;
 pub mod overlay;
 pub mod parser;
+pub mod writer;
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -18,6 +19,7 @@ pub use overlay::{
     apply_vcd_with_link, logic_color, strip_vcd_overlay,
 };
 pub use parser::{load_vcd, parse_vcd};
+pub use writer::{export_vcd, write_vcd};
 
 /// Index into [`VcdData::series`]; aliased `$var` declarations share one series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

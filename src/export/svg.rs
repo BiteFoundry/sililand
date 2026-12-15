@@ -105,7 +105,7 @@ pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::R
     w.write_all(b"</svg>\n")
 }
 
-fn background(theme: SvgTheme) -> &'static str {
+pub(super) fn background(theme: SvgTheme) -> &'static str {
     match theme {
         SvgTheme::Dark => "#11151c",
         SvgTheme::Light | SvgTheme::Plotter => "#ffffff",
@@ -433,7 +433,7 @@ fn px(p: Point) -> (f64, f64) {
 
 /// Scene colours are chosen for dark backgrounds; the light theme halves
 /// them so strokes and text stay readable on white.
-fn ink(c: Rgba, theme: SvgTheme) -> Rgba {
+pub(super) fn ink(c: Rgba, theme: SvgTheme) -> Rgba {
     match theme {
         SvgTheme::Dark => c,
         SvgTheme::Light => Rgba::rgb(c.r / 2, c.g / 2, c.b / 2),
@@ -959,7 +959,7 @@ fn phys_primitive(
 
 /// A coordinate with one decimal.
 #[derive(Clone, Copy)]
-struct Num1(f64);
+pub(super) struct Num1(pub(super) f64);
 
 impl Display for Num1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -988,7 +988,7 @@ impl Display for Pt {
 
 /// A colour as `#rrggbb`.
 #[derive(Clone, Copy)]
-struct Hex(Rgba);
+pub(super) struct Hex(pub(super) Rgba);
 
 impl Display for Hex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1047,7 +1047,7 @@ impl Display for MarkerPaint {
 }
 
 /// A pen cannot fill glyphs, so plotter text is drawn as thin outlines.
-struct TextPaint(Hex, SvgTheme);
+pub(super) struct TextPaint(pub(super) Hex, pub(super) SvgTheme);
 
 impl Display for TextPaint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1060,7 +1060,7 @@ impl Display for TextPaint {
 }
 
 /// Text with the XML special characters escaped.
-struct Escaped<'a>(&'a str);
+pub(super) struct Escaped<'a>(pub(super) &'a str);
 
 impl Display for Escaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
