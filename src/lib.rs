@@ -5,6 +5,7 @@ pub mod lab;
 pub mod liberty;
 pub mod phys;
 pub mod pnr;
+pub mod power;
 pub mod render;
 pub mod scene;
 pub mod schematic;
