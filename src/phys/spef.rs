@@ -2,13 +2,13 @@
 //! `LayerId::PARASITIC_RC` heatmap overlay for Schematic and Physical Layout.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
+use crate::io::open_buf_maybe_gz;
 use crate::ir::{Design, DesignRef, ModuleId};
 use crate::phys::cross_probe::unescape_def;
 use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout};
@@ -200,10 +200,9 @@ pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
 
 /// Reads and parses a SPEF file from disk.
 pub fn load_spef(path: &Path) -> Result<SpefSummary> {
-    let file =
-        File::open(path).with_context(|| format!("cannot open SPEF file {}", path.display()))?;
-    parse_spef(BufReader::new(file))
-        .with_context(|| format!("invalid SPEF file {}", path.display()))
+    let file = open_buf_maybe_gz(path)
+        .with_context(|| format!("cannot open SPEF file {}", path.display()))?;
+    parse_spef(file).with_context(|| format!("invalid SPEF file {}", path.display()))
 }
 
 /// `*C_UNIT` names to femtofarads (`NF`/`UF`/`F` extend IEEE 1481's `FF`/`PF`).

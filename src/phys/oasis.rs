@@ -3,14 +3,14 @@
 //! authentic chip coordinates (`+Y` up, μm).
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::DeflateDecoder;
 use smol_str::SmolStr;
 
+use crate::io::{finish_gz, is_gz, open_buf_maybe_gz};
 use crate::phys::gds::{RawCell, RawRef, build_physical_layout, ribbon_polygon};
 use crate::phys::{ArrayGrid, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout};
 use crate::scene::{Aabb, Anchor, LayerId, Point};
@@ -68,9 +68,13 @@ fn read_oasis(
     mut stack: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let raw = File::open(path)
+    let raw = open_buf_maybe_gz(path)
         .map_err(anyhow::Error::from)
-        .and_then(|f| Reader::new(BufReader::new(f), &mut stack).read())
+        .and_then(|mut r| {
+            let cells = Reader::new(&mut r, &mut stack).read()?;
+            finish_gz(&mut r, is_gz(path))?;
+            Ok(cells)
+        })
         .map_err(|e| anyhow!("failed to read OASIS file {}: {e:#}", path.display()))?;
     build_physical_layout(raw, path, top, stack, index, "OASIS")
 }

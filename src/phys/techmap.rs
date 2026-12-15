@@ -6,7 +6,6 @@
 //! StreamLayer[:dt]` lines, `met1`, `met1:pin`, ... gathered on one layer.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -167,7 +166,7 @@ pub fn from_map_file(path: &Path) -> Result<PdkStack> {
 }
 
 fn read(path: &Path, what: &str, parse: fn(&str) -> Result<PdkStack>) -> Result<PdkStack> {
-    let text = fs::read_to_string(path)
+    let text = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("cannot read {what} {}", path.display()))?;
     parse(&text).with_context(|| format!("invalid {what} {}", path.display()))
 }

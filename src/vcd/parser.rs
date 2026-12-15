@@ -2,8 +2,7 @@
 //! and body commands may span lines or share one line.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -13,8 +12,9 @@ use super::{LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdSignal};
 
 /// Loads and parses a VCD file from disk.
 pub fn load_vcd(path: &Path) -> Result<VcdData> {
-    let file = File::open(path).with_context(|| format!("opening VCD {}", path.display()))?;
-    parse_vcd(BufReader::new(file)).with_context(|| format!("parsing VCD {}", path.display()))
+    let file = crate::io::open_buf_maybe_gz(path)
+        .with_context(|| format!("opening VCD {}", path.display()))?;
+    parse_vcd(file).with_context(|| format!("parsing VCD {}", path.display()))
 }
 
 /// Parses IEEE 1364-2005 VCD from any buffered reader.

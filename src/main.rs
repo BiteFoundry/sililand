@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
+use sililand::io::effective_extension;
 use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::lab;
 use sililand::phys::flow::FlowInput;
@@ -430,8 +431,8 @@ fn main() -> Result<()> {
             if vcd_time.is_some() && vcd.is_none() {
                 bail!("--vcd-time requires --vcd");
             }
-            let oasis_out = output
-                .extension()
+            let out_ext = effective_extension(&output);
+            let oasis_out = out_ext
                 .is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"));
             if oasis_out {
                 bail!(
@@ -439,10 +440,17 @@ fn main() -> Result<()> {
                     output.display()
                 );
             }
+            let canonical = |p: &Path| std::fs::canonicalize(p).ok();
+            if load.paths.iter().any(|p| {
+                *p == output || canonical(p).is_some_and(|p| canonical(&output) == Some(p))
+            }) {
+                bail!(
+                    "-o {} names an input file; export to a new file",
+                    output.display()
+                );
+            }
             let layout = layout_file(&load);
-            let def_out = output
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("def"));
+            let def_out = out_ext.is_some_and(|e| e.eq_ignore_ascii_case("def"));
             match layout {
                 Some(file) => reject(
                     verilog_options(&load).into_iter().chain([
@@ -670,10 +678,7 @@ fn open(view: ViewArgs) -> Result<()> {
             "--compare takes a Verilog or Yosys JSON netlist, not a physical layout (use `sililand layout <FILE> --rtl <RTL>`)"
         );
     }
-    let json = |p: &PathBuf| {
-        p.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    };
+    let json = |p: &PathBuf| effective_extension(p).is_some_and(|e| e.eq_ignore_ascii_case("json"));
     if view.compare.len() > 1 && view.compare.iter().any(json) {
         bail!("--compare accepts a single Yosys JSON netlist file (cannot mix with other files)");
     }
@@ -926,9 +931,10 @@ fn not_verilog(file: &Path) -> String {
     )
 }
 
-/// A GDSII (`.gds`, `.gds2`, `.gdsii`), OASIS (`.oas`, `.oasis`) or DEF file, by extension in any case.
+/// A GDSII (`.gds`, `.gds2`, `.gdsii`), OASIS (`.oas`, `.oasis`) or DEF file, by
+/// extension in any case, optionally under one `.gz`.
 fn is_layout(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+    effective_extension(path).is_some_and(|e| {
         ["gds", "gds2", "gdsii", "oas", "oasis", "def"]
             .iter()
             .any(|x| e.eq_ignore_ascii_case(x))
@@ -954,10 +960,8 @@ fn load_layout(
     let stack = pdk.layer_stack()?;
     let lef = &pdk.lef;
     let pdk = pdk.preset();
-    if file
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("def"))
-    {
+    let ext = effective_extension(file);
+    if ext.is_some_and(|e| e.eq_ignore_ascii_case("def")) {
         let lib = if lef.is_empty() {
             None
         } else {
@@ -969,9 +973,7 @@ fn load_layout(
             (None, true) => load_def(file, lib.as_ref(), pdk),
             (None, false) => load_def_unindexed(file, lib.as_ref(), pdk),
         }
-    } else if file
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"))
+    } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"))
     {
         match (stack.as_ref(), index) {
             (Some(s), true) => load_oasis_with_stack(file, top, s),

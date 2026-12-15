@@ -425,7 +425,7 @@ fn split_top(s: &str, sep: fn(char) -> bool, comments: bool) -> Vec<&str> {
 
 /// Reads and parses an SDC file from disk.
 pub fn load_sdc(path: &Path) -> Result<SdcConstraints> {
-    let src = std::fs::read_to_string(path)
+    let src = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("cannot read SDC file {}", path.display()))?;
     parse_sdc(&src, &path.display().to_string())
 }

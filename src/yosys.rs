@@ -185,8 +185,8 @@ pub fn parse_yosys_json_with_sim_meta(
     top: Option<&str>,
     meta: &mut SimMetadata,
 ) -> Result<Design> {
-    let text =
-        fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let text = crate::io::read_to_string_maybe_gz(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
     let json: JsonDesign = serde_json::from_str(&text)
         .with_context(|| format!("{} is not a Yosys JSON netlist", path.display()))?;
     drop(text);

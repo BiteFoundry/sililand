@@ -439,7 +439,7 @@ fn first_word(s: &str) -> &str {
 
 /// Reads and parses a timing report file from disk.
 pub fn load_timing(path: &Path) -> Result<TimingReport> {
-    let src = std::fs::read_to_string(path)
+    let src = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("cannot read timing report {}", path.display()))?;
     parse_timing(&src, &path.display().to_string())
 }
