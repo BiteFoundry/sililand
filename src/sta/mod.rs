@@ -2,6 +2,7 @@
 //! DC / ICC2 & OpenSTA timing reports, static SDC constraints, IEEE 1497 SDF
 //! delays, and dual-domain schematic / physical layout overlays.
 
+pub mod cts;
 pub mod overlay;
 pub mod sdc;
 pub mod sdf;
@@ -11,6 +12,10 @@ use std::path::Path;
 
 use anyhow::Result;
 
+pub use cts::{
+    ClockDomainSkew, ClockEdge, ClockSink, CtsReport, PathSkew, apply_cts_to_layout,
+    apply_cts_to_schematic,
+};
 pub use overlay::{
     MatchKind, OverlaySummary, ResolvedPoint, apply_clocks_to_layout, apply_clocks_to_schematic,
     apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
@@ -22,7 +27,7 @@ pub use sdc::{
 pub use sdf::{DelayTriplet, SdfCell, SdfData, SdfInterconnect, SdfIoPath, load_sdf, parse_sdf};
 pub use timing::{
     EdgeDir, PathType, SlackStatus, TimingPath, TimingPoint, TimingReport, load_timing,
-    parse_timing,
+    parse_timing, parse_timing_with_cts,
 };
 
 /// Optional bundle of timing report, static SDC constraints, and SDF delays

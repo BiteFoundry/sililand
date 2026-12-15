@@ -6,6 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
+use super::cts::CtsReport;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathType {
     Max,
@@ -131,14 +133,25 @@ pub struct TimingReport {
 /// path, and later rows only supply the check name, required time and slack.
 /// Fragments without a slack row are not paths.
 pub fn parse_timing(src: &str, name: &str) -> Result<TimingReport> {
+    parse_timing_with_cts(src, name).map(|(report, _)| report)
+}
+
+/// [`parse_timing`] plus the clock latencies of each accepted path:
+/// `CtsReport::path_skews[i]` belongs to `TimingReport::paths[i]`.
+pub fn parse_timing_with_cts(src: &str, name: &str) -> Result<(TimingReport, CtsReport)> {
     let mut paths = Vec::new();
+    let mut cts = CtsReport::default();
+    let mut keep = |draft: Option<Draft>, paths: &mut Vec<TimingPath>| {
+        if let Some((p, capture)) = draft.and_then(|d| d.finish(paths.len())) {
+            cts.record(&p, &capture);
+            paths.push(p);
+        }
+    };
     let mut draft: Option<Draft> = None;
     for line in src.lines() {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("Startpoint:") {
-            if let Some(p) = draft.take().and_then(|d| d.finish(paths.len())) {
-                paths.push(p);
-            }
+            keep(draft.take(), &mut paths);
             draft = Some(Draft::new(first_word(v)));
         } else if let Some(d) = draft.as_mut() {
             if let Some(v) = t.strip_prefix("Endpoint:") {
@@ -158,18 +171,17 @@ pub fn parse_timing(src: &str, name: &str) -> Result<TimingReport> {
             }
         }
     }
-    if let Some(p) = draft.and_then(|d| d.finish(paths.len())) {
-        paths.push(p);
-    }
+    keep(draft, &mut paths);
     if paths.is_empty() {
         bail!(
             "{name}: no complete timing paths found (expected PrimeTime/DC/ICC2 report_timing or OpenSTA report_checks -format full)"
         );
     }
-    Ok(TimingReport {
+    let report = TimingReport {
         source: name.into(),
         paths,
-    })
+    };
+    Ok((report, cts))
 }
 
 /// Labels of the incremental-delay and cumulative-time columns
@@ -262,6 +274,9 @@ struct Draft<'a> {
     header: Option<Header<'a>>,
     pending: Option<Row>,
     rows: Vec<TimingPoint>,
+    /// Capture clock rows, from the first `data arrival time` to the first
+    /// `data required time`.
+    capture: Vec<TimingPoint>,
     check: Option<SmolStr>,
     arrival: Option<f64>,
     required: Option<f64>,
@@ -278,6 +293,7 @@ impl<'a> Draft<'a> {
             header: None,
             pending: None,
             rows: Vec::new(),
+            capture: Vec::new(),
             check: None,
             arrival: None,
             required: None,
@@ -342,11 +358,15 @@ impl<'a> Draft<'a> {
                 {
                     self.check = Some(kind.into());
                 }
+                if self.required.is_none() {
+                    self.capture.push(point(text, incr, path, row.edge));
+                }
             }
         }
     }
 
-    fn finish(mut self, index: usize) -> Option<TimingPath> {
+    /// The path, with its capture clock rows.
+    fn finish(mut self, index: usize) -> Option<(TimingPath, Vec<TimingPoint>)> {
         if let Some(p) = self.pending.take() {
             self.accept(p);
         }
@@ -366,7 +386,7 @@ impl<'a> Draft<'a> {
             PathType::Max => SmolStr::new_static("setup"),
             PathType::Min => SmolStr::new_static("hold"),
         });
-        Some(TimingPath {
+        let path = TimingPath {
             index,
             startpoint: start.into(),
             endpoint: self.end.into(),
@@ -379,7 +399,8 @@ impl<'a> Draft<'a> {
             data_required_ns: self.required?,
             slack_ns,
             status,
-        })
+        };
+        Some((path, self.capture))
     }
 }
 

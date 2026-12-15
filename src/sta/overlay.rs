@@ -271,7 +271,7 @@ pub fn apply_clocks_to_layout(
 
 /// How a resolved name shows on the scene.
 #[derive(Debug, Clone)]
-enum Mark {
+pub(crate) enum Mark {
     /// An instance, port or component outline.
     Area(Aabb),
     /// A component without a LEF size: its placement point.
@@ -282,7 +282,7 @@ enum Mark {
 
 impl Mark {
     /// Where flightlines start and end; nets have no single point.
-    fn anchor(&self) -> Option<Point> {
+    pub(crate) fn anchor(&self) -> Option<Point> {
         match self {
             Mark::Area(b) => Some(b.center()),
             Mark::Origin(p) => Some(*p),
@@ -307,7 +307,7 @@ impl Mark {
     }
 
     /// Two visits to one object: outlines grow to cover both.
-    fn merge(self, other: &Mark) -> Mark {
+    pub(crate) fn merge(self, other: &Mark) -> Mark {
         match (self, other) {
             (Mark::Area(a), Mark::Area(b)) => Mark::Area(a.union(*b)),
             (m, _) => m,
@@ -597,7 +597,7 @@ impl Badges {
 
 /// Outlines of every item of `key` on the schematic: a net's own lines, or the
 /// box of an instance or port.
-fn sch_mark(scene: &Scene, key: DesignRef) -> Option<Mark> {
+pub(crate) fn sch_mark(scene: &Scene, key: DesignRef) -> Option<Mark> {
     let mut items = scene
         .items
         .iter()
@@ -614,7 +614,7 @@ fn sch_mark(scene: &Scene, key: DesignRef) -> Option<Mark> {
 }
 
 /// One schematic module and the instance names that lead to it from the top.
-struct Sch<'a> {
+pub(crate) struct Sch<'a> {
     design: &'a Design,
     id: ModuleId,
     /// `u_alu/` inside `u_alu`; `None` when the hierarchy path does not lead to `id`.
@@ -622,7 +622,7 @@ struct Sch<'a> {
 }
 
 impl<'a> Sch<'a> {
-    fn new(design: &'a Design, id: ModuleId, path: &[InstanceId]) -> Self {
+    pub(crate) fn new(design: &'a Design, id: ModuleId, path: &[InstanceId]) -> Self {
         let starts = design.top_modules.iter().copied();
         let prefix = starts
             .chain(design.modules.iter().map(|m| m.id))
@@ -664,7 +664,7 @@ impl<'a> Sch<'a> {
 
     /// A report name below this module: the whole name, then the instance of
     /// its last pin, both exact; else the instance of its first segment.
-    fn find(&self, name: &str) -> (Option<DesignRef>, Option<MatchKind>) {
+    pub(crate) fn find(&self, name: &str) -> (Option<DesignRef>, Option<MatchKind>) {
         let found = self.prefix.as_deref().and_then(|prefix| {
             let rest = scoped(name, prefix)?;
             let (first, last) = (cuts(rest, '/').next(), cuts(rest, '/').last());
@@ -806,15 +806,15 @@ fn scoped<'n>(name: &'n str, prefix: &str) -> Option<&'n str> {
 
 /// A physical layout, its names matched by the cross-probe rules of
 /// [`crate::phys::cross_probe`], and the RTL context of a Split view.
-struct Phys<'a> {
+pub(crate) struct Phys<'a> {
     phys: &'a PhysicalLayout,
     rtl: Option<(&'a Design, ModuleId, &'a CrossProbeMap)>,
     /// Outline margin and label height: a hundredth of the chip.
-    unit: f64,
+    pub(crate) unit: f64,
 }
 
 impl<'a> Phys<'a> {
-    fn new(
+    pub(crate) fn new(
         phys: &'a PhysicalLayout,
         rtl: Option<(&'a Design, ModuleId, &'a CrossProbeMap)>,
     ) -> Self {
@@ -847,7 +847,7 @@ impl<'a> Phys<'a> {
     }
 
     /// As [`Sch::find`], over DEF components and nets.
-    fn find(&self, name: &str) -> (Option<PhysRef>, Option<MatchKind>) {
+    pub(crate) fn find(&self, name: &str) -> (Option<PhysRef>, Option<MatchKind>) {
         let d = self.phys.divider_char;
         let (first, last) = (cuts(name, d).next(), cuts(name, d).last());
         let found = (self.comp(name).or_else(|| self.net(name)))
@@ -858,7 +858,7 @@ impl<'a> Phys<'a> {
     }
 
     /// The key the active scene selects `r` by: its RTL match in Split, else itself.
-    fn key(&self, r: PhysRef) -> DesignRef {
+    pub(crate) fn key(&self, r: PhysRef) -> DesignRef {
         match (self.rtl, r) {
             (Some((_, _, xprobe)), r) => xprobe.resolve(r),
             (None, PhysRef::Component(id)) => DesignRef::PhysicalCell(id),
@@ -866,7 +866,7 @@ impl<'a> Phys<'a> {
         }
     }
 
-    fn mark(&self, r: PhysRef, wires: &HashMap<u32, Vec<Primitive>>) -> Option<Mark> {
+    pub(crate) fn mark(&self, r: PhysRef, wires: &HashMap<u32, Vec<Primitive>>) -> Option<Mark> {
         match r {
             PhysRef::Component(id) => {
                 let c = self.phys.component(id)?;
