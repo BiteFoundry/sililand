@@ -1,0 +1,467 @@
+use super::*;
+
+impl App {
+    /// Whether a pane shows the layout as the optical die: Auto, all cell
+    /// levels, a pixel surface, and a die map under every physical layer
+    /// shown in full. Otherwise it shows the CAD layers.
+    pub(in crate::tui) fn pane_optical_active(&self, right: bool) -> bool {
+        let pane = self.pane(right);
+        let scene = &pane.scene;
+        self.pane_view(right) == ViewMode::Layout
+            && self.layout.die_view == DieViewMode::Auto
+            && self.layout.max_depth.is_none()
+            && matches!(
+                pane.surface.kind(),
+                SurfaceKind::HalfBlock | SurfaceKind::Kitty | SurfaceKind::Sixel
+            )
+            && scene.die_map.is_some()
+            && (scene.layers.iter())
+                .filter(|l| l.id.is_physical())
+                .all(|l| l.visible && l.opacity == 255)
+    }
+
+    /// `D`: switches a layout between Auto and the CAD layers, and says
+    /// which one shows.
+    pub(in crate::tui) fn toggle_die_view(&mut self) {
+        self.layout.die_view = match self.layout.die_view {
+            DieViewMode::Auto => DieViewMode::Cad,
+            DieViewMode::Cad => DieViewMode::Auto,
+        };
+        self.mark_mission(MissionGoal::ToggleDie);
+        let optical = self.pane_optical_active(self.view_mode == ViewMode::Split);
+        self.status = match (self.layout.die_view, optical) {
+            (DieViewMode::Cad, _) => "Die view: CAD",
+            (DieViewMode::Auto, true) => "Die view: Auto (optical)",
+            (DieViewMode::Auto, false) => "Die view: Auto (CAD active)",
+        }
+        .to_string();
+    }
+
+    /// `T`: cycles the labels of both panes through Auto, All and Off.
+    pub(crate) fn cycle_label_mode(&mut self) {
+        self.label_mode = self.label_mode.next();
+        self.status = format!("Labels: {}", self.label_mode.label());
+    }
+
+    /// Advances the shared analysis-overlay generation and invalidates the
+    /// cached layout viewport query so both panes and Inspector refresh.
+    pub(in crate::tui) fn bump_overlay(&mut self) {
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
+        self.layout.last_query = None;
+    }
+
+    /// A new overlay generation for the Inspector alone: the layout's last
+    /// query still serves, as selections and cones do not change it.
+    pub(in crate::tui) fn bump_inspector_overlay(&mut self) {
+        self.overlay_gen = self.overlay_gen.wrapping_add(1);
+        if let Some((key, _)) = &mut self.layout.last_query {
+            key.4 = self.overlay_gen;
+        }
+    }
+
+    /// Attaches a SPEF summary (`--spef`) to the viewer and shows its RC
+    /// heatmap on the panes on screen, from the first frame.
+    pub fn set_spef(&mut self, spef: SpefSummary) {
+        self.spef = Some(spef);
+        self.show_rc_heatmap = true;
+        self.refresh_overlays();
+    }
+
+    /// `w` and the ParasiticRC layer key: shows or hides the RC heatmap.
+    pub(in crate::tui) fn toggle_rc_heatmap(&mut self) {
+        self.show_rc_heatmap = !self.show_rc_heatmap;
+        let state = if self.show_rc_heatmap {
+            "shown"
+        } else {
+            "hidden"
+        };
+        self.status = format!("RC heatmap: {state}");
+        self.mark_mission(MissionGoal::ToggleRc);
+        self.refresh_overlays();
+    }
+
+    /// Attaches an STA bundle (`--timing` / `--sdc` / `--sdf`) to the viewer
+    /// and draws its overlays on the panes on screen, from the first frame.
+    pub fn set_sta(&mut self, sta: StaBundle) {
+        self.sta = (!sta.is_empty()).then(|| StaState::from_bundle(sta));
+        self.refresh_overlays();
+    }
+
+    /// Attaches a DRC report (`--drc`) to the layout and shows its markers
+    /// from the first frame, the first violation picked.
+    pub fn set_drc(&mut self, report: DrcReport) {
+        self.layout.drc_visible = true;
+        self.layout.drc_cursor = (!report.violations.is_empty()).then_some(0);
+        self.layout.drc = Some(report);
+        if let Some(cs) = &mut self.cross_section {
+            cs.invalidate();
+        }
+        self.bump_overlay();
+        self.requery();
+    }
+
+    /// `V`: shows or hides the DRC markers of a layout on screen.
+    pub(crate) fn toggle_drc(&mut self) {
+        let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout_shown()) else {
+            return;
+        };
+        let n = drc.violations.len();
+        self.layout.drc_visible = !self.layout.drc_visible;
+        self.status = match (self.layout.drc_visible, n) {
+            (false, _) => "DRC overlay: OFF".to_string(),
+            (true, 0) => "DRC overlay: ON (clean)".to_string(),
+            (true, 1) => "DRC overlay: ON (1 violation)".to_string(),
+            (true, n) => format!("DRC overlay: ON ({n} violations)"),
+        };
+        self.mark_mission(MissionGoal::ToggleDrc);
+        self.bump_overlay();
+        self.requery();
+    }
+
+    /// `(` / `)`: the previous or next DRC violation, shown and centred at
+    /// the current zoom on the layout pane, which takes focus in Split.
+    pub(crate) fn step_drc(&mut self, delta: isize) {
+        let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout_shown()) else {
+            return;
+        };
+        let n = drc.violations.len();
+        if n == 0 {
+            self.status = "DRC: 0 violations".to_string();
+            return;
+        }
+        let at = self.layout.drc_cursor.unwrap_or(0) as isize;
+        let next = (at + delta).rem_euclid(n as isize) as usize;
+        let v = &drc.violations[next];
+        let center = v.world_bbox().center();
+        let (name, desc) = drc.rule(v).map_or(("DRC", ""), |r| {
+            (
+                r.name.as_str(),
+                r.description.lines().next().unwrap_or("").trim(),
+            )
+        });
+        self.status = if desc.is_empty() {
+            format!("DRC {}/{n}: {name}", next + 1)
+        } else {
+            format!("DRC {}/{n}: {name} — {desc}", next + 1)
+        };
+        self.layout.drc_visible = true;
+        self.layout.drc_cursor = Some(next);
+        let right = self.view_mode == ViewMode::Split;
+        if right {
+            self.set_focus(Focus::RightCanvas);
+        }
+        let pane = self.pane_mut(right);
+        pane.record(false);
+        pane.place((center, pane.camera.zoom));
+        self.mark_mission(MissionGoal::JumpDrc);
+        self.bump_overlay();
+        self.requery();
+    }
+
+    /// The DRC markers on a layout scene while they show, over the other
+    /// overlays; `view` keeps those meeting a queried area, `None` all.
+    pub(super) fn layout_drc(&self, scene: &mut Scene, view: Option<Aabb>) {
+        if let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout.drc_visible) {
+            drc.append_to_scene(scene, view, self.layout.drc_cursor);
+        }
+    }
+
+    /// After the STA or SPEF state changed: a new overlay generation, the
+    /// schematic on screen with its overlays again, and the layout queried again.
+    pub(in crate::tui) fn refresh_overlays(&mut self) {
+        self.bump_overlay();
+        self.reapply_schematic_overlays();
+        self.requery();
+    }
+
+    /// The schematics on screen with their RC, clock and timing overlays again.
+    pub(in crate::tui) fn reapply_schematic_overlays(&mut self) {
+        for right in [false, true] {
+            if self.schematic_shown(right) {
+                let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
+                strip_sta_overlays(&mut scene);
+                self.put_schematic(right, scene);
+            }
+        }
+    }
+
+    /// The RC heatmap on a pane's schematic while it shows.
+    fn schematic_rc(&self, scene: &mut Scene, right: bool) {
+        match &self.spef {
+            Some(spef) if self.show_rc_heatmap && self.design.is_some() => {
+                let gate = self.is_gate_pane(right);
+                let (design, module) = self.design_of(gate);
+                let prefix = if gate {
+                    String::new()
+                } else {
+                    self.path_names(spef.divider)
+                };
+                apply_schematic_rc_overlay(scene, design, module, &prefix, spef);
+            }
+            _ => strip_rc_overlay(scene),
+        }
+    }
+
+    /// The RC heatmap on a layout scene while it shows.
+    pub(super) fn layout_rc(&self, scene: &mut Scene) {
+        match (&self.spef, &self.layout.phys) {
+            (Some(spef), Some(phys)) if self.show_rc_heatmap => {
+                apply_layout_rc_overlay(scene, phys, self.layout.xprobe.as_ref(), spef);
+            }
+            _ => strip_rc_overlay(scene),
+        }
+    }
+
+    /// The SDC clock overlay, the VCD values, then the timing overlay, on a
+    /// pane's schematic: the layer order the number keys reach them in.
+    fn schematic_overlays(&self, scene: &mut Scene, right: bool) -> Option<OverlaySummary> {
+        let sta = self.sta.as_ref().filter(|_| self.design.is_some());
+        let gate = self.is_gate_pane(right);
+        if let Some(sta) = sta
+            && let Some(sdc) = &sta.bundle.sdc
+        {
+            let (design, module) = self.design_of(gate);
+            apply_clocks_to_schematic(scene, design, module, sdc, sta.show_clocks);
+        }
+        self.schematic_vcd(scene, right);
+        let sta = sta?;
+        let (design, module) = self.design_of(gate);
+        let top = HierarchyPath::default();
+        let path = if gate { &top } else { &self.path };
+        Some(apply_timing_to_schematic(
+            scene,
+            design,
+            module,
+            path,
+            sta.bundle.timing.as_ref(),
+            sta.active_path,
+            sta.bundle.sdf.as_ref(),
+            sta.show_timing,
+        ))
+    }
+
+    /// The SDC clock overlay, then the timing overlay, on a layout scene.
+    pub(super) fn layout_overlays(&self, scene: &mut Scene) -> Option<OverlaySummary> {
+        let (Some(sta), Some(phys)) = (&self.sta, &self.layout.phys) else {
+            return None;
+        };
+        let rtl = (self.design.as_ref())
+            .zip(self.layout.xprobe.as_ref())
+            .map(|(design, xprobe)| (design, self.top, xprobe));
+        if let Some(sdc) = &sta.bundle.sdc {
+            apply_clocks_to_layout(scene, phys, rtl, sdc, sta.show_clocks);
+        }
+        Some(apply_timing_to_layout(
+            scene,
+            phys,
+            rtl,
+            sta.bundle.timing.as_ref(),
+            sta.active_path,
+            sta.bundle.sdf.as_ref(),
+            sta.show_timing,
+        ))
+    }
+
+    /// Shows a schematic in a pane with its RC, clock, VCD, timing, then cone
+    /// overlays; the main pane's timing summary is the one kept.
+    pub(super) fn put_schematic(&mut self, right: bool, mut scene: Scene) {
+        self.schematic_rc(&mut scene, right);
+        let summary = self.schematic_overlays(&mut scene, right);
+        if !right && let Some(sta) = &mut self.sta {
+            sta.schematic_summary = summary;
+        }
+        self.cone_overlay(right, &mut scene);
+        self.put_scene(right, scene);
+    }
+
+    /// A pane's `LayerId::LOGIC_CONE` items: its design's cone, then the
+    /// frames of an RTL selection that matches several gates.
+    fn cone_overlay(&self, right: bool, scene: &mut Scene) {
+        let gate = self.is_gate_pane(right);
+        match self.cone_of(gate) {
+            Some(cone) => apply_cone_overlay(scene, cone),
+            None => strip_cone_overlay(scene),
+        }
+        if gate
+            && let (Some(cmp), Some(sel)) = (&self.compare, self.selected)
+            && !cmp.selected_is_gate
+        {
+            let matches = cmp.map.gate_matches(sel);
+            if matches.len() >= 2 {
+                append_compare_highlights(scene, matches);
+            }
+        }
+    }
+
+    /// Draws a pane's cone layer again, and the pane with it.
+    pub(in crate::tui) fn sync_cone_layer(&mut self, right: bool) {
+        let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
+        self.cone_overlay(right, &mut scene);
+        self.pane_mut(right).scene = scene;
+        self.touch(right);
+    }
+
+    /// Direction of the RTL schematic's logic cone, or of the Gate one.
+    pub fn cone_dir(&self, is_gate: bool) -> ConeDir {
+        self.cone_of(is_gate).map_or(ConeDir::Off, |c| c.dir)
+    }
+
+    pub(in crate::tui) fn cone_of(&self, gate: bool) -> Option<&ConeResult> {
+        if gate {
+            self.compare.as_ref()?.cone.as_ref()
+        } else {
+            self.cone.as_ref()
+        }
+    }
+
+    pub(in crate::tui) fn cone_slot(&mut self, gate: bool) -> &mut Option<ConeResult> {
+        match &mut self.compare {
+            Some(cmp) if gate => &mut cmp.cone,
+            _ => &mut self.cone,
+        }
+    }
+
+    /// The design and module a schematic shows: the Gate netlist's top, or
+    /// the RTL module at the current path.
+    pub(in crate::tui) fn design_of(&self, gate: bool) -> (&Design, ModuleId) {
+        match &self.compare {
+            Some(cmp) if gate => (&cmp.design, cmp.top),
+            _ => (self.rtl(), self.module_id()),
+        }
+    }
+
+    /// Whether a pane shows the Gate netlist: Compare's right pane, or the
+    /// main pane while the Gate shows alone.
+    pub(in crate::tui) fn is_gate_pane(&self, right: bool) -> bool {
+        let Some(cmp) = &self.compare else {
+            return false;
+        };
+        match self.view_mode {
+            ViewMode::Split => right && self.layout.phys.is_none() && self.flow.is_none(),
+            ViewMode::Schematic => !right && cmp.solo_gate,
+            _ => false,
+        }
+    }
+
+    /// Whether a pane on screen shows a schematic.
+    pub(in crate::tui) fn schematic_shown(&self, right: bool) -> bool {
+        self.design.is_some()
+            && (!right || self.view_mode == ViewMode::Split)
+            && self.pane_view(right) == ViewMode::Schematic
+    }
+
+    /// Whether either pane on screen shows a schematic.
+    pub(in crate::tui) fn any_schematic_shown(&self) -> bool {
+        self.schematic_shown(false) || self.schematic_shown(true)
+    }
+
+    /// Whether a schematic on screen draws a design with Liberty cells, so
+    /// `P` has PG pins to show: the RTL, or the Gate netlist beside or
+    /// instead of it.
+    pub(in crate::tui) fn has_visible_pg_library(&self) -> bool {
+        let cells = |d: Option<&Design>| {
+            d.and_then(|d| d.cell_lib.as_ref())
+                .is_some_and(|lib| !lib.cells.is_empty())
+        };
+        let rtl = self.schematic_shown(false) && !self.is_gate_pane(false);
+        let gate = self.is_gate_pane(false) || self.is_gate_pane(true);
+        (rtl && cells(self.design.as_ref()))
+            || (gate && cells(self.compare.as_ref().map(|c| &c.design)))
+    }
+
+    /// Whether the layout has an optical die map for `D`.
+    pub(in crate::tui) fn layout_has_die_map(&self) -> bool {
+        self.layout
+            .phys
+            .as_ref()
+            .is_some_and(|p| p.die_map.is_some())
+    }
+
+    /// What the selection stands for in the design of a pane: itself in its
+    /// own design, its RTL owner, or every gate it matches.
+    pub(in crate::tui) fn pane_targets(&self, gate: bool) -> Vec<DesignRef> {
+        let Some(sel) = self.selected else {
+            return Vec::new();
+        };
+        match &self.compare {
+            Some(cmp) if gate != cmp.selected_is_gate => {
+                if gate {
+                    cmp.map.gate_matches(sel).to_vec()
+                } else {
+                    cmp.map.rtl_owner(sel).into_iter().collect()
+                }
+            }
+            _ => vec![sel],
+        }
+    }
+
+    /// The one item the selection stands for in a pane's design, if one.
+    pub(in crate::tui) fn pane_selection(&self, gate: bool) -> Option<DesignRef> {
+        match self.pane_targets(gate).as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+
+    /// A pane's selection when it is an instance, port or net of the module shown.
+    pub(super) fn cone_seed(&self, gate: bool) -> Option<DesignRef> {
+        let seed = self.pane_selection(gate)?;
+        let (_, module) = self.design_of(gate);
+        matches!(seed, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if m == module)
+            .then_some(seed)
+    }
+
+    pub(super) fn pane_cone(&self, gate: bool, seed: DesignRef, dir: ConeDir) -> ConeResult {
+        let (design, module) = self.design_of(gate);
+        compute_cone(design, module, seed, dir, self.show_pg)
+    }
+
+    /// `B` / `F`: turns the fanin or fanout side of a schematic pane's
+    /// logic cone on or off, from the pane's selection.
+    pub(in crate::tui) fn toggle_cone(&mut self, right: bool, fanin: bool) {
+        let gate = self.is_gate_pane(right);
+        let cur = self.cone_dir(gate);
+        let next = match self.cone_seed(gate) {
+            Some(seed) => {
+                let dir = if fanin {
+                    cur.toggle_fanin()
+                } else {
+                    cur.toggle_fanout()
+                };
+                dir.is_active().then(|| self.pane_cone(gate, seed, dir))
+            }
+            None if cur.is_active() => None,
+            None => {
+                self.status = "Select an instance, port, or net first".to_string();
+                return;
+            }
+        };
+        self.status = match &next {
+            None => "Logic cone: off".to_string(),
+            Some(c) if c.dir == ConeDir::Fanin => format!(
+                "Logic cone: Fanin ({} cells, depth {})",
+                c.fanin_instances.len(),
+                c.fanin_depth
+            ),
+            Some(c) if c.dir == ConeDir::Fanout => format!(
+                "Logic cone: Fanout ({} cells, depth {})",
+                c.fanout_instances.len(),
+                c.fanout_depth
+            ),
+            Some(c) => format!(
+                "Logic cone: In {} / Out {} cells",
+                c.fanin_instances.len(),
+                c.fanout_instances.len()
+            ),
+        };
+        if next.is_some() {
+            self.mark_mission(MissionGoal::MakeCone);
+            if gate {
+                self.mark_mission(MissionGoal::GateCone);
+            }
+        }
+        *self.cone_slot(gate) = next;
+        self.sync_cone_layer(right);
+        self.bump_inspector_overlay();
+    }
+}
