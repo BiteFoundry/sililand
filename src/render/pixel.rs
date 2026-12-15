@@ -12,6 +12,7 @@ use super::box_tui::{Tone, put_text, symbol_text};
 use super::geom::{gate_outline, lead_ins, marker_outline};
 use super::labels::LabelPlacer;
 use crate::ir::DesignRef;
+use crate::phys::die_map::ROW_CHUNK;
 use crate::phys::{DieMap, die_blend};
 use crate::scene::{Camera, LayerLookup, Point, Primitive, Rgba, Scene, SceneItem};
 
@@ -41,33 +42,46 @@ pub(super) fn die_mix(scene: &Scene, camera: &Camera, area: Rect, ctx: FrameCont
     }
 }
 
-/// Calls `put` for each dot of a `w × h` canvas whose centre lies on the
-/// die projected to `x0..x1 × y0..y1` dots, with the die's shade at that
-/// centre's place on the whole, unclipped die, or [`DIE_BEVEL`] on the
-/// die's outermost dots.
+/// Hands `put` the dots of a `w × h` canvas whose centre lies on the die
+/// projected to `x0..x1 × y0..y1` dots, each once, in runs along a row from
+/// `(x, y)`: the die's shade at each centre's place on the whole, unclipped
+/// die, or [`DIE_BEVEL`] on the die's outermost dots. The interior is shaded
+/// in [`ROW_CHUNK`] columns at a time, row after row, on the stack.
 pub(super) fn die_dots(
     die: &DieMap,
     (x0, y0, x1, y1): (f64, f64, f64, f64),
     (w, h): (i32, i32),
-    mut put: impl FnMut(i32, i32, Rgba),
+    mut put: impl FnMut(i32, i32, &[Rgba]),
 ) {
     // Dots `lo..hi` have their centres in `a..b`.
     let span = |a: f64, b: f64| ((a - 0.5).ceil() as i32, (b - 0.5).ceil() as i32);
     let ((c0, c1), (r0, r1)) = (span(x0, x1), span(y0, y1));
+    let (cols, rows) = (c0.max(0)..c1.min(w), r0.max(0)..r1.min(h));
+    if cols.is_empty() || rows.is_empty() {
+        return;
+    }
+    let bevel = [DIE_BEVEL; ROW_CHUNK];
+    let run = |x: i32, end: i32| (end - x).min(ROW_CHUNK as i32) as usize;
+    // The die's first and last row and column, once each where they meet or
+    // are one; clipped ones are not drawn.
+    let ends = |a: i32, b: i32| std::iter::once(a).chain((b - 1 > a).then_some(b - 1));
+    for y in ends(r0, r1).filter(|y| rows.contains(y)) {
+        for x in cols.clone().step_by(ROW_CHUNK) {
+            put(x, y, &bevel[..run(x, cols.end)]);
+        }
+    }
+    let mid = (r0 + 1).max(rows.start)..(r1 - 1).min(rows.end);
+    for x in ends(c0, c1).filter(|x| cols.contains(x)) {
+        for y in mid.clone() {
+            put(x, y, &bevel[..1]);
+        }
+    }
+    let inner = (c0 + 1).max(cols.start)..(c1 - 1).min(cols.end);
     let (du, dv) = (1.0 / (x1 - x0), 1.0 / (y1 - y0));
-    let first = c0.clamp(0, w);
-    for y in r0.clamp(0, h)..r1.clamp(0, h) {
-        let v = ((f64::from(y) + 0.5 - y0) * dv) as f32;
-        let mut u = (f64::from(first) + 0.5 - x0) * du;
-        for x in first..c1.clamp(0, w) {
-            let edge = x == c0 || x == c1 - 1 || y == r0 || y == r1 - 1;
-            let c = if edge {
-                DIE_BEVEL
-            } else {
-                die.shade_uv(u as f32, v)
-            };
-            put(x, y, c);
-            u += du;
+    for x in inner.clone().step_by(ROW_CHUNK) {
+        let mut columns = die.columns((f64::from(x) + 0.5 - x0) * du, du, run(x, inner.end));
+        for y in mid.clone() {
+            put(x, y, columns.shade(((f64::from(y) + 0.5 - y0) * dv) as f32));
         }
     }
 }
@@ -470,9 +484,11 @@ pub(super) fn draw_scene<C: Canvas>(
         let a = (die_mix * 255.0 + 0.5) as u8;
         let (x0, y0) = pen.dot(Point::new(die.bounds.min_x, die.bounds.min_y));
         let (x1, y1) = pen.dot(Point::new(die.bounds.max_x, die.bounds.max_y));
-        die_dots(die, (x0, y0, x1, y1), pen.canvas.bounds(), |x, y, c| {
-            let color = Rgba { a, ..c };
-            pen.canvas.plot(x, y, Ink { color, bold: false });
+        die_dots(die, (x0, y0, x1, y1), pen.canvas.bounds(), |x, y, run| {
+            for (x, &c) in (x..).zip(run) {
+                let color = Rgba { a, ..c };
+                pen.canvas.plot(x, y, Ink { color, bold: false });
+            }
         });
     }
     scratch.placer.reset(area, C::FILLS);
@@ -724,5 +740,72 @@ mod tests {
         };
         let first = frame();
         assert_eq!(frame(), first);
+    }
+
+    /// `die_dots` hands over each dot the single per-pixel loop drew (every
+    /// canvas dot whose centre is on the die) exactly once: the bevel on the
+    /// die's outermost dots, its shade within 1 LSB inside.
+    #[test]
+    fn die_dots_hand_over_each_dot_on_the_die_once() {
+        use crate::phys::DieTile;
+        use crate::scene::Aabb;
+        let die = DieMap {
+            bounds: Aabb::new(0.0, 0.0, 1.0, 1.0),
+            width: 3,
+            height: 2,
+            tiles: (0..6u8)
+                .map(|i| DieTile {
+                    density: 40 + i * 30,
+                    stack_height: i * 40,
+                    anisotropy: -60 + i as i8 * 20,
+                    grating: 200 - i * 30,
+                })
+                .collect(),
+        };
+        for ((w, h), (x0, y0, x1, y1)) in [
+            ((8, 6), (1.2, 0.6, 6.7, 5.1)),
+            ((8, 6), (1.2, 1.2, 1.8, 1.8)),
+            ((8, 6), (1.2, 0.6, 1.8, 5.4)),
+            ((8, 6), (0.6, 1.2, 6.4, 1.8)),
+            ((8, 6), (2.2, 1.2, 3.8, 2.8)),
+            ((8, 6), (-2.0, -1.5, 6.0, 4.5)),
+            ((8, 6), (3.0, 2.0, 12.0, 9.0)),
+            ((8, 6), (9.0, 1.0, 12.0, 3.0)),
+            ((8, 6), (1.0, 1.0, 1.2, 1.2)),
+            ((600, 5), (-3.0, 0.5, 590.0, 4.5)),
+        ] {
+            let mut got = vec![None; (w * h) as usize];
+            die_dots(&die, (x0, y0, x1, y1), (w, h), |x, y, run| {
+                for (x, &c) in (x..).zip(run) {
+                    let dot = got[(y * w + x) as usize].replace(c);
+                    assert!(dot.is_none(), "({x}, {y}) twice on {x0}..{x1}");
+                }
+            });
+            let span = |a: f64, b: f64| (a - 0.5).ceil() as i32..(b - 0.5).ceil() as i32;
+            let (cols, rows) = (span(x0, x1), span(y0, y1));
+            for (at, got) in got.into_iter().enumerate() {
+                let (x, y) = (at as i32 % w, at as i32 / w);
+                let edge = [cols.start, cols.end - 1].contains(&x)
+                    || [rows.start, rows.end - 1].contains(&y);
+                let want = (cols.contains(&x) && rows.contains(&y)).then(|| match edge {
+                    true => DIE_BEVEL,
+                    false => die.shade_uv(
+                        ((f64::from(x) + 0.5 - x0) / (x1 - x0)) as f32,
+                        ((f64::from(y) + 0.5 - y0) / (y1 - y0)) as f32,
+                    ),
+                });
+                let near = |a: Rgba, b: Rgba| {
+                    [a.r.abs_diff(b.r), a.g.abs_diff(b.g), a.b.abs_diff(b.b)] <= [1; 3]
+                };
+                let ok = match (got, want) {
+                    (Some(g), Some(c)) => near(g, c) && (!edge || g == c),
+                    (g, c) => g.is_none() && c.is_none(),
+                };
+                assert!(
+                    ok,
+                    "({x}, {y}) {got:?}, not {want:?}, on {x0}..{x1} x {y0}..{y1}"
+                );
+            }
+        }
     }
 }

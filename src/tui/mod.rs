@@ -6,6 +6,7 @@ mod cross_section;
 mod flow_session;
 mod input;
 mod inspector;
+mod loading;
 mod modals;
 mod palette;
 mod pnr_session;
@@ -21,8 +22,9 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,7 +32,8 @@ use anyhow::{Context, Result};
 use crossterm::cursor::Show;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind};
 use crossterm::terminal::{
-    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, enable_raw_mode,
+    BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode,
 };
 use crossterm::{execute, queue};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -40,6 +43,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 pub use app::{App, CompareState, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
 pub use cross_section::{BottomDock, CrossSectionState, CutPick};
 pub use flow_session::{FlowSession, FlowStageEntry};
+pub use loading::{ASYNC_LOAD_MIN_BYTES, LoadOutcome, run_with_spinner};
 pub use modals::Modal;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
 pub use ruler::Ruler;
@@ -434,27 +438,52 @@ fn draw_frame<W: Write>(
     draw_res.and(end_res)
 }
 
+/// Whether raw mode is on, so [`restore_terminal`] never writes escapes to
+/// a terminal nobody set up, or to a pipe.
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Turns raw mode on for the viewer or the loading card, the process's one
+/// panic hook installed first (once, not stacked per run): it restores the
+/// terminal before the previous hook reports.
+fn enter_raw_mode() -> io::Result<()> {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev_hook(info);
+        }));
+    });
+    enable_raw_mode()?;
+    TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Whether raw mode is still on: a panic restores the terminal from any
+/// thread.
+fn terminal_active() -> bool {
+    TERMINAL_ACTIVE.load(Ordering::SeqCst)
+}
+
+/// Closes synchronized update, mouse capture, the hidden cursor, the
+/// alternate screen and raw mode, each on its own so one failing never skips
+/// the rest; nothing once restored or before [`enter_raw_mode`].
 fn restore_terminal() {
-    let _ = execute!(
-        io::stdout(),
-        EndSynchronizedUpdate,
-        DisableMouseCapture,
-        Show,
-    );
-    let _ = ratatui::try_restore();
+    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = io::stdout();
+    let _ = execute!(out, EndSynchronizedUpdate);
+    let _ = execute!(out, DisableMouseCapture);
+    let _ = execute!(out, Show);
+    let _ = execute!(out, LeaveAlternateScreen);
+    let _ = disable_raw_mode();
 }
 
 fn run_app(mut app: App, reloads: Option<&Receiver<Result<Reloaded>>>) -> Result<()> {
     app.set_smooth_camera(true);
-    // Single panic hook installed before raw mode (no stacked `ratatui::init`
-    // hook), always closing synchronized update, mouse capture, cursor, and alt screen.
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        prev_hook(info);
-    }));
     let setup = (|| -> Result<_> {
-        enable_raw_mode()?;
+        enter_raw_mode()?;
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         let sink = FrameSink::new(io::stdout());
         let terminal = Terminal::new(CrosstermBackend::new(sink.clone()))?;
