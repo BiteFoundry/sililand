@@ -20,7 +20,7 @@ enum Tok<'a> {
 
 /// Reads the SAIF file at `path`.
 pub fn load_saif(path: &Path) -> Result<ActivityMap> {
-    let src = std::fs::read_to_string(path)
+    let src = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("{}: cannot read SAIF", path.display()))?;
     parse_saif(&src, &path.display().to_string())
 }

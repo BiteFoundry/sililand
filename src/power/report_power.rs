@@ -54,7 +54,7 @@ impl Kind {
 
 /// Reads the `report_power` output at `path`.
 pub fn load_report_power(path: &Path) -> Result<ActivityMap> {
-    let src = std::fs::read_to_string(path)
+    let src = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("{}: cannot read power report", path.display()))?;
     parse_report_power(&src, &path.display().to_string())
 }

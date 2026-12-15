@@ -7,7 +7,6 @@
 //! both paths build the same modules and report the same errors.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -33,7 +32,7 @@ pub(super) enum FastOutcome {
 }
 
 pub(super) fn try_parse_file(path: &Path, modules: &mut Vec<Module>) -> FastOutcome {
-    match File::open(path) {
+    match crate::io::open_maybe_gz(path) {
         Ok(file) => try_parse_reader(BufReader::with_capacity(CHUNK, file), path, modules),
         Err(_) => FastOutcome::Fallback,
     }

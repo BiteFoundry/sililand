@@ -606,7 +606,7 @@ fn module_scope<'a>(module: RefNode<'a>) -> impl Iterator<Item = RefNode<'a>> {
 }
 
 /// A module under construction. Declarations merge the same way whether they
-/// come from an sv-parser tree or, with `tree: ()`, from the [`fast`] path.
+/// come from an sv-parser tree or, with `fast::Refs` in `tree`, from the [`fast`] path.
 struct ModuleBuilder<T> {
     tree: T,
     module: Module,
