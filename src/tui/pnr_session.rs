@@ -13,6 +13,7 @@ use super::app::{App, ViewMode};
 use super::flow_session::{FLOW_TICK_MS, FlowSession};
 use super::waveform::VCD_PLAY_MS;
 use crate::ir::{Design, ModuleId};
+use crate::lab::MissionGoal;
 use crate::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist};
 
 /// Playback interval per frame in ms, slowest first; `[` and `]` step through it.
@@ -246,8 +247,16 @@ impl App {
         if code != KeyCode::Char('[') && code != KeyCode::Char(']') {
             s.follow = false;
         }
-        if s.cursor != cursor {
+        let moved = s.cursor != cursor;
+        if moved {
             self.show_frame();
+        }
+        // Space always plays, pauses or replays; `.` on the last frame shows
+        // nothing new.
+        match code {
+            KeyCode::Char(' ') => self.mark_mission(MissionGoal::PnrTogglePlay),
+            KeyCode::Char('.') if moved => self.mark_mission(MissionGoal::PnrStep),
+            _ => {}
         }
         true
     }

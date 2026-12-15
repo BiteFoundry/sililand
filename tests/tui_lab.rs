@@ -1,4 +1,4 @@
-//! Track L3-B: \`sililand lab\`, its lesson picker, Lab Guide card, \`[Lab N/8]\`
+//! Track L3-B: \`sililand lab\`, its lesson picker, Lab Guide card, \`[Lab N/10]\`
 //! badge, dynamic footer hints and Lab Help row, driven headlessly over
 //! lessons assembled from the fixture files on disk.
 
@@ -22,6 +22,7 @@ use sililand::vcd::load_vcd;
 const RTL: &str = "verilog/02_alu_hier.v";
 const GATE: &str = "synopsys/alu_syn.vg";
 const LIB: &str = "synopsys/mini_stdcell.lib";
+const RV32I: &str = "verilog/04_rv32i_mini";
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -143,6 +144,14 @@ fn lesson(id: u8) -> LoadedLesson {
                 ..ViewerOptions::default()
             },
         ),
+        9 => (
+            LessonPayload::Schematic(design(&[RV32I], &[])),
+            ViewerOptions::default(),
+        ),
+        10 => (
+            LessonPayload::Schematic(design(&[GATE], &[LIB])),
+            ViewerOptions::default(),
+        ),
         _ => panic!("no lesson {id}"),
     };
     LoadedLesson {
@@ -229,7 +238,7 @@ fn lab_lists_its_lessons_and_rejects_unknown_or_conflicting_ones() {
     }
     assert!(list.contains("sililand lab full"), "{list}");
 
-    for bad in ["9", "0", "timing"] {
+    for bad in ["11", "0", "timing"] {
         let out = sililand(&["lab", bad]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{bad}");
@@ -272,7 +281,7 @@ fn the_picker_moves_clamps_and_takes_every_key() {
     assert_eq!(lab.picker(), Some(0));
     assert!(lab.press('k'));
     assert_eq!(lab.picker(), Some(0), "clamped at the first lesson");
-    for _ in 0..8 {
+    for _ in 0..LAB_LESSONS.len() {
         lab.key(KeyCode::Down);
     }
     assert_eq!(
@@ -282,13 +291,15 @@ fn the_picker_moves_clamps_and_takes_every_key() {
     );
     lab.key(KeyCode::Up);
     lab.press('k');
-    assert_eq!(lab.picker(), Some(5));
+    assert_eq!(lab.picker(), Some(7));
     let rows = lab.rows().join("\n");
     assert!(rows.contains(" ASIC Learning Lab "), "{rows}");
-    assert!(rows.contains(" 1-8 / j k Enter"), "{rows}");
+    assert!(rows.contains(" 1-9, 0 / j k Enter"), "{rows}");
     assert!(rows.contains("[1] rtl-sim") && rows.contains("◀"), "{rows}");
-    assert!(rows.contains("[8] xsec"), "{rows}");
-    assert!(rows.contains(LAB_LESSONS[5].guide.summary), "{rows}");
+    for id in ["[8] xsec", "[9] rv32i", "[10] pnr"] {
+        assert!(rows.contains(id), "{id}\n{rows}");
+    }
+    assert!(rows.contains(LAB_LESSONS[7].guide.summary), "{rows}");
 
     // Nothing behind the picker pans, toggles a layer or quits.
     let camera = lab.app.left.camera;
@@ -300,7 +311,7 @@ fn the_picker_moves_clamps_and_takes_every_key() {
         .iter()
         .map(|l| l.visible)
         .collect();
-    for c in ['h', 'l', '9', 'f', 'v'] {
+    for c in ['h', 'l', 'x', 'f', 'v'] {
         lab.press(c);
     }
     assert_eq!(lab.app.left.camera, camera);
@@ -314,7 +325,7 @@ fn the_picker_moves_clamps_and_takes_every_key() {
         .collect();
     assert_eq!(after, layers);
     assert_eq!(lab.app.view_mode(), ViewMode::Schematic);
-    assert_eq!((lab.picker(), lab.lesson_id()), (Some(5), 1));
+    assert_eq!((lab.picker(), lab.lesson_id()), (Some(7), 1));
     assert!(lab.press('q'));
     assert!(!lab.app.quit, "q closes the picker only");
     assert_eq!(lab.picker(), None);
@@ -353,17 +364,18 @@ fn picker_keys_open_lessons_and_the_lesson_shown_only_closes_it() {
     assert!(lab.press('3'));
     assert_eq!((lab.picker(), lab.lesson_id()), (None, 3));
     assert!(lab.app.status.is_empty(), "{}", lab.app.status);
-    assert!(lab.rows()[0].contains("[Lab 3/8]"));
+    assert!(lab.rows()[0].contains("[Lab 3/10]"));
     lab.press('M');
     assert_eq!(lab.picker(), Some(2));
     lab.press('j');
     lab.key(KeyCode::Enter);
     assert_eq!((lab.picker(), lab.lesson_id()), (None, 4));
-    for id in [7, 8] {
+    for id in [7, 8, 9, 10] {
         lab.press('M');
-        assert!(lab.press(char::from(b'0' + id)));
+        let key = if id == 10 { '0' } else { char::from(b'0' + id) };
+        assert!(lab.press(key));
         assert_eq!((lab.picker(), lab.lesson_id()), (None, id));
-        assert!(lab.rows()[0].contains(&format!("[Lab {id}/8]")));
+        assert!(lab.rows()[0].contains(&format!("[Lab {id}/10]")));
     }
 }
 
@@ -403,13 +415,13 @@ fn every_lab_guide_card_shows_whole_on_80x24() {
         let rows = lab.rows();
         let screen = rows.join("\n");
         assert!(
-            rows[0].contains(&format!("[Lab {}/8]", g.id)),
+            rows[0].contains(&format!("[Lab {}/10]", g.id)),
             "{}",
             rows[0]
         );
         let n = g.missions().len();
         assert!(
-            screen.contains(&format!("Lab {}/8 [0/{n}]", g.id)),
+            screen.contains(&format!("Lab {}/10 [0/{n}]", g.id)),
             "{screen}"
         );
         assert!(screen.contains(g.summary), "{screen}");
@@ -567,13 +579,13 @@ fn pnr_leaves_out_the_analysis_and_cone_hints() {
 
 #[test]
 fn auto_picks_box_for_schematic_lessons_and_halfblock_for_layouts() {
-    for lesson_id in 1..=8u8 {
+    for lesson_id in 1..=10u8 {
         let kind = |arg| {
             App::from_lab_lesson(lesson(lesson_id), TerminalCaps::default(), arg)
                 .unwrap()
                 .surface_kind()
         };
-        let auto = if matches!(lesson_id, 1..=3 | 7) {
+        let auto = if matches!(lesson_id, 1..=3 | 7 | 9) {
             SurfaceKind::Box
         } else {
             SurfaceKind::HalfBlock

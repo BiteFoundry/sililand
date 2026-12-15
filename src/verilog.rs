@@ -165,39 +165,65 @@ pub fn parse_verilog_str_with_sim_meta(
     lib: Option<Arc<CellLibrary>>,
     meta: &mut SimMetadata,
 ) -> Result<Design> {
-    parse_str_meta(src, name, lib, true, &mut meta.behavioral_modules)
+    parse_strs_meta(&[(name, src)], lib, true, &mut meta.behavioral_modules)
+}
+
+/// Parses several self-contained sources in memory, in order, as one
+/// compilation unit with zero disk reads (`ignore_include = true`), the way
+/// [`parse_verilog`] reads the same files from disk: macros carry into the
+/// next source, and each source's [`SourceSpan`]s and line numbers name it.
+///
+/// Each element is `(name, src)`: the virtual filename first, the reverse
+/// of [`parse_verilog_str`]'s `(src, name)`. Unlike a directory load, a
+/// source that fails to parse is an error, as with [`parse_verilog_str`].
+pub fn parse_verilog_strs(files: &[(&str, &str)], lib: Option<Arc<CellLibrary>>) -> Result<Design> {
+    parse_strs_meta(files, lib, true, &mut HashSet::new())
+}
+
+/// [`parse_verilog_strs`], also recording behavioral modules in `meta`.
+pub fn parse_verilog_strs_with_sim_meta(
+    files: &[(&str, &str)],
+    lib: Option<Arc<CellLibrary>>,
+    meta: &mut SimMetadata,
+) -> Result<Design> {
+    parse_strs_meta(files, lib, true, &mut meta.behavioral_modules)
 }
 
 fn parse_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>, fast: bool) -> Result<Design> {
-    parse_str_meta(src, name, lib, fast, &mut HashSet::new())
+    parse_strs_meta(&[(name, src)], lib, fast, &mut HashSet::new())
 }
 
-/// [`parse_verilog_str`], trying the [`fast`] path first when `fast`.
-fn parse_str_meta(
-    src: &str,
-    name: &str,
+/// [`parse_verilog_strs`], trying the [`fast`] path on each source first
+/// when `fast` and no macro is defined yet.
+fn parse_strs_meta(
+    files: &[(&str, &str)],
     lib: Option<Arc<CellLibrary>>,
     fast: bool,
     behavioral: &mut HashSet<SmolStr>,
 ) -> Result<Design> {
     let mut design = Design::default();
+    let mut sources = Sources::default();
+    let mut defines = Defines::new();
     let mut wildcards = Vec::new();
-    let path = Path::new(name);
-    let parsed_fast =
-        fast && fast::try_parse_str(src, path, &mut design.modules) == fast::FastOutcome::Parsed;
-    if !parsed_fast {
-        design.modules.clear();
-        let mut sources = Sources::default();
+    let mut used_sv_parser = false;
+    for &(name, src) in files {
+        let path = Path::new(name);
+        if fast && defines.is_empty() {
+            let start = design.modules.len();
+            match fast::try_parse_str(src, path, &mut design.modules) {
+                fast::FastOutcome::Parsed => continue,
+                // Only this source's modules go; earlier ones keep theirs.
+                fast::FastOutcome::Fallback => design.modules.truncate(start),
+            }
+        }
+        used_sv_parser = true;
         sources.insert_str(path, src);
         note_sv_parser_run();
-        let parsed =
-            sv_parser::parse_sv_str(src, path, &HashMap::new(), &[] as &[PathBuf], true, false);
-        match parsed {
-            Ok((tree, _)) => {
+        match sv_parser::parse_sv_str(src, path, &defines, &[] as &[PathBuf], true, false) {
+            Ok((tree, file_defines)) => {
+                defines = file_defines;
                 let modules = &mut design.modules;
                 extract_modules(&tree, &mut sources, modules, &mut wildcards, behavioral);
-                drop(tree);
-                clear_packrat_cache();
             }
             Err(err) => {
                 let diag = diagnostic(path, err, &mut sources);
@@ -206,8 +232,15 @@ fn parse_str_meta(
             }
         }
     }
+    if used_sv_parser {
+        clear_packrat_cache();
+    }
     if design.modules.is_empty() {
-        bail!("no Verilog modules could be parsed from {name}");
+        let names: Vec<&str> = files.iter().map(|&(name, _)| name).collect();
+        bail!(
+            "no Verilog modules could be parsed from {}",
+            names.join(", ")
+        );
     }
     link_instances(&mut design, &wildcards, lib.as_deref());
     design.cell_lib = lib;

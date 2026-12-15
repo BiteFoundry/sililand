@@ -1,5 +1,5 @@
 //! Wave L3.2 end-to-end integration tests for the built-in zero-setup ASIC
-//! Learning Studio (`sililand lab`): all 8 real embedded lessons, full-cycle
+//! Learning Studio (`sililand lab`): all 10 real embedded lessons, full-cycle
 //! in-TUI switching without state leaks, and fixtureless CWD execution.
 
 use std::process::{Command, Output};
@@ -7,9 +7,11 @@ use std::process::{Command, Output};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use sililand::lab::{LAB_LESSONS, load_lesson};
+use sililand::ir::DesignRef;
+use sililand::lab::{LAB_LESSONS, lesson_sim_metadata, load_lesson};
 use sililand::render::{SurfaceArg, SurfaceKind, TerminalCaps};
 use sililand::scene::LayerId;
+use sililand::sim::SimSession;
 use sililand::tui::{App, DieViewMode, Modal, ViewMode};
 
 struct LabHarness {
@@ -55,11 +57,32 @@ impl LabHarness {
     fn switch_via_m(&mut self, id: u8) -> Vec<String> {
         assert!(self.press('M'));
         assert!(matches!(self.app.modal, Some(Modal::LabPicker { .. })));
-        let digit = (b'0' + id) as char;
+        let digit = if id == 10 { '0' } else { (b'0' + id) as char };
         assert!(self.press(digit));
         assert!(self.app.modal.is_none());
         self.draw()
     }
+
+    /// Selects instance `name` of the module shown.
+    fn select(&mut self, name: &str) {
+        let top = self.app.module_id();
+        let inst = (self.app.module().instances.iter())
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("no instance {name}"))
+            .id;
+        let path = self.app.path.clone();
+        self.app.goto(path, Some(DesignRef::Instance(top, inst)));
+        self.draw();
+    }
+}
+
+/// Whether the lesson card's `M` row shows above the Inspector's bottom.
+fn card_m_shown(rows: &[String]) -> bool {
+    let m = rows
+        .iter()
+        .position(|r| r.contains("    M     Switch lesson"));
+    let bottom = (rows.iter()).rposition(|r| r.ends_with('┘') && r.contains("──"));
+    matches!((m, bottom), (Some(m), Some(bottom)) if m < bottom)
 }
 
 fn run_from_tmpdir(args: &[&str]) -> Output {
@@ -72,15 +95,15 @@ fn run_from_tmpdir(args: &[&str]) -> Output {
 }
 
 #[test]
-fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
+fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
     // Lesson 1: RTL Schematic & Live VCD
     {
         let mut h80 = LabHarness::open(1, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 1/8]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 1/10]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 1/8") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 1/10") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -110,9 +133,9 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(2, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 2/8]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 2/10]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 2/8") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 2/10") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -143,14 +166,14 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(3, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 3/8]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 3/10]"), "{}", r80[0]);
         assert!(
             r80[0].contains("[STA: 1/3 slack -0.420 ns VIOLATED]"),
             "{}",
             r80[0]
         );
         assert!(
-            s80.contains("Lab 3/8") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 3/10") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -164,6 +187,14 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
             r80[23]
         );
         assert_eq!(h80.app.surface_kind(), SurfaceKind::Box);
+        // Split (`v` twice) wraps the footer onto two rows and adds the
+        // P&R HUD; the card still shows whole below it.
+        h80.press('v');
+        h80.press('v');
+        assert_eq!(h80.app.view_mode(), ViewMode::Split);
+        let r80 = h80.draw();
+        let s80 = r80.join("\n");
+        assert!(s80.contains(" P&R HUD ") && card_m_shown(&r80), "{s80}");
 
         let mut h = LabHarness::open(3, 120, 40);
         assert!(h.press('}'));
@@ -183,10 +214,10 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(4, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 4/8]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 4/10]"), "{}", r80[0]);
         assert!(r80[0].contains("[RC: ON]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 4/8") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 4/10") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -215,10 +246,10 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(5, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 5/8]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 5/10]"), "{}", r80[0]);
         assert!(r80[0].contains("DRC: 1/4"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 5/8") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 5/10") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -252,9 +283,9 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
             let mut harness = LabHarness::open(6, w, h);
             let rows = harness.draw();
             let screen = rows.join("\n");
-            assert!(rows[0].contains("[Lab 6/8]"), "{w}x{h}: {}", rows[0]);
+            assert!(rows[0].contains("[Lab 6/10]"), "{w}x{h}: {}", rows[0]);
             assert!(
-                screen.contains("Lab 6/8") && screen.contains("M     Switch lesson"),
+                screen.contains("Lab 6/10") && screen.contains("M     Switch lesson"),
                 "{w}x{h}:\n{screen}"
             );
             let footer_two_lines =
@@ -303,9 +334,9 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(7, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 7/8]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 7/10]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 7/8 [0/4]") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 7/10 [0/4]") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(s80.contains("┌ Sandbox") && s80.contains("┌ Wave"), "{s80}");
@@ -321,7 +352,7 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         assert!(h.press(' '));
         assert!(h.press('.'));
         assert_eq!(h.app.lab_missions_done(), 0b0011);
-        assert!(h.draw().join("\n").contains("Lab 7/8 [2/4]"));
+        assert!(h.draw().join("\n").contains("Lab 7/10 [2/4]"));
     }
 
     // Lesson 8: 3D Metal Stack Cross-Section (ICC2 layout alone, cut line open)
@@ -330,12 +361,12 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let r80 = h80.draw();
         let s80 = r80.join("\n");
         assert!(
-            r80[0].contains("[Lab 8/8]") && r80[0].contains("[RC: ON]"),
+            r80[0].contains("[Lab 8/10]") && r80[0].contains("[RC: ON]"),
             "{}",
             r80[0]
         );
         assert!(
-            s80.contains("Lab 8/8 [0/4]") && s80.contains("M     Switch lesson"),
+            s80.contains("Lab 8/10 [0/4]") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(s80.contains("┌ Cross-Section (L=35.57µm)"), "{s80}");
@@ -355,6 +386,86 @@ fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         assert!(h.press('w'));
         assert!(!h.app.show_rc_heatmap);
         assert_eq!(h.app.lab_missions_done(), 0b1101);
+    }
+
+    // Lesson 9: RV32I Mini CPU (four in-memory files, one hierarchy)
+    {
+        let mut h80 = LabHarness::open(9, 80, 24);
+        let r80 = h80.draw();
+        let s80 = r80.join("\n");
+        assert!(r80[0].contains("[Lab 9/10]"), "{}", r80[0]);
+        assert!(
+            s80.contains("Lab 9/10 [0/4]") && card_m_shown(&r80),
+            "{s80}"
+        );
+        assert_eq!(h80.app.surface_kind(), SurfaceKind::Box);
+        assert_eq!(h80.app.view_mode(), ViewMode::Schematic);
+
+        let mut h = LabHarness::open(9, 120, 40);
+        assert_eq!(h.app.module().name, "rv32i_top");
+        h.select("u_core");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.app.module().name, "cpu_core");
+        h.select("u_if");
+        h.key(KeyCode::Enter);
+        assert_eq!(h.app.module().name, "if_stage");
+        h.press('u');
+        assert_eq!(h.app.module().name, "cpu_core");
+        assert_eq!(h.app.lab_missions_done(), 0b0011);
+
+        // The sandbox flattens from the top: if_stage's `pc + 32'd4` stops
+        // it before its child pc_reg's `always`, and no waveform opens.
+        h.press('S');
+        let status = &h.app.status;
+        assert!(
+            status.starts_with("Sandbox: not simulatable:") && status.contains("unsupported `+`"),
+            "{status}"
+        );
+        assert!(h.app.vcd().is_none());
+        // The two clocked modules are refused by name on their own.
+        let design = h.app.design.as_ref().unwrap();
+        let meta = lesson_sim_metadata(9);
+        for name in ["pc_reg", "rv_regfile"] {
+            let m = design.modules.iter().find(|m| m.name == name).unwrap();
+            let Err(err) = SimSession::build(design, m.id, &meta) else {
+                panic!("{name} simulated");
+            };
+            let want = format!("not simulatable: `{name}` is behavioral RTL (always/initial)");
+            assert_eq!(err.to_string(), want);
+        }
+    }
+
+    // Lesson 10: Mini Place & Route (the gate netlist placed and routed live)
+    {
+        let mut h80 = LabHarness::open(10, 80, 24);
+        assert!(
+            h80.app.status.starts_with("Mini P&R:"),
+            "{}",
+            h80.app.status
+        );
+        assert_eq!(h80.app.surface_kind(), SurfaceKind::HalfBlock);
+        assert_eq!(h80.app.view_mode(), ViewMode::Pnr);
+        assert_eq!(h80.app.lab_missions_done(), 0);
+        // Played from its first frame: the run ends fully routed, and the
+        // ticks play it to there.
+        h80.app.wait_pnr();
+        let last = h80.app.pnr().unwrap().frames.last().unwrap();
+        let routing = last.routing.as_ref().unwrap();
+        assert_eq!((routing.routed_nets, routing.total_nets), (28, 28));
+        while h80.app.needs_tick() {
+            h80.app.tick();
+        }
+        let r80 = h80.draw();
+        let s80 = r80.join("\n");
+        assert!(r80[0].contains("[Lab 10/10]"), "{}", r80[0]);
+        assert!(
+            s80.contains(" P&R HUD ") && s80.contains("28/28 (100%)"),
+            "{s80}"
+        );
+        assert!(
+            s80.contains("Lab 10/10 [0/4]") && card_m_shown(&r80),
+            "{s80}"
+        );
     }
 }
 

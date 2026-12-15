@@ -1,10 +1,11 @@
 //! Built-in zero-setup ASIC learning studio (`sililand lab`).
 //!
-//! Eight curated lessons walk from RTL + live VCD simulation through RTL vs.
+//! Ten curated lessons walk from RTL + live VCD simulation through RTL vs.
 //! gate-level comparison, STA/SDC/SDF timing, StarRC SPEF + DEF parasitics,
-//! OASIS tapeout + DRC, full-stack ASIC overlays, a live gate-level sandbox
-//! and a metal-stack cross-section — all parsed purely in memory with zero
-//! temporary files or external `fixtures/` directory.
+//! OASIS tapeout + DRC, full-stack ASIC overlays, a live gate-level sandbox,
+//! a metal-stack cross-section, a multi-file RV32I hierarchy and a live mini
+//! place & route — all parsed purely in memory with zero temporary files or
+//! external `fixtures/` directory.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -22,7 +23,10 @@ use crate::sim::SimMetadata;
 use crate::sta::{CtsReport, StaBundle, parse_sdc, parse_sdf, parse_timing, parse_timing_with_cts};
 use crate::tui::ViewerOptions;
 use crate::vcd::{VcdData, parse_vcd};
-use crate::verilog::{parse_verilog_str, parse_verilog_str_with_sim_meta};
+use crate::verilog::{
+    parse_verilog_str, parse_verilog_str_with_sim_meta, parse_verilog_strs,
+    parse_verilog_strs_with_sim_meta,
+};
 
 const ALU_RTL_V: &str = include_str!("../fixtures/verilog/02_alu_hier.v");
 const ALU_SYN_VG: &str = include_str!("../fixtures/synopsys/alu_syn.vg");
@@ -38,6 +42,27 @@ const MINI_PDK_TF: &str = include_str!("../fixtures/synopsys/mini_pdk.tf");
 const MINI_PDK_MAP: &str = include_str!("../fixtures/synopsys/mini_pdk.map");
 const ALU_TOP_OAS: &[u8] = include_bytes!("../fixtures/synopsys/alu_top.oas");
 const ALU_DRC_RVE: &str = include_str!("../fixtures/synopsys/alu_drc.rve");
+
+/// Lesson 9's mini RV32I core as `(name, src)`, in the order a directory
+/// load reads its files.
+const RV32I_FILES: [(&str, &str); 4] = [
+    (
+        "ex_stage.v",
+        include_str!("../fixtures/verilog/04_rv32i_mini/ex_stage.v"),
+    ),
+    (
+        "id_stage.v",
+        include_str!("../fixtures/verilog/04_rv32i_mini/id_stage.v"),
+    ),
+    (
+        "if_stage.v",
+        include_str!("../fixtures/verilog/04_rv32i_mini/if_stage.v"),
+    ),
+    (
+        "rv32i_top.v",
+        include_str!("../fixtures/verilog/04_rv32i_mini/rv32i_top.v"),
+    ),
+];
 
 /// Compact teaching card shown at the top of the Inspector during a lab session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +110,11 @@ pub enum MissionGoal {
     MoveCutCursor,
     SlideCut,
     RotateCut,
+    GoUp,
+    OpenSearch,
+    PnrTogglePlay,
+    PnrStep,
+    PnrHeatmap,
 }
 
 /// One checkable step of a lesson, its key and a label of at most 16 columns.
@@ -105,8 +135,8 @@ const fn mission(key_hint: &'static str, label: &'static str, goal: MissionGoal)
 
 use MissionGoal as G;
 
-/// The missions of lessons 1 to 8.
-const MISSIONS: [&[LabMission]; 8] = [
+/// The missions of lessons 1 to 10.
+const MISSIONS: [&[LabMission]; 10] = [
     &[
         mission("W", "Open waveform", G::OpenWaveform),
         mission(", ;", "Step VCD time", G::StepVcd),
@@ -155,14 +185,27 @@ const MISSIONS: [&[LabMission]; 8] = [
         mission("r", "Rotate 90°", G::RotateCut),
         mission("w", "Toggle RC heat", G::ToggleRc),
     ],
+    &[
+        mission("Enter", "Drill into core", G::DrillDown),
+        mission("u", "Go up a level", G::GoUp),
+        mission("/", "Search design", G::OpenSearch),
+        mission("B/F", "Build a cone", G::MakeCone),
+    ],
+    &[
+        mission("Space", "Play / pause run", G::PnrTogglePlay),
+        mission(".", "Step one frame", G::PnrStep),
+        mission("t", "Congestion layer", G::PnrHeatmap),
+        mission("v", "Cycle the view", G::CycleView),
+    ],
 ];
 
 /// Static catalog metadata for one built-in lab lesson.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LabLesson {
     pub guide: LabGuide,
-    /// `true` for physical-layout lessons (4-6, 8) so `--surface auto` uses
-    /// `HalfBlock` instead of monochrome `Box` when Kitty/Sixel is unavailable.
+    /// `true` for physical-layout and P&R lessons (4-6, 8, 10) so `--surface
+    /// auto` uses `HalfBlock` instead of monochrome `Box` when Kitty/Sixel is
+    /// unavailable.
     pub prefers_color_surface: bool,
 }
 
@@ -187,9 +230,10 @@ pub struct LoadedLesson {
     pub options: ViewerOptions,
 }
 
-/// The 8 built-in ASIC learning lessons, ordered from RTL simulation to
-/// full-stack signoff, then hands-on simulation and the metal stack.
-pub const LAB_LESSONS: [LabLesson; 8] = [
+/// The 10 built-in ASIC learning lessons, ordered from RTL simulation to
+/// full-stack signoff, then hands-on simulation, the metal stack, a CPU
+/// hierarchy and place & route.
+pub const LAB_LESSONS: [LabLesson; 10] = [
     LabLesson {
         guide: LabGuide {
             id: 1,
@@ -310,9 +354,39 @@ pub const LAB_LESSONS: [LabLesson; 8] = [
         },
         prefers_color_surface: true,
     },
+    LabLesson {
+        guide: LabGuide {
+            id: 9,
+            slug: "rv32i",
+            title: "RV32I Mini CPU",
+            summary: "4-level RTL hierarchy",
+            try_keys: &[
+                ("n → Enter", "Drill core"),
+                ("u", "Up a level"),
+                ("/", "Search RTL"),
+                ("n → B/F", "Logic cone"),
+            ],
+        },
+        prefers_color_surface: false,
+    },
+    LabLesson {
+        guide: LabGuide {
+            id: 10,
+            slug: "pnr",
+            title: "Mini Place & Route",
+            summary: "Live SA place & A* route",
+            try_keys: &[
+                ("Space", "Play / pause"),
+                (".", "Step frame"),
+                ("t", "Congestion"),
+                ("v", "Split / RTL"),
+            ],
+        },
+        prefers_color_surface: true,
+    },
 ];
 
-/// Resolves a 1-based lesson number (`1`–`8`) or case-insensitive slug to its catalog entry.
+/// Resolves a 1-based lesson number (`1`–`10`) or case-insensitive slug to its catalog entry.
 pub fn find_lesson(spec: &str) -> Result<&'static LabLesson> {
     let trimmed = spec.trim();
     if let Ok(id) = trimmed.parse::<u8>()
@@ -334,7 +408,7 @@ pub fn find_lesson(spec: &str) -> Result<&'static LabLesson> {
     )
 }
 
-/// Formats the 8 built-in lessons and quick invocation examples for `sililand lab --list`.
+/// Formats the 10 built-in lessons and quick invocation examples for `sililand lab --list`.
 pub fn format_lesson_list() -> String {
     let mut out = String::from("Built-in ASIC Learning Lab lessons:\n\n");
     for lesson in &LAB_LESSONS {
@@ -346,12 +420,12 @@ pub fn format_lesson_list() -> String {
         );
     }
     out.push_str(
-        "\nRun:\n  sililand lab         Open the interactive lesson picker\n  sililand lab 1       Start Lesson 1 directly\n  sililand lab full    Start Lesson 6 (all overlays pre-loaded)\n  sililand lab sandbox Start Lesson 7 (live gate-level sandbox)\n  sililand lab xsec    Start Lesson 8 (metal stack cross-section)\n",
+        "\nRun:\n  sililand lab         Open the interactive lesson picker\n  sililand lab 1       Start Lesson 1 directly\n  sililand lab full    Start Lesson 6 (all overlays pre-loaded)\n  sililand lab sandbox Start Lesson 7 (live gate-level sandbox)\n  sililand lab xsec    Start Lesson 8 (metal stack cross-section)\n  sililand lab rv32i   Start Lesson 9 (multi-file RV32I hierarchy)\n  sililand lab pnr     Start Lesson 10 (live mini place & route)\n",
     );
     out
 }
 
-/// Loads one built-in lesson purely in memory by 1-based ID (`1..=8`).
+/// Loads one built-in lesson purely in memory by 1-based ID (`1..=10`).
 pub fn load_lesson(id: u8) -> Result<LoadedLesson> {
     let (payload, options) = match id {
         1 => (
@@ -439,6 +513,15 @@ pub fn load_lesson(id: u8) -> Result<LoadedLesson> {
                 ..ViewerOptions::default()
             },
         ),
+        9 => (
+            LessonPayload::Schematic(rv32i_rtl()?),
+            ViewerOptions::default(),
+        ),
+        // The gate netlist, placed and routed live on opening.
+        10 => (
+            LessonPayload::Schematic(alu_gate()?),
+            ViewerOptions::default(),
+        ),
         _ => bail!(
             "invalid lab lesson id {id}: expected 1..={}",
             LAB_LESSONS.len()
@@ -457,7 +540,8 @@ pub fn lesson_sim_metadata(id: u8) -> SimMetadata {
     let mut meta = SimMetadata::default();
     match id {
         1 => _ = parse_verilog_str_with_sim_meta(ALU_RTL_V, "02_alu_hier.v", None, &mut meta),
-        2..=4 | 6 | 7 => {
+        9 => _ = parse_verilog_strs_with_sim_meta(&RV32I_FILES, None, &mut meta),
+        2..=4 | 6 | 7 | 10 => {
             let lib = parse_liberty_str_with_seq(MINI_STDCELL_LIB, "mini_stdcell.lib");
             meta.seq_cells = lib.map(|(_, seq)| seq).unwrap_or_default();
         }
@@ -468,6 +552,10 @@ pub fn lesson_sim_metadata(id: u8) -> SimMetadata {
 
 fn alu_rtl() -> Result<Design> {
     parse_verilog_str(ALU_RTL_V, "02_alu_hier.v", None)
+}
+
+fn rv32i_rtl() -> Result<Design> {
+    parse_verilog_strs(&RV32I_FILES, None)
 }
 
 fn alu_gate() -> Result<Design> {

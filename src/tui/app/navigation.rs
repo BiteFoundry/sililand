@@ -514,6 +514,7 @@ impl App {
             // The parent stays fitted, its cone following the instance left.
             let parent = DesignRef::Instance(self.module_at(&path.0), id);
             self.open_level(path, Some(parent), false);
+            self.mark_mission(MissionGoal::GoUp);
         }
     }
 

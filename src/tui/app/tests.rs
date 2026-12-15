@@ -1325,7 +1325,7 @@ mod lab {
         // A lesson that does not load and a surface that does not open
         // both leave the lesson shown as it is.
         app.open_lab_picker();
-        app.switch_lab_lesson(9);
+        app.switch_lab_lesson(11);
         assert!(app.status.starts_with("Lab load failed"), "{}", app.status);
         assert!(app.modal.is_none());
         app.lab_surface_arg = SurfaceArg::Kitty;

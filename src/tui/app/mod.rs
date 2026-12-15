@@ -470,6 +470,12 @@ impl App {
                 app.open_cross_section_at(a, b, 5.0 / 6.0);
                 app.status = "Cross-section: h/l cursor  j/k slide  r rotate".into();
             }
+            // The gate netlist's P&R run, played from its first frame.
+            10 => {
+                app.open_pnr(42, true);
+                app.status =
+                    "Mini P&R: Space play/pause  . step  [/] speed  t heatmap  r replay".into();
+            }
             _ => {}
         }
         Ok(app)
@@ -791,7 +797,7 @@ impl App {
 /// and leading dots become `_`, so Yosys names like `$paramod\foo/bar` stay
 /// inside the export directory. Windows device names (`CON`, `aux.v`,
 /// `COM1`) get a leading `_`, as Windows opens the device for them.
-fn file_stem(title: &str) -> String {
+pub(in crate::tui) fn file_stem(title: &str) -> String {
     let mut leading = true;
     let stem: String = title
         .chars()

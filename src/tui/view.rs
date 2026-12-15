@@ -337,14 +337,25 @@ impl App {
     /// the Inspector has focus.
     fn render_info(&mut self, frame: &mut Frame, mut info: Rect) {
         let reading = self.focus == Focus::Inspector;
-        if !reading && let Some(s) = self.pnr.as_ref().filter(|_| self.pnr_shown()) {
+        let card = self.lab_card_rows(info.width.saturating_sub(2));
+        // In the lab the HUD shrinks to its stats and a sparkline row so the
+        // whole lesson card stays below it, and gives way below that.
+        let hud_h = if self.lab_guide.is_some() {
+            let avail = info.height.saturating_sub(card + 2);
+            if avail >= 9 { HUD_HEIGHT.min(avail) } else { 0 }
+        } else {
+            HUD_HEIGHT
+        };
+        if !reading
+            && hud_h > 0
+            && let Some(s) = self.pnr.as_ref().filter(|_| self.pnr_shown())
+        {
             let [hud, rest] =
-                Layout::vertical([Constraint::Length(HUD_HEIGHT), Constraint::Min(0)]).areas(info);
+                Layout::vertical([Constraint::Length(hud_h), Constraint::Min(0)]).areas(info);
             render_hud(frame, hud, s);
             info = rest;
         }
         // In the lab the minimap only shows below the whole lesson card.
-        let card = self.lab_card_rows(info.width.saturating_sub(2));
         let room = MINIMAP_MIN_COLUMN.max(MINIMAP_HEIGHT + card + 2);
         if !reading && self.minimap && info.height >= room {
             let [rest, map] =

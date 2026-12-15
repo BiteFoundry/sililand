@@ -37,7 +37,7 @@ impl H {
     fn picked(id: u8, w: u16, h: u16) -> Self {
         let mut h = Self::lesson(1, w, h);
         h.press('M');
-        h.press(char::from(b'0' + id));
+        h.press(if id == 10 { '0' } else { char::from(b'0' + id) });
         assert_eq!(h.app.lab_guide.unwrap().id, id);
         h
     }
@@ -257,7 +257,7 @@ fn command_palette_input_fuzzy_dispatch_and_scroll() {
         ("sixel", "Cycle Render Surface", "[HalfBlock]"),
         ("die", "Toggle Optical Die / CAD", "[Auto]"),
         ("drc", "Toggle DRC Overlay", "[ON]"),
-        ("lesson", "Switch Lab Lesson…", "[Lab 5/8]"),
+        ("lesson", "Switch Lab Lesson…", "[Lab 5/10]"),
         ("d", "Measure Distance (Ruler)", "[OFF]"),
         ("D", "Toggle Optical Die / CAD", "[Auto]"),
         ("SANDBOX", "Toggle Live Logic Sandbox", "[n/a]"),
@@ -510,7 +510,7 @@ fn assert_all_checked(h: &mut H) {
     let n = g.missions().len();
     assert_eq!(h.done().count_ones() as usize, n, "lesson {}", g.id);
     assert!(
-        screen.contains(&format!("Lab {}/8 [{n}/{n}]", g.id)),
+        screen.contains(&format!("Lab {}/10 [{n}/{n}]", g.id)),
         "{screen}"
     );
     for m in g.missions() {
@@ -673,6 +673,49 @@ fn lab_missions_reactive_real_actions_and_80x24_fit() {
         ],
     );
     assert_all_checked(&mut h);
+
+    // 9: `u` at the top goes nowhere; a search closed unused still counts.
+    let mut h = H::lesson(9, 120, 40);
+    h.press('u');
+    assert_eq!(h.done(), 0);
+    steps(
+        &mut h,
+        &[
+            (&|h| h.select("u_core"), 0b0000),
+            (&|h| _ = h.key(KeyCode::Enter), 0b0001),
+            (&|h| _ = h.press('u'), 0b0011),
+            (&|h| _ = h.press('/'), 0b0111),
+            (&|h| _ = h.key(KeyCode::Esc), 0b0111),
+            (&|h| _ = h.press('B'), 0b1111),
+        ],
+    );
+    assert_all_checked(&mut h);
+
+    // 10: the run played to its last frame, where `.` shows nothing new;
+    // Space replays it from the first, then `.` steps.
+    let mut h = H::lesson(10, 120, 40);
+    h.app.wait_pnr();
+    while h.app.needs_tick() {
+        h.app.tick();
+    }
+    steps(
+        &mut h,
+        &[
+            (&|h| _ = h.press('.'), 0b0000),
+            (&|h| _ = h.press(' '), 0b0001),
+            (&|h| _ = h.press('.'), 0b0011),
+            (&|h| _ = h.press('t'), 0b0111),
+            (&|h| _ = h.press('v'), 0b1111),
+        ],
+    );
+    assert_eq!(h.app.pnr_cursor(), Some(1));
+    assert_all_checked(&mut h);
+    // Space on the first frame pauses the run, and counts too.
+    let mut h = H::lesson(10, 120, 40);
+    assert!(h.app.pnr().unwrap().playing);
+    h.press(' ');
+    assert!(!h.app.pnr().unwrap().playing);
+    assert_eq!(h.done(), 0b0001);
 }
 
 #[test]

@@ -123,7 +123,8 @@ impl App {
                         *cursor = (*cursor + 1).min(crate::lab::LAB_LESSONS.len() - 1);
                         return true;
                     }
-                    KeyCode::Char(c @ '1'..='8') => (c as u8) - b'0',
+                    KeyCode::Char(c @ '1'..='9') => (c as u8) - b'0',
+                    KeyCode::Char('0') => 10,
                     KeyCode::Enter => (*cursor as u8) + 1,
                     KeyCode::Esc | KeyCode::Char('M' | 'q') => {
                         self.modal = None;
@@ -352,6 +353,7 @@ impl App {
     fn open_search(&mut self) {
         let search = Search::new(self.search_entries(), self.layout.overview_gen);
         self.modal = Some(Modal::Search(search));
+        self.mark_mission(MissionGoal::OpenSearch);
     }
 
     /// `c`: Compare's Split centres the other pane on what the selection
@@ -651,6 +653,8 @@ impl App {
     fn toggle_layer(&mut self, index: usize) {
         let right = self.right_active();
         let mut resync = false;
+        // Key `3` or `t`: P&R's third layer is its congestion heatmap.
+        let pnr_heatmap = self.pane_view(right) == ViewMode::Pnr && index == 2;
         let id = self.pane(right).scene.layers.get(index).map(|l| l.id);
         let layers = match self.pane_view(right) {
             ViewMode::Layout => return self.edit_phys_layer(index, |l| l.visible = !l.visible),
@@ -676,6 +680,9 @@ impl App {
         };
         if let Some(visible) = layers.get_mut(index) {
             *visible = !*visible;
+            if pnr_heatmap {
+                self.mark_mission(MissionGoal::PnrHeatmap);
+            }
         }
         let panes = if self.schematic_shown(true) {
             vec![false, true]

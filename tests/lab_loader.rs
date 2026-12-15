@@ -1,22 +1,25 @@
-//! Track L3-A: the 8 built-in lab lessons load purely in memory and match the
+//! Track L3-A: the 10 built-in lab lessons load purely in memory and match the
 //! same fixtures loaded from disk, plus the in-memory Verilog edge cases.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sililand::ir::{Design, DesignRef, HierarchyPath, ModuleId, SourceSpan};
 use sililand::lab::{
-    LAB_LESSONS, LessonPayload, LoadedLesson, find_lesson, format_lesson_list, load_lesson,
+    LAB_LESSONS, LessonPayload, LoadedLesson, find_lesson, format_lesson_list, lesson_sim_metadata,
+    load_lesson,
 };
 use sililand::phys::{
     CrossProbeMap, DrcReport, PdkStack, PhysRef, PhysicalLayout, SpefSummary, load_def_with_stack,
     load_drc, load_lef, load_oasis_with_stack, load_spef,
 };
 use sililand::schematic::CompareMap;
+use sililand::sim::SimMetadata;
 use sililand::sta::StaBundle;
 use sililand::tui::{LoadConfig, ViewerOptions};
 use sililand::vcd::{VcdData, VcdDesignLink, load_vcd};
-use sililand::verilog::parse_verilog_str;
+use sililand::verilog::{parse_verilog_str, parse_verilog_strs, parse_verilog_strs_with_sim_meta};
 use smol_str::SmolStr;
 
 fn fixture(rel: &str) -> PathBuf {
@@ -249,22 +252,25 @@ fn find_lesson_takes_numbers_and_slugs() {
     assert_eq!(find_lesson("7").unwrap().guide.slug, "sandbox");
     assert_eq!(find_lesson(" XSEC ").unwrap().guide.id, 8);
 
-    for bad in ["0", "9", "", "rtl", "lesson 1", "-1", "256"] {
+    assert_eq!(find_lesson("9").unwrap().guide.slug, "rv32i");
+    assert_eq!(find_lesson(" PnR ").unwrap().guide.id, 10);
+
+    for bad in ["0", "11", "", "rtl", "lesson 1", "-1", "256"] {
         let err = format!("{:#}", find_lesson(bad).unwrap_err());
         for slug in [
-            "rtl-sim", "compare", "sta", "rc", "tapeout", "full", "sandbox", "xsec",
+            "rtl-sim", "compare", "sta", "rc", "tapeout", "full", "sandbox", "xsec", "rv32i", "pnr",
         ] {
             assert!(err.contains(slug), "{bad:?}: {err}");
         }
-        assert!(err.contains("1-8"), "{bad:?}: {err}");
+        assert!(err.contains("1-10"), "{bad:?}: {err}");
         assert!(err.contains("sililand lab --list"), "{bad:?}: {err}");
         assert!(!err.contains('\n'), "{bad:?}: {err}");
     }
 }
 
 #[test]
-fn load_lesson_rejects_ids_outside_1_to_8() {
-    for id in [0, 9, u8::MAX] {
+fn load_lesson_rejects_ids_outside_1_to_10() {
+    for id in [0, 11, u8::MAX] {
         let Err(err) = load_lesson(id) else {
             panic!("lesson {id} loaded");
         };
@@ -273,7 +279,7 @@ fn load_lesson_rejects_ids_outside_1_to_8() {
             err.contains(&format!("invalid lab lesson id {id}")),
             "{err}"
         );
-        assert!(err.contains("1..=8"), "{err}");
+        assert!(err.contains("1..=10"), "{err}");
     }
 }
 
@@ -295,6 +301,8 @@ fn lesson_list_names_every_lesson_and_how_to_run_one() {
         "sililand lab full ",
         "sililand lab sandbox ",
         "sililand lab xsec ",
+        "sililand lab rv32i ",
+        "sililand lab pnr ",
     ] {
         assert!(list.contains(run), "{run:?} missing:\n{list}");
     }
@@ -475,6 +483,96 @@ fn lesson_8_xsec_is_the_bare_def_with_spef_and_drc() {
     assert_eq!(options.spef.unwrap(), disk_spef());
     assert_eq!(options.drc.unwrap(), disk_drc());
     assert!(LAB_LESSONS[7].prefers_color_surface);
+}
+
+#[test]
+fn lesson_9_rv32i_is_the_four_file_directory_load() {
+    let (rtl, options) = schematic(lesson(9));
+    assert_eq!(present(&options), [false; 6]);
+    assert!(!LAB_LESSONS[8].prefers_color_surface);
+    let dir = fixture("verilog/04_rv32i_mini");
+    let disk = LoadConfig {
+        paths: vec![dir.clone()],
+        ..LoadConfig::default()
+    }
+    .load()
+    .unwrap();
+    assert_eq!(rtl, virtual_spans(disk));
+    let top = rtl.primary_top().unwrap();
+    assert_eq!(rtl.module(top).name, "rv32i_top");
+    let leaves = rtl.modules.iter().filter(|m| m.kind.is_leaf()).count();
+    assert_eq!((rtl.modules.len() - leaves, leaves), (11, 2));
+
+    // Every module's span names its own file and the line it starts on.
+    for m in rtl.modules.iter().filter(|m| !m.kind.is_leaf()) {
+        let span = m.source_span.as_ref().unwrap();
+        let text = std::fs::read_to_string(dir.join(&*span.file)).unwrap();
+        let line = text.lines().nth(span.line - 1).unwrap();
+        assert!(line.starts_with(&format!("module {}", m.name)), "{span:?}");
+    }
+
+    // The sandbox refuses the two clocked modules by name.
+    let behavioral = lesson_sim_metadata(9).behavioral_modules;
+    assert_eq!(
+        behavioral,
+        HashSet::from(["pc_reg".into(), "rv_regfile".into()])
+    );
+}
+
+#[test]
+fn lesson_10_pnr_is_the_bare_gate_netlist_with_its_flip_flops() {
+    let (gate, options) = schematic(lesson(10));
+    assert_eq!(present(&options), [false; 6]);
+    assert_eq!(gate, disk_gate());
+    assert!(LAB_LESSONS[9].prefers_color_surface);
+    assert!(!lesson_sim_metadata(10).seq_cells.is_empty());
+}
+
+#[test]
+fn parse_verilog_strs_carries_macros_and_keeps_earlier_files() {
+    // A macro of the first source names the second's module.
+    let files = [
+        ("defs.vh", "`define LEAF leaf\n"),
+        (
+            "leaf.v",
+            "module `LEAF(input a, output y);\n  assign y = a;\nendmodule\n",
+        ),
+    ];
+    let design = parse_verilog_strs(&files, None).unwrap();
+    let names: Vec<&str> = design.modules.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["leaf"]);
+
+    // The second source falls back to sv-parser after its first module; the
+    // first source's module stays, and each module names its own file.
+    let a = "module a(input x, output y);\n  assign y = x;\nendmodule\n";
+    let b = "module b1(input x, output y);\n  assign y = x;\nendmodule\nmodule b2(input clk, input d, output reg q);\n  always @(posedge clk) q <= d;\nendmodule\n";
+    let mut meta = SimMetadata::default();
+    let design =
+        parse_verilog_strs_with_sim_meta(&[("a.v", a), ("b.v", b)], None, &mut meta).unwrap();
+    let spans: Vec<(&str, &Path, usize)> = (design.modules.iter())
+        .map(|m| {
+            let s = m.source_span.as_ref().unwrap();
+            (m.name.as_str(), &*s.file, s.line)
+        })
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            ("a", Path::new("a.v"), 1),
+            ("b1", Path::new("b.v"), 1),
+            ("b2", Path::new("b.v"), 4)
+        ]
+    );
+    assert_eq!(meta.behavioral_modules, HashSet::from(["b2".into()]));
+
+    // No source, and a broken one after a good one, are errors naming it.
+    let err = format!("{:#}", parse_verilog_strs(&[], None).unwrap_err());
+    assert!(err.contains("no Verilog modules"), "{err}");
+    let broken = "module broken(input a\n  wire ;\nendmodule\n";
+    let err = parse_verilog_strs(&[("a.v", a), ("broken.v", broken)], None).unwrap_err();
+    let err = format!("{err:#}");
+    assert!(err.starts_with("broken.v:"), "{err}");
+    assert!(err.contains("syntax error"), "{err}");
 }
 
 #[test]
