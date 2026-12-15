@@ -438,6 +438,68 @@ fn lab_7_and_8_initial_state_and_direct_vs_picker() {
     }
 }
 
+/// The dock's layer names of the last frame, top first: the 5 columns left
+/// of its stack, not the Inspector's `M1-Via-M2-Via2-M3`.
+fn dock_axis(h: &H) -> Vec<String> {
+    let plot = h.app.cross_section().unwrap().plot_area;
+    let buf = h.term.backend().buffer();
+    (plot.y..plot.bottom())
+        .map(|y| {
+            let name: String = (plot.x - 6..plot.x - 1)
+                .map(|x| buf[(x, y)].symbol())
+                .collect();
+            name.trim_end().to_string()
+        })
+        .collect()
+}
+
+fn scroll_row(h: &H) -> usize {
+    h.app.cross_section().unwrap().scroll_row
+}
+
+#[test]
+fn lab8_dock_opens_on_the_cursor_layers_at_80x24() {
+    let (centered, paged) = (
+        ["V3", "M3", "V2", "M2", "VIA"],
+        ["M3", "V2", "M2", "VIA", "M1"],
+    );
+    let mut picked = H::picked(8, 80, 24);
+    picked.rows();
+    for (how, mut h) in [("lab 8", H::lesson(8, 80, 24)), ("M 8", picked)] {
+        // met2, via2 and met3 under the cursor, on its first frame.
+        assert_eq!(
+            (scroll_row(&h), dock_axis(&h)),
+            (4, centered.map(String::from).to_vec()),
+            "{how}"
+        );
+        assert_eq!(h.app.focus, Focus::CrossSection, "{how}");
+        // Once: PgDn stays where it went.
+        h.key(KeyCode::PageDown);
+        for _ in 0..2 {
+            h.rows();
+            assert_eq!(
+                (scroll_row(&h), dock_axis(&h)),
+                (3, paged.map(String::from).to_vec()),
+                "{how}"
+            );
+        }
+    }
+
+    // No room on the first frame: the first dock drawn scrolls instead.
+    let mut h = H::lesson(8, 0, 0);
+    h.resize(80, 24);
+    h.rows();
+    assert_eq!(
+        (scroll_row(&h), dock_axis(&h)),
+        (4, centered.map(String::from).to_vec())
+    );
+    // The hidden dock gave focus back to the canvas.
+    h.focus(Focus::CrossSection);
+    h.key(KeyCode::PageDown);
+    h.rows();
+    assert_eq!(scroll_row(&h), 3);
+}
+
 /// The lesson's card on 80 x 24, every mission checked, `M` above the
 /// Inspector's bottom.
 fn assert_all_checked(h: &mut H) {

@@ -1,10 +1,12 @@
 //! Structural Verilog without sv-parser: gate-level netlists that declare
-//! their ports, nets and parameters before any connection, the shape that
-//! synthesis and place-and-route tools write. The file streams through in
+//! their ports, nets and parameters before any connection, or plain nets
+//! between connections that use them later, the shapes that synthesis and
+//! place-and-route tools write. The file streams through in
 //! 64 KiB chunks. Anything outside that subset returns
 //! [`FastOutcome::Fallback`] and the caller hands the file to sv-parser, so
 //! both paths build the same modules and report the same errors.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -32,16 +34,21 @@ pub(super) enum FastOutcome {
 
 pub(super) fn try_parse_file(path: &Path, modules: &mut Vec<Module>) -> FastOutcome {
     match File::open(path) {
-        Ok(file) => parse(BufReader::with_capacity(CHUNK, file), path, modules),
+        Ok(file) => try_parse_reader(BufReader::with_capacity(CHUNK, file), path, modules),
         Err(_) => FastOutcome::Fallback,
     }
 }
 
 pub(super) fn try_parse_str(src: &str, path: &Path, modules: &mut Vec<Module>) -> FastOutcome {
-    parse(src.as_bytes(), path, modules)
+    try_parse_reader(src.as_bytes(), path, modules)
 }
 
-fn parse(src: impl BufRead, path: &Path, modules: &mut Vec<Module>) -> FastOutcome {
+/// The modules of `src`, read from `path`, as [`try_parse_file`] gives them.
+pub(super) fn try_parse_reader(
+    src: impl BufRead,
+    path: &Path,
+    modules: &mut Vec<Module>,
+) -> FastOutcome {
     let mut parser = Parser {
         lex: Lexer::new(src),
         tok: Token::default(),
@@ -378,6 +385,9 @@ const UNARY: &[&str] = &["+", "-", "!", "~", "&", "~&", "|", "~|", "^", "~^", "^
 const GATES: &[&str] = &["and", "nand", "or", "nor", "xor", "xnor", "buf", "not"];
 /// Declaration keywords besides port directions and net types.
 const DECLARATIONS: &[&str] = &["reg", "logic", "parameter", "localparam"];
+/// What may be declared after a connection: no port, parameter or
+/// `wand`/`wor`/`uwire`/`tri*` net, though [`net_type`] takes those too.
+const LATE_DECLARATIONS: &[&str] = &["wire", "tri", "supply0", "supply1", "reg", "logic"];
 
 /// IEEE 1800-2017 keywords, sorted: sv-parser's default list.
 const KEYWORDS: &str = "accept_on alias always always_comb always_ff always_latch and assert assign assume \
@@ -431,7 +441,18 @@ struct Parser<R> {
     file: Arc<Path>,
 }
 
-type Builder = ModuleBuilder<()>;
+/// A module's resolutions so far, which a net declared after them must not
+/// contradict: sv-parser declares every net before it connects any.
+#[derive(Default)]
+struct Refs {
+    /// A connection made an implicit net, so a later net would come before
+    /// it in sv-parser's `NetId` order.
+    created_implicit: bool,
+    /// Names read without making a net before any declaration of them.
+    unresolved_refs: HashSet<SmolStr>,
+}
+
+type Builder = ModuleBuilder<Refs>;
 
 impl<R: BufRead> Parser<R> {
     fn bump(&mut self) -> Token {
@@ -551,7 +572,8 @@ impl<R: BufRead> Parser<R> {
         let span = self.span();
         self.bump();
         let name = self.name()?;
-        let mut m = Builder::new((), ModuleId(modules.len() as u32), name, Some(span));
+        let id = ModuleId(modules.len() as u32);
+        let mut m = Builder::new(Refs::default(), id, name, Some(span));
         // `module m(a, b);` is ANSI unless the body declares ports.
         let mut bare = None;
         if self.eat("(") {
@@ -594,12 +616,13 @@ impl<R: BufRead> Parser<R> {
                 Kind::Keyword
                     if port || net_type(&word).is_some() || DECLARATIONS.contains(&&*word) =>
                 {
-                    // All declarations come first, so names resolve as after
-                    // sv-parser's declaration pass. ANSI modules declare no ports.
-                    if seen_connection || (port && order.is_none()) {
+                    // Names resolve as after sv-parser's declaration pass: a
+                    // net declared after a connection must not come before an
+                    // implicit one. ANSI modules declare no ports.
+                    if (port && order.is_none()) || (seen_connection && m.tree.created_implicit) {
                         return None;
                     }
-                    seen_connection = self.declaration(&mut m)?;
+                    seen_connection |= self.declaration(&mut m, seen_connection)?;
                 }
                 Kind::Keyword if word == "assign" => {
                     seen_connection = true;
@@ -686,10 +709,14 @@ impl<R: BufRead> Parser<R> {
     }
 
     /// A port, net, variable or parameter declaration. Returns whether it
-    /// connects nets too, as `wire w = a & b;` does.
-    fn declaration(&mut self, m: &mut Builder) -> Option<bool> {
+    /// connects nets too, as `wire w = a & b;` does. One `late`, after a
+    /// connection, is only new [`LATE_DECLARATIONS`] that nothing read yet.
+    fn declaration(&mut self, m: &mut Builder, late: bool) -> Option<bool> {
         let dir = self.direction();
         let word = self.bump().text;
+        if late && !LATE_DECLARATIONS.contains(&&*word) {
+            return None;
+        }
         if word == "parameter" || word == "localparam" {
             loop {
                 let name = self.name()?;
@@ -714,6 +741,10 @@ impl<R: BufRead> Parser<R> {
         };
         loop {
             let name = self.name()?;
+            let known = |n| m.net_ids.contains_key(n) || m.tree.unresolved_refs.contains(n);
+            if late && (self.sym("=") || known(&name)) {
+                return None;
+            }
             if let Some(dir) = dir {
                 m.add_port(name, dir, range.clone(), kind);
             } else {
@@ -743,7 +774,7 @@ impl<R: BufRead> Parser<R> {
             }
             self.expect("=")?;
             let rhs = self.expr_only()?;
-            let lhs_nets = m.nets_named(lhs.names, true);
+            let lhs_nets = nets(m, lhs.names, true);
             assign(m, unescape(lhs.text.into()), lhs_nets, rhs);
             if !self.eat(",") {
                 return self.expect(";");
@@ -825,7 +856,7 @@ impl<R: BufRead> Parser<R> {
                     } else {
                         // `.clk` is `.clk(clk)` without an implicit net.
                         PortConn {
-                            net_ids: m.nets_named([port.clone()], false),
+                            net_ids: nets(m, vec![port.clone()], false),
                             expr: port.clone(),
                             port_name: Some(port),
                             port_index,
@@ -991,8 +1022,21 @@ impl<R: BufRead> Parser<R> {
     }
 }
 
+/// [`ModuleBuilder::nets_named`], noting in [`Refs`] what it found.
+fn nets(m: &mut Builder, names: Vec<SmolStr>, implicit: bool) -> Vec<NetId> {
+    let count = m.module.nets.len();
+    if !implicit {
+        let unresolved =
+            (names.iter()).filter(|n| !m.net_ids.contains_key(*n) && !m.consts.contains(*n));
+        m.tree.unresolved_refs.extend(unresolved.cloned());
+    }
+    let ids = m.nets_named(names, implicit);
+    m.tree.created_implicit |= m.module.nets.len() > count;
+    ids
+}
+
 fn assign(m: &mut Builder, lhs_expr: SmolStr, lhs_nets: Vec<NetId>, rhs: Expr) {
-    let rhs_nets = m.nets_named(rhs.names, false);
+    let rhs_nets = nets(m, rhs.names, false);
     m.module.assigns.push(AssignEdge {
         lhs_nets,
         rhs_nets,
@@ -1005,7 +1049,7 @@ fn port_conn(m: &mut Builder, port_name: Option<SmolStr>, port_index: usize, e: 
     PortConn {
         port_name,
         port_index,
-        net_ids: m.nets_named(e.names, true),
+        net_ids: nets(m, e.names, true),
         expr: unescape(e.text.into()),
     }
 }
@@ -1236,9 +1280,71 @@ mod tests {
             "module r; and (y, a, b); parameter P = 1; endmodule",
             "module s(input a); input b; endmodule",
             "module u(a, b); wire w; input a; endmodule",
+            // A net after an implicit one, even of another name, or after a
+            // read of its name; a second declaration, an initializer, a port,
+            // a parameter or another net type after a connection.
+            "module m; X u(.A(b)); wire a; endmodule",
+            "module m; assign y = 1'b0; wire a; endmodule",
+            "module m; buf (y, 1'b0); wire a; endmodule",
+            "module m; wire w = b; wire b; endmodule",
+            "module m; X u(.clk); wire clk; endmodule",
+            "module m; wire a; X u(a); wire a; endmodule",
+            "module m(input a); wire y; assign y = b; wire c, b; endmodule",
+            "module m(input a); X u(a); wire w = a; endmodule",
+            "module m(input a); X u(a); input b; endmodule",
+            "module m(input a); X u(a); localparam P = 1; endmodule",
+            "module m(input a); X u(a); wand w; endmodule",
+            "module m(input a); X u(a); tri0 w; endmodule",
         ] {
             falls_back(src);
         }
+    }
+
+    /// `tests/sim_sandbox.rs`'s flat netlist: each row declares its nets,
+    /// then connects them and the rows before.
+    fn interleaved_netlist(rows: usize) -> String {
+        let mut s =
+            String::from("module flat(input clk, input rn, input [7:0] a, output [7:0] y);\n");
+        for i in 0..rows {
+            let prev = if i == 0 {
+                "a[0]".into()
+            } else {
+                format!("q{}", i - 1)
+            };
+            let (b, c) = (i % 8, (i + 3) % 8);
+            let _ = writeln!(
+                s,
+                "  wire n{i}, x{i}, o{i}, d{i}, q{i};\n  NAND2_X1 un{i} (.A({prev}), .B(a[{b}]), .Y(n{i}));\n  \
+                 XOR2_X1 ux{i} (.A(n{i}), .B(q{i}), .Y(x{i}));\n  \
+                 OAI21_X1 uo{i} (.A1(x{i}), .A2(n{i}), .B(a[{c}]), .Y(o{i}));\n  \
+                 INV_X1 ui{i} (.A(o{i}), .Y(d{i}));\n  DFFR_X1 uf{i} (.CK(clk), .D(d{i}), .RN(rn), .Q(q{i}));"
+            );
+        }
+        s + "  assign y = {q7, q6, q5, q4, q3, q2, q1, q0};\nendmodule\n"
+    }
+
+    #[test]
+    fn nets_declared_between_connections_skip_sv_parser() {
+        for src in [
+            "module m(input a, output y); wire n; X u(.A(a), .Y(n)); tri t; reg r; logic [1:0] l; \
+             supply0 g; supply1 v; X w(.A(n), .B(t), .C(r), .D(l)); wire k; and (k, n, g); \
+             assign y = k; wire z; endmodule",
+            "module m(a, y); input a; output y; X u(a, y); wire w; X v(.A(w), .clk); endmodule",
+            "module m(input a); wire w = a; wire b; assign b = w; endmodule",
+            "module m(input a); wire y; assign y = missing; wire b; X u(.A(a), .B(missing)); endmodule",
+        ] {
+            parsed_alike(src);
+        }
+        let design = parsed_alike(&interleaved_netlist(100));
+        assert_eq!(design.modules[0].instances.len(), 500);
+        let paths = temp_files(
+            "interleaved",
+            &[("flat.v", interleaved_netlist(1_000).as_bytes())],
+        );
+        let (design, runs) = files_alike(&paths, None);
+        remove(&paths);
+        assert_eq!(runs, 0);
+        assert_eq!(design.modules[0].nets.len(), 5_004);
     }
 
     #[test]
@@ -1375,6 +1481,7 @@ mod tests {
             "module k(input a); assign y = -a ^~ ~&a | 'z & 4'b10_1z ? (a) : {2{a}}; Z z(.A(a), .B(), .C); endmodule",
             "module q(input a, b); wire [7:0] v = 8'shF_F; not (x, y, a); assign v[3] = a, {x, y} = {a, b}; endmodule",
             "module r(a);\r\n\tinout a;\r\n\ttri a;\r\n\t// c\r\n\tX u (a, , a);\r\nendmodule\r\nmodule z; endmodule",
+            "module i(input a); wire n; X u(.A(a), .Y(n)); wire [1:0] m2; and (m2[0], n, a); reg r; endmodule",
             "module alu_top ( clk, instr, zero_flag );\n  input [31:0] instr;\n  input clk;\n  output zero_flag;\n  wire   \\u_rf/regs[0][0] , \\u_rf/rd_n ;\n  tri    alu_zero;\n  supply1 VDD;\n  BUF_X1 \\u_dec/U0  ( .A(instr[28]), .Y(alu_op[0]) );\n  DFFR_X1 \\u_rf/U_REG_0  ( .CK(clk), .D(\\u_rf/n0 ), .RN(1'b1), .Q(\\u_rf/regs[0][0] ), .VDD(VDD) );\n  assign zero_flag = alu_zero;\nendmodule\n",
         ];
         let pieces = [
