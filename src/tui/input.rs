@@ -336,8 +336,9 @@ impl App {
 
     /// Changes a physical layer where every re-query reads it. Visibility
     /// changes what the query and the minimap's overview hold, so the
-    /// overview is rebuilt and the next [`App::requery`] runs again; opacity
-    /// only tints the layout pane's scene, so it is changed there in place.
+    /// overview is dropped, to be built again when the minimap shows it, and
+    /// the next [`App::requery`] runs again; opacity only tints the layout
+    /// pane's scene, so it is changed there in place.
     pub(super) fn edit_phys_layer(&mut self, index: usize, edit: impl FnOnce(&mut Layer)) {
         if let Some(phys) = &mut self.layout.phys
             && let Some(layer) = phys.layers.get_mut(index)
@@ -345,7 +346,7 @@ impl App {
             let visible = layer.visible;
             edit(layer);
             if layer.visible != visible {
-                self.layout.overview = Some(phys.overview_scene());
+                self.layout.overview = None;
                 self.layout.overview_gen = self.fresh_gen();
             } else {
                 // The layout pane's scene holds a copy of the physical layers.

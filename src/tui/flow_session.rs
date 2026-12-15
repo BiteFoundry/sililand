@@ -18,6 +18,7 @@ use crate::phys::{
     LefLibrary, PdkPreset, PdkStack, PhysicalLayout, SharedLog,
 };
 use crate::render::{HalfBlockSurface, RenderSurface, TerminalCaps};
+use crate::scene::Scene;
 
 /// How often a running flow's log and stages are taken in.
 pub(super) const FLOW_TICK_MS: u64 = 100;
@@ -365,7 +366,7 @@ impl App {
             .design
             .as_ref()
             .map(|d| CrossProbeMap::build(d, self.top, &layout));
-        self.layout.overview = Some(layout.overview_scene());
+        self.layout.overview = None;
         self.layout.overview_gen = self.fresh_gen();
         self.layout.phys_levels = ref_levels(&layout);
         self.layout.max_depth = self
@@ -373,8 +374,13 @@ impl App {
             .max_depth
             .filter(|&d| d < self.layout.phys_levels);
         let old = self.layout.phys.replace(layout);
-        if old.is_none() && self.layout_shown() {
-            self.fit_pane(self.view_mode == ViewMode::Split);
+        if self.layout_shown() {
+            // The old layout's scene buffers fit it, not this one.
+            let right = self.view_mode == ViewMode::Split;
+            self.pane_mut(right).scene = Scene::empty();
+            if old.is_none() {
+                self.fit_pane(right);
+            }
         }
         self.requery();
         old

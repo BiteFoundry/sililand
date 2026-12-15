@@ -29,6 +29,10 @@ const VIA_MARKER: f64 = 0.72;
 const OVERVIEW_CELLS: f64 = 64.0;
 /// Fill alpha of physical shapes, so stacked layers stay readable.
 const FILL_ALPHA: u8 = 96;
+/// Most shapes and boxes the minimap overview keeps (about 1 MiB of items).
+const OVERVIEW_ITEM_BUDGET: usize = 16_384;
+/// Most unselectable shapes a viewer query keeps (about 4 MiB of items).
+pub(crate) const VIEWPORT_ITEM_BUDGET: usize = 65_536;
 
 impl PhysicalLayout {
     /// Shapes under `view_world` at `zoom` screen cells per μm, with
@@ -55,10 +59,41 @@ impl PhysicalLayout {
         xprobe: Option<&CrossProbeMap>,
         scene: &mut Scene,
     ) {
+        self.query_into(view_world, zoom, max_depth, xprobe, None, scene);
+    }
+
+    /// [`PhysicalLayout::query_viewport_into`] keeping at most `max_items`
+    /// of the Rect, Polygon and Via shapes nothing selects (no `ref_id`, no
+    /// placing component): up to that many it emits exactly what the
+    /// unbudgeted query does. Selectable shapes, labels and collapsed
+    /// instances always stay.
+    pub(crate) fn query_viewport_budgeted_into(
+        &self,
+        view_world: Aabb,
+        zoom: f64,
+        max_depth: Option<usize>,
+        xprobe: Option<&CrossProbeMap>,
+        max_items: usize,
+        scene: &mut Scene,
+    ) {
+        let budget = Budget::new(max_items, false, &self.layers);
+        self.query_into(view_world, zoom, max_depth, xprobe, Some(budget), scene);
+    }
+
+    /// The viewport query; past `budget` candidates a second walk keeps an
+    /// even share of each layer's. Returns whether it did.
+    fn query_into(
+        &self,
+        view_world: Aabb,
+        zoom: f64,
+        max_depth: Option<usize>,
+        xprobe: Option<&CrossProbeMap>,
+        budget: Option<Budget>,
+        scene: &mut Scene,
+    ) -> bool {
         scene.module_id = ModuleId(0);
         scene.title.clone_from(&self.title);
         scene.layers.clone_from(&self.layers);
-        scene.items.clear();
         scene.bounds = self.bounds;
         scene.isotropic_svg = true;
         // A depth limit hides the cells below it; the whole-die map would show them.
@@ -67,19 +102,40 @@ impl PhysicalLayout {
         } else {
             None
         };
-        let mut walk = Walk::new(self, &self.layers, xprobe, &mut scene.items);
-        walk.view = Some(world_aabb_to_chip(view_world));
-        walk.zoom = Some(zoom);
-        walk.max_depth = max_depth;
-        walk.cell(self.top_cell, Affine2d::IDENTITY, 0, None);
+        let walk = |items: &mut Vec<SceneItem>, budget: Option<Budget>| -> Option<Budget> {
+            items.clear();
+            let mut walk = Walk::new(self, &self.layers, xprobe, items);
+            walk.view = Some(world_aabb_to_chip(view_world));
+            walk.zoom = Some(zoom);
+            walk.max_depth = max_depth;
+            walk.budget = budget;
+            walk.cell(self.top_cell, Affine2d::IDENTITY, 0, None);
+            walk.budget
+        };
+        // The first walk emits everything while it counts; only an overflow
+        // walks again, from a fresh state, with the counts it found.
+        match walk(&mut scene.items, budget) {
+            Some(counted) if counted.total > counted.max => {
+                walk(&mut scene.items, Some(counted.sampling()));
+                true
+            }
+            _ => false,
+        }
     }
 
-    /// Whole chip at minimap detail: one level of hierarchy, small shapes dropped.
+    /// Whole chip at minimap detail: one level of hierarchy, small shapes
+    /// dropped, and at most `OVERVIEW_ITEM_BUDGET` shapes and boxes besides labels.
     pub fn overview_scene(&self) -> Scene {
         let span = self.bounds.width().max(self.bounds.height());
         // A single point has no extent to fit; any finite zoom shows it.
         let zoom = OVERVIEW_CELLS / if span > 0.0 { span } else { 1.0 };
-        self.query_viewport(self.bounds, zoom, Some(1), None)
+        let mut scene = Scene::empty();
+        let budget = Budget::new(OVERVIEW_ITEM_BUDGET, true, &self.layers);
+        if self.query_into(self.bounds, zoom, Some(1), None, Some(budget), &mut scene) {
+            // Kept until the layout or a layer changes; the overflow walk grew it.
+            scene.items.shrink_to_fit();
+        }
+        scene
     }
 
     /// Every shape of the top cell on the requested layers (all when `None`),
@@ -158,6 +214,80 @@ struct Walk<'a> {
     draws_cache: Vec<Option<bool>>,
     /// DEF ports already named: a port on several layers is named once.
     named_ports: HashSet<u32>,
+    budget: Option<Budget>,
+}
+
+/// A cap on the shapes one query emits. The first walk counts each layer's
+/// candidates; past `max`, a second walk keeps `quotas[slot]` of them,
+/// spread evenly over the order the walk meets them in.
+struct Budget {
+    max: usize,
+    /// Every Rect, Polygon, Via and collapsed box is a candidate (the
+    /// overview), or only the shapes nothing selects (the viewer).
+    all: bool,
+    /// Candidates per `LayerId::index()`; the last slot counts collapsed boxes.
+    hits: Vec<usize>,
+    total: usize,
+    /// Second walk: what each slot keeps, and how many of its hits came so far.
+    sample: Option<(Vec<usize>, Vec<usize>)>,
+}
+
+impl Budget {
+    fn new(max: usize, all: bool, layers: &[Layer]) -> Self {
+        let slots = layers.iter().map(|l| l.id.index() + 1).max().unwrap_or(0) + 1;
+        Self {
+            max,
+            all,
+            hits: vec![0; slots],
+            total: 0,
+            sample: None,
+        }
+    }
+
+    /// The second walk's budget: each slot with a hit keeps one (while there
+    /// is room for one each), the rest is shared in proportion to the hits
+    /// beyond that.
+    fn sampling(mut self) -> Self {
+        let slots = self.hits.iter().filter(|&&h| h > 0).count();
+        let quotas = if slots > self.max {
+            let mut room = self.max;
+            (self.hits.iter())
+                .map(|&h| {
+                    let q = usize::from(h > 0 && room > 0);
+                    room -= q;
+                    q
+                })
+                .collect()
+        } else {
+            // `total > max >= slots`, so `spare > rest` and no quota exceeds its hits.
+            let (rest, spare) = ((self.max - slots) as u128, (self.total - slots) as u128);
+            (self.hits.iter())
+                .map(|&h| match h {
+                    0 => 0,
+                    h => 1 + (rest * (h - 1) as u128 / spare) as usize,
+                })
+                .collect()
+        };
+        self.sample = Some((quotas, vec![0; self.hits.len()]));
+        self
+    }
+
+    /// Takes a candidate of `slot`; whether it is emitted.
+    fn admit(&mut self, slot: usize) -> bool {
+        let Some((quotas, seen)) = &mut self.sample else {
+            self.hits[slot] += 1;
+            self.total += 1;
+            return self.total <= self.max;
+        };
+        let (n, q, h) = (
+            seen[slot] as u128,
+            quotas[slot] as u128,
+            self.hits[slot] as u128,
+        );
+        seen[slot] += 1;
+        // Exactly `q` of the `h` hits step this floor up.
+        (n + 1) * q / h > n * q / h
+    }
 }
 
 impl<'a> Walk<'a> {
@@ -188,6 +318,7 @@ impl<'a> Walk<'a> {
             items,
             draws_cache: Vec::new(),
             named_ports: HashSet::new(),
+            budget: None,
         }
     }
 
@@ -317,6 +448,13 @@ impl<'a> Walk<'a> {
             if hidden {
                 return;
             }
+        }
+        if let Some(budget) = &mut self.budget
+            && !matches!(s.geom, PhysGeom::Label(_))
+            && (budget.all || (s.ref_id.is_none() && comp.is_none()))
+            && !budget.admit(s.layer.index())
+        {
+            return;
         }
         if let PhysGeom::Label(l) = &s.geom
             && let Some(id) = l.port_id
@@ -481,6 +619,11 @@ impl<'a> Walk<'a> {
         let Some((layer, color)) = self.summary else {
             return;
         };
+        if let Some(budget) = self.budget.as_mut().filter(|b| b.all)
+            && !budget.admit(budget.hits.len() - 1)
+        {
+            return;
+        }
         let b = chip_aabb_to_world(chip_bbox);
         let design_ref = comp.map(|c| self.design_ref(PhysRef::Component(c)));
         self.items.push(SceneItem {
@@ -597,4 +740,309 @@ pub(crate) fn invert(x: Affine2d) -> Option<Affine2d> {
 fn axis_aligned(x: Affine2d) -> bool {
     const EPS: f64 = 1e-9;
     (x.b.abs() < EPS && x.c.abs() < EPS) || (x.a.abs() < EPS && x.d.abs() < EPS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lab::{LessonPayload, load_lesson};
+    use crate::phys::spef::apply_layout_rc_overlay;
+    use crate::scene::Anchor;
+
+    const MET1: LayerId = LayerId::PHYS_BASE;
+    const MET2: LayerId = LayerId(LayerId::PHYS_BASE.0 + 1);
+    const MET3: LayerId = LayerId(LayerId::PHYS_BASE.0 + 2);
+
+    fn layers() -> Vec<Layer> {
+        [("met1", MET1, 20), ("met2", MET2, 30), ("met3", MET3, 40)]
+            .into_iter()
+            .map(|(name, id, z_order)| Layer {
+                id,
+                name: name.into(),
+                z_order,
+                visible: true,
+                color: Rgba::rgb(120, 160, 220),
+                opacity: 255,
+            })
+            .collect()
+    }
+
+    fn rect(layer: LayerId, b: Aabb) -> PhysShape {
+        PhysShape {
+            layer,
+            ref_id: None,
+            geom: PhysGeom::Rect(b),
+        }
+    }
+
+    /// `n` squares of side `side` on `layer`, 1000 to a row, `2 * side` apart.
+    fn grid(layer: LayerId, n: usize, side: f64) -> Vec<PhysShape> {
+        (0..n)
+            .map(|i| {
+                let (x, y) = (
+                    (i % 1000) as f64 * 2.0 * side,
+                    (i / 1000) as f64 * 2.0 * side,
+                );
+                rect(layer, Aabb::new(x, y, x + side, y + side))
+            })
+            .collect()
+    }
+
+    fn sref(cells: &[PhysCellDef], cell_idx: usize, at: Point, angle: f64, mag: f64) -> CellRef {
+        let xform = Affine2d::from_gds(at, angle, false, mag);
+        CellRef {
+            cell_idx,
+            comp_id: None,
+            origin: at,
+            angle_deg: angle,
+            reflect_x: false,
+            mag,
+            array: None,
+            parent_bbox: xform.apply_aabb(cells[cell_idx].local_bbox),
+        }
+    }
+
+    /// The last cell is the top.
+    fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
+        let top_cell = cells.len() - 1;
+        PhysicalLayout {
+            title: "budget".into(),
+            top_cell,
+            bounds: chip_aabb_to_world(cells[top_cell].local_bbox),
+            layers: layers(),
+            cells,
+            components: Vec::new(),
+            nets: Vec::new(),
+            divider_char: '/',
+            bus_bit_chars: ('[', ']'),
+            die_map: None,
+        }
+    }
+
+    fn flat(shapes: Vec<PhysShape>) -> PhysicalLayout {
+        layout(vec![PhysCellDef::new("top", shapes, Vec::new())])
+    }
+
+    fn full(chip: &PhysicalLayout, zoom: f64, xprobe: Option<&CrossProbeMap>) -> Scene {
+        chip.query_viewport(chip.bounds, zoom, None, xprobe)
+    }
+
+    fn budgeted(
+        chip: &PhysicalLayout,
+        zoom: f64,
+        xprobe: Option<&CrossProbeMap>,
+        max: usize,
+    ) -> Scene {
+        let mut scene = Scene::empty();
+        chip.query_viewport_budgeted_into(chip.bounds, zoom, None, xprobe, max, &mut scene);
+        scene
+    }
+
+    /// `part`'s items appear in `whole` in the same order.
+    fn ordered_subset(part: &Scene, whole: &Scene) -> bool {
+        let mut rest = whole.items.iter();
+        part.items.iter().all(|a| rest.any(|b| a == b))
+    }
+
+    fn on(scene: &Scene, layer: LayerId) -> usize {
+        scene.items.iter().filter(|i| i.layer == layer).count()
+    }
+
+    fn label(i: &SceneItem) -> bool {
+        matches!(i.primitive, Primitive::Label { .. })
+    }
+
+    /// Items the budget may drop.
+    fn dropped(i: &SceneItem) -> bool {
+        i.design_ref.is_none() && !label(i)
+    }
+
+    fn kept_by(s: &Scene, keep: fn(&SceneItem) -> bool) -> Vec<SceneItem> {
+        s.items.iter().filter(|i| keep(i)).cloned().collect()
+    }
+
+    /// Past the budget, the kept shapes are the query's own, in its order,
+    /// within the budget, with every layer that had one.
+    fn assert_sampled(chip: &PhysicalLayout, zoom: f64, max: usize) -> Scene {
+        let (all, kept) = (full(chip, zoom, None), budgeted(chip, zoom, None, max));
+        assert!(kept_by(&all, dropped).len() > max && kept_by(&kept, dropped).len() <= max);
+        assert!(ordered_subset(&kept, &all));
+        for l in [MET1, MET2, MET3] {
+            assert_eq!(on(&kept, l) > 0, on(&all, l) > 0, "{l:?}");
+        }
+        assert_eq!((&kept.layers, kept.bounds), (&all.layers, all.bounds));
+        kept
+    }
+
+    #[test]
+    fn budgeted_query_exact_boundary_and_sparse_layer_preservation() {
+        let budget = VIEWPORT_ITEM_BUDGET;
+        let wires = grid(MET1, budget + 1, 1.0);
+        for n in [budget - 1, budget] {
+            let chip = flat(wires[..n].to_vec());
+            assert_eq!(budgeted(&chip, 1.0, None, budget), full(&chip, 1.0, None));
+        }
+        let kept = assert_sampled(&flat(wires.clone()), 1.0, budget);
+        assert_eq!(kept.items.len(), budget);
+        // One shape on a layer of its own outlives 65,537 on another.
+        let mut shapes = wires;
+        shapes.push(rect(MET2, Aabb::new(0.0, -3.0, 1.0, -2.0)));
+        let kept = assert_sampled(&flat(shapes), 1.0, budget);
+        assert_eq!((on(&kept, MET1), on(&kept, MET2)), (budget - 1, 1));
+
+        // A hidden layer counts for nothing.
+        let mut shapes = grid(MET2, 1000, 1.0);
+        shapes.extend(grid(MET1, 100, 1.0));
+        let mut chip = flat(shapes);
+        chip.layers[1].visible = false;
+        assert_eq!(budgeted(&chip, 1.0, None, 100), full(&chip, 1.0, None));
+
+        // A child too small to see unless magnified, rotated and placed
+        // twice: only the magnified copy's squares count, the via of both.
+        let mut child = grid(MET1, 400, 0.25);
+        child.push(rect(MET2, Aabb::new(0.0, -1.0, 0.25, -0.75)));
+        child.push(PhysShape {
+            layer: MET3,
+            ref_id: None,
+            geom: PhysGeom::Via(Point::new(0.0, -2.0)),
+        });
+        let mut cells = vec![PhysCellDef::new("child", child, Vec::new())];
+        let refs = vec![
+            sref(&cells, 0, Point::new(0.0, 0.0), 90.0, 2.0),
+            sref(&cells, 0, Point::new(500.0, 0.0), 0.0, 1.0),
+        ];
+        cells.push(PhysCellDef::new("top", Vec::new(), refs));
+        let chip = layout(cells);
+        let all = full(&chip, 1.0, None);
+        assert_eq!((all.items.len(), on(&all, MET3)), (403, 2));
+        assert_eq!(budgeted(&chip, 1.0, None, 403), all);
+        // One each, then 399 shared by the hits beyond it: 398 + 0 + 0.
+        let kept = assert_sampled(&chip, 1.0, 402);
+        assert_eq!(
+            (on(&kept, MET1), on(&kept, MET2), on(&kept, MET3)),
+            (399, 1, 1)
+        );
+        assert_sampled(&chip, 1.0, 3);
+        // Fewer places than layers: the first layers keep one each.
+        let kept = budgeted(&chip, 1.0, None, 2);
+        assert_eq!(
+            (on(&kept, MET1), on(&kept, MET2), on(&kept, MET3)),
+            (1, 1, 0)
+        );
+
+        // A port on two layers is named once, however many shapes are dropped.
+        let mut shapes = grid(MET1, 500, 1.0);
+        for layer in [MET1, MET2] {
+            shapes.push(PhysShape {
+                layer,
+                ref_id: None,
+                geom: PhysGeom::port_label(Point::new(1.0, 1.0), "clk", Anchor::Center, 7),
+            });
+        }
+        let chip = flat(shapes);
+        let kept = assert_sampled(&chip, 1.0, 100);
+        assert_eq!(kept_by(&kept, label).len(), 1);
+        assert_eq!(
+            kept_by(&kept, label),
+            kept_by(&full(&chip, 1.0, None), label)
+        );
+
+        // Two placements of 40,000 squares share one budget, and both show.
+        let mut cells = vec![PhysCellDef::new(
+            "half",
+            grid(MET1, 40_000, 1.0),
+            Vec::new(),
+        )];
+        let refs = vec![
+            sref(&cells, 0, Point::new(0.0, 0.0), 0.0, 1.0),
+            sref(&cells, 0, Point::new(0.0, -200.0), 0.0, 1.0),
+        ];
+        cells.push(PhysCellDef::new("top", Vec::new(), refs));
+        let chip = layout(cells);
+        let kept = assert_sampled(&chip, 1.0, budget);
+        let lower = |i: &&SceneItem| i.bounds().min_y > 0.0;
+        let below = kept.items.iter().filter(lower).count();
+        assert!(below > 0 && below < kept.items.len(), "{below} below");
+
+        // The overview keeps 16,384 of every visible shape, the sparse layer too.
+        let mut shapes: Vec<PhysShape> = (0..20_000)
+            .map(|i| {
+                rect(
+                    MET1,
+                    Aabb::new(0.0, f64::from(i), 2000.0, f64::from(i) + 0.5),
+                )
+            })
+            .collect();
+        shapes.push(rect(MET2, Aabb::new(0.0, -2.0, 2000.0, -1.0)));
+        let overview = flat(shapes).overview_scene();
+        assert_eq!(overview.items.len(), OVERVIEW_ITEM_BUDGET);
+        assert_eq!(overview.items.capacity(), OVERVIEW_ITEM_BUDGET);
+        assert_eq!(on(&overview, MET2), 1);
+    }
+
+    #[test]
+    fn budgeted_query_never_drops_selectable_refs_or_rc_targets() {
+        let loaded = load_lesson(4).unwrap();
+        let LessonPayload::Layout { phys, rtl } = loaded.payload else {
+            panic!("lesson 4 is a layout");
+        };
+        let (mut chip, xprobe) = (*phys, rtl.map(|(_, x)| x));
+        let spef = loaded.options.spef.unwrap();
+        // 300 x 240 unselectable squares over the whole die, more than the budget.
+        let die = chip.cells[chip.top_cell].local_bbox;
+        let (dx, dy) = (die.width() / 300.0, die.height() / 240.0);
+        let side = dx.min(dy) / 2.0;
+        let layer = chip.layers.iter().find(|l| l.visible).unwrap().id;
+        let top = &mut chip.cells[chip.top_cell];
+        for i in 0..300 * 240 {
+            let x = die.min_x + f64::from(i % 300) * dx;
+            let y = die.min_y + f64::from(i / 300) * dy;
+            top.shapes
+                .push(rect(layer, Aabb::new(x, y, x + side, y + side)));
+        }
+        top.build_index();
+        let zoom = 1.0 / side;
+        let xprobe = xprobe.as_ref();
+        let (all, kept) = (
+            full(&chip, zoom, xprobe),
+            budgeted(&chip, zoom, xprobe, VIEWPORT_ITEM_BUDGET),
+        );
+        fn selectable(i: &SceneItem) -> bool {
+            i.design_ref.is_some()
+        }
+        assert!(kept_by(&kept, dropped).len() <= VIEWPORT_ITEM_BUDGET);
+        assert!(kept_by(&all, dropped).len() > VIEWPORT_ITEM_BUDGET);
+        let targets = kept_by(&all, selectable);
+        assert!(targets.len() > 100, "{} selectable", targets.len());
+        assert_eq!(kept_by(&kept, selectable), targets);
+        assert_eq!(kept_by(&kept, label), kept_by(&all, label));
+        assert!(ordered_subset(&kept, &all));
+        // Clicks, and so `n` / `N` over the same hits, pick the same item.
+        let step = targets.len() / 64 + 1;
+        for t in targets.iter().step_by(step) {
+            let at = t.bounds().center();
+            assert_eq!(kept.hit_test(at, 0.5), all.hit_test(at, 0.5));
+        }
+        // The RC heatmap colours the same wires.
+        let rc = |mut s: Scene| -> Vec<SceneItem> {
+            apply_layout_rc_overlay(&mut s, &chip, xprobe, &spef);
+            s.items.retain(|i| i.layer == LayerId::PARASITIC_RC);
+            s.items
+        };
+        let heat = rc(all);
+        assert!(!heat.is_empty());
+        assert_eq!(rc(kept), heat);
+
+        // Shapes a component places are its own: none are dropped.
+        let mut cells = vec![PhysCellDef::new(
+            "macro",
+            grid(MET1, 70_000, 1.0),
+            Vec::new(),
+        )];
+        let mut placed = sref(&cells, 0, Point::new(0.0, 0.0), 0.0, 1.0);
+        placed.comp_id = Some(0);
+        cells.push(PhysCellDef::new("top", Vec::new(), vec![placed]));
+        let chip = layout(cells);
+        assert_eq!(budgeted(&chip, 1.0, None, 1_000), full(&chip, 1.0, None));
+    }
 }

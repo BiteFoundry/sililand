@@ -22,6 +22,7 @@ use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
 use crate::lab::{LabGuide, LessonPayload, LoadedLesson};
+use crate::phys::hier::VIEWPORT_ITEM_BUDGET;
 use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
 use crate::phys::{CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
@@ -133,7 +134,8 @@ pub struct LayoutState {
     pub max_depth: Option<usize>,
     /// Row under the cursor in Layers focus.
     pub layer_cursor: usize,
-    /// Whole-chip minimap scene, rebuilt when a layer changes.
+    /// Whole-chip minimap scene, built when the minimap first draws the
+    /// layout and dropped when the layout or a layer's visibility changes.
     pub(super) overview: Option<Scene>,
     /// Generation of `overview`, which changes with the layout and with layer
     /// visibility.
@@ -333,7 +335,6 @@ impl App {
             Some(design) => Self::with_surface(design, caps, surface),
             None => Self::blank(caps, surface),
         };
-        app.layout.overview = Some(phys.overview_scene());
         app.layout.phys_levels = ref_levels(&phys);
         app.layout.phys = Some(phys);
         app.layout.xprobe = xprobe;
@@ -1304,12 +1305,16 @@ impl App {
         } else {
             &mut self.left
         };
+        // Exact while the queried area, overscan included, holds at most
+        // `VIEWPORT_ITEM_BUDGET` unselectable shapes. Zooming in keeps the
+        // capacity a zoomed-out chip grew, which the budget bounds.
         let mut scene = std::mem::replace(&mut pane.scene, Scene::empty());
-        phys.query_viewport_into(
+        phys.query_viewport_budgeted_into(
             area,
             camera.zoom,
             self.layout.max_depth,
             self.layout.xprobe.as_ref(),
+            VIEWPORT_ITEM_BUDGET,
             &mut scene,
         );
         self.layout_rc(&mut scene);
@@ -1928,7 +1933,7 @@ mod tests {
     use crate::ir::NetId;
     use crate::phys::{CellRef, DieMap, DieTile, PdkPreset, load_def, load_gds, load_lef};
     use crate::render::FrameContext;
-    use crate::scene::LayerId;
+    use crate::scene::{LayerId, Primitive, SceneItem};
     use crate::tui::input::PAN_X;
     use crate::verilog::{ParseOptions, parse_verilog};
 
@@ -2609,6 +2614,120 @@ mod tests {
         assert_ne!(draw(&mut app).0, tinted.0);
         assert!(press(&mut app, '?'));
         assert!(draw(&mut app).1, "Help covers the canvas");
+    }
+
+    #[test]
+    fn lazy_overview_builds_only_on_minimap_render_and_preserves_gen() {
+        let draw = |app: &mut App, (w, h): (u16, u16)| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.render(f)).unwrap();
+        };
+        let mut app = App::new_layout(chip(), None);
+        let generation = app.layout.overview_gen;
+        // Hidden, behind the Inspector, in a window too narrow or too short.
+        app.minimap = false;
+        draw(&mut app, (160, 50));
+        app.minimap = true;
+        app.focus = Focus::Inspector;
+        draw(&mut app, (160, 50));
+        app.focus = Focus::Canvas;
+        draw(&mut app, (70, 50));
+        draw(&mut app, (160, 14));
+        assert!(app.layout.overview.is_none());
+        // Shown: built on the draw, once, under the layout's generation.
+        app.minimap = false;
+        assert!(press(&mut app, 'm'));
+        assert!(app.layout.overview.is_none());
+        draw(&mut app, (160, 50));
+        let built = |app: &App| app.layout.overview.as_ref().map(|o| o.items.as_ptr());
+        let first = built(&app);
+        assert!(first.is_some());
+        for _ in 0..2 {
+            assert!(press(&mut app, 'm'));
+            draw(&mut app, (160, 50));
+        }
+        assert_eq!((built(&app), app.layout.overview_gen), (first, generation));
+        // Opacity keeps it; visibility drops it under a new generation.
+        app.focus = Focus::Layers;
+        assert!(press(&mut app, 'o'));
+        draw(&mut app, (160, 50));
+        assert_eq!((built(&app), app.layout.overview_gen), (first, generation));
+        assert!(press(&mut app, ' '));
+        assert!(app.layout.overview.is_none());
+        let hidden = app.layout.overview_gen;
+        assert_ne!(hidden, generation);
+        draw(&mut app, (160, 50));
+        assert!(app.layout.overview.is_some());
+        assert_eq!(app.layout.overview_gen, hidden);
+
+        // Split: only the layout pane's minimap builds it.
+        let mut app = split();
+        draw(&mut app, (160, 50));
+        assert!(!app.right_active() && app.layout.overview.is_none());
+        app.set_focus(Focus::RightCanvas);
+        draw(&mut app, (160, 50));
+        assert!(app.layout.overview.is_some());
+    }
+
+    #[test]
+    fn requery_keeps_capacity_across_zoom_cycles_and_releases_on_layout_swap() {
+        // 100,000 unselectable wires across the chip: past the budget in
+        // full, a few thousand zoomed in.
+        let mut phys = chip();
+        let top = phys.top_cell;
+        let die = phys.cells[top].local_bbox;
+        let (layer, pitch) = (phys.layers[0].id, die.height() / 100_000.0);
+        let wires = (0..100_000).map(|i| {
+            let y = die.min_y + f64::from(i) * pitch;
+            let b = Aabb::new(die.min_x, y, die.max_x, y + pitch / 2.0);
+            crate::phys::PhysShape {
+                layer,
+                ref_id: None,
+                geom: crate::phys::PhysGeom::Rect(b),
+            }
+        });
+        phys.cells[top].shapes.extend(wires);
+        phys.cells[top].build_index();
+        let (mut app, _term) = drawn(App::new_layout(phys, None), 160, 50);
+        let unselectable = |app: &App| {
+            let s = &app.left.scene;
+            let label = |i: &&SceneItem| matches!(i.primitive, Primitive::Label { .. });
+            s.items
+                .iter()
+                .filter(|i| i.design_ref.is_none() && !label(i))
+                .count()
+        };
+        assert_eq!(unselectable(&app), VIEWPORT_ITEM_BUDGET);
+        let cycle = |app: &mut App| {
+            let mut least = usize::MAX;
+            for c in ['+'; 20].into_iter().chain(['-'; 20]) {
+                assert!(press(app, c));
+                least = least.min(unselectable(app));
+            }
+            assert!(least < 4096, "{least} zoomed in");
+            assert_eq!(unselectable(app), VIEWPORT_ITEM_BUDGET);
+        };
+        let buffers = |app: &App| {
+            let s = &app.left.scene;
+            let (items, layers) = (&s.items, &s.layers);
+            (
+                items.as_ptr(),
+                items.capacity(),
+                layers.as_ptr(),
+                layers.capacity(),
+            )
+        };
+        cycle(&mut app);
+        let warm = buffers(&app);
+        assert!(warm.1 <= 2 * VIEWPORT_ITEM_BUDGET, "{} items", warm.1);
+        for _ in 0..2 {
+            cycle(&mut app);
+            assert_eq!(buffers(&app), warm);
+        }
+        // Another lesson's layout starts from buffers of its own size.
+        app.apply_loaded_lesson(crate::lab::load_lesson(5).unwrap());
+        assert!(app.lab_guide.is_some_and(|g| g.id == 5));
+        assert!(buffers(&app).1 < warm.1 / 4, "{} items", buffers(&app).1);
     }
 
     #[test]

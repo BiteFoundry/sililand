@@ -277,13 +277,21 @@ impl App {
                 .border_style(Style::new().fg(MUTED));
             let inner = block.inner(map);
             frame.render_widget(block, map);
-            // The active pane's overview; a layout shows the whole chip.
+            // The active pane's overview; a layout shows the whole chip,
+            // built the first time it shows.
             let right = self.right_active();
             let camera = self.render_camera(right);
+            let layout = self.pane_view(right) == ViewMode::Layout;
+            if layout
+                && self.layout.overview.is_none()
+                && let Some(phys) = &self.layout.phys
+            {
+                self.layout.overview = Some(phys.overview_scene());
+            }
             // Field borrows, so the minimap cache can be borrowed beside them.
             let pane = if right { &self.right } else { &self.left };
-            let (scene, generation) = match (&self.layout.overview, self.pane_view(right)) {
-                (Some(overview), ViewMode::Layout) => (overview, self.layout.overview_gen),
+            let (scene, generation) = match &self.layout.overview {
+                Some(overview) if layout => (overview, self.layout.overview_gen),
                 _ => (&pane.scene, pane.scene_gen),
             };
             self.minimap_cache.render(

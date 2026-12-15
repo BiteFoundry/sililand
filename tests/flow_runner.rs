@@ -1190,10 +1190,13 @@ fn a_run_keeps_two_layouts_and_reads_the_others_back_in_the_background() {
     );
     assert_eq!(resident(&h.app), 2);
 
-    // [ to the route: at once. [ to CTS, which was let go: read again while
-    // the route stays on screen.
+    // [ to the route: at once, letting go of the buffers the GDS scene grew.
+    // [ to CTS, which was let go: read again while the route stays on screen.
+    h.app.left.scene.items.reserve(1 << 16);
+    let grown = h.app.left.scene.items.capacity();
     h.key('[');
     assert_eq!(h.app.flow().unwrap().cursor, 3);
+    assert!(h.app.left.scene.items.capacity() < grown);
     let screen = h.key('[');
     assert_eq!(h.app.flow().unwrap().cursor, 3);
     assert!(
