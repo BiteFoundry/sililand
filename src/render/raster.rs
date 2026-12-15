@@ -355,8 +355,11 @@ impl Raster<'_> {
         let bounds = (w, self.pixmap.height() as i32);
         let k = (mix * 255.0 + 0.5) as u32;
         let px = self.pixmap.data_mut().as_chunks_mut::<4>().0;
-        die_dots(die, (x0, y0, x1, y1), bounds, |x, y, c| {
-            blend(&mut px[(y * w + x) as usize], c, k);
+        die_dots(die, (x0, y0, x1, y1), bounds, |x, y, run| {
+            let at = (y * w + x) as usize;
+            for (px, &c) in px[at..at + run.len()].iter_mut().zip(run) {
+                blend(px, c, k);
+            }
         });
     }
 
@@ -632,3 +635,73 @@ const FONT: [[u8; 5]; 95] = [
     [0x00, 0x41, 0x36, 0x08, 0x00], // }
     [0x08, 0x04, 0x08, 0x10, 0x08], // ~
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use super::*;
+    use crate::ir::ModuleId;
+    use crate::phys::DieTile;
+    use crate::scene::Aabb;
+
+    /// RC06's 1500 x 900 die frame drawn as `GfxSurface` draws it, into the
+    /// last frame's pixmap with the same scratch; the median after warm-up.
+    #[test]
+    #[ignore = "release timing: cargo test --release --lib reused_scratch -- --ignored --nocapture"]
+    fn die_frame_into_a_reused_scratch_takes_under_8_ms() {
+        let mut s = 0x9E37_79B9_u32;
+        let tiles = (0..256 * 256)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                let [a, b, c, d] = s.to_le_bytes();
+                DieTile {
+                    density: a.max(1),
+                    stack_height: b,
+                    anisotropy: c as i8,
+                    grating: d,
+                }
+            })
+            .collect();
+        let mut scene = Scene::new(ModuleId(0), "die");
+        scene.die_map = Some(Arc::new(DieMap {
+            bounds: Aabb::new(0.0, 0.0, 150.0, 45.0),
+            width: 256,
+            height: 256,
+            tiles,
+        }));
+        let (area, camera) = (Rect::new(0, 0, 150, 45), Camera::default());
+        let ctx = FrameContext {
+            die_view: true,
+            ..FrameContext::default()
+        };
+        let (mut pixmap, mut scratch) = (None, RasterScratch::default());
+        let mut ms: Vec<f64> = (0..18)
+            .map(|_| {
+                let start = Instant::now();
+                let frame = rasterize_to_pixmap(
+                    &scene,
+                    &camera,
+                    None,
+                    area,
+                    (10, 20),
+                    ctx,
+                    pixmap.take(),
+                    &mut scratch,
+                );
+                let took = start.elapsed().as_secs_f64() * 1e3;
+                pixmap = Some(frame);
+                took
+            })
+            .skip(3)
+            .collect();
+        ms.sort_by(f64::total_cmp);
+        let median = ms[ms.len() / 2];
+        println!("raster: 1500x900 die frame {median:.2} ms (reused pixmap and scratch)");
+        #[cfg(not(debug_assertions))]
+        assert!(median < 8.0, "1500x900 die frame {median:.2} ms");
+    }
+}
