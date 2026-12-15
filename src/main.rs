@@ -1,13 +1,11 @@
 use std::fmt::Display;
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::iter::once;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sililand::export::svg::{SvgTheme, write_svg};
-use sililand::io::effective_extension;
+use sililand::io::{create_maybe_gz, effective_extension};
 use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::lab;
 use sililand::phys::flow::FlowInput;
@@ -101,7 +99,7 @@ enum Command {
     Layout(LayoutArgs),
     /// Run LibreLane, OpenROAD or a Synopsys Tcl shell in the background and watch each stage's layout live
     Flow(FlowArgs),
-    /// Export the schematic, the P&R layout (SVG or `.def`) or a GDSII/DEF/OASIS layout to SVG
+    /// Export the schematic, the P&R layout (SVG or `.def`) or a GDSII/DEF/OASIS layout to SVG, gzip-compressed when -o ends in .gz
     Export {
         #[command(flatten)]
         load: LoadConfig,
@@ -649,11 +647,10 @@ fn main() -> Result<()> {
                         let routed = format!(", routed {}/{} nets", r.routed_nets, r.total_nets);
                         if def_out {
                             let writing = || format!("writing {}", output.display());
-                            let mut out =
-                                BufWriter::new(File::create(&output).with_context(writing)?);
-                            out.write_all(pnr::export_def(&netlist, &floorplan, &done).as_bytes())
+                            let mut out = create_maybe_gz(&output).with_context(writing)?;
+                            pnr::def_export::write_def(&netlist, &floorplan, &done, &mut out)
                                 .with_context(writing)?;
-                            out.flush().with_context(writing)?;
+                            out.finish().with_context(writing)?;
                             println!(
                                 "Exported {} to {} ({} cells{routed})",
                                 netlist.module_name,
@@ -672,9 +669,9 @@ fn main() -> Result<()> {
                 ThemeArg::Plotter => SvgTheme::Plotter,
             };
             let writing = || format!("writing {}", output.display());
-            let mut out = BufWriter::new(File::create(&output).with_context(writing)?);
+            let mut out = create_maybe_gz(&output).with_context(writing)?;
             write_svg(&scene, theme, &mut out).with_context(writing)?;
-            out.flush().with_context(writing)?;
+            out.finish().with_context(writing)?;
             println!(
                 "Exported {} to {} ({} items{routed})",
                 scene.title,
@@ -743,7 +740,7 @@ fn open(view: ViewArgs) -> Result<()> {
             activity,
             ..
         } = view;
-        let loaded = load_for_viewer(bytes, false, surface, true, move || {
+        let loaded = load_for_viewer(bytes, bytes, false, surface, true, move || {
             let (sta, cts) = sta.load()?;
             let spef = spef.as_deref().map(load_spef).transpose()?;
             let (saif, power) = activity.load()?;
@@ -786,9 +783,15 @@ fn open(view: ViewArgs) -> Result<()> {
             .chain(view.sta.paths())
             .chain(view.activity.paths()),
     );
+    // `--compare` reads `--lib` again for the gate-level netlist.
+    let expected = if view.compare.is_empty() {
+        bytes
+    } else {
+        bytes + input_bytes(view.load.lib.iter().map(PathBuf::as_path))
+    };
     // `--watch` reloads through the same inputs on the main thread.
     let (config, surface, watch) = (view.load.clone(), view.surface, view.watch);
-    let loaded = load_for_viewer(bytes, config.yosys, surface, false, move || {
+    let loaded = load_for_viewer(bytes, expected, config.yosys, surface, false, move || {
         let (sta, cts) = view.sta.load()?;
         let spef = view.spef.as_deref().map(load_spef).transpose()?;
         let vcd = view.vcd.as_deref().map(load_vcd).transpose()?;
@@ -824,23 +827,27 @@ fn open(view: ViewArgs) -> Result<()> {
     tui::run_with_analysis(design, &config, screen, watch, opts, meta, analysis)
 }
 
-/// Runs `load` behind the loading spinner when the files it reads total at
-/// least [`tui::ASYNC_LOAD_MIN_BYTES`] and `yosys` (whose own output shows)
-/// is off, else in place. Either way the terminal is probed once for the
-/// viewer, before the spinner takes it. `None` when the spinner was cancelled.
+/// Runs `load` behind the loading spinner when the files named for it total
+/// `threshold_bytes`, at least [`tui::ASYNC_LOAD_MIN_BYTES`], and `yosys`
+/// (whose own output shows) is off, else in place. The spinner shows the
+/// share read of `expected_bytes`, what the load is expected to read: an
+/// estimate, as a load may read a file again or read files it finds itself.
+/// Either way the terminal is probed once for the viewer, before the spinner
+/// takes it. `None` when the spinner was cancelled.
 fn load_for_viewer<T: Send + 'static>(
-    bytes: u64,
+    threshold_bytes: u64,
+    expected_bytes: u64,
     yosys: bool,
     surface: SurfaceArg,
     layout: bool,
     load: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<Option<(T, tui::Screen)>> {
-    if yosys || bytes < tui::ASYNC_LOAD_MIN_BYTES {
+    if yosys || threshold_bytes < tui::ASYNC_LOAD_MIN_BYTES {
         let loaded = load()?;
         return Ok(Some((loaded, tui::Screen::probe(surface, layout)?)));
     }
     let screen = tui::Screen::probe(surface, layout)?;
-    match tui::run_with_spinner("Loading design", Some(bytes), load) {
+    match tui::run_with_spinner("Loading design", Some(expected_bytes), load) {
         LoadOutcome::Cancelled => Ok(None),
         LoadOutcome::Ready(loaded) => Ok(Some((loaded?, screen))),
     }
@@ -920,15 +927,18 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     ];
     let files = (files.into_iter().flatten())
         .chain(&rtl.rtl)
-        .chain(&rtl.lib)
-        .chain(&pdk.lef);
+        .chain(&rtl.lib);
     let bytes = input_bytes(
         files
             .map(PathBuf::as_path)
             .chain(sta.paths())
             .chain(activity.paths()),
     );
-    let loaded = load_for_viewer(bytes, rtl.yosys, surface, true, move || {
+    // Only a DEF reads `--lef`.
+    let lef = input_bytes(pdk.lef.iter().map(PathBuf::as_path));
+    let def = effective_extension(&file).is_some_and(|e| e.eq_ignore_ascii_case("def"));
+    let expected = if def { bytes + lef } else { bytes };
+    let loaded = load_for_viewer(bytes + lef, expected, rtl.yosys, surface, true, move || {
         let (sta, cts) = sta.load()?;
         let spef = spef.as_deref().map(load_spef).transpose()?;
         let drc = drc.as_deref().map(load_drc).transpose()?;

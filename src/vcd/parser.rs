@@ -12,7 +12,7 @@ use super::{LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdSignal};
 
 /// Loads and parses a VCD file from disk.
 pub fn load_vcd(path: &Path) -> Result<VcdData> {
-    let file = crate::io::open_buf_maybe_gz(path)
+    let file = crate::io::open_buf_tracked(path)
         .with_context(|| format!("opening VCD {}", path.display()))?;
     parse_vcd(file).with_context(|| format!("parsing VCD {}", path.display()))
 }

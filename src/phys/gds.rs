@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
-use crate::io::{finish_gz, is_gz, open_buf_maybe_gz};
+use crate::io::{finish_gz, is_gz, open_buf_tracked};
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
     Affine2d, ArrayGrid, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom,
@@ -126,7 +126,7 @@ fn read_gds(
     mut stack: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let raw = open_buf_maybe_gz(path)
+    let raw = open_buf_tracked(path)
         .map_err(anyhow::Error::from)
         .and_then(|mut r| {
             let cells = parse_gds(&mut r, &mut stack)?;

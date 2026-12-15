@@ -32,7 +32,7 @@ pub(super) enum FastOutcome {
 }
 
 pub(super) fn try_parse_file(path: &Path, modules: &mut Vec<Module>) -> FastOutcome {
-    match crate::io::open_maybe_gz(path) {
+    match crate::io::open_tracked(path) {
         Ok(file) => try_parse_reader(BufReader::with_capacity(CHUNK, file), path, modules),
         Err(_) => FastOutcome::Fallback,
     }

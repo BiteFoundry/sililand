@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result, anyhow};
 use smol_str::SmolStr;
 
-use crate::io::open_buf_maybe_gz;
+use crate::io::open_buf_tracked;
 use crate::ir::{CellLibrary, CellMeta, CellPinMeta, GateKind, PortDir, SeqKind};
 use crate::sim::{ClearPresetAction, SeqMeta};
 
@@ -28,7 +28,7 @@ pub fn load_liberty(paths: &[PathBuf]) -> Result<CellLibrary> {
 pub fn load_liberty_with_seq(paths: &[PathBuf]) -> Result<(CellLibrary, SeqCells)> {
     let (mut lib, mut seq) = (CellLibrary::default(), SeqCells::new());
     for path in paths {
-        let file = open_buf_maybe_gz(path)
+        let file = open_buf_tracked(path)
             .with_context(|| format!("cannot read Liberty file {}", path.display()))?;
         let (one, mut one_seq) = parse_liberty_reader_with_seq(file, &path.display().to_string())?;
         for name in one.cells.keys() {

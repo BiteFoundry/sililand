@@ -1,16 +1,20 @@
 //! Transparent `.gz` input: every format reads the same through one gzip
 //! layer, with content compared apart from the source path it records; a
-//! broken stream fails with its path; `export -o` keeps inputs safe.
+//! broken stream fails with its path; `export -o` keeps inputs safe and
+//! compresses a `.gz` output.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::Instant;
 
 use flate2::Compression;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
-use sililand::io::{effective_extension, is_gz, strip_gz};
+use gds21::{GdsBoundary, GdsElement, GdsLibrary, GdsPoint, GdsStruct};
+use sililand::io::{create_maybe_gz, effective_extension, is_gz, strip_gz};
 use sililand::ir::{Design, SourceSpan};
 use sililand::liberty::load_liberty;
 use sililand::phys::flow::FlowInput;
@@ -91,6 +95,21 @@ fn export_svg(args: &[&str], out: &Path) -> String {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success(), "{args:?}: {err}");
     fs::read_to_string(out).unwrap()
+}
+
+/// What `sililand export` writes for `args` to the `.gz` file `out`,
+/// which must be gzip, decompressed.
+fn export_gz(args: &[&str], out: &Path) -> Vec<u8> {
+    let o = sililand(&[&["export"], args, &["-o", s(out)]].concat());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{args:?}: {err}");
+    let bytes = fs::read(out).unwrap();
+    assert!(bytes.starts_with(&[0x1f, 0x8b]), "{}", out.display());
+    let mut plain = Vec::new();
+    MultiGzDecoder::new(bytes.as_slice())
+        .read_to_end(&mut plain)
+        .unwrap();
+    plain
 }
 
 /// stderr of `args`, which must fail without writing to stdout.
@@ -434,8 +453,119 @@ fn export_refuses_compressed_layout_outputs_and_its_own_input() {
     assert_eq!(fs::read(&kept_def).unwrap(), b"KEEP");
     assert_eq!(fs::read(&chip).unwrap(), chip_bytes);
 
-    // `-o out.svg.gz` is written as plain SVG.
-    let svg = export_svg(&[s(&chip)], &dir.join("out.svg.gz"));
+    // `-o out.svg.gz`, in any case, is the plain SVG compressed.
+    let svg = export_svg(&[s(&chip)], &dir.join("out.svg"));
     assert!(svg.starts_with("<svg"));
+    for name in ["out.svg.gz", "out.SVG.GZ"] {
+        assert_eq!(
+            export_gz(&[s(&chip)], &dir.join(name)),
+            svg.as_bytes(),
+            "{name}"
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn pnr_exports_the_same_def_through_gzip() {
+    let dir = tmp("pnr_def");
+    let args = [ALU, "--mode", "pnr", "--seed", "42"];
+    let plain = dir.join("out.def");
+    let o = sililand(&[&["export"], &args[..], &["-o", s(&plain)]].concat());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let text = fs::read(&plain).unwrap();
+    assert!(text.starts_with(b"VERSION 5.8 ;"));
+    let want = load_def(&plain, None, PdkPreset::Sky130).unwrap();
+    for name in ["out.def.gz", "out.DEF.GZ"] {
+        let packed = dir.join(name);
+        assert_eq!(export_gz(&args, &packed), text, "{name}");
+        let got = load_def(&packed, None, PdkPreset::Sky130).unwrap();
+        assert_eq!(got.title, want.title, "{name}");
+        assert_eq!(got.components, want.components, "{name}");
+        assert_eq!(got.nets, want.nets, "{name}");
+    }
+    assert!(!want.components.is_empty() && !want.nets.is_empty());
+    // One `.gz` layer only: `out.def.gz.gz` is no DEF, so P&R writes SVG once compressed.
+    let svg = export_gz(&args, &dir.join("out.def.gz.gz"));
+    assert!(svg.starts_with(b"<svg"));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Seconds and compressed MiB/s of `load` on `path`, printed; what it
+/// loaded is returned (and dropped) outside the timer.
+fn timed<T>(name: &str, path: &Path, load: impl FnOnce(&Path) -> T) -> T {
+    let start = Instant::now();
+    let loaded = load(path);
+    let secs = start.elapsed().as_secs_f64();
+    let mib = fs::metadata(path).unwrap().len() as f64 / 1_048_576.0;
+    println!(
+        "{name}: {secs:.3} s for {mib:.2} MiB compressed, {:.1} MiB/s",
+        mib / secs
+    );
+    loaded
+}
+
+#[test]
+#[ignore = "release timing: cargo test --release --test gzip_io -- --ignored --nocapture"]
+fn loads_500k_component_def_and_500k_boundary_gds_through_gzip() {
+    const N: i32 = 500_000;
+    let dir = tmp("500k");
+    // 1,000 columns by 500 rows of placed components, 1 um apart.
+    let def = dir.join("grid.def.gz");
+    let mut out = create_maybe_gz(&def).unwrap();
+    writeln!(
+        out,
+        "VERSION 5.8 ;\nDESIGN grid ;\nUNITS DISTANCE MICRONS 1000 ;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "DIEAREA ( 0 0 ) ( 1000000 500000 ) ;\nCOMPONENTS {N} ;"
+    )
+    .unwrap();
+    for i in 0..N {
+        let (x, y) = (i % 1000 * 1000, i / 1000 * 1000);
+        writeln!(out, "  - u{i} decoder + PLACED ( {x} {y} ) N ;").unwrap();
+    }
+    writeln!(out, "END COMPONENTS\nEND DESIGN").unwrap();
+    out.finish().unwrap();
+    // The same grid as closed met1 boxes; `GdsLibrary::save` would write it plain.
+    let gds = dir.join("grid.gds.gz");
+    let mut top = GdsStruct::new("TOP");
+    top.elems = (0..N)
+        .map(|i| {
+            let (x, y) = (i % 1000 * 1000, i / 1000 * 1000);
+            let corners = [
+                (x, y),
+                (x + 500, y),
+                (x + 500, y + 500),
+                (x, y + 500),
+                (x, y),
+            ];
+            GdsElement::GdsBoundary(GdsBoundary {
+                layer: 68,
+                datatype: 20,
+                xy: GdsPoint::vec(&corners),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let mut lib = GdsLibrary::new("grid");
+    lib.structs = vec![top];
+    let mut out = create_maybe_gz(&gds).unwrap();
+    lib.write(&mut out).unwrap();
+    out.finish().unwrap();
+    drop(lib);
+
+    let layout = timed("500k .def.gz", &def, |p| {
+        load_def(p, None, PdkPreset::Sky130).unwrap()
+    });
+    assert_eq!(layout.components.len(), 500_000);
+    drop(layout);
+    let layout = timed("500k .gds.gz", &gds, |p| {
+        load_gds(p, None, PdkPreset::Sky130).unwrap()
+    });
+    assert_eq!(layout.cells[layout.top_cell].shapes.len(), 500_000);
+    drop(layout);
     fs::remove_dir_all(&dir).unwrap();
 }

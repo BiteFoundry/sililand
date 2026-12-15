@@ -17,6 +17,7 @@ exclude = [
     "docs/PLAN.md",
     "docs/PHASE*.md",
     "docs/REVIEW_*.md",
+    "docs/SPEC*.md",
 ]
 
 [dependencies]

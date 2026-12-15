@@ -3,6 +3,8 @@
 //! without a terminal on both ends, never touch the screen.
 
 use std::io::{self, IsTerminal};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -41,20 +43,29 @@ const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '�
 
 /// Runs `load` on a worker thread. A result within 150 ms returns as it is;
 /// after that a card names `label` and `size_bytes` until the result comes
-/// or a key cancels. With stdin or stdout not a terminal it just waits. A
-/// panic in `load` resumes here once the screen is restored.
+/// or a key cancels, with the share of `size_bytes` read so far by the files
+/// `load` opens through [`crate::io`] once any is read. With stdin or stdout
+/// not a terminal it just waits. A panic in `load` resumes here once the
+/// screen is restored.
 pub fn run_with_spinner<T, F>(label: &str, size_bytes: Option<u64>, load: F) -> LoadOutcome<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel(1);
+    let read = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&read);
     // A cancelled load finds no receiver; its result just drops.
-    let worker = thread::spawn(move || drop(tx.send(load())));
+    let worker = thread::spawn(move || {
+        let _counting = crate::io::install_read_counter(counter);
+        drop(tx.send(load()));
+    });
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return LoadOutcome::Ready(wait(&rx, worker));
     }
-    drive(&rx, worker, GRACE, || TtyScreen::open(label, size_bytes))
+    drive(&rx, worker, GRACE, || {
+        TtyScreen::open(label, size_bytes, read)
+    })
 }
 
 /// What the card is drawn on: the terminal, or a stand-in under test.
@@ -158,10 +169,12 @@ struct TtyScreen {
     _restore: Restore,
     label: String,
     size_bytes: Option<u64>,
+    /// Bytes the load has read so far.
+    read: Arc<AtomicU64>,
 }
 
 impl TtyScreen {
-    fn open(label: &str, size_bytes: Option<u64>) -> io::Result<Self> {
+    fn open(label: &str, size_bytes: Option<u64>, read: Arc<AtomicU64>) -> io::Result<Self> {
         let (terminal, restore) = enter(super::enter_raw_mode, super::restore_terminal, || {
             execute!(io::stdout(), EnterAlternateScreen)?;
             Terminal::new(CrosstermBackend::new(io::stdout()))
@@ -171,6 +184,7 @@ impl TtyScreen {
             _restore: restore,
             label: label.to_owned(),
             size_bytes,
+            read,
         })
     }
 }
@@ -180,9 +194,10 @@ impl Screen for TtyScreen {
         // A panic elsewhere already handed the terminal back.
         if super::terminal_active() {
             let (label, size) = (&self.label, self.size_bytes);
+            let read = self.read.load(Ordering::Relaxed);
             self.terminal.draw(|frame| {
                 let area = frame.area();
-                render_loading_card(area, frame.buffer_mut(), label, size, elapsed);
+                render_loading_card(area, frame.buffer_mut(), label, size, read, elapsed);
             })?;
         }
         Ok(())
@@ -199,21 +214,34 @@ impl Screen for TtyScreen {
 }
 
 /// A card centred in `area`: a spinner, `label`, its size and the time so
-/// far, and the cancel keys. Clipped to whatever `area` holds.
+/// far, and the cancel keys; once `read_bytes` of a known size are read, that
+/// share (capped at 100%) and a bar under it when the card has the room.
+/// Clipped to whatever `area` holds.
 fn render_loading_card(
     area: Rect,
     buf: &mut Buffer,
     label: &str,
     size_bytes: Option<u64>,
+    read_bytes: u64,
     elapsed: Duration,
 ) {
     let spin = SPINNER[(elapsed.as_millis() / TICK.as_millis()) as usize % SPINNER.len()];
-    let size = size_bytes.map_or(String::new(), |b| {
-        format!(" · {:.1} MiB", b as f64 / 1048576.0)
-    });
+    let mib = |b: u64| b as f64 / 1048576.0;
+    let read = size_bytes
+        .filter(|&total| total > 0 && read_bytes > 0)
+        .map(|total| (read_bytes.min(total), total));
+    let size = match (read, size_bytes) {
+        (Some((done, total)), _) => {
+            let pct = u128::from(done) * 100 / u128::from(total);
+            format!(" · {:.1} / {:.1} MiB ({pct}%)", mib(done), mib(total))
+        }
+        (None, Some(b)) => format!(" · {:.1} MiB", mib(b)),
+        (None, None) => String::new(),
+    };
     let status = format!(" {spin} {label}{size} · {:.1} s", elapsed.as_secs_f64());
     let width = (status.chars().count() + 3).clamp(30, 72) as u16;
-    let (w, h) = (width.min(area.width), 4.min(area.height));
+    let rows = if read.is_some() { 5 } else { 4 };
+    let (w, h) = (width.min(area.width), rows.min(area.height));
     let card = Rect::new(
         area.x + (area.width - w) / 2,
         area.y + (area.height - h) / 2,
@@ -223,7 +251,16 @@ fn render_loading_card(
     let block = Block::bordered()
         .title(" Loading ")
         .border_style(Style::new().fg(ACCENT));
-    let lines = vec![Line::from(status), Line::from(" Esc / q: cancel").fg(MUTED)];
+    let mut lines = vec![Line::from(status)];
+    if let Some((done, total)) = read
+        && h >= 5
+    {
+        let bar_w = usize::from(w.saturating_sub(4));
+        let filled = (u128::from(done) * bar_w as u128 / u128::from(total)) as usize;
+        let bar = format!(" {}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
+        lines.push(Line::from(bar).fg(ACCENT));
+    }
+    lines.push(Line::from(" Esc / q: cancel").fg(MUTED));
     Clear.render(card, buf);
     Paragraph::new(lines).block(block).render(card, buf);
 }
@@ -422,12 +459,94 @@ mod tests {
         ] {
             let mut buf = Buffer::empty(area);
             let elapsed = Duration::from_millis(1250);
-            render_loading_card(area, &mut buf, "top.json", Some(6 << 20), elapsed);
+            render_loading_card(area, &mut buf, "top.json", Some(6 << 20), 0, elapsed);
             let text: String = buf.content().iter().map(|c| c.symbol()).collect();
             if area.height >= 4 {
                 assert!(text.contains("top.json · 6.0 MiB · 1.2 s"), "{text}");
                 assert!(text.contains("Esc / q: cancel"), "{text}");
             }
         }
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// The non-blank rows of a card for `top.json` (`total` bytes, `read`
+    /// read) in `area`.
+    fn card(area: Rect, total: Option<u64>, read: u64) -> Vec<String> {
+        let mut buf = Buffer::empty(area);
+        let elapsed = Duration::from_millis(1250);
+        render_loading_card(area, &mut buf, "top.json", total, read, elapsed);
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            })
+            .filter(|row: &String| !row.trim().is_empty())
+            .collect()
+    }
+
+    /// The filled and empty cells of the bar in `rows`.
+    fn bar(rows: &[String]) -> (usize, usize) {
+        let text = rows.concat();
+        (text.matches('█').count(), text.matches('░').count())
+    }
+
+    #[test]
+    fn the_card_shows_the_share_read_capped_at_the_size() {
+        let area = Rect::new(0, 0, 80, 24);
+        for (read, status, cells) in [
+            (1, "top.json · 0.0 / 6.0 MiB (0%) · 1.2 s", (0, 39)),
+            (3 * MIB, "top.json · 3.0 / 6.0 MiB (50%) · 1.2 s", (20, 20)),
+            (
+                6 * MIB - 1,
+                "top.json · 6.0 / 6.0 MiB (99%) · 1.2 s",
+                (39, 1),
+            ),
+            (6 * MIB, "top.json · 6.0 / 6.0 MiB (100%) · 1.2 s", (41, 0)),
+            (7 * MIB, "top.json · 6.0 / 6.0 MiB (100%) · 1.2 s", (41, 0)),
+        ] {
+            let rows = card(area, Some(6 * MIB), read);
+            assert_eq!(rows.len(), 5, "{rows:#?}");
+            assert!(rows[1].contains(status), "{rows:#?}");
+            assert_eq!(bar(&rows[2..3]), cells, "{rows:#?}");
+            assert!(rows[3].contains("Esc / q: cancel"), "{rows:#?}");
+        }
+        // Nothing read yet, or no size to share: the plain card.
+        for (total, read, status) in [
+            (Some(6 * MIB), 0, "top.json · 6.0 MiB · 1.2 s"),
+            (Some(0), 5, "top.json · 0.0 MiB · 1.2 s"),
+            (None, 5, "top.json · 1.2 s"),
+        ] {
+            let rows = card(area, total, read);
+            assert_eq!(rows.len(), 4, "{rows:#?}");
+            assert!(
+                rows[1].contains(status) && !rows[1].contains('%'),
+                "{rows:#?}"
+            );
+            assert!(rows[2].contains("Esc / q: cancel"), "{rows:#?}");
+        }
+    }
+
+    #[test]
+    fn a_short_or_narrow_area_keeps_the_cancel_keys_before_the_bar() {
+        let rows = card(Rect::new(0, 0, 80, 4), Some(6 * MIB), 3 * MIB);
+        assert_eq!(rows.len(), 4, "{rows:#?}");
+        assert!(rows[1].contains("(50%)") && rows[2].contains("Esc / q: cancel"));
+        assert_eq!(bar(&rows), (0, 0));
+        let rows = card(Rect::new(0, 0, 29, 5), Some(6 * MIB), 3 * MIB);
+        assert_eq!((rows.len(), rows[0].chars().count()), (5, 29), "{rows:#?}");
+        assert_eq!(bar(&rows), (12, 13));
+        assert!(rows[3].contains("Esc / q"), "{rows:#?}");
+        let rows = card(Rect::new(0, 0, 4, 5), Some(6 * MIB), 3 * MIB);
+        assert_eq!((rows.len(), bar(&rows)), (5, (0, 0)), "{rows:#?}");
+        assert!(card(Rect::new(0, 0, 0, 0), Some(6 * MIB), 3 * MIB).is_empty());
+    }
+
+    #[test]
+    fn the_load_alone_runs_under_a_read_counter() {
+        let out = run_with_spinner("t", None, || Ok(crate::io::read_counter().is_some()));
+        assert!(matches!(out, LoadOutcome::Ready(Ok(true))));
+        assert!(crate::io::read_counter().is_none());
     }
 }

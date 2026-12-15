@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
-use crate::io::{open_buf_maybe_gz, read_to_string_maybe_gz, strip_gz};
+use crate::io::{open_buf_tracked, read_to_string_maybe_gz, strip_gz};
 use crate::phys::cross_probe::unescape_def;
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
@@ -268,7 +268,7 @@ fn read_def(
 ) -> Result<PhysicalLayout> {
     let base = strip_gz(path);
     let stem = base.file_stem().unwrap_or_default().to_string_lossy();
-    let mut layout = open_buf_maybe_gz(path)
+    let mut layout = open_buf_tracked(path)
         .map_err(DefError::from)
         .and_then(|r| parse_def(r, &stem, lef, pdk))
         .map_err(|e| match e {

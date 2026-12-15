@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
-use crate::io::open_buf_maybe_gz;
+use crate::io::open_buf_tracked;
 use crate::ir::{Design, DesignRef, ModuleId};
 use crate::phys::cross_probe::unescape_def;
 use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout};
@@ -200,7 +200,7 @@ pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
 
 /// Reads and parses a SPEF file from disk.
 pub fn load_spef(path: &Path) -> Result<SpefSummary> {
-    let file = open_buf_maybe_gz(path)
+    let file = open_buf_tracked(path)
         .with_context(|| format!("cannot open SPEF file {}", path.display()))?;
     parse_spef(file).with_context(|| format!("invalid SPEF file {}", path.display()))
 }
