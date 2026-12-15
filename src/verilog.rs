@@ -9,9 +9,10 @@ use sv_parser::{
     AnsiPortDeclaration, Define, DefineText, Defines, Description, Expression, GateInstantiation,
     ListOfPortConnections, ListOfPorts, Locate, ModuleDeclaration, NamedPortConnection,
     NetPortHeaderOrInterfacePortHeader, NetType, NodeEvent, PortDeclaration, PortDirection,
-    RefNode, RefNodes, SyntaxTree, parse_sv, unwrap_locate, unwrap_node,
+    RefNode, RefNodes, SyntaxTree, parse_sv, parse_sv_str, unwrap_locate, unwrap_node,
 };
 
+use crate::io::{effective_extension, is_gz, read_to_string_maybe_gz, strip_gz};
 use crate::ir::{
     AssignEdge, BitRange, CellLibrary, Design, Diagnostic, GateKind, Instance, InstanceId, Module,
     ModuleId, ModuleKind, Net, NetId, NetKind, Parameter, Port, PortConn, PortDir, PortId,
@@ -83,7 +84,20 @@ fn parse_files_meta(
     // Instances with a `.*` connection, completed once every module is known.
     let mut wildcards = Vec::new();
     let mut used_sv_parser = false;
-    for path in collect_files(&opts.paths)? {
+    let (files, twins) = collect_sources(&opts.paths, true)?;
+    for gz in twins {
+        let message = format!(
+            "skipped; reading the plain {} instead",
+            strip_gz(&gz).display()
+        );
+        design.diagnostics.push(Diagnostic {
+            file: gz,
+            line: None,
+            col: None,
+            message,
+        });
+    }
+    for path in files {
         if fast && defines.is_empty() {
             let start = design.modules.len();
             match fast::try_parse_file(&path, &mut design.modules) {
@@ -94,7 +108,17 @@ fn parse_files_meta(
         }
         used_sv_parser = true;
         note_sv_parser_run();
-        match parse_sv(&path, &defines, &opts.include_dirs, false, false) {
+        // A compressed file's text is indexed under its own path first, so
+        // spans never reopen it from disk.
+        let parsed = if is_gz(&path) {
+            let src = read_to_string_maybe_gz(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            sources.insert_str(&path, &src);
+            parse_sv_str(&src, &path, &defines, &opts.include_dirs, false, false)
+        } else {
+            parse_sv(&path, &defines, &opts.include_dirs, false, false)
+        };
+        match parsed {
             Ok((tree, file_defines)) => {
                 // Macros persist across files, as in a single compilation unit.
                 defines = file_defines;
@@ -216,21 +240,33 @@ fn note_sv_parser_run() {
 
 /// `paths` with each directory replaced by the `.v`/`.sv`/`.vg` files under it, sorted.
 pub(crate) fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
+    Ok(collect_sources(paths, false)?.0)
+}
+
+/// [`collect_files`], with `gz` also taking `.v.gz`/`.sv.gz`/`.vg.gz` from
+/// directories (for sililand's own parser, not external tools); a compressed
+/// file beside its plain twin is left out and returned second.
+fn collect_sources(paths: &[PathBuf], gz: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut files, mut twins) = (Vec::new(), Vec::new());
     for path in paths {
         if path.is_dir() {
             let mut found = Vec::new();
-            walk_dir(path, &mut found)?;
+            walk_dir(path, &mut found, gz)?;
             found.sort();
-            files.extend(found);
+            let twin = |p: &PathBuf| {
+                is_gz(p) && found.binary_search_by(|f| (**f).cmp(&strip_gz(p))).is_ok()
+            };
+            let (skip, keep): (Vec<_>, Vec<_>) = found.iter().cloned().partition(twin);
+            files.extend(keep);
+            twins.extend(skip);
         } else {
             files.push(path.clone());
         }
     }
-    Ok(files)
+    Ok((files, twins))
 }
 
-fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>, gz: bool) -> Result<()> {
     let entries = fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
     for entry in entries {
         let entry = entry?;
@@ -242,12 +278,11 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if !name.starts_with('.') && !matches!(&*name, "runs" | "build" | "target") {
-                walk_dir(&path, out)?;
+                walk_dir(&path, out, gz)?;
             }
-        } else if matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("v" | "sv" | "vg")
-        ) {
+        } else if (gz || !is_gz(&path))
+            && matches!(effective_extension(&path), Some("v" | "sv" | "vg"))
+        {
             out.push(path);
         }
     }
@@ -273,7 +308,7 @@ impl Sources {
 
     fn file(&mut self, path: &Path) -> &(Arc<Path>, Vec<usize>, usize) {
         if !self.0.contains_key(path) {
-            let text = fs::read_to_string(path).unwrap_or_default();
+            let text = read_to_string_maybe_gz(path).unwrap_or_default();
             self.0.insert(path.to_path_buf(), index_text(path, &text));
         }
         &self.0[path]

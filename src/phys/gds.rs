@@ -2,13 +2,13 @@
 //! `PhysicalLayout` in authentic chip coordinates (`+Y` up, μm).
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
+use crate::io::{finish_gz, is_gz, open_buf_maybe_gz};
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
     Affine2d, ArrayGrid, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom,
@@ -126,9 +126,13 @@ fn read_gds(
     mut stack: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let raw = File::open(path)
+    let raw = open_buf_maybe_gz(path)
         .map_err(anyhow::Error::from)
-        .and_then(|f| parse_gds(BufReader::new(f), &mut stack))
+        .and_then(|mut r| {
+            let cells = parse_gds(&mut r, &mut stack)?;
+            finish_gz(&mut r, is_gz(path))?;
+            Ok(cells)
+        })
         .map_err(|e| anyhow!("failed to read GDSII file {}: {e:#}", path.display()))?;
     build_physical_layout(raw, path, top, stack, index, "GDSII")
 }

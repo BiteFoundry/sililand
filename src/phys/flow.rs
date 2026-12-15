@@ -558,7 +558,7 @@ impl Watch {
         let read = move |p: &Path| match tool {
             FlowTool::LibreLane => p.ends_with("state_out.json"),
             _ => matches!(
-                extension(p).as_str(),
+                inner_extension(p).as_str(),
                 "def" | "gds" | "gds2" | "gdsii" | "oas" | "oasis"
             ),
         };
@@ -717,12 +717,13 @@ pub fn load_stage(
     pdk: PdkPreset,
     stack: Option<&PdkStack>,
 ) -> Result<PhysicalLayout> {
-    if extension(path) == "def" {
+    let ext = inner_extension(path);
+    if ext == "def" {
         match stack {
             Some(stack) => load_def_with_stack(path, lef, stack),
             None => load_def(path, lef, pdk),
         }
-    } else if matches!(extension(path).as_str(), "oas" | "oasis") {
+    } else if matches!(ext.as_str(), "oas" | "oasis") {
         match stack {
             Some(stack) => load_oasis_with_stack(path, None, stack),
             None => load_oasis(path, None, pdk),
@@ -965,8 +966,9 @@ fn step_stage(step: &str) -> Option<FlowStage> {
 }
 
 /// The files a Tcl script (OpenROAD or a Synopsys shell) publishes into
-/// `SILILAND_RUN_DIR` by renaming them into place; `*.tmp` files are still
-/// being written. The newest GDS or OASIS is the last stage.
+/// `SILILAND_RUN_DIR` by renaming them into place, each optionally under one
+/// `.gz`; `*.tmp` files are still being written. The newest GDS or OASIS is
+/// the last stage, and of a plain and a `.gz` stage file the newer.
 ///
 /// Uses a single `read_dir` scan and, when a later stage is observed, checks
 /// earlier empty DEF slots once so an in-order publisher's earlier stages are
@@ -980,23 +982,33 @@ fn tcl_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
     ];
     let mut defs: [Option<PathBuf>; 4] = [None, None, None, None];
     let mut newest_gds: Option<(Option<SystemTime>, PathBuf)> = None;
+    let mtime = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    // The newer file of a stage; on a tie, the plain one.
+    let newer = |slot: &mut Option<PathBuf>, path: PathBuf| {
+        let key = |p: &Path| (mtime(p), !crate::io::is_gz(p));
+        if slot.as_deref().is_none_or(|old| key(&path) > key(old)) {
+            *slot = Some(path);
+        }
+    };
 
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        if let Some(name) = crate::io::strip_gz(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
             && let Some(slot) = DEFS.iter().position(|(_, expected)| *expected == name)
         {
-            defs[slot] = Some(path);
+            newer(&mut defs[slot], path);
             continue;
         }
         if matches!(
-            extension(&path).as_str(),
+            inner_extension(&path).as_str(),
             "gds" | "gds2" | "gdsii" | "oas" | "oasis"
         ) {
-            let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let mtime = mtime(&path);
             if newest_gds.as_ref().is_none_or(|(best, _)| mtime >= *best) {
                 newest_gds = Some((mtime, path));
             }
@@ -1011,9 +1023,11 @@ fn tcl_outputs(dir: &Path) -> Vec<(FlowStage, PathBuf)> {
     if let Some(hi) = highest {
         for slot in 0..hi.min(DEFS.len()) {
             if defs[slot].is_none() {
-                let candidate = dir.join(DEFS[slot].1);
-                if candidate.is_file() {
-                    defs[slot] = Some(candidate);
+                let name = DEFS[slot].1;
+                for candidate in [dir.join(name), dir.join(format!("{name}.gz"))] {
+                    if candidate.is_file() {
+                        newer(&mut defs[slot], candidate);
+                    }
                 }
             }
         }
@@ -1151,6 +1165,14 @@ fn missing_tool(tool: FlowTool, rtl: bool) -> String {
 fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// [`extension`] under one `.gz`, for stage outputs sililand reads itself;
+/// inputs handed to the tools keep [`extension`].
+fn inner_extension(path: &Path) -> String {
+    crate::io::effective_extension(path)
         .map(str::to_ascii_lowercase)
         .unwrap_or_default()
 }
@@ -1324,6 +1346,44 @@ mod tests {
             tcl_outputs(&dir),
             [(FlowStage::Place, place), (FlowStage::Gds, upper)]
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tcl_outputs_peel_one_gz_layer_and_take_the_newer_twin() {
+        use std::io::Write;
+        let dir = temp("gz");
+        let put = |name: &str, secs: u64| {
+            let file = dir.join(name);
+            fs::write(&file, "").unwrap();
+            set_modified(&file, UNIX_EPOCH + Duration::from_secs(1_000_000 + secs));
+            file
+        };
+        put("floorplan.def", 1);
+        let floorplan = put("floorplan.def.gz", 2);
+        let place = put("place.def", 3);
+        put("place.def.GZ", 2);
+        put("cts.def.gz.gz", 9);
+        put("route.def.gz.tmp", 9);
+        put("chip.gds", 4);
+        let gds = put("chip.gds.gz", 5);
+        assert_eq!(
+            tcl_outputs(&dir),
+            [
+                (FlowStage::Floorplan, floorplan),
+                (FlowStage::Place, place),
+                (FlowStage::Gds, gds)
+            ]
+        );
+        let def = dir.join("stage.def.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(
+            b"COMPONENTS 1 ;\n- u0 INV + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .unwrap();
+        fs::write(&def, gz.finish().unwrap()).unwrap();
+        let layout = load_stage(&def, None, PdkPreset::Sky130, None).unwrap();
+        assert_eq!(layout.components.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
 

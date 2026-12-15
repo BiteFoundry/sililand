@@ -168,7 +168,7 @@ pub fn parse_drc(text: &str) -> Result<DrcReport> {
 
 /// Reads and parses an ASCII DRC report file; errors read `<path>:<line>: <reason>`.
 pub fn load_drc(path: &Path) -> Result<DrcReport> {
-    let text = std::fs::read_to_string(path)
+    let text = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("failed to read DRC report {}", path.display()))?;
     parse(&text, &format!("{}:", path.display()))
 }

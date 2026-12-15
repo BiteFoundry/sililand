@@ -1,4 +1,5 @@
 pub mod export;
+pub mod io;
 pub mod ir;
 pub mod lab;
 pub mod liberty;

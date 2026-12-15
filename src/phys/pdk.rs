@@ -3,7 +3,6 @@
 //! registered on first use.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -164,7 +163,7 @@ impl PdkStack {
     /// `from_toml` on a `--layer-map` file, labelled `Generic`: a user map
     /// stands for no built-in preset.
     pub fn from_toml_file(path: &Path) -> Result<Self> {
-        let text = fs::read_to_string(path)
+        let text = crate::io::read_to_string_maybe_gz(path)
             .with_context(|| format!("cannot read layer map {}", path.display()))?;
         Self::from_toml(&text, PdkPreset::Generic)
             .with_context(|| format!("invalid layer map {}", path.display()))
@@ -172,10 +171,7 @@ impl PdkStack {
 
     /// Loads a `--layer-map` file dispatching by extension (`.toml`, `.tf`, `.map`).
     pub fn from_layer_map_file(path: &Path) -> Result<Self> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
+        let ext = crate::io::effective_extension(path).map(str::to_ascii_lowercase);
         match ext.as_deref() {
             Some("toml") => Self::from_toml_file(path),
             Some("tf") => super::techmap::from_tf_file(path),

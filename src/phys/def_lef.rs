@@ -2,13 +2,13 @@
 //! coordinates (`+Y` up, μm).
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
+use crate::io::{open_buf_maybe_gz, read_to_string_maybe_gz, strip_gz};
 use crate::phys::cross_probe::unescape_def;
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
@@ -47,7 +47,7 @@ pub struct LefLibrary {
 pub fn load_lef(paths: &[PathBuf]) -> Result<LefLibrary> {
     let mut lib = LefLibrary::default();
     for path in paths {
-        let text = fs::read_to_string(path)
+        let text = read_to_string_maybe_gz(path)
             .with_context(|| format!("cannot read LEF file {}", path.display()))?;
         parse_lef(&text, &mut lib)
             .with_context(|| format!("invalid LEF file {}", path.display()))?;
@@ -266,10 +266,11 @@ fn read_def(
     pdk: PdkStack,
     index: bool,
 ) -> Result<PhysicalLayout> {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let mut layout = File::open(path)
+    let base = strip_gz(path);
+    let stem = base.file_stem().unwrap_or_default().to_string_lossy();
+    let mut layout = open_buf_maybe_gz(path)
         .map_err(DefError::from)
-        .and_then(|f| parse_def(BufReader::with_capacity(64 * 1024, f), &stem, lef, pdk))
+        .and_then(|r| parse_def(r, &stem, lef, pdk))
         .map_err(|e| match e {
             DefError::Read(e) => e.context(format!("cannot read DEF file {}", path.display())),
             DefError::Syntax(e) => e.context(format!("invalid DEF file {}", path.display())),

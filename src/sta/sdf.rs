@@ -217,7 +217,7 @@ pub fn parse_sdf(src: &str, name: &str) -> Result<SdfData> {
 
 /// Reads and parses an IEEE 1497 SDF file from disk.
 pub fn load_sdf(path: &Path) -> Result<SdfData> {
-    let src = std::fs::read_to_string(path)
+    let src = crate::io::read_to_string_maybe_gz(path)
         .with_context(|| format!("cannot read SDF file {}", path.display()))?;
     parse_sdf(&src, &path.display().to_string())
 }
