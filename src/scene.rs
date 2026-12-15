@@ -134,6 +134,9 @@ impl LayerId {
     pub const DRC_MARKERS: LayerId = LayerId(8);
     pub const LOGIC_CONE: LayerId = LayerId(9);
     pub const WAVEFORM: LayerId = LayerId(20);
+    pub const PHYS_CONGESTION: LayerId = LayerId(21);
+    pub const ACTIVITY_POWER: LayerId = LayerId(22);
+    pub const CLOCK_SKEW: LayerId = LayerId(23);
 
     // P&R physical layout layers (disjoint from schematic IDs 0..=4)
     pub const DIE: LayerId = LayerId(10);
@@ -166,7 +169,7 @@ impl LayerId {
     }
 
     pub fn is_overlay(self) -> bool {
-        matches!(self.0, 5..=9 | 20)
+        matches!(self.0, 5..=9 | 20..=23)
     }
 }
 
@@ -210,6 +213,39 @@ impl Layer {
             z_order: 920,
             visible,
             color: Rgba::rgb(74, 222, 128),
+            opacity: 255,
+        }
+    }
+
+    pub fn phys_congestion(visible: bool) -> Self {
+        Self {
+            id: LayerId::PHYS_CONGESTION,
+            name: SmolStr::new_static("Congestion"),
+            z_order: 820,
+            visible,
+            color: Rgba::rgb(255, 165, 64),
+            opacity: 160,
+        }
+    }
+
+    pub fn activity_power(visible: bool) -> Self {
+        Self {
+            id: LayerId::ACTIVITY_POWER,
+            name: SmolStr::new_static("ActivityPower"),
+            z_order: 860,
+            visible,
+            color: Rgba::rgb(249, 115, 22),
+            opacity: 230,
+        }
+    }
+
+    pub fn clock_skew(visible: bool) -> Self {
+        Self {
+            id: LayerId::CLOCK_SKEW,
+            name: SmolStr::new_static("ClockSkew"),
+            z_order: 915,
+            visible,
+            color: Rgba::rgb(56, 189, 248),
             opacity: 255,
         }
     }
