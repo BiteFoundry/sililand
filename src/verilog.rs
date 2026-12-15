@@ -18,6 +18,8 @@ use crate::ir::{
     SourceSpan,
 };
 
+mod fast;
+
 #[derive(Debug, Clone, Default)]
 pub struct ParseOptions {
     pub paths: Vec<PathBuf>,
@@ -41,6 +43,12 @@ pub fn parse_verilog_with_lib(
     opts: &ParseOptions,
     lib: Option<Arc<CellLibrary>>,
 ) -> Result<Design> {
+    parse_files(opts, lib, true)
+}
+
+/// [`parse_verilog_with_lib`], trying the [`fast`] path on each file first
+/// when `fast` and no macro is defined.
+fn parse_files(opts: &ParseOptions, lib: Option<Arc<CellLibrary>>, fast: bool) -> Result<Design> {
     let mut defines: Defines = opts
         .defines
         .iter()
@@ -53,7 +61,18 @@ pub fn parse_verilog_with_lib(
     let mut sources = Sources::default();
     // Instances with a `.*` connection, completed once every module is known.
     let mut wildcards = Vec::new();
+    let mut used_sv_parser = false;
     for path in collect_files(&opts.paths)? {
+        if fast && defines.is_empty() {
+            let start = design.modules.len();
+            match fast::try_parse_file(&path, &mut design.modules) {
+                fast::FastOutcome::Parsed => continue,
+                // Only this file's modules go; earlier files keep theirs.
+                fast::FastOutcome::Fallback => design.modules.truncate(start),
+            }
+        }
+        used_sv_parser = true;
+        note_sv_parser_run();
         match parse_sv(&path, &defines, &opts.include_dirs, false, false) {
             Ok((tree, file_defines)) => {
                 // Macros persist across files, as in a single compilation unit.
@@ -65,7 +84,9 @@ pub fn parse_verilog_with_lib(
                 .push(diagnostic(&path, err, &mut sources)),
         }
     }
-    clear_packrat_cache();
+    if used_sv_parser {
+        clear_packrat_cache();
+    }
     if design.modules.is_empty() {
         let inputs: Vec<String> = opts.paths.iter().map(|p| p.display().to_string()).collect();
         let mut msg = format!(
@@ -88,23 +109,34 @@ pub fn parse_verilog_with_lib(
 /// with zero disk reads (`ignore_include = true`), using `name` as the virtual
 /// filename in [`SourceSpan`]s and diagnostics.
 pub fn parse_verilog_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>) -> Result<Design> {
+    parse_str(src, name, lib, true)
+}
+
+/// [`parse_verilog_str`], trying the [`fast`] path first when `fast`.
+fn parse_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>, fast: bool) -> Result<Design> {
     let mut design = Design::default();
-    let mut sources = Sources::default();
     let mut wildcards = Vec::new();
     let path = Path::new(name);
-    sources.insert_str(path, src);
-    let parsed =
-        sv_parser::parse_sv_str(src, path, &HashMap::new(), &[] as &[PathBuf], true, false);
-    match parsed {
-        Ok((tree, _)) => {
-            extract_modules(&tree, &mut sources, &mut design.modules, &mut wildcards);
-            drop(tree);
-            clear_packrat_cache();
-        }
-        Err(err) => {
-            let diag = diagnostic(path, err, &mut sources);
-            clear_packrat_cache();
-            bail!("{}", describe(&diag));
+    let parsed_fast =
+        fast && fast::try_parse_str(src, path, &mut design.modules) == fast::FastOutcome::Parsed;
+    if !parsed_fast {
+        design.modules.clear();
+        let mut sources = Sources::default();
+        sources.insert_str(path, src);
+        note_sv_parser_run();
+        let parsed =
+            sv_parser::parse_sv_str(src, path, &HashMap::new(), &[] as &[PathBuf], true, false);
+        match parsed {
+            Ok((tree, _)) => {
+                extract_modules(&tree, &mut sources, &mut design.modules, &mut wildcards);
+                drop(tree);
+                clear_packrat_cache();
+            }
+            Err(err) => {
+                let diag = diagnostic(path, err, &mut sources);
+                clear_packrat_cache();
+                bail!("{}", describe(&diag));
+            }
         }
     }
     if design.modules.is_empty() {
@@ -119,6 +151,7 @@ pub fn parse_verilog_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>) -
 /// Parsing an empty string clears sv-parser's thread-local packrat cache,
 /// which otherwise keeps ~160 MB alive after a large design.
 fn clear_packrat_cache() {
+    note_sv_parser_run();
     let _ = sv_parser::parse_sv_str(
         "",
         Path::new(""),
@@ -127,6 +160,15 @@ fn clear_packrat_cache() {
         false,
         false,
     );
+}
+
+#[cfg(test)]
+thread_local!(static SV_PARSER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Counts sv-parser runs on this thread, for tests to tell the fast path was taken.
+fn note_sv_parser_run() {
+    #[cfg(test)]
+    SV_PARSER_RUNS.with(|runs| runs.set(runs.get() + 1));
 }
 
 /// `paths` with each directory replaced by the `.v`/`.sv`/`.vg` files under it, sorted.
@@ -265,7 +307,11 @@ fn text<'a>(tree: &SyntaxTree, nodes: impl Into<RefNodes<'a>>) -> SmolStr {
 /// [`text`] with escaped identifiers made plain: `\u_alu/U1 ` is `u_alu/U1`
 /// and `{a, \q[0] }` is `{a, q[0]}`. Allocates only when there is a `\`.
 fn ident<'a>(tree: &SyntaxTree, nodes: impl Into<RefNodes<'a>>) -> SmolStr {
-    let text = text(tree, nodes);
+    unescape(text(tree, nodes))
+}
+
+/// The escaped identifiers in whitespace-collapsed `text` made plain, as [`ident`].
+fn unescape(text: SmolStr) -> SmolStr {
     if !text.contains('\\') {
         return text;
     }
@@ -377,15 +423,19 @@ fn packed_range<'a>(
         _ => None,
     })?;
     let (msb, _, lsb) = &range.nodes.0.nodes.1.nodes;
-    let (msb, lsb) = (text(tree, msb), text(tree, lsb));
-    Some(match (eval(&msb), eval(&lsb)) {
+    Some(bit_range(&text(tree, msb), &text(tree, lsb)))
+}
+
+/// `[msb:lsb]` from its bounds' source text: numbers when both evaluate.
+fn bit_range(msb: &str, lsb: &str) -> BitRange {
+    match (eval(msb), eval(lsb)) {
         (Some(m), Some(l)) => BitRange::numeric(m, l),
         (m, l) => BitRange {
             msb: m,
             lsb: l,
             expr: Some(format_smolstr!("{msb}:{lsb}")),
         },
-    })
+    }
 }
 
 fn extract_modules(
@@ -418,22 +468,12 @@ fn extract_modules(
             ),
             _ => continue,
         };
-        let mut builder = ModuleBuilder {
+        let mut builder = ModuleBuilder::new(
             tree,
-            module: Module {
-                id: ModuleId(modules.len() as u32),
-                name: ident(tree, name),
-                kind: ModuleKind::UserModule,
-                params: Vec::new(),
-                ports: Vec::new(),
-                instances: Vec::new(),
-                nets: Vec::new(),
-                assigns: Vec::new(),
-                source_span: sources.span(tree, unwrap_locate!(keyword)),
-            },
-            net_ids: HashMap::new(),
-            consts: HashSet::new(),
-        };
+            ModuleId(modules.len() as u32),
+            ident(tree, name),
+            sources.span(tree, unwrap_locate!(keyword)),
+        );
         let later = builder.declarations(node);
         if let Some(list) = port_list {
             builder.order_ports(list);
@@ -477,15 +517,17 @@ fn module_scope<'a>(module: RefNode<'a>) -> impl Iterator<Item = RefNode<'a>> {
         })
 }
 
-struct ModuleBuilder<'t> {
-    tree: &'t SyntaxTree,
+/// A module under construction. Declarations merge the same way whether they
+/// come from an sv-parser tree or, with `tree: ()`, from the [`fast`] path.
+struct ModuleBuilder<T> {
+    tree: T,
     module: Module,
     net_ids: HashMap<SmolStr, NetId>,
     /// Parameter, localparam, genvar and enum names, which never become nets.
     consts: HashSet<SmolStr>,
 }
 
-impl ModuleBuilder<'_> {
+impl ModuleBuilder<&SyntaxTree> {
     /// Ports, nets and parameters. Returns the instances and assignments, in
     /// source order, for [`Self::connections`] once every net is declared.
     fn declarations<'a>(&mut self, node: RefNode<'a>) -> Vec<RefNode<'a>> {
@@ -592,69 +634,17 @@ impl ModuleBuilder<'_> {
         }
     }
 
-    fn add_port(&mut self, name: SmolStr, dir: PortDir, range: Option<BitRange>, kind: NetKind) {
-        let net = self.add_net(name.clone(), range.clone(), true, kind);
-        // `reg [3:0] y; output y;`: the width comes from the net declaration.
-        let range = range.or_else(|| self.module.nets[net.index()].range.clone());
-        let id = PortId(self.module.ports.len() as u32);
-        self.module.ports.push(Port {
-            id,
-            name,
-            dir,
-            range,
-            net_id: Some(net),
-        });
-    }
-
-    fn add_net(
-        &mut self,
-        name: SmolStr,
-        range: Option<BitRange>,
-        is_port: bool,
-        kind: NetKind,
-    ) -> NetId {
-        if let Some(&id) = self.net_ids.get(&name) {
-            let net = &mut self.module.nets[id.index()];
-            net.is_port |= is_port;
-            // `inout p; tri p;`: the net takes the kind of either declaration.
-            if kind != NetKind::Wire {
-                net.kind = kind;
-            }
-            if net.range.is_none() && range.is_some() {
-                net.range = range.clone();
-                // `output y; reg [3:0] y;`: the port takes the width too.
-                if let Some(port) = self.module.ports.iter_mut().find(|p| p.name == name) {
-                    port.range = range;
-                }
-            }
-            return id;
-        }
-        let id = NetId(self.module.nets.len() as u32);
-        self.net_ids.insert(name.clone(), id);
-        self.module.nets.push(Net {
-            id,
-            name,
-            range,
-            is_port,
-            kind,
-        });
-        id
-    }
-
     /// Non-ANSI modules: port order comes from the header list, not the declarations.
     fn order_ports(&mut self, list: &ListOfPorts) {
+        let tree = self.tree;
         let order: Vec<SmolStr> = list
             .into_iter()
             .filter_map(|n| match n {
-                RefNode::PortIdentifier(name) => Some(ident(self.tree, name)),
+                RefNode::PortIdentifier(name) => Some(ident(tree, name)),
                 _ => None,
             })
             .collect();
-        let ports = &mut self.module.ports;
-        ports.sort_by_key(|p| order.iter().position(|name| *name == p.name));
-        for (i, port) in ports.iter_mut().enumerate() {
-            port.id = PortId(i as u32);
-        }
+        self.sort_ports(&order);
     }
 
     /// Instances and continuous assignments.
@@ -788,7 +778,7 @@ impl ModuleBuilder<'_> {
             self.module.instances.push(Instance {
                 id,
                 // Like Yosys cells, unnamed gates get a name no identifier has.
-                name: name.unwrap_or_else(|| format_smolstr!("${gate}_{}", id.0)),
+                name: name.unwrap_or_else(|| unnamed_gate(&gate, id)),
                 module_name: gate.clone(),
                 // Resolved in `link_instances`.
                 module_id: ModuleId(0),
@@ -819,13 +809,103 @@ impl ModuleBuilder<'_> {
         node: impl IntoIterator<Item = RefNode<'a>>,
         implicit: bool,
     ) -> Vec<NetId> {
+        let tree = self.tree;
+        let names = node.into_iter().filter_map(|n| match n {
+            RefNode::HierarchicalIdentifier(x) => Some(ident(tree, x)),
+            RefNode::NetIdentifier(x) => Some(ident(tree, x)),
+            _ => None,
+        });
+        self.nets_named(names, implicit)
+    }
+}
+
+impl<T> ModuleBuilder<T> {
+    fn new(tree: T, id: ModuleId, name: SmolStr, source_span: Option<SourceSpan>) -> Self {
+        Self {
+            tree,
+            module: Module {
+                id,
+                name,
+                kind: ModuleKind::UserModule,
+                params: Vec::new(),
+                ports: Vec::new(),
+                instances: Vec::new(),
+                nets: Vec::new(),
+                assigns: Vec::new(),
+                source_span,
+            },
+            net_ids: HashMap::new(),
+            consts: HashSet::new(),
+        }
+    }
+
+    fn add_port(&mut self, name: SmolStr, dir: PortDir, range: Option<BitRange>, kind: NetKind) {
+        let net = self.add_net(name.clone(), range.clone(), true, kind);
+        // `reg [3:0] y; output y;`: the width comes from the net declaration.
+        let range = range.or_else(|| self.module.nets[net.index()].range.clone());
+        let id = PortId(self.module.ports.len() as u32);
+        self.module.ports.push(Port {
+            id,
+            name,
+            dir,
+            range,
+            net_id: Some(net),
+        });
+    }
+
+    fn add_net(
+        &mut self,
+        name: SmolStr,
+        range: Option<BitRange>,
+        is_port: bool,
+        kind: NetKind,
+    ) -> NetId {
+        if let Some(&id) = self.net_ids.get(&name) {
+            let net = &mut self.module.nets[id.index()];
+            net.is_port |= is_port;
+            // `inout p; tri p;`: the net takes the kind of either declaration.
+            if kind != NetKind::Wire {
+                net.kind = kind;
+            }
+            if net.range.is_none() && range.is_some() {
+                net.range = range.clone();
+                // `output y; reg [3:0] y;`: the port takes the width too.
+                if let Some(port) = self.module.ports.iter_mut().find(|p| p.name == name) {
+                    port.range = range;
+                }
+            }
+            return id;
+        }
+        let id = NetId(self.module.nets.len() as u32);
+        self.net_ids.insert(name.clone(), id);
+        self.module.nets.push(Net {
+            id,
+            name,
+            range,
+            is_port,
+            kind,
+        });
+        id
+    }
+
+    /// Non-ANSI modules: port order comes from the header list, not the declarations.
+    fn sort_ports(&mut self, order: &[SmolStr]) {
+        let ports = &mut self.module.ports;
+        ports.sort_by_key(|p| order.iter().position(|name| *name == p.name));
+        for (i, port) in ports.iter_mut().enumerate() {
+            port.id = PortId(i as u32);
+        }
+    }
+
+    /// The nets `names` refer to, each once, in order. Undeclared names become
+    /// implicit nets if `implicit`.
+    fn nets_named(
+        &mut self,
+        names: impl IntoIterator<Item = SmolStr>,
+        implicit: bool,
+    ) -> Vec<NetId> {
         let mut ids = Vec::new();
-        for n in node {
-            let name = match n {
-                RefNode::HierarchicalIdentifier(x) => ident(self.tree, x),
-                RefNode::NetIdentifier(x) => ident(self.tree, x),
-                _ => continue,
-            };
+        for name in names {
             if let Some(id) = self.net_named(name, implicit)
                 && !ids.contains(&id)
             {
@@ -846,6 +926,11 @@ impl ModuleBuilder<'_> {
             None => None,
         }
     }
+}
+
+/// Like Yosys cells, unnamed gates get a name no identifier has: `$and_3`.
+fn unnamed_gate(gate: &str, id: InstanceId) -> SmolStr {
+    format_smolstr!("${gate}_{}", id.0)
 }
 
 /// Points every instance at its module, creating a `PrimitiveGate` per
