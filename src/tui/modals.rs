@@ -146,6 +146,10 @@ impl App {
             return;
         }
         let height = usize::from(list.height);
+        if height == 0 {
+            return;
+        }
+        let cursor = cursor.min(hits.len() - 1);
         let offset = (cursor + 1).saturating_sub(height);
         let items: Vec<ListItem> = (hits.iter().skip(offset).take(height))
             .map(|c| {

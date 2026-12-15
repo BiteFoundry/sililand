@@ -612,3 +612,15 @@ fn lab_missions_reactive_real_actions_and_80x24_fit() {
     );
     assert_all_checked(&mut h);
 }
+
+#[test]
+fn command_palette_renders_safely_on_zero_height_list() {
+    let mut h = H::lesson(1, 80, 24);
+    h.app.modal = Some(Modal::CommandPalette {
+        query: String::new(),
+        cursor: 999,
+    });
+    h.rows();
+    h.resize(80, 3);
+    h.rows();
+}
