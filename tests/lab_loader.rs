@@ -1,4 +1,4 @@
-//! Track L3-A: the 6 built-in lab lessons load purely in memory and match the
+//! Track L3-A: the 8 built-in lab lessons load purely in memory and match the
 //! same fixtures loaded from disk, plus the in-memory Verilog edge cases.
 
 use std::path::{Path, PathBuf};
@@ -246,20 +246,25 @@ fn find_lesson_takes_numbers_and_slugs() {
     assert_eq!(find_lesson(" 6 ").unwrap().guide.slug, "full");
     assert_eq!(find_lesson("Rtl-Sim").unwrap().guide.id, 1);
 
-    for bad in ["0", "7", "", "rtl", "lesson 1", "-1", "256"] {
+    assert_eq!(find_lesson("7").unwrap().guide.slug, "sandbox");
+    assert_eq!(find_lesson(" XSEC ").unwrap().guide.id, 8);
+
+    for bad in ["0", "9", "", "rtl", "lesson 1", "-1", "256"] {
         let err = format!("{:#}", find_lesson(bad).unwrap_err());
-        for slug in ["rtl-sim", "compare", "sta", "rc", "tapeout", "full"] {
+        for slug in [
+            "rtl-sim", "compare", "sta", "rc", "tapeout", "full", "sandbox", "xsec",
+        ] {
             assert!(err.contains(slug), "{bad:?}: {err}");
         }
-        assert!(err.contains("1-6"), "{bad:?}: {err}");
+        assert!(err.contains("1-8"), "{bad:?}: {err}");
         assert!(err.contains("sililand lab --list"), "{bad:?}: {err}");
         assert!(!err.contains('\n'), "{bad:?}: {err}");
     }
 }
 
 #[test]
-fn load_lesson_rejects_ids_outside_1_to_6() {
-    for id in [0, 7, u8::MAX] {
+fn load_lesson_rejects_ids_outside_1_to_8() {
+    for id in [0, 9, u8::MAX] {
         let Err(err) = load_lesson(id) else {
             panic!("lesson {id} loaded");
         };
@@ -268,7 +273,7 @@ fn load_lesson_rejects_ids_outside_1_to_6() {
             err.contains(&format!("invalid lab lesson id {id}")),
             "{err}"
         );
-        assert!(err.contains("1..=6"), "{err}");
+        assert!(err.contains("1..=8"), "{err}");
     }
 }
 
@@ -284,7 +289,13 @@ fn lesson_list_names_every_lesson_and_how_to_run_one() {
             assert!(line.contains(part), "{part:?} not in {line:?}");
         }
     }
-    for run in ["sililand lab ", "sililand lab 1 ", "sililand lab full "] {
+    for run in [
+        "sililand lab ",
+        "sililand lab 1 ",
+        "sililand lab full ",
+        "sililand lab sandbox ",
+        "sililand lab xsec ",
+    ] {
         assert!(list.contains(run), "{run:?} missing:\n{list}");
     }
 }
@@ -444,6 +455,26 @@ fn lesson_6_full_stack_links_vcd_to_gate_top() {
     assert_eq!(value("u_rf/regs[0][0]", 70), "1");
     assert_eq!(value("u_rf/regs[1][0]", 10), "1");
     assert_eq!(value("op_a", 140), "0x14");
+}
+
+#[test]
+fn lesson_7_sandbox_is_the_bare_gate_netlist() {
+    let (gate, options) = schematic(lesson(7));
+    assert_eq!(present(&options), [false; 6]);
+    assert_eq!(gate, disk_gate());
+    assert!(!LAB_LESSONS[6].prefers_color_surface);
+}
+
+#[test]
+fn lesson_8_xsec_is_the_bare_def_with_spef_and_drc() {
+    let ((phys, rtl), options) = layout(lesson(8));
+    assert_eq!(present(&options), [false, false, true, true, false, false]);
+    // The cut line reads the layout alone: no RTL, no cross-probes.
+    assert!(rtl.is_none());
+    assert_same_layout(&phys, &disk_def());
+    assert_eq!(options.spef.unwrap(), disk_spef());
+    assert_eq!(options.drc.unwrap(), disk_drc());
+    assert!(LAB_LESSONS[7].prefers_color_surface);
 }
 
 #[test]

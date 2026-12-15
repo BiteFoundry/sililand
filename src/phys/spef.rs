@@ -10,6 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
 use crate::ir::{Design, DesignRef, ModuleId};
+use crate::phys::cross_probe::unescape_def;
 use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout};
 use crate::scene::{Layer, LayerId, Primitive, Rgba, Scene, SceneItem};
 
@@ -77,9 +78,17 @@ impl SpefSummary {
         }
     }
 
-    /// 3-step net lookup (exact -> bus worst-bit -> stripped-bit exact `by_name` only).
+    /// 3-step net lookup (exact -> bus worst-bit -> stripped-bit exact `by_name` only),
+    /// then the same for a DEF-escaped name read plainly (`alu_result\[0\]`).
     /// A missing bit like `alu_result[99]` never falls back to a sibling bit `alu_result[0]`.
     pub fn lookup(&self, name: &str) -> Option<&NetParasitics> {
+        self.find(name).or_else(|| match unescape_def(name) {
+            std::borrow::Cow::Owned(plain) => self.find(&plain),
+            std::borrow::Cow::Borrowed(_) => None,
+        })
+    }
+
+    fn find(&self, name: &str) -> Option<&NetParasitics> {
         if let Some(&idx) = self.by_name.get(name) {
             return self.nets.get(idx);
         }

@@ -1,9 +1,10 @@
 //! Built-in zero-setup ASIC learning studio (`sililand lab`).
 //!
-//! Six curated lessons walk from RTL + live VCD simulation through RTL vs.
+//! Eight curated lessons walk from RTL + live VCD simulation through RTL vs.
 //! gate-level comparison, STA/SDC/SDF timing, StarRC SPEF + DEF parasitics,
-//! OASIS tapeout + DRC, and full-stack ASIC overlays — all parsed purely in
-//! memory with zero temporary files or external `fixtures/` directory.
+//! OASIS tapeout + DRC, full-stack ASIC overlays, a live gate-level sandbox
+//! and a metal-stack cross-section — all parsed purely in memory with zero
+//! temporary files or external `fixtures/` directory.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -48,11 +49,119 @@ pub struct LabGuide {
     pub try_keys: &'static [(&'static str, &'static str)],
 }
 
+impl LabGuide {
+    /// The lesson's missions, each checked off when its action really
+    /// happens; bit `i` of the session's mask is mission `i`.
+    pub fn missions(&self) -> &'static [LabMission] {
+        (usize::from(self.id).checked_sub(1))
+            .and_then(|i| MISSIONS.get(i))
+            .map_or(&[], |m| m)
+    }
+}
+
+/// What a lab mission waits for: an action that really happened, from a
+/// key, a click or the command palette alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissionGoal {
+    OpenWaveform,
+    StepVcd,
+    MakeCone,
+    GateCone,
+    DrillDown,
+    MoveSelection,
+    TogglePg,
+    CycleView,
+    StepStaPath,
+    ToggleTiming,
+    ToggleClock,
+    ToggleRc,
+    CenterOpposite,
+    ToggleDie,
+    JumpDrc,
+    ToggleDrc,
+    StepDepth,
+    DriveInput,
+    StepClock,
+    MoveCutCursor,
+    SlideCut,
+    RotateCut,
+}
+
+/// One checkable step of a lesson, its key and a label of at most 16 columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabMission {
+    pub key_hint: &'static str,
+    pub label: &'static str,
+    pub goal: MissionGoal,
+}
+
+const fn mission(key_hint: &'static str, label: &'static str, goal: MissionGoal) -> LabMission {
+    LabMission {
+        key_hint,
+        label,
+        goal,
+    }
+}
+
+use MissionGoal as G;
+
+/// The missions of lessons 1 to 8.
+const MISSIONS: [&[LabMission]; 8] = [
+    &[
+        mission("W", "Open waveform", G::OpenWaveform),
+        mission(", ;", "Step VCD time", G::StepVcd),
+        mission("B/F", "Build a cone", G::MakeCone),
+        mission("Enter", "Drill down", G::DrillDown),
+    ],
+    &[
+        mission("n/N", "Select an item", G::MoveSelection),
+        mission("P", "Toggle PG pins", G::TogglePg),
+        mission("B/F", "Gate-side cone", G::GateCone),
+        mission("v", "Cycle the view", G::CycleView),
+    ],
+    &[
+        mission("{ }", "Step STA path", G::StepStaPath),
+        mission("t", "Timing overlay", G::ToggleTiming),
+        mission("x", "Clock overlay", G::ToggleClock),
+        mission("P", "Toggle PG pins", G::TogglePg),
+    ],
+    &[
+        mission("w", "Toggle RC heat", G::ToggleRc),
+        mission("c", "Center opposite", G::CenterOpposite),
+        mission("D", "Die / CAD view", G::ToggleDie),
+        mission("v", "Cycle the view", G::CycleView),
+    ],
+    &[
+        mission("( )", "Jump to DRC", G::JumpDrc),
+        mission("V", "DRC overlay", G::ToggleDrc),
+        mission("D", "Die / CAD view", G::ToggleDie),
+        mission("< >", "Step cell depth", G::StepDepth),
+    ],
+    &[
+        mission(", ;", "Step VCD time", G::StepVcd),
+        mission("{ }", "Step STA path", G::StepStaPath),
+        mission("( )", "Jump to DRC", G::JumpDrc),
+        mission("P", "Toggle PG pins", G::TogglePg),
+    ],
+    &[
+        mission("Space", "Drive an input", G::DriveInput),
+        mission(".", "Step the clock", G::StepClock),
+        mission("B/F", "Build a cone", G::MakeCone),
+        mission("P", "Toggle PG pins", G::TogglePg),
+    ],
+    &[
+        mission("h/l", "Move xsec cursor", G::MoveCutCursor),
+        mission("j/k", "Slide cutline", G::SlideCut),
+        mission("r", "Rotate 90°", G::RotateCut),
+        mission("w", "Toggle RC heat", G::ToggleRc),
+    ],
+];
+
 /// Static catalog metadata for one built-in lab lesson.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LabLesson {
     pub guide: LabGuide,
-    /// `true` for physical-layout lessons (4-6) so `--surface auto` uses
+    /// `true` for physical-layout lessons (4-6, 8) so `--surface auto` uses
     /// `HalfBlock` instead of monochrome `Box` when Kitty/Sixel is unavailable.
     pub prefers_color_surface: bool,
 }
@@ -78,8 +187,9 @@ pub struct LoadedLesson {
     pub options: ViewerOptions,
 }
 
-/// The 6 built-in ASIC learning lessons, ordered from RTL simulation to full-stack signoff.
-pub const LAB_LESSONS: [LabLesson; 6] = [
+/// The 8 built-in ASIC learning lessons, ordered from RTL simulation to
+/// full-stack signoff, then hands-on simulation and the metal stack.
+pub const LAB_LESSONS: [LabLesson; 8] = [
     LabLesson {
         guide: LabGuide {
             id: 1,
@@ -170,9 +280,39 @@ pub const LAB_LESSONS: [LabLesson; 6] = [
         },
         prefers_color_surface: true,
     },
+    LabLesson {
+        guide: LabGuide {
+            id: 7,
+            slug: "sandbox",
+            title: "Live Gate-Level Sandbox",
+            summary: "Live sim (Q0,Q1)=(1,0)",
+            try_keys: &[
+                ("Space", "Toggle input bit"),
+                (".", "Step the clock"),
+                ("Enter", "Type a value"),
+                ("r / R", "Seed / all X"),
+            ],
+        },
+        prefers_color_surface: false,
+    },
+    LabLesson {
+        guide: LabGuide {
+            id: 8,
+            slug: "xsec",
+            title: "3D Metal Stack Cross-Section",
+            summary: "M1-Via-M2-Via2-M3 + RC",
+            try_keys: &[
+                ("h / l", "Move cursor"),
+                ("j / k", "Slide cutline"),
+                ("r", "Rotate 90°"),
+                ("w", "Toggle RC heat"),
+            ],
+        },
+        prefers_color_surface: true,
+    },
 ];
 
-/// Resolves a 1-based lesson number (`1`–`6`) or case-insensitive slug to its catalog entry.
+/// Resolves a 1-based lesson number (`1`–`8`) or case-insensitive slug to its catalog entry.
 pub fn find_lesson(spec: &str) -> Result<&'static LabLesson> {
     let trimmed = spec.trim();
     if let Ok(id) = trimmed.parse::<u8>()
@@ -194,7 +334,7 @@ pub fn find_lesson(spec: &str) -> Result<&'static LabLesson> {
     )
 }
 
-/// Formats the 6 built-in lessons and quick invocation examples for `sililand lab --list`.
+/// Formats the 8 built-in lessons and quick invocation examples for `sililand lab --list`.
 pub fn format_lesson_list() -> String {
     let mut out = String::from("Built-in ASIC Learning Lab lessons:\n\n");
     for lesson in &LAB_LESSONS {
@@ -206,12 +346,12 @@ pub fn format_lesson_list() -> String {
         );
     }
     out.push_str(
-        "\nRun:\n  sililand lab         Open the interactive lesson picker\n  sililand lab 1       Start Lesson 1 directly\n  sililand lab full    Start Lesson 6 (all overlays pre-loaded)\n",
+        "\nRun:\n  sililand lab         Open the interactive lesson picker\n  sililand lab 1       Start Lesson 1 directly\n  sililand lab full    Start Lesson 6 (all overlays pre-loaded)\n  sililand lab sandbox Start Lesson 7 (live gate-level sandbox)\n  sililand lab xsec    Start Lesson 8 (metal stack cross-section)\n",
     );
     out
 }
 
-/// Loads one built-in lesson purely in memory by 1-based ID (`1..=6`).
+/// Loads one built-in lesson purely in memory by 1-based ID (`1..=8`).
 pub fn load_lesson(id: u8) -> Result<LoadedLesson> {
     let (payload, options) = match id {
         1 => (
@@ -284,6 +424,21 @@ pub fn load_lesson(id: u8) -> Result<LoadedLesson> {
                 },
             )
         }
+        7 => (
+            LessonPayload::Schematic(alu_gate()?),
+            ViewerOptions::default(),
+        ),
+        8 => (
+            LessonPayload::Layout {
+                phys: Box::new(alu_def()?),
+                rtl: None,
+            },
+            ViewerOptions {
+                spef: Some(parse_spef(ALU_SPEF.as_bytes())?),
+                drc: Some(parse_drc(ALU_DRC_RVE)?),
+                ..ViewerOptions::default()
+            },
+        ),
         _ => bail!(
             "invalid lab lesson id {id}: expected 1..={}",
             LAB_LESSONS.len()
@@ -302,7 +457,7 @@ pub fn lesson_sim_metadata(id: u8) -> SimMetadata {
     let mut meta = SimMetadata::default();
     match id {
         1 => _ = parse_verilog_str_with_sim_meta(ALU_RTL_V, "02_alu_hier.v", None, &mut meta),
-        2..=4 | 6 => {
+        2..=4 | 6 | 7 => {
             let lib = parse_liberty_str_with_seq(MINI_STDCELL_LIB, "mini_stdcell.lib");
             meta.seq_cells = lib.map(|(_, seq)| seq).unwrap_or_default();
         }
@@ -338,11 +493,16 @@ fn alu_sta() -> Result<StaBundle> {
     })
 }
 
-/// The ICC2 DEF on its LEF and tech file, beside the gate netlist it cross-probes.
-fn alu_def_split() -> Result<(PhysicalLayout, Design, CrossProbeMap)> {
+/// The ICC2 DEF on its LEF and tech file.
+fn alu_def() -> Result<PhysicalLayout> {
     let stack = from_tf(MINI_PDK_TF)?;
     let lef = parse_lef_str(ALU_SKY130_LEF)?;
-    let phys = parse_def_with_stack(ALU_ICC2_DEF, "alu_icc2", Some(&lef), &stack)?;
+    parse_def_with_stack(ALU_ICC2_DEF, "alu_icc2", Some(&lef), &stack)
+}
+
+/// [`alu_def`] beside the gate netlist it cross-probes.
+fn alu_def_split() -> Result<(PhysicalLayout, Design, CrossProbeMap)> {
+    let phys = alu_def()?;
     let design = alu_gate()?;
     let top = design.primary_top().context("alu_syn.vg has no top")?;
     let xprobe = CrossProbeMap::build(&design, top, &phys);

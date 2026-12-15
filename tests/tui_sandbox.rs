@@ -130,7 +130,7 @@ fn sandbox_vcd_trim_compare_restore_and_input() {
         Some(DesignRef::Instance(top, reg)),
     );
     assert!(
-        !h.line("1'b1").contains('='),
+        !h.line("1'b1").contains("1'b1 ="),
         "a dump never drives a constant"
     );
     h.press('S');

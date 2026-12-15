@@ -14,6 +14,7 @@ use ratatui::widgets::Block;
 use super::app::{App, Focus, ViewMode};
 use super::ruler::clip_segment;
 use super::view::{MUTED, field, heading};
+use crate::lab::MissionGoal;
 use crate::phys::{CrossSection, CrossSpan, PhysRef, PhysicalLayout, StackRole};
 use crate::render::SurfaceKind;
 use crate::scene::{Camera, Point, Rgba};
@@ -186,6 +187,18 @@ impl App {
         }
     }
 
+    /// The cut line from chip point `a` to `b` (µm, `+Y` up), its cursor at
+    /// `cursor_t`, docked in front and focused. It needs no canvas, so a
+    /// lesson opens it before its first frame.
+    pub(super) fn open_cross_section_at(&mut self, a: Point, b: Point, cursor_t: f64) {
+        let world = |p: Point| Point::new(p.x, -p.y);
+        let mut cs = CrossSectionState::new(world(a), world(b));
+        cs.cursor_t = cursor_t;
+        self.cross_section = Some(cs);
+        self.dock_front = BottomDock::CrossSection;
+        self.set_focus(Focus::CrossSection);
+    }
+
     /// Ends the cut line, its picking and its dock.
     pub(super) fn close_cross_section(&mut self) {
         self.cross_section = None;
@@ -255,10 +268,15 @@ impl App {
                     'H' => -5,
                     _ => 5,
                 };
-                cs.step_cursor(step);
+                if cs.step_cursor(step) {
+                    self.mark_mission(MissionGoal::MoveCutCursor);
+                }
             }
-            KeyCode::Left => cs.step_cursor(-1),
-            KeyCode::Right => cs.step_cursor(1),
+            KeyCode::Left | KeyCode::Right => {
+                if cs.step_cursor(if code == KeyCode::Left { -1 } else { 1 }) {
+                    self.mark_mission(MissionGoal::MoveCutCursor);
+                }
+            }
             KeyCode::Char(c @ ('j' | 'k' | 'J' | 'K')) => {
                 let cells = match c {
                     'j' => 1.0,
@@ -266,11 +284,19 @@ impl App {
                     'J' => 5.0,
                     _ => -5.0,
                 };
-                cs.shift(cells / zoom);
+                if cs.shift(cells / zoom) {
+                    self.mark_mission(MissionGoal::SlideCut);
+                }
             }
-            KeyCode::Down => cs.shift(1.0 / zoom),
-            KeyCode::Up => cs.shift(-1.0 / zoom),
-            KeyCode::Char('r') => cs.rotate(),
+            KeyCode::Down | KeyCode::Up => {
+                if cs.shift(if code == KeyCode::Down { 1.0 } else { -1.0 } / zoom) {
+                    self.mark_mission(MissionGoal::SlideCut);
+                }
+            }
+            KeyCode::Char('r') => {
+                cs.rotate();
+                self.mark_mission(MissionGoal::RotateCut);
+            }
             KeyCode::Char('p') => {
                 cs.pick = CutPick::PickA;
                 if pending_ruler {
@@ -326,8 +352,12 @@ impl App {
             return false;
         };
         let plot = cs.plot_area;
+        let before = cs.cursor_t;
         if plot.contains(pos) && plot.width > 1 {
             cs.cursor_t = f64::from(pos.x - plot.x) / f64::from(plot.width - 1);
+        }
+        if cs.cursor_t != before {
+            self.mark_mission(MissionGoal::MoveCutCursor);
         }
         self.drag = None;
         self.set_focus(Focus::CrossSection);
@@ -612,25 +642,29 @@ impl App {
 }
 
 impl CrossSectionState {
-    fn step_cursor(&mut self, cols: i32) {
+    /// Moves the cursor `cols` stack columns; whether it moved.
+    fn step_cursor(&mut self, cols: i32) -> bool {
         let w = self.plot_area.width;
+        let before = self.cursor_t;
         if w > 1 {
             let last = i32::from(w - 1);
             let c = (i32::from(col(self.cursor_t, w)) + cols).clamp(0, last);
             self.cursor_t = f64::from(c) / f64::from(last);
         }
+        self.cursor_t != before
     }
 
-    /// Moves the line `by` world units across itself.
-    fn shift(&mut self, by: f64) {
+    /// Moves the line `by` world units across itself; whether it moved.
+    fn shift(&mut self, by: f64) -> bool {
         let (dx, dy) = (self.b.x - self.a.x, self.b.y - self.a.y);
         let len = dx.hypot(dy);
         if len < 1e-9 {
-            return;
+            return false;
         }
         let (nx, ny) = (-dy / len * by, dx / len * by);
         self.a = Point::new(self.a.x + nx, self.a.y + ny);
         self.b = Point::new(self.b.x + nx, self.b.y + ny);
+        true
     }
 
     /// Turns the line a quarter about its middle.

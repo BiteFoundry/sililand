@@ -1,5 +1,5 @@
 //! Wave L3.2 end-to-end integration tests for the built-in zero-setup ASIC
-//! Learning Studio (`sililand lab`): all 6 real embedded lessons, full-cycle
+//! Learning Studio (`sililand lab`): all 8 real embedded lessons, full-cycle
 //! in-TUI switching without state leaks, and fixtureless CWD execution.
 
 use std::process::{Command, Output};
@@ -72,15 +72,15 @@ fn run_from_tmpdir(args: &[&str]) -> Output {
 }
 
 #[test]
-fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
+fn all_eight_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
     // Lesson 1: RTL Schematic & Live VCD
     {
         let mut h80 = LabHarness::open(1, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 1/6]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 1/8]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 1/6") && s80.contains("M       Switch lesson"),
+            s80.contains("Lab 1/8") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -110,9 +110,9 @@ fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(2, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 2/6]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 2/8]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 2/6") && s80.contains("M       Switch lesson"),
+            s80.contains("Lab 2/8") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -143,14 +143,14 @@ fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(3, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 3/6]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 3/8]"), "{}", r80[0]);
         assert!(
             r80[0].contains("[STA: 1/3 slack -0.420 ns VIOLATED]"),
             "{}",
             r80[0]
         );
         assert!(
-            s80.contains("Lab 3/6") && s80.contains("M       Switch lesson"),
+            s80.contains("Lab 3/8") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -183,10 +183,10 @@ fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(4, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 4/6]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 4/8]"), "{}", r80[0]);
         assert!(r80[0].contains("[RC: ON]"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 4/6") && s80.contains("M       Switch lesson"),
+            s80.contains("Lab 4/8") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -215,10 +215,10 @@ fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(5, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 5/6]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 5/8]"), "{}", r80[0]);
         assert!(r80[0].contains("DRC: 1/4"), "{}", r80[0]);
         assert!(
-            s80.contains("Lab 5/6") && s80.contains("M       Switch lesson"),
+            s80.contains("Lab 5/8") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
         assert!(
@@ -252,9 +252,9 @@ fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
             let mut harness = LabHarness::open(6, w, h);
             let rows = harness.draw();
             let screen = rows.join("\n");
-            assert!(rows[0].contains("[Lab 6/6]"), "{w}x{h}: {}", rows[0]);
+            assert!(rows[0].contains("[Lab 6/8]"), "{w}x{h}: {}", rows[0]);
             assert!(
-                screen.contains("Lab 6/6") && screen.contains("M       Switch lesson"),
+                screen.contains("Lab 6/8") && screen.contains("M     Switch lesson"),
                 "{w}x{h}:\n{screen}"
             );
             let footer_two_lines =
@@ -297,11 +297,70 @@ fn all_six_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
             assert!(harness.app.right.scene.layer(LayerId::WAVEFORM).is_none());
         }
     }
+
+    // Lesson 7: Live Gate-Level Sandbox (seeded, its waveform shown)
+    {
+        let mut h80 = LabHarness::open(7, 80, 24);
+        let r80 = h80.draw();
+        let s80 = r80.join("\n");
+        assert!(r80[0].contains("[Lab 7/8]"), "{}", r80[0]);
+        assert!(
+            s80.contains("Lab 7/8 [0/4]") && s80.contains("M     Switch lesson"),
+            "{s80}"
+        );
+        assert!(s80.contains("┌ Sandbox") && s80.contains("┌ Wave"), "{s80}");
+        assert!(
+            r80[23].contains("M:Lab") && r80[23].contains("W:Wave"),
+            "{}",
+            r80[23]
+        );
+        assert_eq!(h80.app.surface_kind(), SurfaceKind::Box);
+        assert_eq!(h80.app.view_mode(), ViewMode::Schematic);
+
+        let mut h = LabHarness::open(7, 120, 40);
+        assert!(h.press(' '));
+        assert!(h.press('.'));
+        assert_eq!(h.app.lab_missions_done(), 0b0011);
+        assert!(h.draw().join("\n").contains("Lab 7/8 [2/4]"));
+    }
+
+    // Lesson 8: 3D Metal Stack Cross-Section (ICC2 layout alone, cut line open)
+    {
+        let mut h80 = LabHarness::open(8, 80, 24);
+        let r80 = h80.draw();
+        let s80 = r80.join("\n");
+        assert!(
+            r80[0].contains("[Lab 8/8]") && r80[0].contains("[RC: ON]"),
+            "{}",
+            r80[0]
+        );
+        assert!(
+            s80.contains("Lab 8/8 [0/4]") && s80.contains("M     Switch lesson"),
+            "{s80}"
+        );
+        assert!(s80.contains("┌ Cross-Section (L=35.57µm)"), "{s80}");
+        assert!(
+            r80[23].contains("M:Lab") && r80[23].contains("w:RC"),
+            "{}",
+            r80[23]
+        );
+        assert_eq!(h80.app.surface_kind(), SurfaceKind::HalfBlock);
+        assert_eq!(h80.app.view_mode(), ViewMode::Layout);
+
+        let mut h = LabHarness::open(8, 120, 40);
+        let t = h.app.cross_section().unwrap().cursor_t;
+        assert!(h.press('h'));
+        assert!(h.app.cross_section().unwrap().cursor_t < t);
+        assert!(h.press('r'));
+        assert!(h.press('w'));
+        assert!(!h.app.show_rc_heatmap);
+        assert_eq!(h.app.lab_missions_done(), 0b1101);
+    }
 }
 
 #[test]
 fn in_tui_lesson_switching_leaves_zero_leaked_state_and_preserves_same_id() {
-    // Cycle 6 -> 1 -> 5 -> 2 -> 3
+    // Cycle 6 -> 1 -> 5 -> 2 -> 3 -> 7 -> 8 -> 1
     let mut h = LabHarness::open(6, 120, 40);
     assert!(h.press(';'));
     assert!(h.app.vcd().unwrap().cursor_time() > 0);
@@ -364,6 +423,30 @@ fn in_tui_lesson_switching_leaves_zero_leaked_state_and_preserves_same_id() {
     assert_eq!(h.app.view_mode(), ViewMode::Schematic);
     assert!(h.app.compare.is_none());
     assert!(h.app.sta.is_some());
+
+    // 3 -> 7: STA removed, the gate netlist with its seeded sandbox and waveform
+    let rows = h.switch_via_m(7);
+    assert_eq!(h.app.lab_guide.unwrap().id, 7);
+    assert_eq!(h.app.surface_kind(), SurfaceKind::Box);
+    assert!(h.app.sta.is_none());
+    assert!(h.app.vcd().unwrap().visible);
+    assert!(rows.join("\n").contains("┌ Sandbox"));
+    assert_eq!(h.app.lab_missions_done(), 0);
+
+    // 7 -> 8: sandbox, waveform and design removed, the cut line on the layout
+    let rows = h.switch_via_m(8);
+    assert_eq!(h.app.lab_guide.unwrap().id, 8);
+    assert_eq!(h.app.surface_kind(), SurfaceKind::HalfBlock);
+    assert!(!rows.join("\n").contains("┌ Sandbox"));
+    assert!(h.app.design.is_none() && h.app.vcd().is_none());
+    assert!(h.app.cross_section().is_some());
+    assert!(h.app.spef.is_some() && h.app.layout.drc.is_some());
+
+    // 8 -> 1: the cut line closed; layout, SPEF and DRC removed
+    let rows = h.switch_via_m(1);
+    assert!(h.app.cross_section().is_none());
+    assert!(!rows.join("\n").contains("Cross-Section (L="));
+    assert!(h.app.layout.phys.is_none() && h.app.spef.is_none() && h.app.layout.drc.is_none());
 
     // Cycle 6 -> 4: STA/DRC/VCD cleared, DEF+SPEF Split retained
     let mut h64 = LabHarness::open(6, 120, 40);

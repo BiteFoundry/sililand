@@ -3,6 +3,7 @@
 //! a `--watch` reload binds the overlays to the new design.
 
 use super::app::App;
+use crate::lab::MissionGoal;
 use crate::sta::{OverlaySummary, SdcConstraints, StaBundle, TimingPath};
 
 #[derive(Debug, Clone)]
@@ -71,6 +72,7 @@ impl App {
         if let Some(sta) = &mut self.sta {
             sta.show_timing = !sta.show_timing;
             self.status = format!("Timing overlay: {}", shown(sta.show_timing));
+            self.mark_mission(MissionGoal::ToggleTiming);
             self.refresh_overlays();
         }
     }
@@ -80,6 +82,7 @@ impl App {
         if let Some(sta) = &mut self.sta {
             sta.show_clocks = !sta.show_clocks;
             self.status = format!("Clock overlay: {}", shown(sta.show_clocks));
+            self.mark_mission(MissionGoal::ToggleClock);
             self.refresh_overlays();
         }
     }
@@ -99,6 +102,7 @@ impl App {
                 p.slack_ns,
                 verdict(p)
             );
+            self.mark_mission(MissionGoal::StepStaPath);
         }
         self.refresh_overlays();
     }

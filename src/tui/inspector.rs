@@ -34,8 +34,8 @@ use crate::vcd::{LogicVal, logic_color};
 const INSPECTOR_LOG_LINES: usize = 8;
 
 /// What the Inspector's item lines depend on: selection, whether it reads the
-/// Gate netlist, level, layout, shared analysis overlay generation, and the
-/// VCD cursor's tick.
+/// Gate netlist, level, layout, shared analysis overlay generation, the
+/// VCD cursor's tick, and the lab missions done.
 pub(super) type InspectorKey = (
     Option<DesignRef>,
     bool,
@@ -43,6 +43,7 @@ pub(super) type InspectorKey = (
     u64,
     u64,
     Option<u64>,
+    u8,
 );
 
 impl App {
@@ -70,6 +71,7 @@ impl App {
             self.layout.overview_gen,
             self.overlay_gen,
             self.vcd.as_ref().map(VcdState::cursor_time),
+            self.lab_missions_done,
         );
         if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
             // A new item shows from its top; new overlays or VCD times on it
@@ -79,7 +81,8 @@ impl App {
             if !same_item {
                 self.inspector_scroll.at = 0;
             }
-            let mut lines = self.lab_guide.map_or_else(Vec::new, lab_guide_lines);
+            let done = self.lab_missions_done;
+            let mut lines = (self.lab_guide).map_or_else(Vec::new, |g| lab_guide_lines(g, done));
             lines.extend(self.item_lines());
             lines.extend(self.cone_lines());
             lines.extend(self.compare_lines());
@@ -1066,29 +1069,58 @@ fn phys_net_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
     ]
 }
 
-/// `lines` broken into rows of `width` columns, after a space where one
-/// fits, so a scrolled panel knows its height.
-/// The lab lesson's card: title, summary, the keys to try and `M`, in nine
-/// rows of the 26-column Inspector of an 80-column terminal.
-fn lab_guide_lines(g: &LabGuide) -> Vec<Line<'static>> {
+/// The lab lesson's card: title and missions done, summary, each mission
+/// checked or not with its key, and `M`, in nine rows of the 26-column
+/// Inspector of an 80-column terminal.
+fn lab_guide_lines(g: &LabGuide, done: u8) -> Vec<Line<'static>> {
     let key = |k: String, color: Color| Span::styled(k, Style::new().fg(color).bold());
+    let missions = g.missions();
+    let checked = |i: usize| done & (1 << i) != 0;
+    let n = (0..missions.len()).filter(|&i| checked(i)).count();
     let mut out = vec![
-        heading(&format!("Lab {}/{}", g.id, LAB_LESSONS.len()), g.title),
+        heading(
+            &format!(
+                "Lab {}/{} [{n}/{}]",
+                g.id,
+                LAB_LESSONS.len(),
+                missions.len()
+            ),
+            g.title,
+        ),
         Line::from(g.summary).fg(MUTED),
     ];
-    // The pad keeps a space after keys of 7 columns or more.
-    out.extend(
-        (g.try_keys.iter())
-            .map(|(k, desc)| Line::from(vec![key(format!(" {k:<7} "), ACCENT), Span::raw(*desc)])),
-    );
+    out.extend(missions.iter().enumerate().map(|(i, m)| {
+        let (mark, color) = if checked(i) {
+            ("[✓] ", Color::Green)
+        } else {
+            ("[ ] ", MUTED)
+        };
+        Line::from(vec![
+            Span::styled(mark, Style::new().fg(color)),
+            key(format!("{:<6}", m.key_hint), ACCENT),
+            Span::raw(m.label),
+        ])
+    }));
     out.push(Line::from(vec![
-        key(" M       ".to_string(), Color::Yellow),
+        key("    M     ".to_string(), Color::Yellow),
         Span::raw("Switch lesson"),
     ]));
     out.push(Line::default());
     out
 }
 
+impl App {
+    /// Rows the lab card takes in an Inspector `width` columns wide; `0`
+    /// outside the lab.
+    pub(super) fn lab_card_rows(&self, width: u16) -> u16 {
+        let card =
+            (self.lab_guide).map_or_else(Vec::new, |g| lab_guide_lines(g, self.lab_missions_done));
+        wrap(card, width).len() as u16
+    }
+}
+
+/// `lines` broken into rows of `width` columns, after a space where one
+/// fits, so a scrolled panel knows its height.
 fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let mut out = Vec::with_capacity(lines.len());

@@ -176,6 +176,9 @@ impl App {
             Some(Modal::LabPicker { cursor }) => {
                 render_lab_picker(frame, *cursor, self.lab_guide.map(|g| g.id));
             }
+            Some(Modal::CommandPalette { query, cursor }) => {
+                self.render_palette(frame, query, *cursor);
+            }
             None => {}
         }
     }
@@ -340,7 +343,10 @@ impl App {
             render_hud(frame, hud, s);
             info = rest;
         }
-        if !reading && self.minimap && info.height >= MINIMAP_MIN_COLUMN {
+        // In the lab the minimap only shows below the whole lesson card.
+        let card = self.lab_card_rows(info.width.saturating_sub(2));
+        let room = MINIMAP_MIN_COLUMN.max(MINIMAP_HEIGHT + card + 2);
+        if !reading && self.minimap && info.height >= room {
             let [rest, map] =
                 Layout::vertical([Constraint::Min(0), Constraint::Length(MINIMAP_HEIGHT)])
                     .areas(info);

@@ -1109,7 +1109,7 @@ fn sixel_ruler_with_modal_close_restores_once_and_handles_half_integer_moves() {
     let ruled = frame(&mut app);
     assert!(!ruler_cells(&ruled, canvas).is_empty());
 
-    // 1. Open `LabPicker` (74×13 centered at y=13..26, leaving `origin` uncovered),
+    // 1. Open `LabPicker` (74×15 centered at y=12..27, leaving `origin` uncovered),
     //    then close it while ruler stays fixed (`d -> Enter -> M -> Esc`).
     app.modal = Some(Modal::LabPicker { cursor: 0 });
     let with_picker = frame(&mut app);

@@ -6,7 +6,7 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 
 ## Features
 
-- **Zero-Setup Built-In ASIC Learning Studio (`sililand lab`)**: Six curated lessons embedded purely in memory with zero temporary files or external `fixtures/` directory (`rtl-sim`, `compare`, `sta`, `rc`, `tapeout`, `full`) — launch immediately after `npm install -g sililand` or `cargo install`, switch lessons live inside the TUI with `M` (`Modal::LabPicker`), follow the compact Inspector **Lab Guide** card, and see active-feature keys in a dynamic context footer (wrapping cleanly to 2 lines in Lab mode when multiple overlays coexist).
+- **Zero-Setup Built-In ASIC Learning Studio (`sililand lab`)**: Eight curated lessons embedded purely in memory with zero temporary files or external `fixtures/` directory (`rtl-sim`, `compare`, `sta`, `rc`, `tapeout`, `full`, `sandbox`, `xsec`) — launch immediately after `npm install -g sililand` or `cargo install`, switch lessons live inside the TUI with `M` (`Modal::LabPicker`), follow the compact Inspector **Lab Guide** card with checkable `[ ]`/`[✓]` missions that tick off as you actually perform them, run any action by name from the `:` / `Ctrl+P` command palette, and see active-feature keys in a dynamic context footer (wrapping cleanly to 2 lines in Lab mode when multiple overlays coexist).
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), interactive combinational **Fanin / Fanout Logic Cone** tracing (`B` / `F`, stopping cleanly at sequential `[FF]` boundaries without bridging power/clock rails), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal).
 - **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, and live pin bit-slice values in the Inspector.
@@ -79,10 +79,12 @@ cargo build --release --target x86_64-unknown-linux-musl
 Run immediately after `npm install -g sililand` or `cargo install` from **any working directory** — no git clone, external `fixtures/`, or temporary files required:
 
 ```bash
-sililand lab         # Open Lesson 1 with the interactive 6-lesson picker (M inside TUI to switch anytime)
-sililand lab --list  # List all 6 built-in lessons (rtl-sim, compare, sta, rc, tapeout, full)
+sililand lab         # Open Lesson 1 with the interactive 8-lesson picker (M inside TUI to switch anytime)
+sililand lab --list  # List all 8 built-in lessons (rtl-sim, compare, sta, rc, tapeout, full, sandbox, xsec)
 sililand lab 1       # Jump straight to Lesson 1: RTL Schematic & Live VCD
 sililand lab full    # Jump straight to Lesson 6: Full-Stack ASIC Overlays (DEF + RTL + STA + RC + DRC + VCD)
+sililand lab sandbox # Lesson 7: drive inputs and step the clock of a live 4-state gate-level sandbox (S)
+sililand lab xsec    # Lesson 8: slide a cutline through the M1-Via-M2-Via2-M3 metal stack (X) with SPEF RC
 ```
 
 > **Note**: Lesson 6 (`full`) opens a pre-loaded full-stack Split view with embedded DEF/RTL/STA/SPEF/DRC/VCD overlays for instant exploration; to run an external EDA tool (`librelane`, `openroad`, `fc_shell`, `icc2_shell`, `dc_shell`) live in the background, use `sililand flow` below.
@@ -242,6 +244,9 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`):
 | `[` / `]` | Flow: previous / next completed stage |
 | `r` | P&R: replay from the first frame |
 | `t` | P&R: toggle congestion heatmap |
+| `X` | Layout: cross-section stack view |
+| `S` | Schematic: live logic sandbox |
+| `:`, `Ctrl+P` | Command palette: run any action by name |
 | `g` | Cycle render surface (`Box`, `Braille`, `HalfBlock`, `Kitty`, `Sixel`) |
 | `m` | Toggle Braille minimap |
 | `B` / `F` | Schematic: toggle fanin / fanout logic cone |
@@ -305,7 +310,7 @@ Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>()
 ## Architecture
 
 ```text
-Built-in lab/ (6 in-memory lessons) ───┐
+Built-in lab/ (8 in-memory lessons) ───┐
 Verilog/SV/VG + Liberty (.lib) ────────┤
 Yosys JSON / --yosys           ────────┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
 STA (.rpt/.sdc/.sdf) + SPEF    ────────┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)

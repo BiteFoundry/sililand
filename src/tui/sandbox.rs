@@ -16,6 +16,7 @@ use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
 use super::waveform::VcdState;
 use crate::ir::{DesignRef, PortDir};
+use crate::lab::MissionGoal;
 use crate::sim::{Bit4, MAX_DELTA_CYCLES, SimSession, to_logic};
 use crate::vcd::VcdData;
 
@@ -124,14 +125,15 @@ impl App {
 
     /// Runs `f` on the session and its waveform; when it recorded a step,
     /// the cursor goes to it and the window follows, fitted if it showed all.
-    fn sim_step(&mut self, f: impl FnOnce(&mut SimSession, &mut VcdData) -> bool) {
+    /// Whether it recorded one.
+    fn sim_step(&mut self, f: impl FnOnce(&mut SimSession, &mut VcdData) -> bool) -> bool {
         let (Some(sb), Some(vcd)) = (self.sandbox.as_deref_mut(), self.vcd.as_mut()) else {
-            return;
+            return false;
         };
         let full = vcd.view_start <= vcd.data.start_time() && vcd.view_end >= vcd.data.end_time();
         let span = vcd.view_end - vcd.view_start;
         if !f(&mut sb.session, &mut vcd.data) {
-            return;
+            return false;
         }
         vcd.cursor_idx = vcd.data.timestamps.len() - 1;
         let (start, t) = (vcd.data.start_time(), vcd.cursor_time());
@@ -146,24 +148,31 @@ impl App {
         }
         self.inspector_cache = None;
         self.apply_vcd_step();
+        true
     }
 
     /// Bit `bit` of input `port` to `v`, or toggled with `None`.
     fn drive_bit(&mut self, port: usize, bit: usize, v: Option<Bit4>) {
-        self.sim_step(|s, vcd| {
+        let driven = self.sim_step(|s, vcd| {
             let mut bits = s.input_bits(port);
             let one = bits[bit] == Bit4::One;
             bits[bit] = v.unwrap_or(Bit4::from_bool(!one));
             s.set_input(port, &bits, vcd)
         });
+        if driven {
+            self.mark_mission(MissionGoal::DriveInput);
+        }
     }
 
     /// `.`: one clock cycle, or one settle step without a clock.
     pub(super) fn sandbox_pulse(&mut self) {
-        self.sim_step(|s, vcd| {
+        let stepped = self.sim_step(|s, vcd| {
             s.pulse(vcd);
             true
         });
+        if stepped {
+            self.mark_mission(MissionGoal::StepClock);
+        }
     }
 
     /// Keys of the focused strip; `false` for others, `Tab` among them.
@@ -184,10 +193,12 @@ impl App {
                 self.drive_bit(port, bit, Bit4::from_char(c));
             }
             KeyCode::Char('.' | 's') => self.sandbox_pulse(),
-            KeyCode::Char(c @ ('r' | 'R')) => self.sim_step(|s, vcd| {
-                s.reset(c == 'R', vcd);
-                true
-            }),
+            KeyCode::Char(c @ ('r' | 'R')) => {
+                self.sim_step(|s, vcd| {
+                    s.reset(c == 'R', vcd);
+                    true
+                });
+            }
             _ => return false,
         }
         if let Some(sb) = self.sandbox.as_deref_mut() {
@@ -215,7 +226,11 @@ impl App {
                 let (port, text) = (sb.port, sb.edit.take().unwrap_or_default());
                 let width = sb.session.ports()[port].width();
                 match parse_value(&text, width) {
-                    Some(bits) => self.sim_step(|s, vcd| s.set_input(port, &bits, vcd)),
+                    Some(bits) => {
+                        if self.sim_step(|s, vcd| s.set_input(port, &bits, vcd)) {
+                            self.mark_mission(MissionGoal::DriveInput);
+                        }
+                    }
                     None => self.status = format!("Sandbox: `{text}` is not a {width}-bit value"),
                 }
             }

@@ -10,9 +10,11 @@ use ratatui::layout::Position;
 use super::app::{App, Focus, Scroll, ViewMode};
 use super::cross_section::CutPick;
 use super::modals::Modal;
+use super::palette::CommandId;
 use super::ruler::Ruler;
 use super::search::Search;
 use crate::ir::DesignRef;
+use crate::lab::MissionGoal;
 use crate::scene::{Layer, LayerId};
 
 /// Keyboard pan step in screen cells; `H/J/K/L` pan three times as far.
@@ -61,6 +63,30 @@ impl App {
             self.quit = true;
             return true;
         }
+        // Ctrl+P opens the palette over the panes; in it, Ctrl+P / Ctrl+N move.
+        let ctrl = match key.code {
+            KeyCode::Char(c)
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                Some(c.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+        let editing = self.sandbox.as_ref().is_some_and(|sb| sb.edit.is_some());
+        if matches!(self.modal, Some(Modal::CommandPalette { .. })) {
+            if let Some(c @ ('p' | 'n')) = ctrl {
+                self.palette_key(if c == 'p' { KeyCode::Up } else { KeyCode::Down });
+                return true;
+            }
+        } else if ctrl == Some('p')
+            && self.modal.is_none()
+            && !editing
+            && key.kind == KeyEventKind::Press
+        {
+            self.open_palette();
+            return true;
+        }
         // Other Ctrl and Alt chords belong to the terminal (Shift only types
         // capitals), and a held key repeats moves, zooms, list steps and
         // typing, not toggles or saves.
@@ -97,7 +123,7 @@ impl App {
                         *cursor = (*cursor + 1).min(crate::lab::LAB_LESSONS.len() - 1);
                         return true;
                     }
-                    KeyCode::Char(c @ '1'..='6') => (c as u8) - b'0',
+                    KeyCode::Char(c @ '1'..='8') => (c as u8) - b'0',
                     KeyCode::Enter => (*cursor as u8) + 1,
                     KeyCode::Esc | KeyCode::Char('M' | 'q') => {
                         self.modal = None;
@@ -108,10 +134,21 @@ impl App {
                 self.switch_lab_lesson(id);
                 return true;
             }
+            Some(Modal::CommandPalette { .. }) => {
+                self.palette_key(key.code);
+                return true;
+            }
             None => {}
         }
-        if self.sandbox.as_ref().is_some_and(|sb| sb.edit.is_some()) {
+        if editing {
             self.sandbox_edit_key(key.code);
+            return true;
+        }
+        // `:` opens the palette from anywhere; Windows reads it as Shift+`;`.
+        if key.code == KeyCode::Char(':')
+            || (key.code == KeyCode::Char(';') && key.modifiers.contains(KeyModifiers::SHIFT))
+        {
+            self.open_palette();
             return true;
         }
         if self.focus == Focus::Inspector && self.inspector_scroll.key(key.code) {
@@ -154,7 +191,9 @@ impl App {
     /// and typing into Search.
     fn repeats(&self, code: KeyCode) -> bool {
         match self.modal {
-            Some(Modal::Search(_)) => !matches!(code, KeyCode::Enter | KeyCode::Esc),
+            Some(Modal::Search(_) | Modal::CommandPalette { .. }) => {
+                !matches!(code, KeyCode::Enter | KeyCode::Esc)
+            }
             _ => {
                 pan_step(code).is_some()
                     || matches!(
@@ -176,10 +215,7 @@ impl App {
                 let factor = if c == '-' { 1.0 / ZOOM_STEP } else { ZOOM_STEP };
                 self.zoom_at(right, factor, w / 2.0, h / 2.0);
             }
-            KeyCode::Char('f') => {
-                self.pane_mut(right).record(false);
-                self.fit_pane(right);
-            }
+            KeyCode::Char('f') => self.fit_key(right),
             KeyCode::Char('z') => return self.pane_mut(right).step_history(true),
             KeyCode::Char('Z') => return self.pane_mut(right).step_history(false),
             KeyCode::Enter if self.ruler.is_some() => self.ruler_at_center(),
@@ -190,8 +226,7 @@ impl App {
             KeyCode::Char('n') => self.cycle_selection(true),
             KeyCode::Char('N') => self.cycle_selection(false),
             KeyCode::Char('/') if self.design.is_some() || self.layout_shown() => {
-                let search = Search::new(self.search_entries(), self.layout.overview_gen);
-                self.modal = Some(Modal::Search(search));
+                self.open_search();
             }
             KeyCode::Char(c @ '1'..='9') => self.toggle_layer(c as usize - '1' as usize),
             // Congestion is the third P&R layer, the same as key `3`.
@@ -229,44 +264,9 @@ impl App {
             KeyCode::Char(' ' | '.' | '[' | ']' | 'r') => return self.playback_key(code),
             KeyCode::Char('S') if self.design.is_some() => self.toggle_sandbox(),
             KeyCode::Char('v') if self.design.is_some() => self.cycle_view(),
-            KeyCode::Char('c') if self.compare.is_some() && self.view_mode == ViewMode::Split => {
-                self.center_opposite(right);
-            }
-            KeyCode::Char('c') => {
-                if let Some(target) = self.selected {
-                    self.center_pane(self.view_mode == ViewMode::Split && !right, target);
-                }
-            }
-            KeyCode::Char('d') => {
-                let measurable = matches!(self.pane_view(right), ViewMode::Layout | ViewMode::Pnr);
-                // A ruler and a cut line do not wait for clicks together.
-                if let Some(cs) = &mut self.cross_section {
-                    cs.pick = CutPick::Idle;
-                }
-                self.ruler = match self.ruler {
-                    None if measurable => Some(Ruler {
-                        right,
-                        a: None,
-                        b: None,
-                    }),
-                    _ => None,
-                };
-            }
-            KeyCode::Char('<') if self.layout_shown() => {
-                self.layout.max_depth = Some(
-                    self.layout
-                        .max_depth
-                        .unwrap_or(self.layout.phys_levels)
-                        .saturating_sub(1),
-                );
-            }
-            KeyCode::Char('>') if self.layout_shown() => {
-                self.layout.max_depth = self
-                    .layout
-                    .max_depth
-                    .map(|d| d + 1)
-                    .filter(|&d| d < self.layout.phys_levels);
-            }
+            KeyCode::Char('c') => self.center_key(right),
+            KeyCode::Char('d') => self.toggle_ruler(right),
+            KeyCode::Char(c @ ('<' | '>')) if self.layout_shown() => self.step_depth(c == '>'),
             KeyCode::Char('D') if self.layout_shown() => self.toggle_die_view(),
             KeyCode::Char('X') if self.layout_shown() => self.toggle_cross_section(),
             KeyCode::Char('T') => self.cycle_label_mode(),
@@ -279,16 +279,116 @@ impl App {
             {
                 self.toggle_cone(right, c == 'B');
             }
-            KeyCode::Char('?') => {
-                self.help_scroll = Scroll::default();
-                self.modal = Some(Modal::Help);
-            }
+            KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('M') if self.lab_guide.is_some() => self.open_lab_picker(),
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
             KeyCode::Esc => self.clear_selection_and_cones(),
             _ => return false,
         }
         true
+    }
+
+    /// Runs a command of the palette, as its key does on the active canvas.
+    pub(super) fn execute_command(&mut self, id: CommandId) {
+        let right = self.right_active();
+        match id {
+            CommandId::CycleView => self.cycle_view(),
+            CommandId::Fit => self.fit_key(right),
+            CommandId::Minimap => self.minimap = !self.minimap,
+            CommandId::Labels => self.cycle_label_mode(),
+            CommandId::Surface => self.cycle_surface(),
+            CommandId::Help => self.open_help(),
+            CommandId::NextItem => self.cycle_selection(true),
+            CommandId::PrevItem => self.cycle_selection(false),
+            CommandId::DrillDown => self.drill_down(),
+            CommandId::UpLevel => self.go_up(),
+            CommandId::Search => self.open_search(),
+            CommandId::Center => self.center_key(right),
+            CommandId::Undo => _ = self.pane_mut(right).step_history(true),
+            CommandId::Redo => _ = self.pane_mut(right).step_history(false),
+            CommandId::Timing => self.toggle_timing_overlay(),
+            CommandId::NextPath => self.cycle_timing_path(1),
+            CommandId::PrevPath => self.cycle_timing_path(-1),
+            CommandId::Clock => self.toggle_clock_overlay(),
+            CommandId::Rc => self.toggle_rc_heatmap(),
+            CommandId::Drc => self.toggle_drc(),
+            CommandId::NextDrc => self.step_drc(1),
+            CommandId::PrevDrc => self.step_drc(-1),
+            CommandId::Die => self.toggle_die_view(),
+            CommandId::CrossSection => self.toggle_cross_section(),
+            CommandId::LessDepth => self.step_depth(false),
+            CommandId::MoreDepth => self.step_depth(true),
+            CommandId::Pg => self.toggle_pg(),
+            CommandId::Fanin => self.toggle_cone(right, true),
+            CommandId::Fanout => self.toggle_cone(right, false),
+            CommandId::Ruler => self.toggle_ruler(right),
+            CommandId::Waveform => self.toggle_waveform(),
+            CommandId::VcdNext => self.step_vcd(1),
+            CommandId::VcdPrev => self.step_vcd(-1),
+            CommandId::Sandbox => self.toggle_sandbox(),
+            CommandId::ClockStep => self.sandbox_pulse(),
+            CommandId::Lab => self.open_lab_picker(),
+            CommandId::Export => self.export(),
+            CommandId::Quit => self.quit = true,
+        }
+    }
+
+    fn fit_key(&mut self, right: bool) {
+        self.pane_mut(right).record(false);
+        self.fit_pane(right);
+    }
+
+    fn open_help(&mut self) {
+        self.help_scroll = Scroll::default();
+        self.modal = Some(Modal::Help);
+    }
+
+    fn open_search(&mut self) {
+        let search = Search::new(self.search_entries(), self.layout.overview_gen);
+        self.modal = Some(Modal::Search(search));
+    }
+
+    /// `c`: Compare's Split centres the other pane on what the selection
+    /// stands for there; otherwise the other pane centres on the selection.
+    fn center_key(&mut self, right: bool) {
+        if self.compare.is_some() && self.view_mode == ViewMode::Split {
+            self.center_opposite(right);
+        } else if let Some(target) = self.selected
+            && self.center_pane_on(self.view_mode == ViewMode::Split && !right, &[target])
+        {
+            self.mark_mission(MissionGoal::CenterOpposite);
+        }
+    }
+
+    /// `d`: a ruler over a layout or P&R pane, or none.
+    fn toggle_ruler(&mut self, right: bool) {
+        let measurable = matches!(self.pane_view(right), ViewMode::Layout | ViewMode::Pnr);
+        // A ruler and a cut line do not wait for clicks together.
+        if let Some(cs) = &mut self.cross_section {
+            cs.pick = CutPick::Idle;
+        }
+        self.ruler = match self.ruler {
+            None if measurable => Some(Ruler {
+                right,
+                a: None,
+                b: None,
+            }),
+            _ => None,
+        };
+    }
+
+    /// `<` / `>`: one cell level less or more of the layout.
+    fn step_depth(&mut self, deeper: bool) {
+        let levels = self.layout.phys_levels;
+        let depth = self.layout.max_depth;
+        self.layout.max_depth = if deeper {
+            depth.map(|d| d + 1).filter(|&d| d < levels)
+        } else {
+            Some(depth.unwrap_or(levels).saturating_sub(1))
+        };
+        if self.layout.max_depth != depth {
+            self.mark_mission(MissionGoal::StepDepth);
+        }
     }
 
     /// `v`: Compare cycles its Split, the Gate alone and the RTL alone;
@@ -306,6 +406,7 @@ impl App {
             self.next_view()
         };
         self.set_view(mode);
+        self.mark_mission(MissionGoal::CycleView);
     }
 
     /// RTL alone cycles Schematic, P&R and Split; with a layout, Split,
@@ -651,6 +752,7 @@ impl App {
         };
         self.select_ref(Some(refs[next]), gate);
         self.center_pane(right, refs[next]);
+        self.mark_mission(MissionGoal::MoveSelection);
     }
 }
 

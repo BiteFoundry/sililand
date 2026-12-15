@@ -1,4 +1,4 @@
-//! Track L3-B: \`sililand lab\`, its lesson picker, Lab Guide card, \`[Lab N/6]\`
+//! Track L3-B: \`sililand lab\`, its lesson picker, Lab Guide card, \`[Lab N/8]\`
 //! badge, dynamic footer hints and Lab Help row, driven headlessly over
 //! lessons assembled from the fixture files on disk.
 
@@ -48,11 +48,15 @@ fn sta() -> StaBundle {
     .unwrap()
 }
 
-/// The ICC2 DEF beside the gate netlist it was placed from.
-fn def_beside_gates() -> LessonPayload {
+fn def() -> PhysicalLayout {
     let stack = PdkStack::from_layer_map_file(&fixture("synopsys/mini_pdk.tf")).unwrap();
     let lef = load_lef(&[fixture("layout/alu_sky130.lef")]).unwrap();
-    let phys = load_def_with_stack(&fixture("synopsys/alu_icc2.def"), Some(&lef), &stack).unwrap();
+    load_def_with_stack(&fixture("synopsys/alu_icc2.def"), Some(&lef), &stack).unwrap()
+}
+
+/// The ICC2 DEF beside the gate netlist it was placed from.
+fn def_beside_gates() -> LessonPayload {
+    let phys = def();
     let rtl = design(&[GATE], &[LIB]);
     let xprobe = CrossProbeMap::build(&rtl, rtl.primary_top().unwrap(), &phys);
     LessonPayload::Layout {
@@ -114,7 +118,7 @@ fn lesson(id: u8) -> LoadedLesson {
                 ..ViewerOptions::default()
             },
         ),
-        _ => (
+        6 => (
             def_beside_gates(),
             ViewerOptions {
                 sta: Some(sta()),
@@ -124,6 +128,22 @@ fn lesson(id: u8) -> LoadedLesson {
                 ..ViewerOptions::default()
             },
         ),
+        7 => (
+            LessonPayload::Schematic(design(&[GATE], &[LIB])),
+            ViewerOptions::default(),
+        ),
+        8 => (
+            LessonPayload::Layout {
+                phys: Box::new(def()),
+                rtl: None,
+            },
+            ViewerOptions {
+                spef: spef(),
+                drc: drc(),
+                ..ViewerOptions::default()
+            },
+        ),
+        _ => panic!("no lesson {id}"),
     };
     LoadedLesson {
         lesson: &LAB_LESSONS[usize::from(id - 1)],
@@ -230,7 +250,14 @@ fn lab_lists_its_lessons_and_rejects_unknown_or_conflicting_ones() {
     let out = sililand(&["lab", "--help"]);
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success());
-    for part in ["[LESSON]", "--list", "--surface", "rtl-sim"] {
+    for part in [
+        "[LESSON]",
+        "--list",
+        "--surface",
+        "rtl-sim",
+        "sandbox",
+        "xsec",
+    ] {
         assert!(help.contains(part), "{part}: {help}");
     }
     let out = sililand(&["--help"]);
@@ -255,11 +282,13 @@ fn the_picker_moves_clamps_and_takes_every_key() {
     );
     lab.key(KeyCode::Up);
     lab.press('k');
-    assert_eq!(lab.picker(), Some(3));
+    assert_eq!(lab.picker(), Some(5));
     let rows = lab.rows().join("\n");
     assert!(rows.contains(" ASIC Learning Lab "), "{rows}");
+    assert!(rows.contains(" 1-8 / j k Enter"), "{rows}");
     assert!(rows.contains("[1] rtl-sim") && rows.contains("◀"), "{rows}");
-    assert!(rows.contains(LAB_LESSONS[3].guide.summary), "{rows}");
+    assert!(rows.contains("[8] xsec"), "{rows}");
+    assert!(rows.contains(LAB_LESSONS[5].guide.summary), "{rows}");
 
     // Nothing behind the picker pans, toggles a layer or quits.
     let camera = lab.app.left.camera;
@@ -271,7 +300,7 @@ fn the_picker_moves_clamps_and_takes_every_key() {
         .iter()
         .map(|l| l.visible)
         .collect();
-    for c in ['h', 'l', '7', 'f', 'v'] {
+    for c in ['h', 'l', '9', 'f', 'v'] {
         lab.press(c);
     }
     assert_eq!(lab.app.left.camera, camera);
@@ -285,7 +314,7 @@ fn the_picker_moves_clamps_and_takes_every_key() {
         .collect();
     assert_eq!(after, layers);
     assert_eq!(lab.app.view_mode(), ViewMode::Schematic);
-    assert_eq!((lab.picker(), lab.lesson_id()), (Some(3), 1));
+    assert_eq!((lab.picker(), lab.lesson_id()), (Some(5), 1));
     assert!(lab.press('q'));
     assert!(!lab.app.quit, "q closes the picker only");
     assert_eq!(lab.picker(), None);
@@ -324,12 +353,18 @@ fn picker_keys_open_lessons_and_the_lesson_shown_only_closes_it() {
     assert!(lab.press('3'));
     assert_eq!((lab.picker(), lab.lesson_id()), (None, 3));
     assert!(lab.app.status.is_empty(), "{}", lab.app.status);
-    assert!(lab.rows()[0].contains("[Lab 3/6]"));
+    assert!(lab.rows()[0].contains("[Lab 3/8]"));
     lab.press('M');
     assert_eq!(lab.picker(), Some(2));
     lab.press('j');
     lab.key(KeyCode::Enter);
     assert_eq!((lab.picker(), lab.lesson_id()), (None, 4));
+    for id in [7, 8] {
+        lab.press('M');
+        assert!(lab.press(char::from(b'0' + id)));
+        assert_eq!((lab.picker(), lab.lesson_id()), (None, id));
+        assert!(lab.rows()[0].contains(&format!("[Lab {id}/8]")));
+    }
 }
 
 #[test]
@@ -368,15 +403,18 @@ fn every_lab_guide_card_shows_whole_on_80x24() {
         let rows = lab.rows();
         let screen = rows.join("\n");
         assert!(
-            rows[0].contains(&format!("[Lab {}/6]", g.id)),
+            rows[0].contains(&format!("[Lab {}/8]", g.id)),
             "{}",
             rows[0]
         );
-        assert!(screen.contains(&format!("Lab {}/6", g.id)), "{screen}");
+        let n = g.missions().len();
+        assert!(
+            screen.contains(&format!("Lab {}/8 [0/{n}]", g.id)),
+            "{screen}"
+        );
         assert!(screen.contains(g.summary), "{screen}");
-        for (key, desc) in g.try_keys {
-            // At least one space between the key and what it does.
-            let shown = format!("{key:<7} {desc}");
+        for m in g.missions() {
+            let shown = format!("[ ] {:<6}{}", m.key_hint, m.label);
             assert!(
                 screen.contains(&shown),
                 "lesson {}: {shown}\n{screen}",
@@ -385,7 +423,7 @@ fn every_lab_guide_card_shows_whole_on_80x24() {
         }
         let last = rows
             .iter()
-            .position(|r| r.contains(" M       Switch lesson"));
+            .position(|r| r.contains("    M     Switch lesson"));
         let inspector_bottom = rows
             .iter()
             .rposition(|r| r.ends_with('┘') && r.contains("──"))
@@ -529,13 +567,13 @@ fn pnr_leaves_out_the_analysis_and_cone_hints() {
 
 #[test]
 fn auto_picks_box_for_schematic_lessons_and_halfblock_for_layouts() {
-    for lesson_id in 1..=6u8 {
+    for lesson_id in 1..=8u8 {
         let kind = |arg| {
             App::from_lab_lesson(lesson(lesson_id), TerminalCaps::default(), arg)
                 .unwrap()
                 .surface_kind()
         };
-        let auto = if lesson_id <= 3 {
+        let auto = if matches!(lesson_id, 1..=3 | 7) {
             SurfaceKind::Box
         } else {
             SurfaceKind::HalfBlock
@@ -562,26 +600,33 @@ fn help_row(rows: &[String], what: &str) -> usize {
 
 #[test]
 fn lab_help_lists_m_after_z_and_its_last_page_keeps_p_m_and_search() {
-    let mut lab = Lab::lesson(1, 120, 50);
+    // 49 rows and the border show whole from 51 rows.
+    let mut lab = Lab::lesson(1, 120, 51);
     lab.press('?');
     let rows = lab.rows();
     let z = help_row(&rows, "Undo / redo a view change");
     assert_eq!(help_row(&rows, "Lab: open lesson picker"), z + 1);
     assert_eq!(help_row(&rows, "Scroll Inspector focus"), z + 2);
+    let s = help_row(&rows, "Schematic: live logic sandbox");
+    assert_eq!(help_row(&rows, "Command palette"), s + 1);
+    assert_eq!(help_row(&rows, "Cycle surface"), s + 2);
     let first = help_row(&rows, "Pan (k pans up)");
-    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 47);
+    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 48);
 
-    let mut lab = Lab::lesson(1, 80, 24);
-    lab.press('?');
-    lab.rows(); // A drawn frame fits the scroll to the modal.
-    lab.key(KeyCode::End);
-    let screen = lab.rows().join("\n");
-    for what in [
-        "Schematic: toggle PG pins",
-        "Lab: open lesson picker",
-        "Search its cells and nets",
-    ] {
-        assert!(screen.contains(what), "{what}\n{screen}");
+    for (w, h) in [(120, 50), (80, 24)] {
+        let mut lab = Lab::lesson(1, w, h);
+        lab.press('?');
+        lab.rows(); // A drawn frame fits the scroll to the modal.
+        lab.key(KeyCode::End);
+        let screen = lab.rows().join("\n");
+        for what in [
+            "Schematic: toggle PG pins",
+            "Lab: open lesson picker",
+            "Search its cells and nets",
+        ] {
+            assert!(screen.contains(what), "{w}x{h} {what}\n{screen}");
+        }
+        assert!(!screen.contains("Pan (k pans up)"), "{w}x{h}\n{screen}");
     }
 }
 
@@ -591,6 +636,6 @@ fn help_outside_the_lab_keeps_its_45_rows_without_m() {
     plain.press('?');
     let rows = plain.rows();
     let first = help_row(&rows, "Pan (k pans up)");
-    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 46);
+    assert_eq!(help_row(&rows, "Search its cells and nets") - first, 47);
     assert!(!rows.join("\n").contains("Lab: open lesson picker"));
 }

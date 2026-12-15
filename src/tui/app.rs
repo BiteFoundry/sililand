@@ -23,7 +23,7 @@ use crate::export::svg::{SvgTheme, export_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
-use crate::lab::{LabGuide, LessonPayload, LoadedLesson};
+use crate::lab::{LabGuide, LessonPayload, LoadedLesson, MissionGoal};
 use crate::phys::hier::VIEWPORT_ITEM_BUDGET;
 use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
 use crate::phys::{CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
@@ -37,7 +37,7 @@ use crate::schematic::{
     CompareMap, ConeDir, ConeResult, append_compare_highlights, apply_cone_overlay, compute_cone,
     layout_module_with_pg, strip_cone_overlay,
 };
-use crate::sim::SimMetadata;
+use crate::sim::{Bit4, SimMetadata};
 use crate::sta::{
     OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
     apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
@@ -295,6 +295,8 @@ pub struct App {
     pub(super) sandbox: Option<Box<SandboxState>>,
     /// The built-in lab lesson shown (`sililand lab`); `None` outside the lab.
     pub lab_guide: Option<&'static LabGuide>,
+    /// The lesson's missions done this session, bit `i` for mission `i`.
+    pub(super) lab_missions_done: u8,
     /// The `--surface` of `sililand lab`, resolved again for each lesson.
     lab_surface_arg: SurfaceArg,
     /// Set by a lesson switch on a graphics surface: the next draw starts
@@ -421,6 +423,7 @@ impl App {
             compare_sim_meta: SimMetadata::default(),
             sandbox: None,
             lab_guide: None,
+            lab_missions_done: 0,
             lab_surface_arg: SurfaceArg::Auto,
             needs_terminal_clear: false,
         }
@@ -447,7 +450,41 @@ impl App {
         let meta = crate::lab::lesson_sim_metadata(loaded.lesson.guide.id);
         app.set_compare_sim_metadata(meta.clone());
         app.set_sim_metadata(meta);
+        match loaded.lesson.guide.id {
+            // The sandbox from the teaching seed (Q0, Q1) = (1, 0), its
+            // waveform shown and its strip focused.
+            7 => {
+                if app.enable_sandbox_with_seed(vec![("u_rf/U_REG_0".into(), Bit4::One)]) {
+                    if let Some(vcd) = &mut app.vcd {
+                        vcd.visible = true;
+                    }
+                    app.set_focus(Focus::Sandbox);
+                    app.status = "Seed (Q0,Q1)=(1,0): r restores it, R sets every FF to X".into();
+                }
+            }
+            // From alu_op's M1-M2 via over M2.W.1 to alu_result[0]'s M2-M3
+            // via, the cursor on the latter.
+            8 => {
+                let (a, b) = (Point::new(56.0, 14.125), Point::new(32.0, 40.375));
+                app.open_cross_section_at(a, b, 5.0 / 6.0);
+                app.status = "Cross-section: h/l cursor  j/k slide  r rotate".into();
+            }
+            _ => {}
+        }
         Ok(app)
+    }
+
+    /// Checks off the lesson's mission waiting for `goal`, if it has one.
+    pub(super) fn mark_mission(&mut self, goal: MissionGoal) {
+        let missions = self.lab_guide.map_or(&[][..], LabGuide::missions);
+        if let Some(i) = missions.iter().position(|m| m.goal == goal) {
+            self.lab_missions_done |= 1 << i;
+        }
+    }
+
+    /// The lesson's missions done this session, bit `i` for mission `i`.
+    pub fn lab_missions_done(&self) -> u8 {
+        self.lab_missions_done
     }
 
     /// What the RTL design's loader found for the sandbox (`S`).
@@ -594,6 +631,7 @@ impl App {
             DieViewMode::Auto => DieViewMode::Cad,
             DieViewMode::Cad => DieViewMode::Auto,
         };
+        self.mark_mission(MissionGoal::ToggleDie);
         let optical = self.pane_optical_active(self.view_mode == ViewMode::Split);
         self.status = match (self.layout.die_view, optical) {
             (DieViewMode::Cad, _) => "Die view: CAD",
@@ -664,6 +702,7 @@ impl App {
             "hidden"
         };
         self.status = format!("RC heatmap: {state}");
+        self.mark_mission(MissionGoal::ToggleRc);
         self.refresh_overlays();
     }
 
@@ -700,6 +739,7 @@ impl App {
             (true, 1) => "DRC overlay: ON (1 violation)".to_string(),
             (true, n) => format!("DRC overlay: ON ({n} violations)"),
         };
+        self.mark_mission(MissionGoal::ToggleDrc);
         self.bump_overlay();
         self.requery();
     }
@@ -739,6 +779,7 @@ impl App {
         let pane = self.pane_mut(right);
         pane.record(false);
         pane.place((center, pane.camera.zoom));
+        self.mark_mission(MissionGoal::JumpDrc);
         self.bump_overlay();
         self.requery();
     }
@@ -1069,6 +1110,12 @@ impl App {
                 c.fanout_instances.len()
             ),
         };
+        if next.is_some() {
+            self.mark_mission(MissionGoal::MakeCone);
+            if gate {
+                self.mark_mission(MissionGoal::GateCone);
+            }
+        }
         *self.cone_slot(gate) = next;
         self.sync_cone_layer(right);
         self.bump_inspector_overlay();
@@ -1102,7 +1149,9 @@ impl App {
             self.cone = None;
             self.relayout();
         }
-        if !self.center_pane_on(other, &targets) {
+        if self.center_pane_on(other, &targets) {
+            self.mark_mission(MissionGoal::CenterOpposite);
+        } else {
             self.status = "No match in opposite pane".to_string();
         }
     }
@@ -1669,6 +1718,7 @@ impl App {
         self.set_show_pg(!self.show_pg);
         let state = if self.show_pg { "shown" } else { "hidden" };
         self.status = format!("PG pins: {state}");
+        self.mark_mission(MissionGoal::TogglePg);
     }
 
     pub(super) fn cycle_surface(&mut self) {
@@ -1744,7 +1794,8 @@ impl App {
             ModuleKind::UserModule => {
                 let mut path = self.path.clone();
                 path.push(id);
-                return self.goto(path, None);
+                self.goto(path, None);
+                return self.mark_mission(MissionGoal::DrillDown);
             }
         };
     }

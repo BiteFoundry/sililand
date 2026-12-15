@@ -13,6 +13,7 @@ use super::app::{App, Focus};
 use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
 use crate::ir::HierarchyPath;
+use crate::lab::MissionGoal;
 use crate::scene::{LayerId, Rgba, Scene};
 use crate::vcd::{
     BitState, SignalSeriesId, VcdData, VcdDesignLink, apply_vcd_with_link, logic_color,
@@ -478,6 +479,7 @@ impl App {
     /// `,` / `;`: the cursor `delta` timestamps on.
     pub(super) fn step_vcd(&mut self, delta: isize) {
         if self.vcd.as_mut().is_some_and(|v| v.step(delta)) {
+            self.mark_mission(MissionGoal::StepVcd);
             self.apply_vcd_step();
         }
     }
@@ -488,6 +490,7 @@ impl App {
             return false;
         };
         if vcd.advance() {
+            self.mark_mission(MissionGoal::StepVcd);
             self.apply_vcd_step();
         }
         true
@@ -502,6 +505,7 @@ impl App {
         let shown = vcd.visible;
         if shown {
             self.dock_front = BottomDock::Waveform;
+            self.mark_mission(MissionGoal::OpenWaveform);
         }
         self.status = format!("Waveform panel: {}", if shown { "shown" } else { "hidden" });
         if !shown && self.focus == Focus::Waveform {
@@ -606,6 +610,7 @@ impl App {
             _ => return false,
         };
         if moved {
+            self.mark_mission(MissionGoal::StepVcd);
             self.apply_vcd_step();
         }
         true
@@ -634,6 +639,7 @@ impl App {
             self.select_signal(row);
         }
         if moved {
+            self.mark_mission(MissionGoal::StepVcd);
             self.apply_vcd_step();
         }
         true

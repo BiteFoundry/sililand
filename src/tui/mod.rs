@@ -7,6 +7,7 @@ mod flow_session;
 mod input;
 mod inspector;
 mod modals;
+mod palette;
 mod pnr_session;
 mod ruler;
 mod sandbox;

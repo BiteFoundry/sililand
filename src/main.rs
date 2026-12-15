@@ -85,7 +85,7 @@ struct ViewArgs {
 enum Command {
     /// Open the interactive schematic viewer (the default without a subcommand)
     Schematic(ViewArgs),
-    /// Open the built-in ASIC learning lab: six lessons, no files needed
+    /// Open the built-in ASIC learning lab: eight lessons, no files needed
     Lab(LabArgs),
     /// Place and route the top module and watch it live
     Pnr(PnrArgs),
@@ -134,11 +134,11 @@ enum Command {
 
 #[derive(Debug, Args)]
 struct LabArgs {
-    /// Lesson number (1-6) or slug (rtl-sim, compare, sta, rc, tapeout, full); opens the picker when omitted
+    /// Lesson number (1-8) or slug (rtl-sim, compare, sta, rc, tapeout, full, sandbox, xsec); opens the picker when omitted
     #[arg(value_name = "LESSON")]
     lesson: Option<String>,
 
-    /// Print the 6 built-in learning lessons and exit
+    /// Print the 8 built-in learning lessons and exit
     #[arg(long, conflicts_with = "lesson")]
     list: bool,
 

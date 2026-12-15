@@ -1,4 +1,5 @@
-//! The Help, Search and lab lesson picker modals drawn over the panes.
+//! The Help, Search, command palette and lab lesson picker modals drawn
+//! over the panes.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -7,6 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 
 use super::app::{App, Scroll};
+use super::palette;
 use super::search::Search;
 use super::view::{ACCENT, MUTED};
 use crate::lab::LAB_LESSONS;
@@ -19,9 +21,14 @@ pub enum Modal {
     LabPicker {
         cursor: usize,
     },
+    /// The command palette, `cursor` on the highlighted match of `query`.
+    CommandPalette {
+        query: String,
+        cursor: usize,
+    },
 }
 
-const HELP: [(&str, &str); 47] = [
+const HELP: [(&str, &str); 48] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -48,6 +55,7 @@ const HELP: [(&str, &str); 47] = [
     ("t", "P&R: toggle congestion heatmap"),
     ("X", "Layout: cross-section stack view"),
     ("S", "Schematic: live logic sandbox"),
+    (":, Ctrl+P", "Command palette"),
     ("g", "Cycle surface (Box, Braille, HalfBlock, ...)"),
     ("m", "Toggle minimap"),
     ("B / F", "Schematic: toggle fanin / fanout logic cone"),
@@ -117,6 +125,52 @@ impl App {
             &mut state,
         );
     }
+
+    /// The palette: the query, then `[Category] Title [State] Key` rows,
+    /// those that cannot run here dimmed, scrolled to keep the cursor's row.
+    pub(super) fn render_palette(&self, frame: &mut Frame, query: &str, cursor: usize) {
+        let area = centered(frame.area(), 76, 22);
+        let block = Block::bordered()
+            .title(" Command Palette ")
+            .title_bottom(" ↑↓ Ctrl+P/N: Move  Enter: Run  Esc: Close ")
+            .border_style(Style::new().fg(ACCENT));
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        let [input, list] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        frame.render_widget(Paragraph::new(format!(": {query}")), input);
+        let hits = palette::matches(self, query);
+        if hits.is_empty() {
+            frame.render_widget(Paragraph::new(" No matching command").fg(MUTED), list);
+            return;
+        }
+        let height = usize::from(list.height);
+        let offset = (cursor + 1).saturating_sub(height);
+        let items: Vec<ListItem> = (hits.iter().skip(offset).take(height))
+            .map(|c| {
+                let badge = c.state_badge(self).unwrap_or_default();
+                let row = format!(
+                    " {:<11}{:<33}{badge:<12}{}",
+                    format!("[{}]", c.category),
+                    c.title,
+                    c.shortcut
+                );
+                let style = if c.available(self) {
+                    Style::new()
+                } else {
+                    Style::new().fg(MUTED)
+                };
+                ListItem::new(Line::styled(row, style))
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(Some(cursor - offset));
+        frame.render_stateful_widget(
+            List::new(items).highlight_style(Style::new().reversed()),
+            list,
+            &mut state,
+        );
+    }
 }
 
 pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool) {
@@ -155,10 +209,10 @@ pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool
 /// The lesson list, `cursor` highlighted and the lesson shown marked, over
 /// the highlighted lesson's summary and keys to try.
 pub(super) fn render_lab_picker(frame: &mut Frame, cursor: usize, active_id: Option<u8>) {
-    let area = centered(frame.area(), 74, 13);
+    let area = centered(frame.area(), 74, LAB_LESSONS.len() as u16 + 7);
     let block = Block::bordered()
         .title(" ASIC Learning Lab ")
-        .title_bottom(" 1-6 / j k Enter: Open  Esc: Close ")
+        .title_bottom(" 1-8 / j k Enter: Open  Esc: Close ")
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(area);
     frame.render_widget(Clear, area);
