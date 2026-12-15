@@ -1,0 +1,82 @@
+****************************************
+Report : power
+        -hierarchy
+        -cell
+        -verbose
+Design : alu_top
+Version: (sililand teaching fixture)
+Date   : Tue Dec 15 10:00:00 2026
+****************************************
+# alu_power.rpt -- report_power of the gate-level alu_top (alu_syn.vg),
+# written the way PrimeTime PX prints it: bare watts, a power-group table, a
+# -hierarchy table (Switch before Int) and a -cell table with one wrapped name.
+#
+# sililand learning fixture. Copyright (c) 2026 sililand contributors.
+# MIT License, see LICENSE. Every power value is an invented teaching value
+# for the 160 ns activity of alu_sim.vcd / alu.saif.
+
+Library(s) Used:
+
+    mini_stdcell (File: fixtures/synopsys/mini_stdcell.lib)
+
+Switching Activity Information:
+    Annotated from SAIF file: fixtures/synopsys/alu.saif
+
+
+                        Internal  Switching  Leakage   Total
+Power Group             Power     Power      Power     Power   (     %)  Attrs
+--------------------------------------------------------------------------------
+clock_network           0.000e+00 0.000e+00  0.000e+00 0.000e+00 (  0.00%)
+register                1.005e-05 1.760e-06  8.200e-08 1.189e-05 ( 17.72%)
+combinational           3.654e-05 1.811e-05  5.850e-07 5.524e-05 ( 82.28%)
+
+  Net Switching Power  = 1.987e-05   (29.60%)
+  Cell Internal Power  = 4.659e-05   (69.41%)
+  Cell Leakage Power   = 6.670e-07   ( 0.99%)
+                         ---------
+Total Power            = 6.713e-05  (100.00%)
+
+
+                                       Switch    Int       Leak       Total
+Hierarchy                              Power     Power     Power      Power     %
+--------------------------------------------------------------------------------
+alu_top                                1.987e-05 4.659e-05 6.670e-07  6.713e-05 100.0
+  u_dec (decoder)                      3.080e-06 6.050e-06 1.080e-07  9.238e-06  13.8
+  u_rf (regfile)                       6.260e-06 2.131e-05 2.680e-07  2.784e-05  41.5
+  u_alu (alu_core)                     8.130e-06 1.763e-05 2.670e-07  2.603e-05  38.8
+    u_add (adder)                      1.450e-06 3.600e-06 5.200e-08  5.102e-06   7.6
+
+
+                      Internal  Switching  Leakage   Total
+Cell                  Power     Power      Power     Power     (     %)  Attrs
+--------------------------------------------------------------------------------
+u_dec/U0              1.100e-06 6.200e-07  1.800e-08 1.738e-06 (  2.59%)
+u_dec/U1              1.050e-06 5.800e-07  1.800e-08 1.648e-06 (  2.46%)
+u_dec/U2              9.200e-07 4.100e-07  1.800e-08 1.348e-06 (  2.01%)
+u_dec/U3              9.000e-07 4.000e-07  1.800e-08 1.318e-06 (  1.96%)
+u_dec/U4              8.800e-07 3.700e-07  1.800e-08 1.268e-06 (  1.89%)
+u_dec/U5              1.200e-06 7.000e-07  1.800e-08 1.918e-06 (  2.86%)
+u_rf/U0               7.500e-07 3.300e-07  1.200e-08 1.092e-06 (  1.63%)
+u_rf/U1               1.300e-06 5.200e-07  2.100e-08 1.841e-06 (  2.74%)
+u_rf/U2               1.280e-06 5.000e-07  2.100e-08 1.801e-06 (  2.68%)
+u_rf/U3               2.100e-06 8.400e-07  3.300e-08 2.973e-06 (  4.43%)
+u_rf/U4               2.050e-06 8.100e-07  3.300e-08 2.893e-06 (  4.31%)
+u_rf/U_REG_0          5.100e-06 9.000e-07  4.100e-08 6.041e-06 (  9.00%)
+u_rf/U_REG_1          4.950e-06 8.600e-07  4.100e-08 5.851e-06 (  8.72%)
+u_rf/U5               1.900e-06 7.600e-07  3.300e-08 2.693e-06 (  4.01%)
+u_rf/U6               1.880e-06 7.400e-07  3.300e-08 2.653e-06 (  3.95%)
+u_alu/u_add/0 (FA_X1)
+                      3.600e-06 1.450e-06  5.200e-08 5.102e-06 (  7.60%)
+u_alu/U0              1.150e-06 4.800e-07  1.600e-08 1.646e-06 (  2.45%)
+u_alu/U1              7.000e-07 3.000e-07  1.200e-08 1.012e-06 (  1.51%)
+u_alu/U2              1.950e-06 8.800e-07  2.700e-08 2.857e-06 (  4.26%)
+u_alu/U3              1.400e-06 5.500e-07  1.900e-08 1.969e-06 (  2.93%)
+u_alu/U4              6.800e-07 2.900e-07  1.200e-08 9.820e-07 (  1.46%)
+u_alu/U_MUX_0         2.000e-06 9.200e-07  3.300e-08 2.953e-06 (  4.40%)
+u_alu/U_MUX_1         1.980e-06 9.000e-07  3.300e-08 2.913e-06 (  4.34%)
+u_alu/U5              2.200e-06 1.100e-06  3.300e-08 3.333e-06 (  4.97%)
+u_alu/U6              7.200e-07 3.100e-07  1.200e-08 1.042e-06 (  1.55%)
+u_alu/U7              1.250e-06 9.500e-07  1.800e-08 2.218e-06 (  3.30%)
+U_OBUF_0              1.600e-06 2.400e-06  2.400e-08 4.024e-06 (  5.99%)
+--------------------------------------------------------------------------------
+Totals (27 cells)      4.659e-05 1.987e-05  6.670e-07 6.713e-05 (100.00%)

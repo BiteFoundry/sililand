@@ -1,6 +1,7 @@
 //! Physical IC layout model (GDSII / DEF / LEF), PDK layer presets,
 //! hierarchical BVH/LOD viewport queries, and RTL cross-probing.
 
+pub mod congestion;
 pub mod cross_probe;
 pub mod cross_section;
 pub mod def_lef;
@@ -20,6 +21,7 @@ use smol_str::SmolStr;
 
 use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
 
+pub use congestion::{CONGESTION_MAX_DIM, CongestionMap, GCell, apply_congestion_overlay};
 pub use cross_probe::CrossProbeMap;
 pub use cross_section::{
     CrossSection, CrossSpan, StackLayer, StackRole, VIA_HALF_UM, classify_stack,
