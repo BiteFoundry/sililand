@@ -1,6 +1,6 @@
 {
   "name": "sililand",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Terminal EDA schematic, mini P&R, and physical IC layout (GDSII/DEF/LEF) viewer in Rust (pure Rust by default; optional mimalloc on static Linux musl releases)",
   "repository": {
     "type": "git",
@@ -43,11 +43,11 @@
     "test:npm": "node --test scripts/npm.test.mjs"
   },
   "optionalDependencies": {
-    "@bitefoundry/sililand-win32-x64": "0.8.1",
-    "@bitefoundry/sililand-win32-arm64": "0.8.1",
-    "@bitefoundry/sililand-darwin-x64": "0.8.1",
-    "@bitefoundry/sililand-darwin-arm64": "0.8.1",
-    "@bitefoundry/sililand-linux-x64": "0.8.1",
-    "@bitefoundry/sililand-linux-arm64": "0.8.1"
+    "@bitefoundry/sililand-win32-x64": "0.9.0",
+    "@bitefoundry/sililand-win32-arm64": "0.9.0",
+    "@bitefoundry/sililand-darwin-x64": "0.9.0",
+    "@bitefoundry/sililand-darwin-arm64": "0.9.0",
+    "@bitefoundry/sililand-linux-x64": "0.9.0",
+    "@bitefoundry/sililand-linux-arm64": "0.9.0"
   }
 }
