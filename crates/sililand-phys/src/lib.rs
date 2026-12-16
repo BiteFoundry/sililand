@@ -13,7 +13,7 @@ pub mod oasis;
 pub mod pdk;
 pub mod techmap;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use foldhash::{HashMap, HashMapExt};
 use sililand_scene::{Aabb, Anchor, Layer, LayerId, Point};
@@ -221,6 +221,11 @@ pub(crate) const ORIGIN: Point = Point::new(0.0, 0.0);
 const LEAF_MAX: usize = 16;
 /// Cells with more references than this find them through `ref_tree`.
 pub(crate) const REF_TREE_MIN: usize = 64;
+/// Items a BVH build needs before it shares its subtrees among threads.
+const PAR_ITEMS: usize = 4_096;
+/// Shapes and references the smaller cells need together before they are
+/// indexed on several threads.
+const PAR_CELLS: usize = 8_192;
 
 #[derive(Debug, Clone)]
 pub struct PhysCellDef {
@@ -291,15 +296,62 @@ impl PhysCellDef {
     /// Builds `shape_tree` from `shapes`, and `ref_tree` for a cell with many references.
     /// A list too long for `u32` positions is left unindexed and scanned.
     pub fn build_index(&mut self) {
-        self.shape_tree = ShapeIndex::build(&self.shapes);
+        self.build_index_on(sililand_core::worker_budget());
+    }
+
+    /// `build_index` on up to `budget` threads.
+    fn build_index_on(&mut self, budget: usize) {
+        self.shape_tree = ShapeIndex::build(&self.shapes, budget);
         self.ref_tree = FlatBvh::default();
         if let Ok(n) = u32::try_from(self.refs.len())
             && self.refs.len() > REF_TREE_MIN
         {
             let boxes: Vec<Aabb> = self.refs.iter().map(|r| r.parent_bbox).collect();
-            self.ref_tree.add_tree(0..n, &boxes);
+            self.ref_tree.add_tree_on(0..n, &boxes, budget);
         }
     }
+}
+
+/// Indexes `cells` on up to `budget` threads: a cell of `PAR_ITEMS` shapes
+/// or references at a time with all of them, then the others whole, one cell
+/// per thread at a time, once they hold `PAR_CELLS` items together.
+pub(crate) fn build_indexes(cells: &mut [PhysCellDef], budget: usize) {
+    let (big, small): (Vec<_>, Vec<_>) = cells
+        .iter_mut()
+        .partition(|c| c.shapes.len().max(c.refs.len()) >= PAR_ITEMS);
+    for c in big {
+        c.build_index_on(budget);
+    }
+    let items: usize = small.iter().map(|c| c.shapes.len() + c.refs.len()).sum();
+    let budget = if items >= PAR_CELLS { budget } else { 1 };
+    run_on(small, budget, |c| c.build_index_on(1));
+}
+
+/// Runs `work` on each task, on the caller and `budget - 1` scoped threads,
+/// each taking the last task left.
+fn run_on<T: Send>(tasks: Vec<T>, budget: usize, work: impl Fn(T) + Sync) {
+    if budget <= 1 {
+        tasks.into_iter().for_each(work);
+        return;
+    }
+    let threads = budget.min(tasks.len());
+    let queue = Mutex::new(tasks);
+    let run = || {
+        loop {
+            let next = queue
+                .lock()
+                .expect("no task panics holding the queue")
+                .pop();
+            let Some(task) = next else { break };
+            work(task);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..threads {
+            s.spawn(run);
+        }
+        run();
+    });
 }
 
 /// How the viewport LOD treats a shape: by its size, as a via marker of
@@ -337,8 +389,9 @@ impl ShapeIndex {
     }
 
     /// Groups by counting sort: sizes first, then each position into its
-    /// group's run of `indices`, in `shapes` order.
-    fn build(shapes: &[PhysShape]) -> Self {
+    /// group's run of `indices`, in `shapes` order; the trees are built on up
+    /// to `budget` threads.
+    fn build(shapes: &[PhysShape], budget: usize) -> Self {
         if u32::try_from(shapes.len()).is_err() {
             return Self::default();
         }
@@ -352,27 +405,26 @@ impl ShapeIndex {
         };
         let mut slots: HashMap<(LayerId, ShapeKind), u32> = HashMap::new();
         let mut keys: Vec<(LayerId, ShapeKind)> = Vec::new();
-        let mut ends: Vec<usize> = Vec::new();
+        let mut lens: Vec<usize> = Vec::new();
         let mut group = Vec::with_capacity(shapes.len());
         for s in shapes {
             let key = (s.layer, ShapeKind::of(&s.geom));
             let g = *slots.entry(key).or_insert_with(|| {
                 keys.push(key);
-                ends.push(0);
+                lens.push(0);
                 (keys.len() - 1) as u32
             });
-            ends[g as usize] += 1;
+            lens[g as usize] += 1;
             group.push(g);
         }
-        let mut next = Vec::with_capacity(ends.len());
+        let mut next = Vec::with_capacity(lens.len());
         let mut end = 0;
-        for e in &mut ends {
+        for &n in &lens {
             next.push(end);
-            end += *e;
-            *e = end;
+            end += n;
         }
         let mut tree = FlatBvh {
-            nodes: Vec::with_capacity(keys.len() + shapes.len() / (LEAF_MAX / 4)),
+            nodes: Vec::new(),
             indices: vec![0; shapes.len()],
         };
         for (i, g) in group.into_iter().enumerate() {
@@ -380,15 +432,11 @@ impl ShapeIndex {
             tree.indices[*at] = i as u32;
             *at += 1;
         }
-        let mut lo = 0;
+        let roots = tree.grow(&lens, &boxes, &extent, budget);
         let roots = keys
             .into_iter()
-            .zip(ends)
-            .map(|((layer, kind), hi)| {
-                let root = tree.node(lo, hi, &boxes, &extent);
-                lo = hi;
-                (layer, kind, root)
-            })
+            .zip(roots)
+            .map(|((layer, kind), root)| (layer, kind, root))
             .collect();
         Self { tree, roots }
     }
@@ -402,7 +450,7 @@ pub(crate) struct FlatBvh {
     indices: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct BvhNode {
     /// The items' `f64` bounds rounded outward.
     bbox: Aabb32,
@@ -417,7 +465,7 @@ struct BvhNode {
 }
 
 /// An `f32` box containing the `f64` box it was made from.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Aabb32 {
     min_x: f32,
     min_y: f32,
@@ -460,38 +508,47 @@ fn ceil_f32(x: f64) -> f32 {
     if f64::from(f) < x { f.next_up() } else { f }
 }
 
-impl FlatBvh {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+/// Nodes in a tree over `n` items: a leaf, or a node over two halves.
+fn nodes_for(n: usize) -> usize {
+    if n <= LEAF_MAX {
+        1
+    } else {
+        1 + nodes_for(n / 2) + nodes_for(n - n / 2)
     }
+}
 
-    /// Adds a tree over `items` (positions in `boxes`) and returns its root node.
-    pub(crate) fn add_tree(&mut self, items: impl IntoIterator<Item = u32>, boxes: &[Aabb]) -> u32 {
-        let lo = self.indices.len();
-        self.indices.extend(items);
-        self.node(lo, self.indices.len(), boxes, &|i| side(boxes[i as usize]))
-    }
+/// A subtree being built: its nodes and items, at node `at` and position
+/// `lo` of the whole `FlatBvh`.
+struct Sub<'a> {
+    nodes: &'a mut [BvhNode],
+    items: &'a mut [u32],
+    at: u32,
+    lo: usize,
+}
 
-    /// Splits at the median centre along the longer side; equal centres keep
-    /// their original order, and so does each leaf.
-    fn node(&mut self, lo: usize, hi: usize, boxes: &[Aabb], extent: &impl Fn(u32) -> f64) -> u32 {
-        let items = &mut self.indices[lo..hi];
+impl<'a> Sub<'a> {
+    /// Writes the node over `items`, a leaf sorted in place up to `LEAF_MAX`
+    /// of them; past that, splits them at the median centre along the longer
+    /// side (equal centres keep their original order) into the two subtrees
+    /// returned.
+    fn split(self, boxes: &[Aabb], extent: &impl Fn(u32) -> f64) -> Option<(Sub<'a>, Sub<'a>)> {
+        let (nodes, items, at, lo) = (self.nodes, self.items, self.at, self.lo);
         let mut bbox = boxes[items[0] as usize];
         let mut max_extent = 0.0_f64;
         for &i in items.iter() {
             bbox = bbox.union(boxes[i as usize]);
             max_extent = max_extent.max(extent(i));
         }
-        let at = self.nodes.len();
-        self.nodes.push(BvhNode {
+        let (node, nodes) = nodes.split_first_mut().expect("a node per subtree");
+        *node = BvhNode {
             bbox: Aabb32::enclosing(bbox),
             max_extent: ceil_f32(max_extent),
             start: lo as u32,
             count: items.len() as u32,
-        });
+        };
         if items.len() <= LEAF_MAX {
             items.sort_unstable();
-            return at as u32;
+            return None;
         }
         let along_x = bbox.width() >= bbox.height();
         let centre = |i: &u32| {
@@ -504,11 +561,108 @@ impl FlatBvh {
         };
         let mid = items.len() / 2;
         items.select_nth_unstable_by(mid, |a, b| centre(a).total_cmp(&centre(b)).then(a.cmp(b)));
-        self.node(lo, lo + mid, boxes, extent);
-        let second = self.node(lo + mid, hi, boxes, extent);
-        self.nodes[at].start = second;
-        self.nodes[at].count = 0;
-        at as u32
+        let (left, right) = nodes.split_at_mut(nodes_for(mid));
+        let (low, high) = items.split_at_mut(mid);
+        let second = at + 1 + left.len() as u32;
+        (node.start, node.count) = (second, 0);
+        let low = Sub {
+            nodes: left,
+            items: low,
+            at: at + 1,
+            lo,
+        };
+        let high = Sub {
+            nodes: right,
+            items: high,
+            at: second,
+            lo: lo + mid,
+        };
+        Some((low, high))
+    }
+
+    /// Writes this whole subtree, depth first.
+    fn fill(self, boxes: &[Aabb], extent: &impl Fn(u32) -> f64) {
+        if let Some((low, high)) = self.split(boxes, extent) {
+            low.fill(boxes, extent);
+            high.fill(boxes, extent);
+        }
+    }
+}
+
+impl FlatBvh {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Adds a tree over `items` (positions in `boxes`) and returns its root node.
+    pub(crate) fn add_tree(&mut self, items: impl IntoIterator<Item = u32>, boxes: &[Aabb]) -> u32 {
+        self.add_tree_on(items, boxes, 1)
+    }
+
+    /// `add_tree` on up to `budget` threads.
+    fn add_tree_on(
+        &mut self,
+        items: impl IntoIterator<Item = u32>,
+        boxes: &[Aabb],
+        budget: usize,
+    ) -> u32 {
+        let lo = self.indices.len();
+        self.indices.extend(items);
+        let lens = [self.indices.len() - lo];
+        self.grow(&lens, boxes, &|i| side(boxes[i as usize]), budget)[0]
+    }
+
+    /// Adds a tree over each of the runs of `lens` items that end `indices`
+    /// and returns their roots. Each tree's node count follows from its length,
+    /// so its subtrees are laid out in advance where the serial depth-first
+    /// build puts them, and past `PAR_ITEMS` items they are built on up to
+    /// `budget` threads once this one has split them down to a share each.
+    fn grow(
+        &mut self,
+        lens: &[usize],
+        boxes: &[Aabb],
+        extent: &(impl Fn(u32) -> f64 + Sync),
+        budget: usize,
+    ) -> Vec<u32> {
+        let total: usize = lens.iter().sum();
+        let (mut at, mut lo) = (self.nodes.len(), self.indices.len() - total);
+        let sizes: Vec<usize> = lens.iter().map(|&n| nodes_for(n)).collect();
+        self.nodes
+            .resize(at + sizes.iter().sum::<usize>(), BvhNode::default());
+        let (mut nodes, mut items) = (&mut self.nodes[at..], &mut self.indices[lo..]);
+        let (mut roots, mut subs) = (Vec::new(), Vec::new());
+        for (&n, &size) in lens.iter().zip(&sizes) {
+            let (tree, rest) = std::mem::take(&mut nodes).split_at_mut(size);
+            let (run, others) = std::mem::take(&mut items).split_at_mut(n);
+            roots.push(at as u32);
+            subs.push(Sub {
+                nodes: tree,
+                items: run,
+                at: at as u32,
+                lo,
+            });
+            (nodes, items, at, lo) = (rest, others, at + size, lo + n);
+        }
+        if budget <= 1 || total < PAR_ITEMS {
+            for s in subs {
+                s.fill(boxes, extent);
+            }
+            return roots;
+        }
+        // Halves of more than half a thread's share are split here; the
+        // largest go first.
+        let cut = total / (2 * budget);
+        let mut ready = Vec::new();
+        while let Some(s) = subs.pop() {
+            if s.items.len() <= cut {
+                ready.push(s);
+            } else if let Some((low, high)) = s.split(boxes, extent) {
+                subs.extend([low, high]);
+            }
+        }
+        ready.sort_unstable_by_key(|s| s.items.len());
+        run_on(ready, budget, |s| s.fill(boxes, extent));
+        roots
     }
 
     /// Calls `item` with every item in leaves under `root` whose node boxes
@@ -836,5 +990,204 @@ mod tests {
             }
         }
         assert!(checked > 100, "only {checked} boxes met a view");
+    }
+
+    /// Every node of `t` and its `indices`, bit for bit.
+    fn bits(t: &FlatBvh) -> (Vec<[u32; 7]>, Vec<u32>) {
+        let nodes = t.nodes.iter().map(|n| {
+            let b = n.bbox;
+            let f = [b.min_x, b.min_y, b.max_x, b.max_y, n.max_extent].map(f32::to_bits);
+            [f[0], f[1], f[2], f[3], f[4], n.start, n.count]
+        });
+        (nodes.collect(), t.indices.clone())
+    }
+
+    /// `n` shapes on three layers, most on the first, of every kind: runs on
+    /// one centre, small repetitions, vias, labels and boxes of mixed sizes.
+    fn mixed_shapes(n: u32, seed: u64) -> Vec<PhysShape> {
+        let mut state = seed;
+        let mut rand = move |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) % below) as f64
+        };
+        (0..n)
+            .map(|i| {
+                let layer = LayerId(LayerId::PHYS_BASE.0 + [0, 0, 0, 1, 2][i as usize % 5]);
+                let (x, y) = (rand(40_000) * 0.01, rand(40_000) * 0.01);
+                let geom = match i % 9 {
+                    0 | 1 => PhysGeom::Rect(Aabb::new(50.0, 50.0, 51.0, 51.0)),
+                    2 => PhysGeom::Via(Point::new(x, y)),
+                    3 => PhysGeom::label(Point::new(x, y), "l", Anchor::Left),
+                    4 => PhysGeom::Repeated(Box::new(RepeatedGeom::new(
+                        PhysGeom::Rect(Aabb::new(x, y, x + 0.2, y + 0.3)),
+                        ArrayGrid {
+                            cols: 3,
+                            rows: 2,
+                            col_step: Point::new(0.5, 0.0),
+                            row_step: Point::new(0.0, 0.7),
+                        },
+                    ))),
+                    _ => PhysGeom::Rect(Aabb::new(x, y, x + rand(300) * 0.01 + 0.01, y + 0.2)),
+                };
+                PhysShape {
+                    layer,
+                    ref_id: None,
+                    geom,
+                }
+            })
+            .collect()
+    }
+
+    /// The depth-first build pushing node after node, as before threads: the
+    /// layout `grow` lays out in advance.
+    fn pushed(
+        t: &mut FlatBvh,
+        lo: usize,
+        hi: usize,
+        boxes: &[Aabb],
+        extent: &impl Fn(u32) -> f64,
+    ) -> u32 {
+        let items = &mut t.indices[lo..hi];
+        let mut bbox = boxes[items[0] as usize];
+        let mut max_extent = 0.0_f64;
+        for &i in items.iter() {
+            bbox = bbox.union(boxes[i as usize]);
+            max_extent = max_extent.max(extent(i));
+        }
+        let at = t.nodes.len();
+        t.nodes.push(BvhNode {
+            bbox: Aabb32::enclosing(bbox),
+            max_extent: ceil_f32(max_extent),
+            start: lo as u32,
+            count: items.len() as u32,
+        });
+        if items.len() <= LEAF_MAX {
+            items.sort_unstable();
+            return at as u32;
+        }
+        let along_x = bbox.width() >= bbox.height();
+        let centre = |i: &u32| {
+            let b = boxes[*i as usize];
+            if along_x {
+                b.min_x + b.max_x
+            } else {
+                b.min_y + b.max_y
+            }
+        };
+        let mid = items.len() / 2;
+        items.select_nth_unstable_by(mid, |a, b| centre(a).total_cmp(&centre(b)).then(a.cmp(b)));
+        pushed(t, lo, lo + mid, boxes, extent);
+        let second = pushed(t, lo + mid, hi, boxes, extent);
+        t.nodes[at].start = second;
+        t.nodes[at].count = 0;
+        at as u32
+    }
+
+    #[test]
+    fn laid_out_trees_match_the_depth_first_build() {
+        let shapes = mixed_shapes(9_001, 5);
+        let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
+        let extent = |i: u32| side(boxes[i as usize]);
+        // Roots of one item, one leaf, one item past a leaf, an unbalanced
+        // run large enough to be split for the threads, and smaller ones.
+        let lens = [1, 16, 17, 4_097, 2_000, 33];
+        let total: usize = lens.iter().sum();
+        let items: Vec<u32> = (0..total)
+            .map(|i| (i * 7_919 % boxes.len()) as u32)
+            .collect();
+        let mut want = FlatBvh {
+            nodes: Vec::new(),
+            indices: items.clone(),
+        };
+        let mut lo = 0;
+        let roots: Vec<u32> = lens
+            .iter()
+            .map(|&n| {
+                lo += n;
+                pushed(&mut want, lo - n, lo, &boxes, &extent)
+            })
+            .collect();
+        for budget in 1..=4 {
+            let mut t = FlatBvh {
+                nodes: Vec::new(),
+                indices: items.clone(),
+            };
+            assert_eq!(t.grow(&lens, &boxes, &extent, budget), roots);
+            assert_eq!(bits(&t), bits(&want), "budget {budget}");
+        }
+    }
+
+    #[test]
+    fn threads_build_the_serial_trees_bit_for_bit() {
+        // Odd lengths split unevenly down to the last leaf; the first layer's
+        // sized root is split here before the threads share it out.
+        for n in [4_097, 9_001] {
+            let shapes = mixed_shapes(n, u64::from(n));
+            let serial = ShapeIndex::build(&shapes, 1);
+            assert!(serial.roots.len() >= 7, "{:?}", serial.roots);
+            for budget in 2..=4 {
+                let par = ShapeIndex::build(&shapes, budget);
+                assert_eq!(par.roots, serial.roots, "{n} on {budget}");
+                assert_eq!(bits(&par.tree), bits(&serial.tree), "{n} on {budget}");
+            }
+            // One root, as a cell's references are indexed.
+            let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
+            let mut one = FlatBvh::default();
+            assert_eq!(one.add_tree_on(0..n, &boxes, 1), 0);
+            for budget in 2..=4 {
+                let mut t = FlatBvh::default();
+                assert_eq!(t.add_tree_on(0..n, &boxes, budget), 0);
+                assert_eq!(bits(&t), bits(&one), "{n} refs on {budget}");
+            }
+        }
+    }
+
+    #[test]
+    fn cells_indexed_together_match_one_by_one() {
+        let place = |i: u32| {
+            let o = Point::new(f64::from(i % 97) * 3.0, f64::from(i / 97) * 3.0);
+            CellRef {
+                cell_idx: 0,
+                comp_id: None,
+                origin: o,
+                angle_deg: 0.0,
+                reflect_x: false,
+                mag: 1.0,
+                array: None,
+                parent_bbox: Aabb::new(o.x, o.y, o.x + 2.0, o.y + 2.0),
+            }
+        };
+        // Many small cells past `PAR_CELLS` together, and cells past
+        // `PAR_ITEMS` shapes or references on their own.
+        let mut cells: Vec<PhysCellDef> = (0..40)
+            .map(|i| {
+                PhysCellDef::new_unindexed("c", mixed_shapes(300, i), (0..70).map(place).collect())
+            })
+            .collect();
+        cells.push(PhysCellDef::new_unindexed(
+            "shapes",
+            mixed_shapes(5_000, 99),
+            vec![],
+        ));
+        cells.push(PhysCellDef::new_unindexed(
+            "refs",
+            vec![],
+            (0..5_000).map(place).collect(),
+        ));
+        let mut serial = cells.clone();
+        build_indexes(&mut serial, 1);
+        for budget in 2..=4 {
+            let mut par = cells.clone();
+            build_indexes(&mut par, budget);
+            for (a, b) in par.iter().zip(&serial) {
+                assert_eq!(a.shape_tree.roots, b.shape_tree.roots);
+                assert_eq!(bits(&a.shape_tree.tree), bits(&b.shape_tree.tree));
+                assert_eq!(bits(&a.ref_tree), bits(&b.ref_tree));
+                assert_eq!(a.shape_tree.size(), a.shapes.len());
+                assert_eq!(a.ref_tree.is_empty(), a.refs.len() <= REF_TREE_MIN);
+            }
+        }
     }
 }

@@ -207,9 +207,7 @@ pub(crate) fn build_physical_layout(
     // The indexes are built only once the unreachable cells are freed.
     drop(raw);
     if index {
-        for c in &mut cells {
-            c.build_index();
-        }
+        crate::build_indexes(&mut cells, sililand_core::worker_budget());
     }
 
     let top_cell = cells.len() - 1;

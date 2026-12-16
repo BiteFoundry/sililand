@@ -254,9 +254,7 @@ pub fn parse_def_with_stack(
     let mut layout = parse_def(text.as_bytes(), stem, lef, stack.clone()).map_err(|e| match e {
         DefError::Read(e) | DefError::Syntax(e) => e,
     })?;
-    for c in &mut layout.cells {
-        c.build_index();
-    }
+    crate::build_indexes(&mut layout.cells, sililand_core::worker_budget());
     layout.build_die_map();
     Ok(layout)
 }
@@ -277,9 +275,7 @@ fn read_def(
             DefError::Syntax(e) => e.context(format!("invalid DEF file {}", path.display())),
         })?;
     if index {
-        for c in &mut layout.cells {
-            c.build_index();
-        }
+        crate::build_indexes(&mut layout.cells, sililand_core::worker_budget());
         layout.build_die_map();
     }
     Ok(layout)
