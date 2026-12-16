@@ -1,0 +1,14 @@
+[package]
+name = "sililand-scene"
+version.workspace = true
+edition.workspace = true
+description = "Renderable scene model and optical die map shared by sililand crates"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+smol_str.workspace = true
+
+[lints]
+workspace = true

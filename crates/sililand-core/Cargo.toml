@@ -1,0 +1,14 @@
+[package]
+name = "sililand-core"
+version.workspace = true
+edition.workspace = true
+description = "Netlist IR, name helpers and gzip-aware file I/O shared by sililand crates"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+smol_str.workspace = true
+
+[lints]
+workspace = true

@@ -2354,10 +2354,28 @@ dependencies = [
  "ratatui-image",
  "serde",
  "serde_json",
+ "sililand-core",
+ "sililand-scene",
  "smol_str",
  "sv-parser",
  "tiny-skia",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "sililand-core"
+version = "0.7.0"
+dependencies = [
+ "flate2",
+ "smol_str",
+]
+
+[[package]]
+name = "sililand-scene"
+version = "0.7.0"
+dependencies = [
+ "sililand-core",
+ "smol_str",
 ]
 
 [[package]]

@@ -43,9 +43,9 @@ jobs:
       - name: Verify Rust & npm packaging
         run: |
           cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-          cargo bench --locked --no-run
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo bench --workspace --locked --no-run
           node scripts/sync-version.mjs --check
           node --test scripts/npm.test.mjs
 
@@ -132,12 +132,12 @@ jobs:
       - name: Build static Linux musl binary
         if: matrix.os == 'ubuntu-latest'
         shell: bash
-        run: cargo zigbuild --release --locked --target "$MATRIX_TARGET"
+        run: cargo zigbuild -p sililand --release --locked --target "$MATRIX_TARGET"
 
       - name: Build release binary
         if: matrix.os != 'ubuntu-latest'
         shell: bash
-        run: cargo build --release --locked --target "$MATRIX_TARGET"
+        run: cargo build -p sililand --release --locked --target "$MATRIX_TARGET"
 
       - name: Smoke test native binary
         shell: bash

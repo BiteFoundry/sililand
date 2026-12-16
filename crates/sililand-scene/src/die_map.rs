@@ -3,7 +3,7 @@
 
 use std::ops::RangeInclusive;
 
-use crate::scene::{Aabb, Rgba};
+use crate::{Aabb, Rgba};
 
 /// Maximum tile count along the longer die axis (`256 * 256 * 4 B = 262,144 B` tile payload cap).
 pub const DIE_MAP_MAX_DIM: u16 = 256;

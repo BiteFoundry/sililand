@@ -16,7 +16,7 @@ use crate::phys::{
 };
 use crate::scene::{Aabb, Point};
 
-pub use crate::scene_die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, ROW_CHUNK};
+pub use sililand_scene::die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, ROW_CHUNK};
 
 /// Layers that outline or guide placement rather than deposit material.
 const GUIDE_LAYERS: [&str; 4] = ["prBoundary", "rows", "placementBlockage", "routingBlockage"];

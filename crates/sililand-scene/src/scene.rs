@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use smol_str::SmolStr;
 
-use crate::ir::{DesignRef, GateKind, ModuleId};
-use crate::scene_die_map::DieMap;
+use crate::die_map::DieMap;
+use sililand_core::ir::{DesignRef, GateKind, ModuleId};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {

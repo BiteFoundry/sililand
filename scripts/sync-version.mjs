@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-// Sync the version from Cargo.toml to the root and platform package.json files.
+// Sync the version from Cargo.toml's [workspace.package] to the workspace crate
+// entries in [workspace.dependencies] and the root and platform package.json files.
+// Every Cargo [package] (root and crates/*) must inherit it via version.workspace.
 //
 // Usage:
 //   node scripts/sync-version.mjs           # update files in place
@@ -12,17 +14,68 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CHECK = process.argv.includes('--check');
 
+// Body of TOML table `[name]` in `text` (LF or CRLF): from its header line up to
+// the next table header or the end of the file.
+function tomlSection(text, name) {
+  const header = name.replace(/[.[\]]/g, '\\$&');
+  const re = new RegExp(`^\\[${header}\\][ \\t]*\\r?\\n([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, 'm');
+  const match = re.exec(text);
+  if (!match) return null;
+  const start = match.index + match[0].length - match[1].length;
+  return { body: match[1], start, end: start + match[1].length };
+}
+
 function readCargoVersion() {
   const cargoToml = path.join(ROOT, 'Cargo.toml');
   const text = fs.readFileSync(cargoToml, 'utf8');
 
-  const section = text.match(/^\[package\]([\s\S]*?)(?=^\[|$(?![\s\S]))/m);
-  if (!section) throw new Error(`could not find [package] in ${cargoToml}`);
+  const section = tomlSection(text, 'workspace.package');
+  if (!section) throw new Error(`could not find [workspace.package] in ${cargoToml}`);
 
-  const version = section[1].match(/^\s*version\s*=\s*"([^"]+)"\s*$/m);
-  if (!version) throw new Error(`could not find package.version in ${cargoToml}`);
+  const version = section.body.match(/^[ \t]*version[ \t]*=[ \t]*"([^"]+)"[ \t]*\r?$/m);
+  if (!version) throw new Error(`could not find workspace.package.version in ${cargoToml}`);
 
   return version[1];
+}
+
+// Cargo manifests whose [package] must inherit the workspace version: the root
+// package and every crates/*/Cargo.toml.
+function cargoManifests() {
+  const manifests = [path.join(ROOT, 'Cargo.toml')];
+  const cratesDir = path.join(ROOT, 'crates');
+  if (fs.existsSync(cratesDir)) {
+    for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const manifest = path.join(cratesDir, entry.name, 'Cargo.toml');
+      if (fs.existsSync(manifest)) manifests.push(manifest);
+    }
+  }
+  return manifests;
+}
+
+// Manifests whose [package] lacks `version.workspace = true`.
+function uninheritedManifests() {
+  return cargoManifests().filter((manifest) => {
+    const section = tomlSection(fs.readFileSync(manifest, 'utf8'), 'package');
+    return !section || !/^[ \t]*version\.workspace[ \t]*=[ \t]*true[ \t]*\r?$/m.test(section.body);
+  });
+}
+
+// Sets the `version` of every inline [workspace.dependencies] entry with a
+// `path = "crates/..."` to `version`, keeping everything else byte for byte.
+// Returns the new Cargo.toml text and the entries that were stale.
+function syncWorkspaceDeps(text, version) {
+  const section = tomlSection(text, 'workspace.dependencies');
+  if (!section) return { text, stale: [] };
+  const stale = [];
+  const body = section.body.replace(/^[ \t]*([A-Za-z0-9_-]+)[ \t]*=[ \t]*\{[^\r\n]*\}/gm, (line, name) => {
+    if (!/\bpath[ \t]*=[ \t]*"crates\//.test(line)) return line;
+    const current = line.match(/\bversion[ \t]*=[ \t]*"([^"]*)"/);
+    if (!current || current[1] === version) return line;
+    stale.push(`${name} ${current[1]}`);
+    return line.replace(/(\bversion[ \t]*=[ \t]*")[^"]*(")/, `$1${version}$2`);
+  });
+  return { text: text.slice(0, section.start) + body + text.slice(section.end), stale };
 }
 
 function readJson(file) {
@@ -44,6 +97,15 @@ function main() {
     throw new Error(`Cargo.toml version "${version}" is not a valid semver version`);
   }
 
+  const uninherited = uninheritedManifests();
+  if (uninherited.length > 0) {
+    const names = uninherited.map((manifest) => path.relative(ROOT, manifest)).join(', ');
+    throw new Error(`[package] must set version.workspace = true in: ${names}`);
+  }
+
+  const cargoToml = path.join(ROOT, 'Cargo.toml');
+  const deps = syncWorkspaceDeps(fs.readFileSync(cargoToml, 'utf8'), version);
+
   const files = [path.join(ROOT, 'package.json')];
 
   const npmDir = path.join(ROOT, 'npm');
@@ -57,6 +119,20 @@ function main() {
 
   let changed = 0;
   let stale = 0;
+
+  if (CHECK) {
+    for (const dep of deps.stale) {
+      console.error(`[sync-version] out of date: Cargo.toml [workspace.dependencies] ${dep}`);
+    }
+    changed += deps.stale.length;
+  } else if (deps.stale.length > 0) {
+    fs.writeFileSync(cargoToml, deps.text);
+    console.log(
+      `[sync-version] Cargo.toml [workspace.dependencies]: ${deps.stale.join(', ')} -> ${version}`,
+    );
+    changed += 1;
+    stale += deps.stale.length;
+  }
 
   for (const file of files) {
     const data = readJson(file);
