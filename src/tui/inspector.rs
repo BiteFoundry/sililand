@@ -27,6 +27,7 @@ use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::schematic::CompareSummary;
 use crate::sim::{BitSrc, conn_bits};
 use crate::sta::sdc::SdcIndex;
+use crate::sta::sdf::SdfIndex;
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
@@ -542,8 +543,8 @@ impl App {
         if let (Some(sdc), Some(index)) = (&sta.bundle.sdc, &sta.sdc_index) {
             out.extend(sdc_lines(sdc, index, target.as_ref()));
         }
-        if let (Some(sdf), Some(target)) = (&sta.bundle.sdf, &target) {
-            out.extend(sdf_lines(sdf, target));
+        if let (Some((sdf, index)), Some(target)) = (sta.sdf(), &target) {
+            out.extend(sdf_lines(sdf, index, target));
         }
         out
     }
@@ -975,13 +976,13 @@ fn sdc_lines(
 
 /// SDF delays of the selected item: a cell's IOPATHs against the wire
 /// delays at its pins, or a net's INTERCONNECTs.
-fn sdf_lines(sdf: &SdfData, t: &StaTarget) -> Vec<Line<'static>> {
+fn sdf_lines(sdf: &SdfData, index: &SdfIndex, t: &StaTarget) -> Vec<Line<'static>> {
     let mut out = vec![Line::default(), heading("SDF", &t.name)];
     if t.cell {
-        let (cell, wire) = sdf.cell_vs_wire_ns(&t.name);
+        let (cell, wire) = index.cell_vs_wire_ns(sdf, &t.name);
         out.push(field("Cell", format!("{} ns", ns(cell))));
         out.push(field("Wire", format!("{} ns", ns(wire))));
-        for io in sdf.cell_delays_for(&t.name) {
+        for io in index.cell_delays_for(sdf, &t.name) {
             let cond = io
                 .cond
                 .as_ref()
@@ -995,7 +996,7 @@ fn sdf_lines(sdf: &SdfData, t: &StaTarget) -> Vec<Line<'static>> {
             )));
         }
     } else {
-        for ic in sdf.interconnects_matching_pins(&t.pins) {
+        for ic in index.interconnects_matching_pins(sdf, &t.pins) {
             out.push(Line::from(format!(
                 " {} → {}  {} ns",
                 ic.from_pin,

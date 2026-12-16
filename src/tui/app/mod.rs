@@ -33,6 +33,7 @@ use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
 use crate::lab::{LabGuide, LessonPayload, LoadedLesson, MissionGoal};
+use crate::phys::drc::DrcIndex;
 use crate::phys::hier::VIEWPORT_ITEM_BUDGET;
 use crate::phys::spef::{apply_layout_rc_overlay_clean, apply_schematic_rc_overlay_clean};
 use crate::phys::{CongestionMap, CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
@@ -130,14 +131,27 @@ pub struct LayoutState {
     /// The layout query behind the scene of the pane it names, and the world
     /// area it covers.
     last_query: Option<(QueryKey, Aabb)>,
-    /// The DRC report drawn over the layout; `None` without one.
+    /// The DRC report drawn over the layout; `None` without one. Replace it
+    /// through `App::set_drc`, which indexes it for drawing.
     pub drc: Option<DrcReport>,
+    /// The violations of `drc` by area.
+    drc_index: Option<DrcIndex>,
     /// Whether the DRC markers show (`V`).
     pub drc_visible: bool,
     /// The violation `(` / `)` last jumped to; `None` for a clean report.
     pub drc_cursor: Option<usize>,
     /// Optical die or CAD layers when zoomed out (`D`).
     pub die_view: DieViewMode,
+}
+
+impl LayoutState {
+    /// Shows `report` with its first violation picked, indexed for drawing.
+    fn attach_drc(&mut self, report: DrcReport) {
+        self.drc_visible = true;
+        self.drc_cursor = (!report.violations.is_empty()).then_some(0);
+        self.drc_index = Some(DrcIndex::new(&report));
+        self.drc = Some(report);
+    }
 }
 
 /// The gate-level netlist of `--compare` and how it matches the RTL top.
@@ -437,9 +451,7 @@ impl App {
             self.show_rc_heatmap = true;
         }
         if let Some(drc) = drc {
-            self.layout.drc_visible = true;
-            self.layout.drc_cursor = (!drc.violations.is_empty()).then_some(0);
-            self.layout.drc = Some(drc);
+            self.layout.attach_drc(drc);
         }
         let ViewerAnalysis { saif, power, cts } = analysis;
         for map in [saif, power].into_iter().flatten() {

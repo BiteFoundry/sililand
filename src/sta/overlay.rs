@@ -25,7 +25,7 @@ use crate::scene::{
 };
 
 use super::sdc::{IoDelay, IoDelayKind, SdcConstraints, SdcTarget};
-use super::sdf::{SdfData, SdfInterconnect, SdfIoPath};
+use super::sdf::{SdfData, SdfIndex, SdfInterconnect, SdfIoPath};
 use super::timing::{TimingPath, TimingReport};
 
 const VIOLATED: Rgba = Rgba::rgb(255, 85, 85);
@@ -103,6 +103,7 @@ pub fn apply_timing_to_schematic(
     visible: bool,
 ) -> OverlaySummary {
     strip_layer(scene, LayerId::TIMING_PATH);
+    let index = sdf.map(SdfIndex::new);
     apply_timing_to_schematic_clean(
         scene,
         design,
@@ -110,12 +111,13 @@ pub fn apply_timing_to_schematic(
         path,
         report,
         active_path,
-        sdf,
+        sdf.zip(index.as_ref()),
         visible,
     )
 }
 
-/// [`apply_timing_to_schematic`] on a `scene` already without a timing layer.
+/// [`apply_timing_to_schematic`] on a `scene` already without a timing layer,
+/// the SDF delays with their index.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_timing_to_schematic_clean(
     scene: &mut Scene,
@@ -124,7 +126,7 @@ pub(crate) fn apply_timing_to_schematic_clean(
     path: &HierarchyPath,
     report: Option<&TimingReport>,
     active_path: usize,
-    sdf: Option<&SdfData>,
+    sdf: Option<(&SdfData, &SdfIndex)>,
     visible: bool,
 ) -> OverlaySummary {
     if report.is_none() && sdf.is_none() {
@@ -143,10 +145,10 @@ pub(crate) fn apply_timing_to_schematic_clean(
             .collect();
         prims = path_prims(tp, &hits, sdf, 1.0, corner);
         summary = summary_of(tp, &found);
-    } else if let Some(sdf) = sdf
+    } else if let Some((sdf, index)) = sdf
         && report.is_none()
     {
-        prims = sch.sdf_prims(scene, sdf);
+        prims = sch.sdf_prims(scene, sdf, index);
     }
     let z = 950i32.max(scene.max_base_z().saturating_add(30));
     push_layer(scene, Layer::timing_path(visible), z, prims);
@@ -164,17 +166,20 @@ pub fn apply_timing_to_layout(
     visible: bool,
 ) -> OverlaySummary {
     strip_layer(scene, LayerId::TIMING_PATH);
+    let index = sdf.map(SdfIndex::new);
+    let sdf = sdf.zip(index.as_ref());
     apply_timing_to_layout_clean(scene, phys, rtl_ctx, report, active_path, sdf, visible)
 }
 
-/// [`apply_timing_to_layout`] on a `scene` already without a timing layer.
+/// [`apply_timing_to_layout`] on a `scene` already without a timing layer,
+/// the SDF delays with their index.
 pub(crate) fn apply_timing_to_layout_clean(
     scene: &mut Scene,
     phys: &PhysicalLayout,
     rtl_ctx: Option<(&Design, ModuleId, &CrossProbeMap)>,
     report: Option<&TimingReport>,
     active_path: usize,
-    sdf: Option<&SdfData>,
+    sdf: Option<(&SdfData, &SdfIndex)>,
     visible: bool,
 ) -> OverlaySummary {
     if report.is_none() && sdf.is_none() {
@@ -197,10 +202,10 @@ pub(crate) fn apply_timing_to_layout_clean(
             .map(|f| (f.0.map(|r| ph.key(r)), f.1))
             .collect();
         summary = summary_of(tp, &keyed);
-    } else if let Some(sdf) = sdf
+    } else if let Some((sdf, index)) = sdf
         && report.is_none()
     {
-        prims = ph.sdf_prims(sdf);
+        prims = ph.sdf_prims(sdf, index);
     }
     let z = 950i32.max(scene.max_base_z().saturating_add(30));
     push_layer(scene, Layer::timing_path(visible), z, prims);
@@ -481,7 +486,7 @@ fn flight(a: Point, b: Point, ink: Rgba, unit: f64, out: &mut Vec<Primitive>) {
 fn path_prims(
     path: &TimingPath,
     hits: &[(usize, DesignRef, Mark)],
-    sdf: Option<&SdfData>,
+    sdf: Option<(&SdfData, &SdfIndex)>,
     unit: f64,
     corner: Point,
 ) -> Vec<Primitive> {
@@ -525,7 +530,12 @@ fn path_prims(
 }
 
 /// `#n 0.12ns`, the `max(Incr)` stage starred, with the SDF delay of the same arc.
-fn stage_text(path: &TimingPath, i: usize, max: Option<usize>, sdf: Option<&SdfData>) -> String {
+fn stage_text(
+    path: &TimingPath,
+    i: usize,
+    max: Option<usize>,
+    sdf: Option<(&SdfData, &SdfIndex)>,
+) -> String {
     let pt = &path.data_points[i];
     let mut s = String::new();
     if Some(i) == max {
@@ -535,7 +545,7 @@ fn stage_text(path: &TimingPath, i: usize, max: Option<usize>, sdf: Option<&SdfD
     if let Some(d) = pt.incr_ns {
         let _ = write!(s, " {d:.2}ns");
     }
-    if let Some(d) = sdf.and_then(|f| sdf_ns(f, &pt.point)) {
+    if let Some(d) = sdf.and_then(|(f, index)| sdf_ns(f, index, &pt.point)) {
         let _ = write!(s, " SDF {d:.2}ns");
     }
     s
@@ -543,15 +553,15 @@ fn stage_text(path: &TimingPath, i: usize, max: Option<usize>, sdf: Option<&SdfD
 
 /// The SDF delay arriving at report pin `point`: its cell's `IOPATH` to that pin,
 /// else the `INTERCONNECT` ending there.
-fn sdf_ns(sdf: &SdfData, point: &str) -> Option<f64> {
+fn sdf_ns(sdf: &SdfData, index: &SdfIndex, point: &str) -> Option<f64> {
     let cell = point.rsplit_once('/').and_then(|(inst, pin)| {
-        let arcs = sdf
-            .cell_delays_for(inst)
+        let arcs = index
+            .cell_delays_for(sdf, inst)
             .into_iter()
             .filter(|p| p.to_pin == pin);
         worst(arcs.map(SdfIoPath::worst_ns))
     });
-    let wires = sdf.interconnects.iter().filter(|ic| ic.to_pin == point);
+    let wires = index.interconnects_to(sdf, point);
     cell.or_else(|| worst(wires.map(SdfInterconnect::worst_ns)))
 }
 
@@ -902,7 +912,7 @@ impl<'a> Sch<'a> {
 
     /// Standalone SDF: each cell's worst `IOPATH` and each net's worst
     /// `INTERCONNECT` between its own pins; no path, no slack.
-    fn sdf_prims(&self, scene: &Scene, sdf: &SdfData) -> Vec<Primitive> {
+    fn sdf_prims(&self, scene: &Scene, sdf: &SdfData, index: &SdfIndex) -> Vec<Primitive> {
         let mut out = Vec::new();
         let Some(prefix) = self.prefix.as_deref() else {
             return out;
@@ -918,7 +928,7 @@ impl<'a> Sch<'a> {
         let pins = self.net_pins(prefix);
         for net in &self.design.module(self.id).nets {
             let ends = pins.get(&net.id).map_or(&[][..], Vec::as_slice);
-            let arcs = sdf.interconnects_matching_pins(ends);
+            let arcs = index.interconnects_matching_pins(sdf, ends);
             if let Some(ns) = worst(arcs.into_iter().map(SdfInterconnect::worst_ns)) {
                 let key = DesignRef::Net(self.id, net.id);
                 notes.push((key, format!("SDF wire {ns:.2}ns")));
@@ -1184,7 +1194,7 @@ impl<'a> Phys<'a> {
 
     /// Standalone SDF on the layout: each component's worst `IOPATH` and each
     /// net's worst `INTERCONNECT` between its DEF pins; no path, no slack.
-    fn sdf_prims(&self, sdf: &SdfData) -> Vec<Primitive> {
+    fn sdf_prims(&self, sdf: &SdfData, index: &SdfIndex) -> Vec<Primitive> {
         let mut out = Vec::new();
         let none = WireMap::default();
         for cell in &sdf.cells {
@@ -1199,7 +1209,7 @@ impl<'a> Phys<'a> {
             }
         }
         for net in &self.phys.nets {
-            let arcs = sdf.interconnects_matching_pins(&net.pins);
+            let arcs = index.interconnects_matching_pins(sdf, &net.pins);
             let ns = worst(arcs.into_iter().map(SdfInterconnect::worst_ns));
             let at = net.bbox.and_then(|b| Mark::Area(b).label_at(self.unit));
             if let (Some(ns), Some(at)) = (ns, at) {

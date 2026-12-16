@@ -6,7 +6,8 @@ use super::app::App;
 use crate::lab::MissionGoal;
 use crate::scene::LayerId;
 use crate::sta::sdc::SdcIndex;
-use crate::sta::{OverlaySummary, SdcConstraints, StaBundle, TimingPath};
+use crate::sta::sdf::SdfIndex;
+use crate::sta::{OverlaySummary, SdcConstraints, SdfData, StaBundle, TimingPath};
 
 #[derive(Debug, Clone)]
 pub struct StaState {
@@ -22,6 +23,8 @@ pub struct StaState {
     pub layout_summary: Option<OverlaySummary>,
     /// The SDC exceptions by the names they target, for the Inspector.
     pub(in crate::tui) sdc_index: Option<SdcIndex>,
+    /// The SDF delays by instance and pin, for the overlays and the Inspector.
+    sdf_index: Option<SdfIndex>,
 }
 
 impl StaState {
@@ -34,11 +37,17 @@ impl StaState {
                 .as_ref()
                 .is_some_and(SdcConstraints::has_clock_overlay),
             sdc_index: bundle.sdc.as_ref().map(SdcIndex::new),
+            sdf_index: bundle.sdf.as_ref().map(SdfIndex::new),
             bundle,
             active_path: 0,
             schematic_summary: None,
             layout_summary: None,
         }
+    }
+
+    /// The SDF delays with their index.
+    pub(in crate::tui) fn sdf(&self) -> Option<(&SdfData, &SdfIndex)> {
+        self.bundle.sdf.as_ref().zip(self.sdf_index.as_ref())
     }
 
     /// A timing report or SDF delays, which `t` shows.

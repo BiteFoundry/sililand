@@ -92,9 +92,7 @@ impl App {
     /// Attaches a DRC report (`--drc`) to the layout and shows its markers
     /// from the first frame, the first violation picked.
     pub fn set_drc(&mut self, report: DrcReport) {
-        self.layout.drc_visible = true;
-        self.layout.drc_cursor = (!report.violations.is_empty()).then_some(0);
-        self.layout.drc = Some(report);
+        self.layout.attach_drc(report);
         if let Some(cs) = &mut self.cross_section {
             cs.invalidate();
         }
@@ -163,8 +161,11 @@ impl App {
     /// The DRC markers on a layout scene while they show, over the other
     /// overlays; `view` keeps those meeting a queried area, `None` all.
     pub(super) fn layout_drc(&self, scene: &mut Scene, view: Option<Aabb>) {
-        if let Some(drc) = self.layout.drc.as_ref().filter(|_| self.layout.drc_visible) {
-            drc.append_to_scene(scene, view, self.layout.drc_cursor);
+        let layout = &self.layout;
+        if let (Some(drc), Some(index)) = (&layout.drc, &layout.drc_index)
+            && layout.drc_visible
+        {
+            index.append_to_scene(drc, scene, view, layout.drc_cursor);
         }
     }
 
@@ -295,7 +296,7 @@ impl App {
             path,
             sta.bundle.timing.as_ref(),
             sta.active_path,
-            sta.bundle.sdf.as_ref(),
+            sta.sdf(),
             sta.show_timing,
         ))
     }
@@ -317,7 +318,7 @@ impl App {
             rtl,
             sta.bundle.timing.as_ref(),
             sta.active_path,
-            sta.bundle.sdf.as_ref(),
+            sta.sdf(),
             sta.show_timing,
         ))
     }
