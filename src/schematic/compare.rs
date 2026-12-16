@@ -2,11 +2,13 @@
 //! module and a synthesized gate-level netlist (`--compare`).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt::Write;
 
+use foldhash::HashMap;
+
 use crate::ir::{
-    CellMeta, Design, DesignRef, GateKind, Instance, InstanceId, ModuleId, ModuleKind,
+    CellMeta, Design, DesignRef, GateKind, Instance, InstanceId, ModuleId, ModuleKind, NetId,
+    PortId,
 };
 use crate::name::{cuts, plain, strip_bus_bit};
 use crate::scene::{Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
@@ -60,13 +62,88 @@ fn gate_kind_label(kind: GateKind) -> &'static str {
     }
 }
 
+/// A gate id no RTL id owns.
+const UNMATCHED: u32 = u32::MAX;
+
+/// The links of one kind of item (instances, ports or nets) by id; all
+/// three tables are empty when the kind has no link.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct KindMap {
+    /// RTL id `r` stands for the gates `items[start[r]..start[r + 1]]`.
+    start: Vec<usize>,
+    items: Vec<DesignRef>,
+    /// The RTL id owning each gate id, or [`UNMATCHED`].
+    gate_to_rtl: Vec<u32>,
+}
+
+impl KindMap {
+    /// The links of `gate_to_rtl`, each RTL id's gates in gate id order.
+    fn new(rtl_len: usize, gate_to_rtl: Vec<u32>, gate: impl Fn(u32) -> DesignRef) -> Self {
+        let mut start = vec![0; rtl_len + 1];
+        for &r in gate_to_rtl.iter().filter(|&&r| r != UNMATCHED) {
+            start[r as usize + 1] += 1;
+        }
+        let mut total = 0;
+        for s in &mut start {
+            total += *s;
+            *s = total;
+        }
+        if total == 0 {
+            return Self::default();
+        }
+        let mut items = vec![gate(0); total];
+        for (g, &r) in gate_to_rtl.iter().enumerate() {
+            if r != UNMATCHED {
+                items[start[r as usize]] = gate(g as u32);
+                start[r as usize] += 1;
+            }
+        }
+        // Each RTL id's offset is now where the next one's gates start.
+        start.copy_within(..rtl_len, 1);
+        start[0] = 0;
+        Self {
+            start,
+            items,
+            gate_to_rtl,
+        }
+    }
+
+    fn gates(&self, r: usize) -> &[DesignRef] {
+        match (self.start.get(r), self.start.get(r + 1)) {
+            (Some(&a), Some(&b)) => &self.items[a..b],
+            _ => &[],
+        }
+    }
+
+    fn owner(&self, g: usize) -> Option<u32> {
+        self.gate_to_rtl.get(g).copied().filter(|&r| r != UNMATCHED)
+    }
+
+    /// RTL ids with a gate, and gate ids with an owner.
+    fn linked(&self) -> (usize, usize) {
+        let rtl = self.start.windows(2).filter(|w| w[0] < w[1]).count();
+        let gates = self.gate_to_rtl.iter().filter(|&&r| r != UNMATCHED);
+        (rtl, gates.count())
+    }
+}
+
+/// The [`CompareMap`] table of an instance, port or net, with its module and id.
+fn kind(r: DesignRef) -> Option<(usize, ModuleId, usize)> {
+    match r {
+        DesignRef::Instance(m, id) => Some((0, m, id.index())),
+        DesignRef::Port(m, id) => Some((1, m, id.index())),
+        DesignRef::Net(m, id) => Some((2, m, id.index())),
+        _ => None,
+    }
+}
+
 /// Bidirectional correspondence between one RTL module and one synthesized gate module.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareMap {
     pub rtl_module: ModuleId,
     pub gate_module: ModuleId,
-    pub rtl_to_gate: HashMap<DesignRef, Vec<DesignRef>>,
-    pub gate_to_rtl: HashMap<DesignRef, DesignRef>,
+    /// Instance, port and net links, as [`kind`] numbers them.
+    links: [KindMap; 3],
     pub unmatched_rtl: usize,
     pub unmatched_gate: usize,
 }
@@ -76,8 +153,7 @@ impl CompareMap {
         Self {
             rtl_module,
             gate_module,
-            rtl_to_gate: HashMap::new(),
-            gate_to_rtl: HashMap::new(),
+            links: Default::default(),
             unmatched_rtl: 0,
             unmatched_gate: 0,
         }
@@ -94,7 +170,6 @@ impl CompareMap {
     /// gate names it. Ports and nets match their own kind by exact name, else
     /// by the bus above a scalarized bit (`op_a[0]` -> `op_a`).
     pub fn build(rtl: &Design, rtl_module: ModuleId, gate: &Design, gate_module: ModuleId) -> Self {
-        let mut map = Self::empty(rtl_module, gate_module);
         let (rm, gm) = (rtl.module(rtl_module), gate.module(gate_module));
         let rtl_insts: HashMap<Cow<str>, InstanceId> = rm
             .instances
@@ -106,15 +181,10 @@ impl CompareMap {
             One(InstanceId),
             Many,
         }
-        let mut by_suffix: HashMap<InstanceId, Slot> = HashMap::new();
-        // Instances linked so far on each side.
-        let (mut rtl_linked, mut gate_linked) = (0, 0);
-        let mut link = |map: &mut Self, r: InstanceId, g: InstanceId| {
-            let rtl_ref = DesignRef::Instance(rtl_module, r);
-            rtl_linked += usize::from(!map.rtl_to_gate.contains_key(&rtl_ref));
-            gate_linked += 1;
-            map.link(rtl_ref, DesignRef::Instance(gate_module, g));
-        };
+        let mut by_suffix: HashMap<InstanceId, Slot> = HashMap::default();
+        // The RTL owner of each gate instance, and the RTL instances owning one.
+        let mut owner = vec![UNMATCHED; gm.instances.len()];
+        let mut claimed = vec![false; rm.instances.len()];
         for g in &gm.instances {
             let name = g.name.as_str();
             let first = cuts(name, '/')
@@ -122,14 +192,15 @@ impl CompareMap {
                 .into_iter()
                 .chain(cuts(name, '.').next())
                 .min();
-            let owner = rtl_insts.get(plain(name).as_ref()).copied().or_else(|| {
+            let owner_of = rtl_insts.get(plain(name).as_ref()).copied().or_else(|| {
                 let seg = plain(&name[..first?]);
                 (rtl_insts.get(seg.as_ref()))
                     .or_else(|| rtl_insts.get(strip_bus_bit(&seg, BUS)?))
                     .copied()
             });
-            if let Some(r) = owner {
-                link(&mut map, r, g.id);
+            if let Some(r) = owner_of {
+                owner[g.id.index()] = r.0;
+                claimed[r.index()] = true;
                 continue;
             }
             let last = cuts(name, '/').chain(cuts(name, '.')).max();
@@ -141,51 +212,111 @@ impl CompareMap {
         }
         for (r, slot) in by_suffix {
             if let Slot::One(g) = slot
-                && !map
-                    .rtl_to_gate
-                    .contains_key(&DesignRef::Instance(rtl_module, r))
+                && !claimed[r.index()]
             {
-                link(&mut map, r, g);
+                owner[g.index()] = r.0;
+                claimed[r.index()] = true;
             }
         }
+        let unmatched_rtl = claimed.iter().filter(|&&c| !c).count();
+        let unmatched_gate = owner.iter().filter(|&&r| r == UNMATCHED).count();
 
         let rtl_ports: HashMap<Cow<str>, _> =
             rm.ports.iter().map(|p| (plain(&p.name), p.id)).collect();
-        for p in &gm.ports {
-            if let Some(r) = by_bus(&rtl_ports, &p.name) {
-                map.link(
-                    DesignRef::Port(rtl_module, r),
-                    DesignRef::Port(gate_module, p.id),
-                );
-            }
-        }
+        let ports = (gm.ports.iter())
+            .map(|p| by_bus(&rtl_ports, &p.name).map_or(UNMATCHED, |r| r.0))
+            .collect();
         let rtl_nets: HashMap<Cow<str>, _> =
             rm.nets.iter().map(|n| (plain(&n.name), n.id)).collect();
-        for n in &gm.nets {
-            if let Some(r) = by_bus(&rtl_nets, &n.name) {
-                map.link(
-                    DesignRef::Net(rtl_module, r),
-                    DesignRef::Net(gate_module, n.id),
-                );
-            }
+        let nets = (gm.nets.iter())
+            .map(|n| by_bus(&rtl_nets, &n.name).map_or(UNMATCHED, |r| r.0))
+            .collect();
+        let m = gate_module;
+        Self {
+            rtl_module,
+            gate_module,
+            links: [
+                KindMap::new(rm.instances.len(), owner, |g| {
+                    DesignRef::Instance(m, InstanceId(g))
+                }),
+                KindMap::new(rm.ports.len(), ports, |g| DesignRef::Port(m, PortId(g))),
+                KindMap::new(rm.nets.len(), nets, |g| DesignRef::Net(m, NetId(g))),
+            ],
+            unmatched_rtl,
+            unmatched_gate,
         }
-
-        map.unmatched_rtl = rm.instances.len() - rtl_linked;
-        map.unmatched_gate = gm.instances.len() - gate_linked;
-        map
-    }
-
-    fn link(&mut self, rtl: DesignRef, gate: DesignRef) {
-        self.rtl_to_gate.entry(rtl).or_default().push(gate);
-        self.gate_to_rtl.insert(gate, rtl);
     }
 
     pub fn gate_matches(&self, rtl_ref: DesignRef) -> &[DesignRef] {
-        self.rtl_to_gate.get(&rtl_ref).map_or(&[], Vec::as_slice)
+        match kind(rtl_ref) {
+            Some((k, m, r)) if m == self.rtl_module => self.links[k].gates(r),
+            _ => &[],
+        }
     }
 
     pub fn rtl_owner(&self, gate_ref: DesignRef) -> Option<DesignRef> {
-        self.gate_to_rtl.get(&gate_ref).copied()
+        let (k, _, g) = kind(gate_ref).filter(|&(_, m, _)| m == self.gate_module)?;
+        let r = self.links[k].owner(g)?;
+        let rm = self.rtl_module;
+        Some(match k {
+            0 => DesignRef::Instance(rm, InstanceId(r)),
+            1 => DesignRef::Port(rm, PortId(r)),
+            _ => DesignRef::Net(rm, NetId(r)),
+        })
+    }
+
+    /// Makes `gates`, in this order, all that `rtl` stands for: the gates it
+    /// had and each new gate's old owner let go of them, and on a map from
+    /// [`Self::build`] the unmatched instance counts follow. `rtl` is an
+    /// instance, port or net of `rtl_module`, `gates` of its kind in `gate_module`.
+    #[doc(hidden)]
+    pub fn set_matches(&mut self, rtl: DesignRef, gates: &[DesignRef]) {
+        let (k, m, r) = kind(rtl).expect("an instance, port or net");
+        assert_eq!(m, self.rtl_module, "{rtl:?} is not of the RTL module");
+        let table = &mut self.links[k];
+        let before = table.linked();
+        let mut owner = std::mem::take(&mut table.gate_to_rtl);
+        for &g in table.gates(r) {
+            if let Some((_, _, g)) = kind(g) {
+                owner[g] = UNMATCHED;
+            }
+        }
+        for &g in gates {
+            let (gk, gm, g) = kind(g).expect("an instance, port or net");
+            assert!(
+                gk == k && gm == self.gate_module,
+                "{g:?} is no gate like {rtl:?}"
+            );
+            if g >= owner.len() {
+                owner.resize(g + 1, UNMATCHED);
+            }
+            owner[g] = r as u32;
+        }
+        let rtl_len = table.start.len().saturating_sub(1).max(r + 1);
+        let (mut start, mut items) = (Vec::with_capacity(rtl_len + 1), Vec::new());
+        start.push(0);
+        for i in 0..rtl_len {
+            if i == r {
+                items.extend_from_slice(gates);
+            } else {
+                items.extend(table.gates(i).iter().filter(|g| !gates.contains(g)));
+            }
+            start.push(items.len());
+        }
+        *table = if items.is_empty() {
+            KindMap::default()
+        } else {
+            KindMap {
+                start,
+                items,
+                gate_to_rtl: owner,
+            }
+        };
+        let after = table.linked();
+        if k == 0 {
+            self.unmatched_rtl = self.unmatched_rtl + before.0 - after.0;
+            self.unmatched_gate = self.unmatched_gate + before.1 - after.1;
+        }
     }
 
     /// Summary of the gate instances matched to `rtl_ref`.

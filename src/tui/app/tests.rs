@@ -963,10 +963,7 @@ fn compare_panes_highlight_the_one_item_the_selection_stands_for() {
     let dec = [gate("u_dec/U0"), gate("u_dec/U1")];
     let map = &mut app.compare.as_mut().unwrap().map;
     for (r, gates) in [(u_alu, &[alu][..]), (u_rf, &rf), (u_dec, &dec)] {
-        map.rtl_to_gate.insert(r, gates.to_vec());
-        for &g in gates {
-            map.gate_to_rtl.insert(g, r);
-        }
+        map.set_matches(r, gates);
     }
     // Each pane's highlight and scene generation in a new frame.
     let mut frame = |app: &mut App, sel: DesignRef, is_gate: bool| {

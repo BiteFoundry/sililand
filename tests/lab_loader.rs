@@ -353,18 +353,18 @@ fn lesson_2_compares_rtl_with_the_gate_netlist() {
     let rtl_top = top(&rtl);
     let map = CompareMap::build(&rtl, rtl_top, &gate, gate_top);
     let disk = CompareMap::build(&disk_rtl(), rtl_top, &disk_gate(), gate_top);
-    assert_eq!(map.rtl_to_gate, disk.rtl_to_gate);
-    assert_eq!(map.gate_to_rtl, disk.gate_to_rtl);
+    assert_eq!(map, disk);
     assert_eq!(
         (map.unmatched_rtl, map.unmatched_gate),
         (disk.unmatched_rtl, disk.unmatched_gate)
     );
     let m = rtl.module(rtl_top);
     for inst in &m.instances {
-        let gates = &map.rtl_to_gate[&DesignRef::Instance(rtl_top, inst.id)];
+        let r = DesignRef::Instance(rtl_top, inst.id);
+        let gates = map.gate_matches(r);
         assert!(!gates.is_empty(), "{} has no gates", inst.name);
-        for g in gates {
-            assert_eq!(map.gate_to_rtl[g], DesignRef::Instance(rtl_top, inst.id));
+        for &g in gates {
+            assert_eq!(map.rtl_owner(g), Some(r));
         }
     }
 }

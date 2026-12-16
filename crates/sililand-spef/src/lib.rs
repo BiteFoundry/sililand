@@ -1,12 +1,13 @@
 //! Streaming IEEE 1481 SPEF (StarRC) parasitic RC summary parser.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
+use std::fs;
 use std::hash::BuildHasher;
-use std::io::{BufRead, ErrorKind};
+use std::io::{self, BufRead, ErrorKind, Read};
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use anyhow::{Context, Result, anyhow, bail};
 use foldhash::fast::RandomState;
@@ -14,7 +15,7 @@ use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
 use smol_str::SmolStr;
 
-use sililand_core::io::open_buf_tracked;
+use sililand_core::io::{is_gz, open_buf_tracked, open_tracked};
 use sililand_core::name::{strip_bus_bit, unescape_def};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -295,11 +296,124 @@ pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
     Ok(SpefSummary::from_nets(design, divider, bus, nets))
 }
 
+/// Plain SPEF files from 1 MiB and compressed ones from 64 KiB are read on
+/// a second thread while this one parses.
+const PIPE_PLAIN_MIN: u64 = 1 << 20;
+const PIPE_GZ_MIN: u64 = 64 << 10;
+/// Bytes of one buffer going round between the reading thread and the parser.
+const CHUNK_SIZE: usize = 256 << 10;
+/// Buffers in all: up to 4 queued, one being read and one being parsed.
+const CHUNKS: usize = 6;
+
 /// Reads and parses a SPEF file from disk.
 pub fn load_spef(path: &Path) -> Result<SpefSummary> {
-    let file = open_buf_tracked(path)
-        .with_context(|| format!("cannot open SPEF file {}", path.display()))?;
-    parse_spef(file).with_context(|| format!("invalid SPEF file {}", path.display()))
+    let opening = || format!("cannot open SPEF file {}", path.display());
+    let invalid = || format!("invalid SPEF file {}", path.display());
+    // Only a regular file reads ahead: a FIFO's read can wait forever, so
+    // the reading thread would never see the parser stop.
+    let min = if is_gz(path) {
+        PIPE_GZ_MIN
+    } else {
+        PIPE_PLAIN_MIN
+    };
+    if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min) {
+        let file = open_tracked(path).with_context(opening)?;
+        return parse_spef_pipelined(file).with_context(invalid);
+    }
+    let file = open_buf_tracked(path).with_context(opening)?;
+    parse_spef(file).with_context(invalid)
+}
+
+/// [`parse_spef`] of `file`, read and inflated on a second thread.
+fn parse_spef_pipelined(file: impl Read + Send) -> Result<SpefSummary> {
+    piped(file, |reader| parse_spef(reader))
+}
+
+/// `f` of a [`PipeReader`] over `file`, which a second thread reads into
+/// [`CHUNKS`] buffers going round between the two.
+fn piped<T>(mut file: impl Read + Send, f: impl FnOnce(&mut PipeReader) -> T) -> T {
+    let (data_tx, data) = mpsc::sync_channel(CHUNKS - 2);
+    let (recycle, free) = mpsc::sync_channel(CHUNKS);
+    // The parser's own first buffer, still empty, is the last one.
+    for _ in 1..CHUNKS {
+        let _ = recycle.try_send(Vec::new());
+    }
+    std::thread::scope(|s| {
+        let reading = s.spawn(move || {
+            while let Ok(mut buf) = free.recv() {
+                buf.resize(CHUNK_SIZE, 0);
+                let read = loop {
+                    match file.read(&mut buf) {
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        read => break read,
+                    }
+                };
+                // Whatever a read returns goes on at once, without waiting
+                // to fill the buffer.
+                let chunk = match read {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Ok(buf)
+                    }
+                    Err(e) => Err(e),
+                };
+                let failed = chunk.is_err();
+                if data_tx.send(chunk).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let mut reader = PipeReader {
+            data,
+            recycle,
+            buf: Vec::new(),
+            pos: 0,
+        };
+        let out = f(&mut reader);
+        // A parser that stops early lets the reading thread go before the join.
+        drop(reader);
+        match reading.join() {
+            Ok(()) => out,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
+/// The parser's end of [`piped`]: the bytes read in order, then the read
+/// error after them, if any, then the end of input.
+struct PipeReader {
+    data: Receiver<io::Result<Vec<u8>>>,
+    recycle: SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.fill_buf()?.read(out)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for PipeReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        // A closed queue is the end of input.
+        if self.pos == self.buf.len()
+            && let Ok(next) = self.data.recv()
+        {
+            let used = std::mem::replace(&mut self.buf, next?);
+            self.pos = 0;
+            // The queue has room for every buffer.
+            let _ = self.recycle.try_send(used);
+        }
+        Ok(&self.buf[self.pos..])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos = (self.pos + n).min(self.buf.len());
+    }
 }
 
 /// `*C_UNIT` names to femtofarads (`NF`/`UF`/`F` extend IEEE 1481's `FF`/`PF`).
@@ -485,7 +599,7 @@ const NO_SPAN: u64 = u64::MAX;
 struct NameMap {
     chunks: Vec<String>,
     spans: Vec<u64>,
-    other: HashMap<SmolStr, SmolStr>,
+    other: foldhash::HashMap<SmolStr, SmolStr>,
     count: u64,
 }
 
@@ -819,5 +933,174 @@ fn split_plain<'a>(line: &'a str, out: &mut [&'a str]) -> Option<usize> {
         }
         out[n] = t;
         n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    const TEXT: &str = concat!(
+        "*SPEF \"IEEE 1481-1998\"\n*DESIGN \"pipe\"\n*C_UNIT 1 PF\n*R_UNIT 1 OHM\n",
+        "*NAME_MAP\n*1 a[0]\n*2 b\n",
+        "*D_NET *1 1.5\n*CONN\n*P *1 I\n*RES\n1 *1:1 *1:2 2\n2 *1:2 *1:3 0.5\n*END\n",
+        "*D_NET *2 0.25 // b\n*RES\n1 *2:1 *2:2 8\n*END\n",
+    );
+
+    /// `bytes` at most `step` at a time, each read interrupted once first,
+    /// then `then` instead of the end of input.
+    struct Trickle {
+        bytes: Vec<u8>,
+        at: usize,
+        step: usize,
+        interrupted: bool,
+        then: Option<io::Error>,
+    }
+
+    fn trickle(bytes: &[u8], step: usize, then: Option<io::Error>) -> Trickle {
+        Trickle {
+            bytes: bytes.to_vec(),
+            at: 0,
+            step,
+            interrupted: false,
+            then,
+        }
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.interrupted = !self.interrupted;
+            if self.interrupted {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let rest = &self.bytes[self.at..];
+            if rest.is_empty() {
+                return self.then.take().map_or(Ok(0), Err);
+            }
+            let n = rest.len().min(self.step).min(out.len());
+            out[..n].copy_from_slice(&rest[..n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    /// `n` nets, a few MiB of text: more chunks than buffers.
+    fn big(n: usize) -> String {
+        let mut s = String::from("*DESIGN \"big\"\n*C_UNIT 1 FF\n");
+        for i in 0..n {
+            let _ = write!(
+                s,
+                "*D_NET net_{i}[{}] {}.{}\n*RES\n1 x:1 x:2 {}\n*END\n",
+                i % 7,
+                i % 13,
+                i % 10,
+                (i * 37) % 101
+            );
+        }
+        s
+    }
+
+    #[test]
+    fn pipelined_reads_parse_as_one_buffer_at_any_read_size() {
+        let want = parse_spef(TEXT.as_bytes()).unwrap();
+        for step in [1, 2, 7, 64, CHUNK_SIZE, usize::MAX] {
+            let got = parse_spef_pipelined(trickle(TEXT.as_bytes(), step, None)).unwrap();
+            assert_eq!(got, want, "step {step}");
+        }
+        let text = big(60_000);
+        assert!(text.len() > 8 * CHUNK_SIZE);
+        let got = parse_spef_pipelined(trickle(text.as_bytes(), 100_000, None)).unwrap();
+        assert_eq!(got, parse_spef(text.as_bytes()).unwrap());
+        assert_eq!(got.nets.len(), 60_000);
+    }
+
+    #[test]
+    fn the_same_six_buffers_go_round() {
+        let text = big(60_000);
+        let (chunks, buffers) = piped(trickle(text.as_bytes(), usize::MAX, None), |r| {
+            let mut seen = std::collections::HashSet::new();
+            let mut chunks = 0;
+            while !r.fill_buf().unwrap().is_empty() {
+                seen.insert(r.buf.as_ptr());
+                chunks += 1;
+                r.consume(r.buf.len());
+            }
+            (chunks, seen.len())
+        });
+        assert!(chunks > CHUNKS, "{chunks} chunks");
+        assert!((2..=CHUNKS).contains(&buffers), "{buffers} buffers");
+    }
+
+    #[test]
+    fn a_short_read_reaches_the_parser_at_once() {
+        let seen = piped(trickle(b"*DESIGN x\n", 3, None), |r| {
+            let first = r.fill_buf().unwrap().to_vec();
+            r.consume(first.len());
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest).unwrap();
+            (first, rest)
+        });
+        assert_eq!(seen, (b"*DE".to_vec(), b"SIGN x\n".to_vec()));
+    }
+
+    #[test]
+    fn a_read_error_comes_after_the_bytes_before_it() {
+        let boom = || Some(io::Error::other("boom"));
+        piped(trickle(b"abc", 64, boom()), |r| {
+            assert_eq!(r.fill_buf().unwrap(), b"abc");
+            assert_eq!(r.fill_buf().unwrap(), b"abc", "nothing consumed yet");
+            r.consume(1);
+            assert_eq!(r.fill_buf().unwrap(), b"bc");
+            r.consume(2);
+            assert_eq!(r.fill_buf().unwrap_err().to_string(), "boom");
+            assert!(r.fill_buf().unwrap().is_empty(), "then the end");
+        });
+        let e = parse_spef_pipelined(trickle(TEXT.as_bytes(), 5, boom())).unwrap_err();
+        assert_eq!(format!("{e:#}"), "boom");
+        // A syntax error before the failed read is the one reported.
+        let bad = TEXT.replace("*D_NET *2 0.25", "*D_NET *2 x");
+        let e = parse_spef_pipelined(trickle(bad.as_bytes(), 5, boom())).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("invalid *D_NET value `x`"),
+            "{e:#}"
+        );
+    }
+
+    /// The same bad line forever.
+    struct Endless(usize);
+
+    impl Read for Endless {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let line = b"*C_UNIT 1 XF\n";
+            for b in out.iter_mut() {
+                *b = line[self.0 % line.len()];
+                self.0 += 1;
+            }
+            Ok(out.len())
+        }
+    }
+
+    #[test]
+    fn a_parser_that_stops_early_stops_the_reading_thread() {
+        let e = parse_spef_pipelined(Endless(0)).unwrap_err();
+        assert!(format!("{e:#}").contains("unsupported *C_UNIT"), "{e:#}");
+    }
+
+    struct Panics;
+
+    impl Read for Panics {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("reader panicked");
+        }
+    }
+
+    #[test]
+    fn a_reading_thread_panic_reaches_the_caller() {
+        let caught = catch_unwind(AssertUnwindSafe(|| parse_spef_pipelined(Panics)));
+        let panic = caught.unwrap_err();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"reader panicked"));
     }
 }

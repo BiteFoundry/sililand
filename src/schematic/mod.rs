@@ -1178,6 +1178,8 @@ fn declared(net: &Net) -> Option<(i32, i32)> {
 /// bits and whole loads, one for whole drivers and split loads, then one per
 /// segment between consecutive key boundaries.
 struct BitGroups {
+    /// Nets; when no key splits one, `start` is empty and net `n` is group `n`.
+    nets: usize,
     /// Net `n` owns groups `start[n]..start[n + 1]`.
     start: Vec<usize>,
     /// Net `n` owns boundaries `bounds[bound_start[n]..bound_start[n + 1]]`.
@@ -1196,6 +1198,14 @@ impl BitGroups {
         }
         cuts.sort_unstable();
         cuts.dedup();
+        if cuts.is_empty() {
+            return Self {
+                nets,
+                start: Vec::new(),
+                bound_start: Vec::new(),
+                bounds: Vec::new(),
+            };
+        }
         let mut start = Vec::with_capacity(nets + 1);
         let mut bound_start = Vec::with_capacity(nets + 1);
         let (mut groups, mut c) = (0, 0);
@@ -1213,6 +1223,7 @@ impl BitGroups {
         bound_start.push(c);
         let bounds = cuts.into_iter().map(|cut| cut.1).collect();
         Self {
+            nets,
             start,
             bound_start,
             bounds,
@@ -1220,22 +1231,31 @@ impl BitGroups {
     }
 
     fn len(&self) -> usize {
-        self.start[self.start.len() - 1]
+        self.start.last().copied().unwrap_or(self.nets)
     }
 
     /// The groups of net `n`; the first takes a driver of any of its bits.
     fn of_net(&self, n: NetId) -> Range<usize> {
+        if self.start.is_empty() {
+            return n.index()..n.index() + 1;
+        }
         self.start[n.index()]..self.start[n.index() + 1]
     }
 
     /// The net of group `g`.
     fn net(&self, g: usize) -> NetId {
+        if self.start.is_empty() {
+            return NetId(g as u32);
+        }
         NetId((self.start.partition_point(|&s| s <= g) - 1) as u32)
     }
 
     /// Calls `f` with each group a driver (`drive`) or a load of `key` uses.
     fn each(&self, key: BitKey, drive: bool, mut f: impl FnMut(usize)) {
         let n = key.net().index();
+        if self.start.is_empty() {
+            return f(n);
+        }
         let base = self.start[n];
         if self.start[n + 1] - base == 1 {
             return f(base);

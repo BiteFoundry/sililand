@@ -1,7 +1,7 @@
 //! Fanin / Fanout combinational logic cone traversal and `LayerId::LOGIC_CONE`
 //! schematic overlay.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use crate::ir::{
     Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, NetId, NetKind, PortDir,
@@ -9,7 +9,7 @@ use crate::ir::{
 };
 use crate::scene::{Anchor, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
 
-use super::{BitGroups, BitKey, bit_keys, sorted_unique};
+use super::{BitGroups, BitKey, bit_keys};
 
 const CONE_FANIN: Rgba = Rgba::rgb(77, 208, 255);
 const CONE_FANOUT: Rgba = Rgba::rgb(255, 170, 51);
@@ -129,36 +129,119 @@ const CELL_IN: usize = 8;
 const ASSIGN_OUT: usize = 9;
 const ASSIGN_IN: usize = 10;
 
-/// Lists by index `i`: `items[start[i]..start[i + 1]]`.
+/// Item offsets of a [`Csr`]: `u32` below 2^32 links, else `usize`.
+enum Offsets {
+    U32(Vec<u32>),
+    Usize(Vec<usize>),
+}
+
+/// Lists by index `i`: `items[start[i]..start[i + 1]]`. Without items it
+/// keeps no offsets and every list is empty.
 struct Csr {
-    start: Vec<u32>,
+    start: Offsets,
     items: Vec<u32>,
 }
 
 impl Csr {
-    /// `len` lists from `(index, item)` pairs, each list in pair order.
-    fn new(len: usize, pairs: &[(u32, u32)]) -> Self {
-        let total = u32::try_from(pairs.len()).expect("fewer than 2^32 cone links");
-        let mut start = vec![0u32; len + 1];
-        for &(i, _) in pairs {
-            start[i as usize + 1] += 1;
+    /// Lists of `counts[i + 1]` slots each (`counts[0]` is 0) for
+    /// [`Self::push`] to fill, then [`Self::restore`].
+    fn sized(counts: Vec<usize>) -> Self {
+        let wide = u32::try_from(counts.iter().sum::<usize>()).is_err();
+        Self::sized_as(counts, wide)
+    }
+
+    fn sized_as(mut start: Vec<usize>, wide: bool) -> Self {
+        let mut total = 0;
+        for s in &mut start {
+            total += *s;
+            *s = total;
         }
-        for i in 0..len {
-            start[i + 1] += start[i];
+        let start = match () {
+            _ if total == 0 => Offsets::U32(Vec::new()),
+            _ if wide => Offsets::Usize(start),
+            _ => Offsets::U32(start.into_iter().map(|s| s as u32).collect()),
+        };
+        Self {
+            start,
+            items: vec![0; total],
         }
-        debug_assert_eq!(start[len], total);
-        let mut fill = start.clone();
-        let mut items = vec![0; pairs.len()];
-        for &(i, x) in pairs {
-            items[fill[i as usize] as usize] = x;
-            fill[i as usize] += 1;
+    }
+
+    /// Writes `x` into the next free slot of list `i`; its offset moves on.
+    fn push(&mut self, i: usize, x: u32) {
+        let at = match &mut self.start {
+            Offsets::U32(s) => {
+                let at = s[i] as usize;
+                s[i] += 1;
+                at
+            }
+            Offsets::Usize(s) => {
+                let at = s[i];
+                s[i] += 1;
+                at
+            }
+        };
+        self.items[at] = x;
+    }
+
+    /// After every push list `i`'s offset is where list `i + 1` starts:
+    /// moves the offsets back one slot.
+    fn restore(&mut self) {
+        fn shift<T: Copy + Default>(s: &mut [T]) {
+            if let Some(last) = s.len().checked_sub(1) {
+                s.copy_within(..last, 1);
+                s[0] = T::default();
+            }
         }
-        Self { start, items }
+        match &mut self.start {
+            Offsets::U32(s) => shift(s),
+            Offsets::Usize(s) => shift(s),
+        }
     }
 
     fn get(&self, i: usize) -> &[u32] {
-        &self.items[self.start[i] as usize..self.start[i + 1] as usize]
+        let range = match &self.start {
+            _ if self.items.is_empty() => return &[],
+            Offsets::U32(s) => s[i] as usize..s[i + 1] as usize,
+            Offsets::Usize(s) => s[i]..s[i + 1],
+        };
+        &self.items[range]
     }
+}
+
+/// `(role, owner, drives, reads, key)` of one signal connection.
+type End = (Role, u32, bool, bool, BitKey);
+
+/// Calls `f(list, index, item)` for each link of `ends`, in their order: the
+/// group to its owner and, for a cell or assign, the owner to the group.
+fn each_link(ends: &[End], groups: &BitGroups, mut f: impl FnMut(usize, usize, u32)) {
+    for &(role, owner, drives, reads, key) in ends {
+        for (on, drive) in [(drives, true), (reads, false)] {
+            if !on {
+                continue;
+            }
+            let (by_group, by_owner) = match (role, drive) {
+                (Role::Cell, true) => (DRIVERS, Some(CELL_OUT)),
+                (Role::Cell, false) => (LOADS, Some(CELL_IN)),
+                (Role::Clock, _) => (CLOCKS, None),
+                (Role::Assign, true) => (WRITERS, Some(ASSIGN_OUT)),
+                (Role::Assign, false) => (READERS, Some(ASSIGN_IN)),
+                (Role::Port, true) => (SOURCES, None),
+                (Role::Port, false) => (SINKS, None),
+            };
+            groups.each(key, drive, |g| {
+                f(by_group, g, owner);
+                if let Some(list) = by_owner {
+                    f(list, owner as usize, gid(g));
+                }
+            });
+        }
+    }
+}
+
+/// Bit group `g` as a list item.
+fn gid(g: usize) -> u32 {
+    u32::try_from(g).expect("fewer than 2^32 bit groups")
 }
 
 /// Connectivity of one module by bit group, so a cone follows only the bits
@@ -175,33 +258,48 @@ pub(crate) struct Graph {
     dist: Vec<u32>,
     cell_mark: Vec<u32>,
     assign_mark: Vec<u32>,
+    /// Scratch of a walk: its start groups and its queue.
+    starts: Vec<u32>,
+    queue: VecDeque<(usize, u32)>,
 }
 
 impl Graph {
     pub(crate) fn new(design: &Design, module: &Module) -> Self {
-        let id = |i: usize| u32::try_from(i).expect("fewer than 2^32 instances and groups");
-        // (role, owner, drives, reads, key) for every signal connection.
-        let mut ends: Vec<(Role, u32, bool, bool, BitKey)> = Vec::new();
+        let id = |i: usize| u32::try_from(i).expect("fewer than 2^32 instances");
+        let mut ends: Vec<End> = Vec::new();
+        let mut nets_of: Vec<NetId> = Vec::new();
         let mut push = |role, owner: usize, drives, reads, nets: &[NetId], expr: &str| {
-            let nets: Vec<NetId> = nets
-                .iter()
-                .copied()
-                .filter(|&n| is_signal(module, n))
-                .collect();
-            let nets = sorted_unique(&nets);
-            let keys = bit_keys(module, &nets, expr);
-            let whole = if keys.is_empty() { &nets[..] } else { &[] };
+            let owner = id(owner);
+            // One scalar net is carried whole: there is no select to read.
+            if let [n] = *nets
+                && !module.net(n).is_bus()
+            {
+                if is_signal(module, n) {
+                    ends.push((role, owner, drives, reads, BitKey::Whole(n)));
+                }
+                return;
+            }
+            nets_of.clear();
+            nets_of.extend(nets.iter().copied().filter(|&n| is_signal(module, n)));
+            nets_of.sort_unstable();
+            nets_of.dedup();
+            let keys = bit_keys(module, &nets_of, expr);
+            let whole = if keys.is_empty() { &nets_of[..] } else { &[] };
             let keys = whole.iter().map(|&n| BitKey::Whole(n)).chain(keys);
-            ends.extend(keys.map(|k| (role, id(owner), drives, reads, k)));
+            ends.extend(keys.map(|k| (role, owner, drives, reads, k)));
         };
         // Ports by name and the Liberty cell of each child, looked up once.
-        let mut children: Vec<Option<HashMap<&str, usize>>> = vec![None; design.modules.len()];
+        let mut children: Vec<Option<foldhash::HashMap<&str, usize>>> =
+            vec![None; design.modules.len()];
         let mut seq = Vec::with_capacity(module.instances.len());
         for (i, inst) in module.instances.iter().enumerate() {
             let child = design.module(inst.module_id);
             let meta = design.cell_meta(inst.module_id);
             let ports = children[inst.module_id.index()].get_or_insert_with(|| {
-                let mut by_name = HashMap::with_capacity(child.ports.len());
+                let mut by_name = foldhash::HashMap::with_capacity_and_hasher(
+                    child.ports.len(),
+                    Default::default(),
+                );
                 for (k, p) in child.ports.iter().enumerate() {
                     by_name.entry(p.name.as_str()).or_insert(k);
                 }
@@ -252,40 +350,18 @@ impl Graph {
             }
         }
         let groups = BitGroups::new(module.nets.len(), ends.iter().map(|e| e.4));
-        let mut pairs: [Vec<(u32, u32)>; 11] = Default::default();
-        for &(role, owner, drives, reads, key) in &ends {
-            for (on, drive) in [(drives, true), (reads, false)] {
-                if !on {
-                    continue;
-                }
-                let (by_group, by_owner) = match (role, drive) {
-                    (Role::Cell, true) => (DRIVERS, Some(CELL_OUT)),
-                    (Role::Cell, false) => (LOADS, Some(CELL_IN)),
-                    (Role::Clock, _) => (CLOCKS, None),
-                    (Role::Assign, true) => (WRITERS, Some(ASSIGN_OUT)),
-                    (Role::Assign, false) => (READERS, Some(ASSIGN_IN)),
-                    (Role::Port, true) => (SOURCES, None),
-                    (Role::Port, false) => (SINKS, None),
-                };
-                groups.each(key, drive, |g| {
-                    pairs[by_group].push((id(g), owner));
-                    if let Some(list) = by_owner {
-                        pairs[list].push((owner, id(g)));
-                    }
-                });
-            }
-        }
-        drop(ends);
-        let lens = |list: usize| match list {
+        let len = |list: usize| match list {
             CELL_OUT | CELL_IN => module.instances.len(),
             ASSIGN_OUT | ASSIGN_IN => module.assigns.len(),
             _ => groups.len(),
         };
-        let mut list = 0;
-        let lists = pairs.map(|pairs| {
-            list += 1;
-            Csr::new(lens(list - 1), &pairs)
-        });
+        // Two passes over `ends`: count each list's links, then write them.
+        let mut counts: [Vec<usize>; 11] = std::array::from_fn(|list| vec![0; len(list) + 1]);
+        each_link(&ends, &groups, |list, i, _| counts[list][i + 1] += 1);
+        let mut lists = counts.map(Csr::sized);
+        each_link(&ends, &groups, |list, i, x| lists[list].push(i, x));
+        drop(ends);
+        lists.iter_mut().for_each(Csr::restore);
         Self {
             group_mark: vec![0; groups.len()],
             dist: vec![0; groups.len()],
@@ -295,6 +371,8 @@ impl Graph {
             groups,
             seq,
             lists,
+            starts: Vec::new(),
+            queue: VecDeque::new(),
         }
     }
 
@@ -309,8 +387,8 @@ impl Graph {
     ) -> ConeResult {
         let mut res = ConeResult::empty(module_id, seed, dir);
         if dir.has_fanin() {
-            let starts = self.seed_groups(module, seed, false);
-            let w = self.walk(starts, false);
+            self.seed_groups(module, seed, false);
+            let w = self.walk(false);
             res.fanin_instances = w.instances;
             res.fanin_ports = w.ports;
             res.fanin_nets = w.nets;
@@ -318,8 +396,8 @@ impl Graph {
             res.fanin_depth = w.depth;
         }
         if dir.has_fanout() {
-            let starts = self.seed_groups(module, seed, true);
-            let w = self.walk(starts, true);
+            self.seed_groups(module, seed, true);
+            let w = self.walk(true);
             res.fanout_instances = w.instances;
             res.fanout_ports = w.ports;
             res.fanout_nets = w.nets;
@@ -329,9 +407,11 @@ impl Graph {
         res
     }
 
-    /// Groups a cone in direction `fanout` starts from, at depth 0.
-    fn seed_groups(&self, module: &Module, seed: DesignRef, fanout: bool) -> Vec<u32> {
-        let mut out = Vec::new();
+    /// Sets `starts` to the groups a cone in direction `fanout` starts
+    /// from, at depth 0.
+    fn seed_groups(&mut self, module: &Module, seed: DesignRef, fanout: bool) {
+        let out = &mut self.starts;
+        out.clear();
         match seed {
             DesignRef::Instance(_, id) => {
                 let list = if fanout { CELL_OUT } else { CELL_IN };
@@ -342,20 +422,19 @@ impl Graph {
                 let starts = dir == PortDir::InOut || (dir == PortDir::Input) == fanout;
                 if let Some(net) = port_net(module, id).filter(|_| starts) {
                     self.groups
-                        .each(BitKey::Whole(net), fanout, |g| out.push(g as u32));
+                        .each(BitKey::Whole(net), fanout, |g| out.push(gid(g)));
                 }
             }
             DesignRef::Net(_, id) if is_signal(module, id) => {
-                out.extend(self.groups.of_net(id).map(|g| g as u32));
+                out.extend(self.groups.of_net(id).map(gid));
             }
             _ => {}
         }
-        out
     }
 
     /// 0-1 BFS from `starts`: assigns cost 0, combinational cells 1, and
     /// sequential cells stop the cone without adding depth.
-    fn walk(&mut self, starts: Vec<u32>, fanout: bool) -> Walk {
+    fn walk(&mut self, fanout: bool) -> Walk {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             for marks in [
@@ -376,6 +455,8 @@ impl Graph {
             dist,
             cell_mark,
             assign_mark,
+            starts,
+            queue,
         } = self;
         let epoch = *epoch;
         // Sets group `g` to depth `d` when that is nearer than before.
@@ -387,9 +468,9 @@ impl Graph {
             }
             near
         };
-        let mut queue = VecDeque::new();
+        queue.clear();
         let mut w = Walk::default();
-        for g in starts {
+        for &g in starts.iter() {
             if nearer(g as usize, 0, dist) {
                 queue.push_back((g as usize, 0));
             }
@@ -428,7 +509,7 @@ impl Graph {
                 {
                     continue;
                 }
-                let nd = d + 1;
+                let nd = d.checked_add(1).expect("cone depth below 2^32");
                 w.depth = w.depth.max(nd as usize);
                 for &m in lists[cell_next].get(u as usize) {
                     if nearer(m as usize, nd, dist) {
@@ -600,4 +681,133 @@ pub(crate) fn apply_cone_overlay_clean(scene: &mut Scene, cone: &ConeResult) {
             design_ref: None,
             primitive,
         }));
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::verilog::parse_verilog_str;
+
+    use super::*;
+
+    /// `len` lists of `pairs` `(index, item)`, pushed in order.
+    fn csr(len: usize, pairs: &[(usize, u32)], wide: bool) -> Csr {
+        let mut counts = vec![0; len + 1];
+        for &(i, _) in pairs {
+            counts[i + 1] += 1;
+        }
+        let mut csr = Csr::sized_as(counts, wide);
+        for &(i, x) in pairs {
+            csr.push(i, x);
+        }
+        csr.restore();
+        csr
+    }
+
+    fn widen(csr: &mut Csr) {
+        if let Offsets::U32(s) = &csr.start {
+            csr.start = Offsets::Usize(s.iter().map(|&x| x as usize).collect());
+        }
+    }
+
+    #[test]
+    fn csr_lists_read_the_same_through_narrow_and_wide_offsets() {
+        let pairs = [(2, 7), (0, 1), (2, 5), (3, 9), (0, 4), (2, 6)];
+        let want: [&[u32]; 5] = [&[1, 4], &[], &[7, 5, 6], &[9], &[]];
+        for wide in [false, true] {
+            let c = csr(5, &pairs, wide);
+            assert_eq!(matches!(c.start, Offsets::Usize(_)), wide);
+            for (i, list) in want.iter().enumerate() {
+                assert_eq!(c.get(i), *list, "list {i}, wide {wide}");
+            }
+        }
+        // The automatic choice stays narrow below 2^32 links.
+        assert!(matches!(Csr::sized(vec![0, 2, 1]).start, Offsets::U32(_)));
+    }
+
+    #[test]
+    fn csr_without_items_keeps_no_offsets() {
+        for wide in [false, true] {
+            let c = csr(4, &[], wide);
+            assert!(matches!(&c.start, Offsets::U32(s) if s.is_empty()));
+            assert!((0..4).all(|i| c.get(i).is_empty()));
+        }
+    }
+
+    #[test]
+    fn unsplit_bit_groups_answer_every_accessor() {
+        let keys = [BitKey::Whole(NetId(0)), BitKey::Whole(NetId(2))];
+        let groups = BitGroups::new(3, keys.into_iter());
+        assert!(groups.start.is_empty() && groups.bound_start.is_empty());
+        assert_eq!(groups.len(), 3);
+        for n in 0..3 {
+            assert_eq!(groups.of_net(NetId(n)), n as usize..n as usize + 1);
+            assert_eq!(groups.net(n as usize), NetId(n));
+            for drive in [true, false] {
+                let mut out = Vec::new();
+                groups.each(BitKey::Whole(NetId(n)), drive, |g| out.push(g));
+                assert_eq!(out, [n as usize]);
+            }
+        }
+        assert_eq!(BitGroups::new(0, std::iter::empty()).len(), 0);
+    }
+
+    const SRC: &str = "
+        module s(input a, input b, output y);
+          wire n;
+          and g1(n, a, b);
+          not g2(y, n);
+        endmodule
+        module top(input a, input b, input [3:0] d, output y, output [1:0] q);
+          wire n1, n2;
+          and g1(n1, a, b);
+          or g2(n2, n1, d[0]);
+          not g3(y, n2);
+          assign q = d[2:1];
+        endmodule
+    ";
+
+    /// Every cone of every seed of `module`, through `graph`.
+    fn all_cones(graph: &mut Graph, module: &Module, m: ModuleId) -> Vec<ConeResult> {
+        let seeds = (module
+            .instances
+            .iter()
+            .map(|i| DesignRef::Instance(m, i.id)))
+        .chain(module.ports.iter().map(|p| DesignRef::Port(m, p.id)))
+        .chain(module.nets.iter().map(|n| DesignRef::Net(m, n.id)));
+        seeds
+            .map(|seed| graph.cone(module, m, seed, ConeDir::Both))
+            .collect()
+    }
+
+    #[test]
+    fn graph_cones_are_the_same_through_wide_offsets() {
+        let design = parse_verilog_str(SRC, "g3a.v", None).unwrap();
+        for (name, unsplit) in [("s", true), ("top", false)] {
+            let m = design.find_module(name).unwrap();
+            let module = design.module(m);
+            let mut graph = Graph::new(&design, module);
+            assert_eq!(graph.groups.start.is_empty(), unsplit, "{name}");
+            if unsplit {
+                // No assign in `s`: those lists keep no offsets.
+                assert!(graph.lists[ASSIGN_IN].items.is_empty());
+                assert!(matches!(&graph.lists[ASSIGN_IN].start, Offsets::U32(s) if s.is_empty()));
+            }
+            let narrow = all_cones(&mut graph, module, m);
+            graph.lists.iter_mut().for_each(widen);
+            assert_eq!(all_cones(&mut graph, module, m), narrow, "{name}");
+            let fresh: Vec<ConeResult> = (narrow.iter())
+                .map(|c| compute_cone(&design, m, c.seed, ConeDir::Both, false))
+                .collect();
+            assert_eq!(fresh, narrow, "{name}: a reused graph walks as a new one");
+        }
+        let m = design.find_module("s").unwrap();
+        let module = design.module(m);
+        let a = DesignRef::Port(m, module.find_port("a").unwrap());
+        let out = compute_cone(&design, m, a, ConeDir::Fanout, false);
+        let g = |name| module.instances.iter().find(|i| i.name == name).unwrap().id;
+        assert_eq!(out.fanout_instances, HashSet::from([g("g1"), g("g2")]));
+        assert_eq!(out.fanout_depth, 2);
+        let n = |name| module.find_net(name).unwrap();
+        assert_eq!(out.fanout_nets, HashSet::from([n("a"), n("n"), n("y")]));
+    }
 }

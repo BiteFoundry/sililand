@@ -171,10 +171,7 @@ impl Harness {
     /// Writes into the compare map that \`rtl\` became \`gates\`.
     fn link(&mut self, rtl: DesignRef, gates: &[DesignRef]) {
         let map = &mut self.app.compare.as_mut().unwrap().map;
-        map.rtl_to_gate.insert(rtl, gates.to_vec());
-        for &g in gates {
-            map.gate_to_rtl.insert(g, rtl);
-        }
+        map.set_matches(rtl, gates);
     }
 
     /// The extent of the items of \`refs\` on a pane.
