@@ -12,8 +12,9 @@
 //! instances (or whole arrays) no larger than a GCell spread that summary
 //! over the GCells they cover instead of being expanded.
 
-use std::collections::HashSet;
+use foldhash::HashSet;
 
+use crate::die_map::lattice_reach;
 use crate::hier::{array_range, invert};
 use crate::{
     Affine2d, CellRef, PhysGeom, PhysRef, PhysShape, PhysicalLayout, StackRole, chip_aabb_to_world,
@@ -96,7 +97,7 @@ impl CongestionMap {
             metal[s.id.index()] = visible && s.role == StackRole::Metal;
         }
         let pg = (layout.nets.iter())
-            .filter(|n| PG_NETS.contains(&unescape_def(n.net_name.trim()).as_ref()))
+            .filter(|n| is_pg(&n.net_name))
             .map(|n| n.id)
             .collect();
         let mut b = Builder {
@@ -110,6 +111,8 @@ impl CongestionMap {
             height: h,
             acc: vec![Acc::default(); w * h],
             shapes: 0,
+            outline: Vec::new(),
+            bands: Vec::new(),
         };
         // The top's own shapes need no summary, only its children's.
         b.memo[layout.top_cell] = Some(Memo::Visiting);
@@ -271,10 +274,11 @@ struct Acc {
     n: u32,
 }
 
-/// Where a placed shape lies: a GCell-unit box, or a world polygon.
+/// Where a placed shape lies: a GCell-unit box, or the world polygon
+/// `footprint` left in its `outline`.
 enum Foot {
     Box(Aabb),
-    Polygon(Vec<Point>),
+    Polygon,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -297,6 +301,9 @@ struct Builder<'a> {
     height: usize,
     acc: Vec<Acc>,
     shapes: u64,
+    /// Polygon points and GCell row bands, reused from shape to shape.
+    outline: Vec<Point>,
+    bands: Vec<Aabb>,
 }
 
 impl Builder<'_> {
@@ -309,11 +316,13 @@ impl Builder<'_> {
         }
         let cell = &self.layout.cells[idx];
         let mut total = Load::default();
+        let mut outline = std::mem::take(&mut self.outline);
         for s in &cell.shapes {
-            if let Some((_, l)) = self.footprint(s, Affine2d::IDENTITY) {
+            if let Some((_, l)) = self.footprint(s, Affine2d::IDENTITY, &mut outline) {
                 total.add(l, 1);
             }
         }
+        self.outline = outline;
         for r in &cell.refs {
             let child = self.summarize(r.cell_idx)?;
             let base = Affine2d::from_gds(r.origin, r.angle_deg, r.reflect_x, r.mag);
@@ -326,23 +335,30 @@ impl Builder<'_> {
         Some(total)
     }
 
-    /// Where metal shape `s` placed by `x` lies and its load; `None` for
-    /// anything else.
-    fn footprint(&self, s: &PhysShape, x: Affine2d) -> Option<(Foot, Load)> {
+    /// Where metal shape `s` placed by `x` lies and its load, a polygon's
+    /// world points in `world`; `None` for anything else.
+    fn footprint(
+        &self,
+        s: &PhysShape,
+        x: Affine2d,
+        world: &mut Vec<Point>,
+    ) -> Option<(Foot, Load)> {
         if !self.metal.get(s.layer.index()).copied().unwrap_or(false)
             || matches!(s.ref_id, Some(PhysRef::Net(id)) if self.pg.contains(&id))
         {
             return None;
         }
         let corners = |b: Aabb| {
-            vec![
+            [
                 Point::new(b.min_x, b.min_y),
                 Point::new(b.max_x, b.min_y),
                 Point::new(b.max_x, b.max_y),
                 Point::new(b.min_x, b.max_y),
             ]
         };
-        let pts = match &s.geom {
+        let placed = |&p: &Point| chip_to_world(x.apply(p));
+        world.clear();
+        match &s.geom {
             PhysGeom::Rect(b) if axis_aligned(x) => {
                 let b = self.to_cells(chip_aabb_to_world(x.apply_aabb(*b)));
                 let (w, h) = (b.width() * self.cell.0, b.height() * self.cell.1);
@@ -357,11 +373,10 @@ impl Builder<'_> {
                 return Some((Foot::Box(b), load));
             }
             // A turned rectangle is the polygon of its corners.
-            PhysGeom::Rect(b) => corners(*b),
-            PhysGeom::Polygon(pts) => pts.to_vec(),
+            PhysGeom::Rect(b) => world.extend(corners(*b).iter().map(placed)),
+            PhysGeom::Polygon(pts) => world.extend(pts.iter().map(placed)),
             PhysGeom::Via(_) | PhysGeom::Label(_) => return None,
-        };
-        let world: Vec<Point> = pts.iter().map(|&p| chip_to_world(x.apply(p))).collect();
+        }
         let (mut twice, mut run_x, mut run_y) = (0.0, 0.0, 0.0);
         for (i, p) in world.iter().enumerate() {
             let q = world[(i + 1) % world.len()];
@@ -386,45 +401,46 @@ impl Builder<'_> {
                 n: 1,
             }
         };
-        Some((Foot::Polygon(world), load))
+        Some((Foot::Polygon, load))
     }
 
-    /// World polygon `pts` as one GCell-unit box per GCell row: the span it
-    /// covers in that row.
-    fn bands(&self, pts: &[Point]) -> Vec<Aabb> {
-        let pts: Vec<Point> = (pts.iter())
-            .map(|&p| {
-                let t = self.to_cells(Aabb::from_point(p));
-                Point::new(t.min_x, t.min_y)
-            })
-            .collect();
+    /// World polygon `pts`, turned into GCell units, as one GCell-unit box per
+    /// GCell row in `out`: the span it covers in that row.
+    fn bands(&self, pts: &mut [Point], out: &mut Vec<Aabb>) {
+        for p in pts.iter_mut() {
+            let t = self.to_cells(Aabb::from_point(*p));
+            *p = Point::new(t.min_x, t.min_y);
+        }
+        let pts = &*pts;
         let b = (pts.iter().map(|&p| Aabb::from_point(p)))
             .reduce(Aabb::union)
             .unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0));
-        span(b.min_y, b.max_y, self.height)
-            .map(|row| {
-                let (ya, yb) = (b.min_y.max(row as f64), b.max_y.min(row as f64 + 1.0));
-                let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
-                for (i, &p) in pts.iter().enumerate() {
-                    let q = pts[(i + 1) % pts.len()];
-                    let (lo, hi) = (p.y.min(q.y).max(ya), p.y.max(q.y).min(yb));
-                    if lo > hi {
-                        continue;
+        out.clear();
+        out.extend(
+            span(b.min_y, b.max_y, self.height)
+                .map(|row| {
+                    let (ya, yb) = (b.min_y.max(row as f64), b.max_y.min(row as f64 + 1.0));
+                    let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+                    for (i, &p) in pts.iter().enumerate() {
+                        let q = pts[(i + 1) % pts.len()];
+                        let (lo, hi) = (p.y.min(q.y).max(ya), p.y.max(q.y).min(yb));
+                        if lo > hi {
+                            continue;
+                        }
+                        let xs = if p.y == q.y {
+                            [p.x, q.x]
+                        } else {
+                            [lo, hi].map(|y| p.x + (q.x - p.x) * (y - p.y) / (q.y - p.y))
+                        };
+                        for x in xs {
+                            x0 = x0.min(x);
+                            x1 = x1.max(x);
+                        }
                     }
-                    let xs = if p.y == q.y {
-                        [p.x, q.x]
-                    } else {
-                        [lo, hi].map(|y| p.x + (q.x - p.x) * (y - p.y) / (q.y - p.y))
-                    };
-                    for x in xs {
-                        x0 = x0.min(x);
-                        x1 = x1.max(x);
-                    }
-                }
-                Aabb::new(x0, ya, x1, yb)
-            })
-            .filter(|b| b.min_x <= b.max_x)
-            .collect()
+                    Aabb::new(x0, ya, x1, yb)
+                })
+                .filter(|b| b.min_x <= b.max_x),
+        );
     }
 
     /// Adds `load` to the GCells under GCell-unit `boxes`, each its share of
@@ -459,14 +475,22 @@ impl Builder<'_> {
     /// Accumulates cell `idx` placed by `x` (cell-local chip -> top chip).
     fn place(&mut self, idx: usize, x: Affine2d) {
         let cell = &self.layout.cells[idx];
+        let (mut outline, mut bands) = (
+            std::mem::take(&mut self.outline),
+            std::mem::take(&mut self.bands),
+        );
         for s in &cell.shapes {
-            let added = match self.footprint(s, x) {
+            let added = match self.footprint(s, x, &mut outline) {
                 Some((Foot::Box(b), load)) => self.spread(&[b], load),
-                Some((Foot::Polygon(pts), load)) => self.spread(&self.bands(&pts), load),
+                Some((Foot::Polygon, load)) => {
+                    self.bands(&mut outline, &mut bands);
+                    self.spread(&bands, load)
+                }
                 None => false,
             };
             self.shapes += u64::from(added);
         }
+        (self.outline, self.bands) = (outline, bands);
         for r in &cell.refs {
             self.place_ref(r, x);
         }
@@ -513,8 +537,12 @@ impl Builder<'_> {
             return;
         }
         let die = world_aabb_to_chip(self.die());
-        let local = invert(parent).map_or(r.parent_bbox, |inv| inv.apply_aabb(die));
-        let Some((cols, rows)) = array_range(r, base.apply_aabb(child), local) else {
+        let b0 = base.apply_aabb(child);
+        let reach = match invert(parent) {
+            Some(inv) => lattice_reach(r, b0, inv, self.die()),
+            None => array_range(r, b0, r.parent_bbox),
+        };
+        let Some((cols, rows)) = reach else {
             return;
         };
         let (cs, rs) = (r.col_step(), r.row_step());
@@ -563,6 +591,13 @@ impl Builder<'_> {
             (b.max_y - o.y) / ch,
         )
     }
+}
+
+/// Whether DEF net `name` is a power net. An escape at most doubles a name,
+/// so a longer one is no power net without being read.
+fn is_pg(name: &str) -> bool {
+    let name = name.trim();
+    name.len() <= 2 * 4 && PG_NETS.contains(&unescape_def(name).as_ref())
 }
 
 /// Whether `x` keeps rectangles axis-aligned (multiples of 90°).

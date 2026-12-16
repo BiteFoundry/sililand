@@ -7,7 +7,7 @@
 //! arrays of tiny cells spread it over the tiles their lattice reaches without
 //! visiting each instance.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::hier::{array_range, invert};
 use crate::{
@@ -48,7 +48,11 @@ pub fn build_die_map(layout: &PhysicalLayout) -> Option<DieMap> {
         height: h,
         acc: vec![CellOpticalSummary::default(); w * h],
     };
-    b.summarize(layout.top_cell)?;
+    // The top's own shapes need no summary, only its children's.
+    b.memo[layout.top_cell] = Some(Memo::Visiting);
+    for r in &layout.cells[layout.top_cell].refs {
+        b.summarize(r.cell_idx)?;
+    }
     b.place(layout.top_cell, Affine2d::IDENTITY);
     let tiles = b.acc.iter().map(|a| a.tile()).collect();
     Some(DieMap {
@@ -57,6 +61,18 @@ pub fn build_die_map(layout: &PhysicalLayout) -> Option<DieMap> {
         height,
         tiles,
     })
+}
+
+/// The columns and rows of array `r` (first instance box `b0` in its parent's
+/// frame) that may meet world box `world`, with `inv` taking top chip
+/// coordinates into that frame.
+pub(crate) fn lattice_reach(
+    r: &CellRef,
+    b0: Aabb,
+    inv: Affine2d,
+    world: Aabb,
+) -> Option<(RangeInclusive<u32>, RangeInclusive<u32>)> {
+    array_range(r, b0, inv.apply_aabb(world_aabb_to_chip(world)))
 }
 
 fn area(b: Aabb) -> f64 {
@@ -75,7 +91,7 @@ fn span(lo: f64, hi: f64, n: usize) -> Range<usize> {
 
 /// `(weight, normalized height)` per `LayerId::index()`: guide and unknown layers weigh
 /// nothing, the rest rise from `0.45` at the lowest `z_order` to `1.0` at the highest.
-fn layer_optics(layout: &PhysicalLayout) -> Vec<(f32, f32)> {
+fn layer_optics(layout: &PhysicalLayout) -> Vec<(f64, f64)> {
     let optical: Vec<_> = layout
         .layers
         .iter()
@@ -96,7 +112,7 @@ fn layer_optics(layout: &PhysicalLayout) -> Vec<(f32, f32)> {
     let mut table = vec![(0.0, 0.0); len];
     for (index, z) in optical {
         let h = if hi > lo { (z - lo) / (hi - lo) } else { 0.5 };
-        table[index] = ((0.45 + 0.55 * h) as f32, h as f32);
+        table[index] = (0.45 + 0.55 * h, h);
     }
     table
 }
@@ -105,15 +121,14 @@ fn layer_optics(layout: &PhysicalLayout) -> Vec<(f32, f32)> {
 /// height, anisotropy and fine-feature share. Also the per-tile accumulator.
 #[derive(Debug, Clone, Copy, Default)]
 struct CellOpticalSummary {
-    cov_per_area: f32,
-    height_weighted: f32,
-    aniso_weighted: f32,
-    grating_per_area: f32,
+    cov_per_area: f64,
+    height_weighted: f64,
+    aniso_weighted: f64,
+    grating_per_area: f64,
 }
 
 impl CellOpticalSummary {
     fn add(&mut self, o: Self, k: f64) {
-        let k = k as f32;
         self.cov_per_area += o.cov_per_area * k;
         self.height_weighted += o.height_weighted * k;
         self.aniso_weighted += o.aniso_weighted * k;
@@ -124,7 +139,7 @@ impl CellOpticalSummary {
     fn oriented(self, x: Affine2d) -> Self {
         let turn = (x.a * x.a - x.c * x.c) / (x.a * x.a + x.c * x.c);
         Self {
-            aniso_weighted: self.aniso_weighted * turn as f32,
+            aniso_weighted: self.aniso_weighted * turn,
             ..self
         }
     }
@@ -135,7 +150,7 @@ impl CellOpticalSummary {
         if cov <= 0.0 {
             return DieTile::default();
         }
-        let unit = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let unit = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         DieTile {
             density: unit(1.0 - (-cov * 1.35).exp()),
             stack_height: unit(self.height_weighted / cov),
@@ -160,7 +175,7 @@ enum Footprint {
 struct Builder<'a> {
     layout: &'a PhysicalLayout,
     /// From [`layer_optics`].
-    layers: Vec<(f32, f32)>,
+    layers: Vec<(f64, f64)>,
     /// Per cell: `None` until [`Builder::summarize`] reaches it.
     memo: Vec<Option<Memo>>,
     /// World position of tile `(0, 0)`'s corner and the world size of a tile.
@@ -247,7 +262,7 @@ impl Builder<'_> {
         let m = CellOpticalSummary {
             cov_per_area: weight,
             height_weighted: weight * height,
-            aniso_weighted: weight * aniso as f32,
+            aniso_weighted: weight * aniso,
             grating_per_area: if fine { weight } else { 0.0 },
         };
         Some((fp, a, m))
@@ -365,8 +380,7 @@ impl Builder<'_> {
         let (origin, (tw, th)) = (self.origin, self.tile);
         self.splat(region, m, fill, |c, row| {
             let (x, y) = (origin.x + c as f64 * tw, origin.y + row as f64 * th);
-            let tile = world_aabb_to_chip(Aabb::new(x, y, x + tw, y + th));
-            array_range(r, b0, inv.apply_aabb(tile)).is_some()
+            lattice_reach(r, b0, inv, Aabb::new(x, y, x + tw, y + th)).is_some()
         });
     }
 

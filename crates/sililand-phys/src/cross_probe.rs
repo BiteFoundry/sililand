@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use foldhash::{HashMap as FastMap, HashMapExt};
+
 use crate::{PhysRef, PhysicalLayout};
 use sililand_core::ir::{Design, DesignRef, InstanceId, ModuleId};
 use sililand_core::name::{cuts, strip_bus_bit, unescape_def};
@@ -15,7 +17,7 @@ pub struct CrossProbeMap {
     pub rtl_to_phys: HashMap<DesignRef, Vec<PhysRef>>,
     /// The port of each matched port net: a schematic port pin selects the
     /// port, so the port lists the net's physical matches too.
-    port_of: HashMap<DesignRef, DesignRef>,
+    port_of: FastMap<DesignRef, DesignRef>,
 }
 
 impl CrossProbeMap {
@@ -35,19 +37,27 @@ impl CrossProbeMap {
     /// (`mem[3][0]`, `mem[3]`, `mem`). A path through a module that is
     /// instantiated more than once stays physical: its nets name no one instance.
     pub fn build(design: &Design, module_id: ModuleId, layout: &PhysicalLayout) -> Self {
+        // The tables grow from the first match: a layout matching nothing allocates nothing.
         let mut map = Self {
             module_id: Some(module_id),
-            comp_to_rtl: Vec::with_capacity(layout.components.len()),
-            net_to_rtl: Vec::with_capacity(layout.nets.len()),
-            rtl_to_phys: HashMap::with_capacity(layout.components.len() + layout.nets.len()),
             ..Self::default()
+        };
+        let link = |map: &mut Self, phys: PhysRef, rtl: DesignRef| {
+            let (table, len) = match phys {
+                PhysRef::Component(_) => (&mut map.comp_to_rtl, layout.components.len()),
+                PhysRef::Net(_) => (&mut map.net_to_rtl, layout.nets.len()),
+            };
+            if table.capacity() == 0 {
+                table.reserve_exact(len);
+            }
+            map.insert_phys(phys, rtl);
         };
         let divider = layout.divider_char;
         let step = divider.len_utf8();
-        let mut scopes = HashMap::from([(module_id, Scope::new(design, module_id))]);
+        let mut scopes = FastMap::from_iter([(module_id, Scope::new(design, module_id))]);
 
         let top = &scopes[&module_id];
-        let mut by_suffix: HashMap<InstanceId, Vec<u32>> = HashMap::new();
+        let mut by_suffix: FastMap<InstanceId, Vec<u32>> = FastMap::new();
         for comp in &layout.components {
             let name = comp.inst_name.trim();
             let owner = top.insts.get(&*unescape_def(name)).or_else(|| {
@@ -55,7 +65,8 @@ impl CrossProbeMap {
                 top.insts.get(&*unescape_def(&name[..cut]))
             });
             if let Some(&id) = owner {
-                map.insert_phys(
+                link(
+                    &mut map,
                     PhysRef::Component(comp.id),
                     DesignRef::Instance(module_id, id),
                 );
@@ -72,7 +83,7 @@ impl CrossProbeMap {
             if let [comp] = comps[..]
                 && !map.rtl_to_phys.contains_key(&rtl)
             {
-                map.insert_phys(PhysRef::Component(comp), rtl);
+                link(&mut map, PhysRef::Component(comp), rtl);
             }
         }
 
@@ -110,7 +121,7 @@ impl CrossProbeMap {
             if let Some(port) = port {
                 map.port_of.insert(rtl, port);
             }
-            map.insert_phys(PhysRef::Net(net.id), rtl);
+            link(&mut map, PhysRef::Net(net.id), rtl);
         }
         map
     }
@@ -172,9 +183,9 @@ impl CrossProbeMap {
 
 /// Names of one module's instances and nets, as the RTL reader wrote them.
 struct Scope<'d> {
-    insts: HashMap<&'d str, InstanceId>,
+    insts: FastMap<&'d str, InstanceId>,
     /// Each net, or port without a net of its name, with the port of a port net.
-    nets: HashMap<&'d str, (DesignRef, Option<DesignRef>)>,
+    nets: FastMap<&'d str, (DesignRef, Option<DesignRef>)>,
 }
 
 impl<'d> Scope<'d> {
@@ -187,7 +198,7 @@ impl<'d> Scope<'d> {
             .collect();
         // Ports go in first so a net of the same name replaces them; a port's
         // net keeps the port it replaced.
-        let mut nets = HashMap::with_capacity(module.ports.len() + module.nets.len());
+        let mut nets = FastMap::with_capacity(module.ports.len() + module.nets.len());
         for p in &module.ports {
             nets.insert(p.name.as_str(), (DesignRef::Port(id, p.id), None));
         }

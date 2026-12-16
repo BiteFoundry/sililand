@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use foldhash::{HashMap, HashMapExt};
 use smol_str::SmolStr;
 
 use crate::{chip_aabb_to_world, chip_to_world};
@@ -231,15 +232,16 @@ impl<'a> Src<'a> {
     /// into the top cell; without it they are top-cell coordinates already.
     fn entry(&mut self, cn: &mut [f64; 6]) -> Result<Option<&'a str>> {
         while let Some(line) = self.data() {
-            let t: Vec<&str> = line.split_whitespace().collect();
-            match t[0] {
-                "PV" => {}
-                "CN" => {
+            match line.split_whitespace().next() {
+                Some("PV") => {}
+                Some("CN") => {
+                    let t: Vec<&str> = line.split_whitespace().collect();
                     let cell_space = t.get(2).is_some_and(|f| f.eq_ignore_ascii_case("c"));
                     let m = &t[(2 + usize::from(cell_space)).min(t.len())..];
                     *cn = TOP;
                     if !m.is_empty() {
-                        let v = self.nums(m, 6)?;
+                        let mut v = Vec::new();
+                        self.nums(m, 6, &mut v)?;
                         if cell_space {
                             *cn = std::array::from_fn(|i| v[i]);
                         }
@@ -251,16 +253,17 @@ impl<'a> Src<'a> {
         Ok(None)
     }
 
-    /// `toks` as exactly `n` finite numbers.
-    fn nums(&self, toks: &[&str], n: usize) -> Result<Vec<f64>> {
-        let v: Vec<f64> = toks
-            .iter()
-            .map_while(|t| t.parse().ok().filter(|v: &f64| v.is_finite()))
-            .collect();
-        if v.len() != n || toks.len() != n {
+    /// `toks` as exactly `n` finite numbers, in `out`.
+    fn nums(&self, toks: &[&str], n: usize, out: &mut Vec<f64>) -> Result<()> {
+        out.clear();
+        out.extend(
+            toks.iter()
+                .map_while(|t| t.parse().ok().filter(|v: &f64| v.is_finite())),
+        );
+        if out.len() != n || toks.len() != n {
             bail!(self.err(format!("expected {n} numbers, found `{}`", toks.join(" "))));
         }
-        Ok(v)
+        Ok(())
     }
 
     fn err(&self, msg: impl std::fmt::Display) -> anyhow::Error {
@@ -292,6 +295,8 @@ fn rve(src: &mut Src, cell: &str, precision: f64) -> Result<DrcReport> {
         cell_name: cell.into(),
         ..DrcReport::default()
     };
+    // The tokens and numbers of one line, reused by the next.
+    let (mut toks, mut vals): (Vec<&str>, Vec<f64>) = (Vec::new(), Vec::new());
     while let Some(name) = src.data() {
         let missing =
             || format!("rule `{name}` has no `<count> <orig_count> <comment_lines>` line");
@@ -317,27 +322,33 @@ fn rve(src: &mut Src, cell: &str, precision: f64) -> Result<DrcReport> {
             name: name.into(),
             description: description.join("\n"),
         });
+        // The count is the file's word: room for it is only asked for, and at most 65,536.
+        let _ = report.violations.try_reserve(count.min(65_536));
         let mut cn = TOP;
         for k in 0..count {
             let ends = || format!("rule `{name}` ends after {k} of {count} results");
             let item = src.entry(&mut cn)?.ok_or_else(|| src.err(ends()))?;
             let at = src.n;
-            let t: Vec<&str> = item.split_whitespace().collect();
-            let edges = t[0].eq_ignore_ascii_case("e");
-            let kind = edges || t[0].eq_ignore_ascii_case("p");
-            let n = t.get(2).and_then(|n| n.parse::<usize>().ok());
+            toks.clear();
+            toks.extend(item.split_whitespace());
+            let edges = toks[0].eq_ignore_ascii_case("e");
+            let kind = edges || toks[0].eq_ignore_ascii_case("p");
+            let n = toks.get(2).and_then(|n| n.parse::<usize>().ok());
             let Some(n) = n.filter(|&n| kind && n >= if edges { 1 } else { 3 }) else {
                 bail!(src.err(format!(
                     "expected `p <idx> <vertices>` (3 or more) or `e <idx> <edges>` in rule `{name}`, found `{item}`"
                 )));
             };
             let (per, what) = if edges { (4, "edges") } else { (2, "vertices") };
-            let mut pts = Vec::with_capacity(n * per / 2);
+            let mut pts = Vec::new();
+            let _ = pts.try_reserve(n.min(65_536) * per / 2);
             for k in 0..n {
                 let ends = || format!("`{item}` ends after {k} of {n} {what}");
                 let line = src.entry(&mut cn)?.ok_or_else(|| src.err_at(at, ends()))?;
-                let toks: Vec<&str> = line.split_whitespace().collect();
-                for c in src.nums(&toks, per)?.chunks(2) {
+                toks.clear();
+                toks.extend(line.split_whitespace());
+                src.nums(&toks, per, &mut vals)?;
+                for c in vals.chunks(2) {
                     pts.push(top(cn, c[0], c[1]));
                 }
             }
@@ -365,6 +376,9 @@ fn rve(src: &mut Src, cell: &str, precision: f64) -> Result<DrcReport> {
 /// `<rule>: (x0,y0;x1,y1)`.
 fn rule_box(src: &mut Src, first: &str) -> Result<DrcReport> {
     let mut report = DrcReport::default();
+    // Rules by name, so a name looks its rule up once.
+    let mut rules = HashMap::new();
+    let mut vals = Vec::new();
     let (mut scale, mut active) = (1.0, None);
     let mut next = Some(first);
     while let Some(line) = next.take().or_else(|| src.data()) {
@@ -380,7 +394,7 @@ fn rule_box(src: &mut Src, first: &str) -> Result<DrcReport> {
             }
             (Some(("RULE", rest)), _) => {
                 let (name, desc) = rest.split_once(':').unwrap_or((rest, ""));
-                let idx = rule_index(&mut report.rules, name.trim());
+                let idx = rule_index(&mut report.rules, &mut rules, name.trim());
                 if !desc.trim().is_empty() {
                     report.rules[idx].description = desc.trim().into();
                 }
@@ -420,11 +434,12 @@ fn rule_box(src: &mut Src, first: &str) -> Result<DrcReport> {
             "POLYGON" => toks.len(),
             _ => 4,
         };
-        let pts: Vec<Point> = (src.nums(&toks, n)?.chunks(2))
+        src.nums(&toks, n, &mut vals)?;
+        let pts: Vec<Point> = (vals.chunks(2))
             .map(|c| Point::new(c[0] / scale, c[1] / scale))
             .collect();
         let rule_idx = match rule {
-            Some(name) => rule_index(&mut report.rules, name),
+            Some(name) => rule_index(&mut report.rules, &mut rules, name),
             None => active.ok_or_else(|| {
                 src.err("no rule for this violation: add `RULE <name>` first or name it after the coordinates")
             })?,
@@ -461,17 +476,18 @@ fn value_style(line: &str) -> Option<(&str, &str)> {
     (!key.is_empty() && !key.contains(char::is_whitespace)).then_some((key, inner))
 }
 
-fn rule_index(rules: &mut Vec<DrcRule>, name: &str) -> usize {
-    rules
-        .iter()
-        .position(|r| r.name == name)
-        .unwrap_or_else(|| {
-            rules.push(DrcRule {
-                name: name.into(),
-                description: String::new(),
-            });
-            rules.len() - 1
-        })
+/// The rule named `name`, added to `rules` and `index` when new.
+fn rule_index(rules: &mut Vec<DrcRule>, index: &mut HashMap<SmolStr, usize>, name: &str) -> usize {
+    if let Some(&i) = index.get(name) {
+        return i;
+    }
+    let name = SmolStr::new(name);
+    index.insert(name.clone(), rules.len());
+    rules.push(DrcRule {
+        name,
+        description: String::new(),
+    });
+    rules.len() - 1
 }
 
 /// `pts` as a box when they are the corners of an axis-aligned rectangle

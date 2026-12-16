@@ -15,6 +15,7 @@ pub mod techmap;
 
 use std::sync::Arc;
 
+use foldhash::{HashMap, HashMapExt};
 use sililand_scene::{Aabb, Anchor, Layer, LayerId, Point};
 use smol_str::SmolStr;
 
@@ -241,19 +242,22 @@ impl PhysCellDef {
     }
 
     /// Builds `shape_tree` from `shapes`, and `ref_tree` for a cell with many references.
+    /// A list too long for `u32` positions is left unindexed and scanned.
     pub fn build_index(&mut self) {
         self.shape_tree = ShapeIndex::build(&self.shapes);
         self.ref_tree = FlatBvh::default();
-        if self.refs.len() > REF_TREE_MIN {
+        if let Ok(n) = u32::try_from(self.refs.len())
+            && self.refs.len() > REF_TREE_MIN
+        {
             let boxes: Vec<Aabb> = self.refs.iter().map(|r| r.parent_bbox).collect();
-            self.ref_tree.add_tree(0..boxes.len() as u32, &boxes);
+            self.ref_tree.add_tree(0..n, &boxes);
         }
     }
 }
 
 /// How the viewport LOD treats a shape: by its size, as a via marker of
 /// fixed size, or never (labels).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ShapeKind {
     Sized,
     Via,
@@ -285,25 +289,53 @@ impl ShapeIndex {
         self.tree.indices.len()
     }
 
+    /// Groups by counting sort: sizes first, then each position into its
+    /// group's run of `indices`, in `shapes` order.
     fn build(shapes: &[PhysShape]) -> Self {
-        let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
-        let mut groups: Vec<(LayerId, ShapeKind, Vec<u32>)> = Vec::new();
-        for (i, s) in shapes.iter().enumerate() {
-            let key = (s.layer, ShapeKind::of(&s.geom));
-            let g = match groups.iter().rposition(|g| (g.0, g.1) == key) {
-                Some(g) => g,
-                None => {
-                    groups.push((key.0, key.1, Vec::new()));
-                    groups.len() - 1
-                }
-            };
-            groups[g].2.push(i as u32);
+        if u32::try_from(shapes.len()).is_err() {
+            return Self::default();
         }
-        let mut tree = FlatBvh::default();
-        tree.indices.reserve_exact(shapes.len());
-        let roots = groups
+        // The f64 boxes give the split centres, extents and ties; nodes keep `Aabb32`.
+        let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
+        let mut slots: HashMap<(LayerId, ShapeKind), u32> = HashMap::new();
+        let mut keys: Vec<(LayerId, ShapeKind)> = Vec::new();
+        let mut ends: Vec<usize> = Vec::new();
+        let mut group = Vec::with_capacity(shapes.len());
+        for s in shapes {
+            let key = (s.layer, ShapeKind::of(&s.geom));
+            let g = *slots.entry(key).or_insert_with(|| {
+                keys.push(key);
+                ends.push(0);
+                (keys.len() - 1) as u32
+            });
+            ends[g as usize] += 1;
+            group.push(g);
+        }
+        let mut next = Vec::with_capacity(ends.len());
+        let mut end = 0;
+        for e in &mut ends {
+            next.push(end);
+            end += *e;
+            *e = end;
+        }
+        let mut tree = FlatBvh {
+            nodes: Vec::with_capacity(keys.len() + shapes.len() / (LEAF_MAX / 4)),
+            indices: vec![0; shapes.len()],
+        };
+        for (i, g) in group.into_iter().enumerate() {
+            let at = &mut next[g as usize];
+            tree.indices[*at] = i as u32;
+            *at += 1;
+        }
+        let mut lo = 0;
+        let roots = keys
             .into_iter()
-            .map(|(layer, kind, items)| (layer, kind, tree.add_tree(items, &boxes)))
+            .zip(ends)
+            .map(|((layer, kind), hi)| {
+                let root = tree.node(lo, hi, &boxes);
+                lo = hi;
+                (layer, kind, root)
+            })
             .collect();
         Self { tree, roots }
     }

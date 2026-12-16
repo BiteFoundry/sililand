@@ -6,6 +6,7 @@ use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use foldhash::{HashMap as FastMap, HashMapExt};
 use smol_str::SmolStr;
 
 use crate::pdk::UsedLayers;
@@ -120,6 +121,19 @@ struct Elem {
     angle: Option<f64>,
 }
 
+impl Elem {
+    /// Starts an element of record type `kind`, keeping only the room of `xy`.
+    fn start(&mut self, kind: u8) {
+        let mut xy = std::mem::take(&mut self.xy);
+        xy.clear();
+        *self = Elem {
+            kind,
+            xy,
+            ..Elem::default()
+        };
+    }
+}
+
 fn read_gds(
     path: &Path,
     top: Option<&str>,
@@ -164,6 +178,7 @@ pub(crate) fn build_physical_layout(
         .collect();
     let top_idx = select_top(&raw, &by_name, &children, top, path, format)?;
     let order = post_order(&raw, &children, top_idx, format)?;
+    drop(children);
 
     // Struct index -> cell index; cells are stored bottom-up so children precede parents.
     let mut cell_of = vec![usize::MAX; raw.len()];
@@ -245,6 +260,8 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<Vec<RawCell>> {
     let mut el = Elem::default();
     let mut dbu = None;
     let mut p = Vec::new();
+    // `SNAME`s read so far, so each reference to a cell shares its name.
+    let mut names: FastMap<Box<[u8]>, SmolStr> = FastMap::new();
     loop {
         let mut head = [0u8; 4];
         r.read_exact(&mut head).map_err(truncated)?;
@@ -284,10 +301,7 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<Vec<RawCell>> {
             ENDSTR => cells.push(cell.take().context("ENDSTR outside a cell")?),
             BOUNDARY | PATH | SREF | AREF | TEXT | NODE | BOX => {
                 cell.as_mut().context("element outside a cell")?.elems += 1;
-                el = Elem {
-                    kind: rt,
-                    ..Elem::default()
-                };
+                el.start(rt);
             }
             LAYER => el.layer = int2(0)?,
             DATATYPE | TEXTTYPE | BOXTYPE => el.datatype = int2(0)?,
@@ -311,9 +325,20 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<Vec<RawCell>> {
             ENDEL => {
                 let c = cell.as_mut().context("ENDEL outside a cell")?;
                 let dbu = dbu.context("no UNITS record before the first cell")?;
-                finish(std::mem::take(&mut el), c, dbu, stack)?;
+                finish(&mut el, c, dbu, stack)?;
+                el.start(0);
             }
-            SNAME => el.name = string(&p),
+            SNAME => {
+                let name = &p[..unpadded(&p)];
+                el.name = match names.get(name) {
+                    Some(s) => s.clone(),
+                    None => {
+                        let s = string(name);
+                        names.insert(name.into(), s.clone());
+                        s
+                    }
+                };
+            }
             COLROW => el.colrow = (int2(0)?, int2(2)?),
             STRING => el.text = string(&p),
             STRANS => el.reflect = field::<2>(&p, 0, rt)?[0] & 0x80 != 0,
@@ -353,15 +378,19 @@ fn real8(b: [u8; 8]) -> f64 {
 
 /// A string record without its NUL padding.
 fn string(p: &[u8]) -> SmolStr {
-    let end = p.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    SmolStr::new(String::from_utf8_lossy(&p[..end]))
+    SmolStr::new(String::from_utf8_lossy(&p[..unpadded(p)]))
+}
+
+/// Length of `p` without its NUL padding.
+fn unpadded(p: &[u8]) -> usize {
+    p.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)
 }
 
 /// Files element `el` in `cell`: references by name, everything drawn as a shape.
-fn finish(el: Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Result<()> {
+fn finish(el: &mut Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Result<()> {
     let geom = match el.kind {
         BOUNDARY | BOX if !el.xy.is_empty() => boundary_geom(&el.xy, dbu),
-        PATH => match path_geom(&el, dbu) {
+        PATH => match path_geom(el, dbu) {
             Some(geom) => geom,
             None => return Ok(()),
         },
@@ -369,7 +398,7 @@ fn finish(el: Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Resul
             let Some(&p) = el.xy.first() else {
                 bail!("cell `{}` has a TEXT without a position", cell.name);
             };
-            PhysGeom::label(um(p, dbu), el.text, Anchor::Left)
+            PhysGeom::label(um(p, dbu), std::mem::take(&mut el.text), Anchor::Left)
         }
         SREF | AREF => {
             let r = raw_ref(el, dbu).with_context(|| format!("in cell `{}`", cell.name))?;
@@ -388,7 +417,7 @@ fn finish(el: Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Resul
     Ok(())
 }
 
-fn raw_ref(el: Elem, dbu: f64) -> Result<RawRef> {
+fn raw_ref(el: &mut Elem, dbu: f64) -> Result<RawRef> {
     let array = el.kind == AREF;
     let need = if array { 3 } else { 1 };
     if el.xy.len() < need {
@@ -420,7 +449,7 @@ fn raw_ref(el: Elem, dbu: f64) -> Result<RawRef> {
         })
     });
     Ok(RawRef {
-        name: el.name,
+        name: std::mem::take(&mut el.name),
         origin: p0,
         strans: (el.angle.unwrap_or(0.0), el.reflect, mag),
         array: grid,
@@ -596,8 +625,13 @@ fn path_geom(p: &Elem, dbu: f64) -> Option<PhysGeom> {
         4 => (f64::from(p.ext.0) * dbu, f64::from(p.ext.1) * dbu),
         _ => (0.0, 0.0),
     };
-    let pts: Vec<Point> = p.xy.iter().map(|&q| um(q, dbu)).collect();
-    ribbon_polygon(&pts, hw, begin_ext, end_ext)
+    match p.xy[..] {
+        [a, b] => ribbon_polygon(&[um(a, dbu), um(b, dbu)], hw, begin_ext, end_ext),
+        _ => {
+            let pts: Vec<Point> = p.xy.iter().map(|&q| um(q, dbu)).collect();
+            ribbon_polygon(&pts, hw, begin_ext, end_ext)
+        }
+    }
 }
 
 /// Converts a μm centerline with half-width and start/end extensions into a
@@ -613,6 +647,11 @@ pub(crate) fn ribbon_polygon(
     } else {
         DEFAULT_PATH_WIDTH_UM / 2.0
     };
+    if let Some(ends) = segment(pts) {
+        return Some(PhysGeom::polygon(
+            ribbon_segment(ends, hw, (begin_ext_um, end_ext_um)).to_vec(),
+        ));
+    }
     // Centerline with consecutive repeated points dropped.
     let mut c: Vec<Point> = Vec::with_capacity(pts.len());
     for &q in pts {
@@ -664,4 +703,29 @@ pub(crate) fn ribbon_polygon(
     }
     left.extend(right.into_iter().rev());
     Some(PhysGeom::polygon(left))
+}
+
+/// The two ends of a centerline that is one segment once repeated points are
+/// dropped.
+fn segment(pts: &[Point]) -> Option<(Point, Point)> {
+    let same = |p: Point, q: Point| p.x == q.x && p.y == q.y;
+    let a = *pts.first()?;
+    let i = pts.iter().position(|&q| !same(q, a))?;
+    let b = pts[i];
+    pts[i..].iter().all(|&q| same(q, b)).then_some((a, b))
+}
+
+/// `ribbon_polygon`'s four corners of one segment `a` -> `b`, worked out
+/// as its loop would: a straight join is a miter of half a width.
+fn ribbon_segment((a, b): (Point, Point), hw: f64, (begin, end): (f64, f64)) -> [Point; 4] {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let len = dx.hypot(dy);
+    let d = Point::new(dx / len, dy / len);
+    let a = Point::new(a.x - d.x * begin, a.y - d.y * begin);
+    let b = Point::new(b.x + d.x * end, b.y + d.y * end);
+    let n = Point::new(-d.y, d.x);
+    let k = hw / (1.0 + (n.x * n.x + n.y * n.y));
+    let v = Point::new(n.x + n.x, n.y + n.y);
+    let at = |c: Point, k: f64| Point::new(c.x + v.x * k, c.y + v.y * k);
+    [at(a, k), at(b, k), at(b, -k), at(a, -k)]
 }

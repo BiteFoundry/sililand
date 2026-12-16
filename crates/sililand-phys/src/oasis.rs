@@ -2,12 +2,13 @@
 //! records stream into the same lazy, hierarchical `PhysicalLayout` as GDSII, in
 //! authentic chip coordinates (`+Y` up, μm).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read};
+use std::io::{BufRead, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use flate2::read::DeflateDecoder;
+use flate2::bufread::DeflateDecoder;
 use smol_str::SmolStr;
 
 use crate::gds::{RawCell, RawRef, build_physical_layout, ribbon_polygon};
@@ -16,6 +17,8 @@ use sililand_core::io::{finish_gz, is_gz, open_buf_tracked};
 use sililand_scene::{Aabb, Anchor, LayerId, Point};
 
 const MAGIC: &[u8; 13] = b"%SEMI-OASIS\r\n";
+/// Most shapes and labels a file's grid repetitions may expand to, all told.
+const GRID_EXPANSION_MAX: u64 = 1_000_000;
 
 pub fn load_oasis(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
     read_oasis(path, top, PdkStack::from_preset(pdk), true)
@@ -101,22 +104,30 @@ enum Rep {
     List(Vec<(i64, i64)>),
 }
 
-/// Where a repeated element lands; `(0, 0)` alone without a repetition.
-fn offsets(rep: Option<&Rep>) -> Vec<(i64, i64)> {
-    match rep {
-        None => vec![(0, 0)],
-        Some(Rep::List(v)) => v.clone(),
+/// Where a repeated element lands; `(0, 0)` alone without a repetition. A grid
+/// adds its placements to `expanded` first, which may not pass `GRID_EXPANSION_MAX`.
+fn offsets<'r>(rep: Option<&'r Rep>, expanded: &mut u64) -> Result<Cow<'r, [(i64, i64)]>> {
+    Ok(match rep {
+        None => Cow::Borrowed(&[(0, 0)]),
+        Some(Rep::List(v)) => Cow::Borrowed(v),
         Some(&Rep::Grid {
             cols,
             rows,
             col,
             row,
-        }) => (0..i64::from(rows))
-            .flat_map(|r| {
-                (0..i64::from(cols)).map(move |c| (c * col.0 + r * row.0, c * col.1 + r * row.1))
-            })
-            .collect(),
-    }
+        }) => {
+            *expanded = expanded.saturating_add(u64::from(cols) * u64::from(rows));
+            if *expanded > GRID_EXPANSION_MAX {
+                bail!("grid repetitions expand to more than {GRID_EXPANSION_MAX} shapes");
+            }
+            (0..i64::from(rows))
+                .flat_map(|r| {
+                    (0..i64::from(cols))
+                        .map(move |c| (c * col.0 + r * row.0, c * col.1 + r * row.1))
+                })
+                .collect()
+        }
+    })
 }
 
 /// The modal variables: `CELL` resets them to absolute mode, zero positions and
@@ -167,9 +178,11 @@ struct Src<R> {
     pos: u64,
     /// Inflated bytes, the next one to read, and the block's offset in the file.
     block: Option<(Vec<u8>, usize, u64)>,
+    /// The buffer of the last block read, for the next one.
+    spare: Vec<u8>,
 }
 
-impl<R: Read> Src<R> {
+impl<R: BufRead> Src<R> {
     fn byte(&mut self) -> Result<u8> {
         if let Some((bytes, at, start)) = &mut self.block {
             if let Some(&b) = bytes.get(*at) {
@@ -178,13 +191,12 @@ impl<R: Read> Src<R> {
             }
             bail!("truncated record at end of C-BLOCK at byte {start}");
         }
-        let mut b = [0];
-        self.file.read_exact(&mut b).map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof => anyhow!("the file ends before its END record"),
-            _ => e.into(),
-        })?;
+        let Some(&b) = self.file.fill_buf()?.first() else {
+            bail!("the file ends before its END record");
+        };
+        self.file.consume(1);
         self.pos += 1;
-        Ok(b[0])
+        Ok(b)
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
@@ -197,12 +209,8 @@ impl<R: Read> Src<R> {
 
     /// Whether the next byte comes from a `C-BLOCK`; a used-up block returns to the file.
     fn in_block(&mut self) -> bool {
-        if self
-            .block
-            .as_ref()
-            .is_some_and(|(bytes, at, _)| *at >= bytes.len())
-        {
-            self.block = None;
+        if let Some((bytes, ..)) = self.block.take_if(|(bytes, at, _)| *at >= bytes.len()) {
+            self.spare = bytes;
         }
         self.block.is_some()
     }
@@ -460,12 +468,20 @@ impl<R: Read> Src<R> {
         }
         let (uncomp, comp) = (self.uint()?, self.uint()?);
         let start = self.pos;
-        // Bounded so the decoder cannot read ahead into the records after the block.
+        let mut bytes = std::mem::take(&mut self.spare);
+        bytes.clear();
+        // Only room asked for: a declared size past memory shows as a length mismatch.
+        let _ = bytes.try_reserve(usize::try_from(uncomp).unwrap_or(usize::MAX));
+        // Bounded so the decoder cannot read ahead into the records after the block,
+        // and inflates no more than one byte past the declared size.
         let mut inflate = DeflateDecoder::new(self.file.by_ref().take(comp));
-        let mut bytes = Vec::new();
-        inflate
+        (&mut inflate)
+            .take(uncomp.saturating_add(1))
             .read_to_end(&mut bytes)
             .context("C-BLOCK holds invalid DEFLATE data")?;
+        if bytes.len() as u64 > uncomp {
+            bail!("C-BLOCK inflates to more than the declared {uncomp} bytes");
+        }
         if inflate.total_in() != comp {
             bail!(
                 "C-BLOCK DEFLATE data is {} bytes, not the declared {comp}",
@@ -501,6 +517,8 @@ fn dir(d: u64, m: i64) -> (i64, i64) {
 /// An element's outline (`RECTANGLE` .. `CTRAPEZOID`) or `PATH` centerline in DBU,
 /// relative to its position.
 enum Shape {
+    /// A `RECTANGLE`'s width and height.
+    Rect(i64, i64),
     Outline(Vec<(i64, i64)>),
     Path {
         pts: Vec<(i64, i64)>,
@@ -521,15 +539,18 @@ struct Reader<'a, R> {
     textstrings: HashMap<u64, SmolStr>,
     /// The next implicit `CELLNAME` and `TEXTSTRING` reference numbers.
     next_names: (u64, u64),
+    /// Shapes and labels grid repetitions have expanded to so far.
+    expanded: u64,
 }
 
-impl<'a, R: Read> Reader<'a, R> {
+impl<'a, R: BufRead> Reader<'a, R> {
     fn new(file: R, stack: &'a mut PdkStack) -> Self {
         Self {
             src: Src {
                 file,
                 pos: 0,
                 block: None,
+                spare: Vec::new(),
             },
             stack,
             dbu: 1.0,
@@ -539,6 +560,7 @@ impl<'a, R: Read> Reader<'a, R> {
             cellnames: HashMap::new(),
             textstrings: HashMap::new(),
             next_names: (0, 0),
+            expanded: 0,
         }
     }
 
@@ -766,9 +788,9 @@ impl<'a, R: Read> Reader<'a, R> {
                     row_step: self.um(row),
                 })),
             }],
-            rep => offsets(rep.as_ref())
-                .into_iter()
-                .map(|(dx, dy)| RawRef {
+            rep => offsets(rep.as_ref(), &mut self.expanded)?
+                .iter()
+                .map(|&(dx, dy)| RawRef {
                     name: SmolStr::default(),
                     origin: self.um((x + dx, y + dy)),
                     strans,
@@ -809,9 +831,9 @@ impl<'a, R: Read> Reader<'a, R> {
             .src
             .xy(info, 0x10, self.m.relative, &mut self.m.text_xy)?;
         let rep = self.rep(info & 0x04 != 0)?;
-        let labels: Vec<PhysShape> = offsets(rep.as_ref())
-            .into_iter()
-            .map(|(dx, dy)| PhysShape {
+        let labels: Vec<PhysShape> = offsets(rep.as_ref(), &mut self.expanded)?
+            .iter()
+            .map(|&(dx, dy)| PhysShape {
                 layer,
                 ref_id: None,
                 geom: PhysGeom::label(self.um((x + dx, y + dy)), "", Anchor::Left),
@@ -847,8 +869,7 @@ impl<'a, R: Read> Reader<'a, R> {
                 } else if info & 0x20 != 0 {
                     self.m.height = Some(self.src.uint()?);
                 }
-                let (w, h) = (self.width()?, self.height()?);
-                Shape::Outline(vec![(0, 0), (w, 0), (w, h), (0, h)])
+                Shape::Rect(self.width()?, self.height()?)
             }
             // 00PXYRDL
             21 => {
@@ -935,27 +956,42 @@ impl<'a, R: Read> Reader<'a, R> {
             .src
             .xy(info, 0x10, self.m.relative, &mut self.m.geom_xy)?;
         let rep = self.rep(info & 0x04 != 0)?;
-        let mut shapes = Vec::new();
-        for (dx, dy) in offsets(rep.as_ref()) {
-            let at = |&(px, py): &(i64, i64)| self.um((x + dx + px, y + dy + py));
-            let geom = match &shape {
-                Shape::Outline(pts) => Some(outline(pts.iter().map(at).collect())),
-                Shape::Path { pts, hw, ext } => ribbon_polygon(
-                    &pts.iter().map(at).collect::<Vec<_>>(),
-                    *hw as f64 * self.dbu,
-                    ext.0 as f64 * self.dbu,
-                    ext.1 as f64 * self.dbu,
-                ),
+        let offsets = offsets(rep.as_ref(), &mut self.expanded)?;
+        let dbu = self.dbu;
+        let cell = self.cell()?;
+        cell.raw.elems += 1;
+        // The points of one placement in μm, reused by the next.
+        let mut pts = Vec::new();
+        for &(dx, dy) in offsets.iter() {
+            let at = |&(px, py): &(i64, i64)| {
+                Point::new((x + dx + px) as f64 * dbu, (y + dy + py) as f64 * dbu)
             };
-            shapes.extend(geom.map(|geom| PhysShape {
+            let geom = match &shape {
+                &Shape::Rect(w, h) => {
+                    Some(outline(&[(0, 0), (w, 0), (w, h), (0, h)].map(|p| at(&p))))
+                }
+                Shape::Outline(outline_pts) => {
+                    pts.clear();
+                    pts.extend(outline_pts.iter().map(at));
+                    Some(outline(&pts))
+                }
+                Shape::Path { pts: line, hw, ext } => {
+                    pts.clear();
+                    pts.extend(line.iter().map(at));
+                    ribbon_polygon(
+                        &pts,
+                        *hw as f64 * dbu,
+                        ext.0 as f64 * dbu,
+                        ext.1 as f64 * dbu,
+                    )
+                }
+            };
+            cell.raw.shapes.extend(geom.map(|geom| PhysShape {
                 layer,
                 ref_id: None,
                 geom,
             }));
         }
-        let cell = self.cell()?;
-        cell.raw.elems += 1;
-        cell.raw.shapes.extend(shapes);
         Ok(())
     }
 
@@ -1047,18 +1083,27 @@ impl<'a, R: Read> Reader<'a, R> {
     }
 }
 
-/// An outline in μm: an axis-aligned rectangle becomes `Rect`, anything else a `Polygon`.
-fn outline(pts: Vec<Point>) -> PhysGeom {
-    let rect = pts.len() == 4
+/// An outline in μm: an axis-aligned rectangle, also closed by repeating its
+/// first corner, becomes `Rect`, anything else a `Polygon`.
+fn outline(pts: &[Point]) -> PhysGeom {
+    let corners = match pts {
+        [first, .., last] if pts.len() == 5 && first == last => &pts[..4],
+        _ => pts,
+    };
+    let rect = corners.len() == 4
         && (0..4).all(|i| {
-            let (a, b) = (pts[i], pts[(i + 1) % 4]);
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
             (a.x == b.x) != (a.y == b.y)
         });
     if rect {
-        let first = Aabb::from_point(pts[0]);
-        PhysGeom::Rect(pts.iter().fold(first, |b, &p| b.union(Aabb::from_point(p))))
+        let first = Aabb::from_point(corners[0]);
+        PhysGeom::Rect(
+            corners
+                .iter()
+                .fold(first, |b, &p| b.union(Aabb::from_point(p))),
+        )
     } else {
-        PhysGeom::polygon(pts)
+        PhysGeom::polygon(pts.to_vec())
     }
 }
 

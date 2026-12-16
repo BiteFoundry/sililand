@@ -6,6 +6,7 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use foldhash::{HashMap as FastMap, HashMapExt};
 use smol_str::SmolStr;
 
 use crate::pdk::UsedLayers;
@@ -317,12 +318,13 @@ fn parse_def(
         used: UsedLayers::default(),
         shapes: Vec::new(),
         cells: Vec::new(),
-        macro_cells: HashMap::new(),
+        macro_cells: FastMap::new(),
         refs: Vec::new(),
         components: Vec::new(),
         nets: Vec::new(),
-        net_ids: HashMap::new(),
-        vias: HashMap::new(),
+        net_ids: FastMap::new(),
+        via_ids: FastMap::new(),
+        via_defs: Vec::new(),
         rows: Vec::new(),
         next_port_id: 0,
     };
@@ -358,14 +360,12 @@ fn parse_def(
                 b.dbu = dbu;
             }
             "DIEAREA" => b.die_area(Lexer::new(s.rest()?).stmt())?,
-            "COMPONENTS" => section(&mut s, |st| b.component(st))?,
-            "PINS" => section(&mut s, |st| b.pin(st))?,
-            "NETS" | "SPECIALNETS" => {
-                let special = tok == "SPECIALNETS";
-                section(&mut s, |st| b.net(st, special))?;
-            }
-            "VIAS" => section(&mut s, |st| b.via_def(st))?,
-            "BLOCKAGES" => section(&mut s, |st| b.blockage(st))?,
+            "COMPONENTS" => section(&mut s, &mut b, "COMPONENTS", |b, st| b.component(st))?,
+            "PINS" => section(&mut s, &mut b, "PINS", |b, st| b.pin(st))?,
+            "NETS" => section(&mut s, &mut b, "NETS", |b, st| b.net(st, false))?,
+            "SPECIALNETS" => section(&mut s, &mut b, "SPECIALNETS", |b, st| b.net(st, true))?,
+            "VIAS" => section(&mut s, &mut b, "VIAS", |b, st| b.via_def(st))?,
+            "BLOCKAGES" => section(&mut s, &mut b, "BLOCKAGES", |b, st| b.blockage(st))?,
             "ROW" => b.row(Lexer::new(s.rest()?).stmt())?,
             // Skipped as a block: property names such as `DESIGN` would read as statements.
             "PROPERTYDEFINITIONS" => s.skip_block("PROPERTYDEFINITIONS")?,
@@ -403,15 +403,19 @@ fn parse_def(
     })
 }
 
-/// Hands each `- ... ;` entry of a DEF section to `entry`, up to its `END <SECTION>`.
-fn section<R: BufRead>(
+/// Reads DEF section `name`: its `count ;` header, which `b` makes room
+/// for, then each `- ... ;` entry handed to `entry`, up to its `END <SECTION>`.
+fn section<'l, R: BufRead>(
     s: &mut DefStream<R>,
-    mut entry: impl for<'s> FnMut(Stmt<'_, 's>) -> Result<()>,
+    b: &mut DefBuilder<'l>,
+    name: &str,
+    mut entry: impl for<'s> FnMut(&mut DefBuilder<'l>, Stmt<'_, 's>) -> Result<()>,
 ) -> Result<(), DefError> {
-    s.rest()?; // entry count
+    let count = Lexer::new(s.rest()?).next().and_then(|w| w.parse().ok());
+    b.reserve(name, count.unwrap_or(0));
     loop {
         match s.word()? {
-            "-" => entry(Lexer::new(s.rest()?).stmt())?,
+            "-" => entry(b, Lexer::new(s.rest()?).stmt())?,
             "END" => {
                 s.token()?;
                 return Ok(());
@@ -509,6 +513,13 @@ impl<R: BufRead> DefStream<R> {
     /// time until it gives `Some(n)`: the read ends after the first `n` bytes
     /// of that chunk. Reads end next to ASCII bytes, never inside a character.
     fn read(&mut self, mut end: impl FnMut(&[u8]) -> Option<usize>) -> Result<&str, DefError> {
+        // After a statement past 4 MiB, the text not read yet moves to the front
+        // once it fits the usual buffer, which then drops the rest of its room.
+        if self.text.capacity() > 4 << 20 && self.text.len() - self.pos <= 64 << 10 {
+            self.text.drain(..self.pos);
+            self.pos = 0;
+            self.text.shrink_to(64 << 10);
+        }
         let mut start = self.pos;
         loop {
             if let Some(n) = end(&self.text.as_bytes()[self.pos..]) {
@@ -567,14 +578,15 @@ struct DefBuilder<'l> {
     shapes: Vec<PhysShape>,
     /// One shared cell per placed LEF macro, before the top cell.
     cells: Vec<PhysCellDef>,
-    macro_cells: HashMap<&'l str, usize>,
+    macro_cells: FastMap<&'l str, usize>,
     /// The top cell's placements of `cells`, one per component.
     refs: Vec<CellRef>,
     components: Vec<PhysComponentMeta>,
     nets: Vec<PhysNetMeta>,
-    net_ids: HashMap<SmolStr, u32>,
-    /// `VIAS` definitions: their shapes about the via origin, by via name.
-    vias: HashMap<SmolStr, Vec<(SmolStr, PhysGeom)>>,
+    net_ids: FastMap<SmolStr, u32>,
+    /// `VIAS` definitions by name, as positions in `via_defs`.
+    via_ids: FastMap<SmolStr, usize>,
+    via_defs: Vec<ViaDef>,
     /// `ROW`s as (origin, `DO` counts, `STEP`, LEF site size), drawn once
     /// all are read so a row without a site can take the pitch of the others.
     rows: Vec<Row>,
@@ -584,6 +596,9 @@ struct DefBuilder<'l> {
 
 type Row = (Point, (f64, f64), Option<(f64, f64)>, Option<(f64, f64)>);
 
+/// A `VIAS` definition: its shapes about the via origin, by layer name.
+type ViaDef = Vec<(SmolStr, PhysGeom)>;
+
 impl<'l> DefBuilder<'l> {
     fn layer(&mut self, name: &str) -> LayerId {
         let layer = self.pdk.resolve_def(name);
@@ -592,17 +607,29 @@ impl<'l> DefBuilder<'l> {
     }
 
     fn push(&mut self, layer: &str, ref_id: Option<PhysRef>, geom: PhysGeom) {
-        if let Some(PhysRef::Net(id)) = ref_id {
-            let world = chip_aabb_to_world(geom.bbox());
-            let meta = &mut self.nets[id as usize];
-            meta.bbox = Some(meta.bbox.map_or(world, |b| b.union(world)));
-        }
-        let layer = self.layer(layer);
-        self.shapes.push(PhysShape {
+        let layer = self.pdk.resolve_def(layer);
+        self.push_id(layer, ref_id, geom);
+    }
+
+    /// `push` on a layer already resolved.
+    fn push_id(&mut self, layer: LayerId, ref_id: Option<PhysRef>, geom: PhysGeom) {
+        let shape = PhysShape {
             layer,
             ref_id,
             geom,
-        });
+        };
+        put(&mut self.shapes, &mut self.nets, &mut self.used, shape);
+    }
+
+    /// Room for the `n` entries the header of DEF section `name` declares; a
+    /// count that cannot be had up front leaves the lists to grow as they read.
+    fn reserve(&mut self, name: &str, n: usize) {
+        let _ = match name {
+            "COMPONENTS" => (self.components.try_reserve(n)).and(self.shapes.try_reserve(n)),
+            "NETS" | "SPECIALNETS" => (self.nets.try_reserve(n)).and(self.net_ids.try_reserve(n)),
+            "VIAS" => (self.via_defs.try_reserve(n)).and(self.via_ids.try_reserve(n)),
+            _ => self.shapes.try_reserve(n),
+        };
     }
 
     /// The cell of macro `m`, built at its first placement: outline, pins and
@@ -639,7 +666,8 @@ impl<'l> DefBuilder<'l> {
             return id;
         }
         let id = self.add_net(name);
-        self.net_ids.insert(name.into(), id);
+        self.net_ids
+            .insert(self.nets[id as usize].net_name.clone(), id);
         id
     }
 
@@ -733,7 +761,7 @@ impl<'l> DefBuilder<'l> {
         let id = self.components.len() as u32;
         let r = Some(PhysRef::Component(id));
         let lef_macro = self.lef.and_then(|l| l.macros.get(macro_name));
-        let bbox = match lef_macro {
+        let (bbox, macro_name) = match lef_macro {
             Some(m) => {
                 let cell_idx = self.macro_cell(m);
                 let size = Aabb::new(0.0, 0.0, m.width, m.height);
@@ -760,18 +788,18 @@ impl<'l> DefBuilder<'l> {
                     r,
                     label(inst, outline.center(), Anchor::Center),
                 );
-                outline
+                (outline, m.name.clone())
             }
             None => {
                 self.push(BOUNDARY_LAYER, r, PhysGeom::Via(origin));
                 self.push(BOUNDARY_LAYER, r, label(inst, origin, Anchor::Left));
-                Aabb::from_point(origin)
+                (Aabb::from_point(origin), macro_name.into())
             }
         };
         self.components.push(PhysComponentMeta {
             id,
             inst_name: inst.into(),
-            macro_name: macro_name.into(),
+            macro_name,
             bbox: chip_aabb_to_world(bbox),
             origin_um: origin,
             orient: orient.into(),
@@ -856,6 +884,8 @@ impl<'l> DefBuilder<'l> {
         };
         let r = Some(PhysRef::Net(id));
         let mut layer = None;
+        // `layer` resolved at its first shape.
+        let mut layer_id = None;
         let mut width = DEFAULT_WIRE_WIDTH_UM;
         // The last point of the wire and its extension.
         let mut last: Option<(Point, Option<f64>)> = None;
@@ -865,7 +895,7 @@ impl<'l> DefBuilder<'l> {
                     // `+ ROUTED + RECT ...` starts no wire of its own.
                     "ROUTED" | "FIXED" | "COVER" | "NOSHIELD" if s.peek() != Some("+") => {
                         let (l, w) = self.wire(&mut s, special)?;
-                        (layer, width, last) = (Some(l), w, None);
+                        (layer, layer_id, width, last) = (Some(l), None, w, None);
                     }
                     // `+ SHAPE`, `+ STYLE` and `+ MASK` belong to the wire.
                     "SHAPE" | "STYLE" | "MASK" => {
@@ -882,7 +912,7 @@ impl<'l> DefBuilder<'l> {
                 },
                 "NEW" => {
                     let (l, w) = self.wire(&mut s, special)?;
-                    (layer, width, last) = (Some(l), w, None);
+                    (layer, layer_id, width, last) = (Some(l), None, w, None);
                 }
                 "TAPERRULE" | "STYLE" | "MASK" => {
                     s.next();
@@ -899,7 +929,8 @@ impl<'l> DefBuilder<'l> {
                     if let (Some(l), Some((p, _))) = (layer, last) {
                         let a = Point::new(p.x + d[0], p.y + d[1]);
                         let b = Point::new(p.x + d[2], p.y + d[3]);
-                        self.push(l, r, PhysGeom::Rect(corners(a, b)));
+                        let l = *layer_id.get_or_insert_with(|| self.pdk.resolve_def(l));
+                        self.push_id(l, r, PhysGeom::Rect(corners(a, b)));
                     }
                 }
                 // The wire goes on from here without a segment to it.
@@ -924,7 +955,8 @@ impl<'l> DefBuilder<'l> {
                                     segment(a, ea, p, eb, width)
                                 }
                             };
-                            self.push(l, r, PhysGeom::Rect(rect));
+                            let l = *layer_id.get_or_insert_with(|| self.pdk.resolve_def(l));
+                            self.push_id(l, r, PhysGeom::Rect(rect));
                         }
                         last = Some((p, ext));
                     }
@@ -985,25 +1017,28 @@ impl<'l> DefBuilder<'l> {
             return Ok(());
         };
         let rot = orientation(orient)?.0;
-        let def = self.vias.remove_entry(name);
+        let def = self.via_ids.get(name).copied();
         for (dx, dy) in offsets(n, (sx / self.dbu, sy / self.dbu)) {
             let at = Point::new(p.x + dx, p.y + dy);
-            match &def {
-                Some((_, shapes)) => {
+            match def {
+                Some(i) => {
                     let xf = Affine2d {
                         tx: at.x,
                         ty: at.y,
                         ..rot
                     };
-                    for (layer, geom) in shapes {
-                        self.push(layer, r, placed(geom.clone(), xf));
+                    // The definition is read while the output fields grow.
+                    for (layer, geom) in &self.via_defs[i] {
+                        let shape = PhysShape {
+                            layer: self.pdk.resolve_def(layer),
+                            ref_id: r,
+                            geom: placed(geom.clone(), xf),
+                        };
+                        put(&mut self.shapes, &mut self.nets, &mut self.used, shape);
                     }
                 }
                 None => self.push(name, r, PhysGeom::Via(at)),
             }
-        }
-        if let Some((name, shapes)) = def {
-            self.vias.insert(name, shapes);
         }
         Ok(())
     }
@@ -1064,7 +1099,13 @@ impl<'l> DefBuilder<'l> {
             .into_iter()
             .map(|(l, g)| (l, placed(g, shift)))
             .collect();
-        self.vias.insert(name, shapes);
+        match self.via_ids.get(&name) {
+            Some(&i) => self.via_defs[i] = shapes,
+            None => {
+                self.via_ids.insert(name, self.via_defs.len());
+                self.via_defs.push(shapes);
+            }
+        }
         Ok(())
     }
 
@@ -1152,6 +1193,22 @@ fn orientation(o: &str) -> Result<(Affine2d, f64, bool)> {
     Ok((matrix, angle, reflect))
 }
 
+/// Adds `shape`, growing the bbox of the net it belongs to.
+fn put(
+    shapes: &mut Vec<PhysShape>,
+    nets: &mut [PhysNetMeta],
+    used: &mut UsedLayers,
+    shape: PhysShape,
+) {
+    if let Some(PhysRef::Net(id)) = shape.ref_id {
+        let world = chip_aabb_to_world(shape.geom.bbox());
+        let meta = &mut nets[id as usize];
+        meta.bbox = Some(meta.bbox.map_or(world, |b| b.union(world)));
+    }
+    used.insert(shape.layer);
+    shapes.push(shape);
+}
+
 fn corners(a: Point, b: Point) -> Aabb {
     Aabb::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
 }
@@ -1211,7 +1268,14 @@ fn label(text: &str, pos: Point, anchor: Anchor) -> PhysGeom {
     PhysGeom::label(pos, &*unescape_def(text), anchor)
 }
 
+/// A number as written, in the file's own units. Most are integers, read
+/// here a digit at a time; fractions and exponents go through `parse`.
 fn num(w: &str) -> Result<f64> {
+    let digits = w.strip_prefix('-').unwrap_or(w);
+    if (1..=18).contains(&digits.len()) && digits.bytes().all(|c| c.is_ascii_digit()) {
+        let v = (digits.bytes()).fold(0_i64, |v, c| v * 10 + i64::from(c - b'0')) as f64;
+        return Ok(if digits.len() < w.len() { -v } else { v });
+    }
     w.parse()
         .with_context(|| format!("expected a number, found `{w}`"))
 }
@@ -1372,13 +1436,20 @@ impl<'a> Stmt<'_, 'a> {
         num(self.word()?)
     }
 
+    /// A count of copies, a whole number.
+    fn count(&mut self) -> Result<u32> {
+        let w = self.word()?;
+        w.parse()
+            .with_context(|| format!("expected a whole count, found `{w}`"))
+    }
+
     /// Reads `nx BY ny STEP sx sy` after `DO`.
     fn array(&mut self) -> Result<((u32, u32), (f64, f64))> {
-        let nx = self.num()?;
+        let nx = self.count()?;
         self.word()?; // BY
-        let ny = self.num()?;
+        let ny = self.count()?;
         self.word()?; // STEP
-        Ok(((nx as u32, ny as u32), (self.num()?, self.num()?)))
+        Ok(((nx, ny), (self.num()?, self.num()?)))
     }
 }
 
