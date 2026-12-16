@@ -4,7 +4,8 @@ use std::hash::BuildHasher;
 #[cfg(feature = "sv-parser")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use hashbrown::HashTable;
@@ -19,7 +20,7 @@ use sv_parser::{
 
 #[cfg(feature = "sv-parser")]
 use sililand_core::io::read_to_string_maybe_gz;
-use sililand_core::io::{effective_extension, is_gz, strip_gz};
+use sililand_core::io::{effective_extension, install_read_counter, is_gz, read_counter, strip_gz};
 #[cfg(feature = "sv-parser")]
 use sililand_core::ir::{AssignEdge, Instance, Parameter};
 use sililand_core::ir::{
@@ -65,21 +66,27 @@ pub fn parse_verilog_with_sim_meta(
     lib: Option<Arc<CellLibrary>>,
     meta: &mut SimMetadata,
 ) -> Result<Design> {
-    parse_files_meta(opts, lib, true, &mut meta.behavioral_modules)
+    let w = sililand_core::worker_budget();
+    parse_files_meta(opts, lib, true, w, &mut meta.behavioral_modules)
 }
 
 fn parse_files(opts: &ParseOptions, lib: Option<Arc<CellLibrary>>, fast: bool) -> Result<Design> {
-    parse_files_meta(opts, lib, fast, &mut HashSet::new())
+    let w = sililand_core::worker_budget();
+    parse_files_meta(opts, lib, fast, w, &mut HashSet::new())
 }
 
 /// [`parse_verilog_with_lib`], trying the [`fast`] path on each file first
 /// when `fast`. The fast path takes no macro, so the files it leaves to
 /// sv-parser get the macros of every file before them. It never accepts
 /// `always`/`initial`, so only sv-parser runs add to `behavioral`.
+///
+/// With `w > 1` threads and several files, the fast path reads them all at
+/// once first; the files it leaves then go to sv-parser in order here.
 fn parse_files_meta(
     opts: &ParseOptions,
     lib: Option<Arc<CellLibrary>>,
     fast: bool,
+    w: usize,
     #[cfg_attr(not(feature = "sv-parser"), expect(unused))] behavioral: &mut HashSet<SmolStr>,
 ) -> Result<Design> {
     #[cfg(not(feature = "sv-parser"))]
@@ -116,14 +123,20 @@ fn parse_files_meta(
             message,
         });
     }
+    let mut ahead = if fast && files.len() >= 2 && w > 1 {
+        fast_parse_all(&files, w)
+    } else {
+        Vec::new()
+    }
+    .into_iter();
     for path in files {
-        if fast {
-            let start = design.modules.len();
-            match fast::try_parse_file(&path, &mut design.modules) {
-                fast::FastOutcome::Parsed => continue,
-                // Only this file's modules go; earlier files keep theirs.
-                fast::FastOutcome::Fallback => design.modules.truncate(start),
+        if fast && let Some(modules) = ahead.next().unwrap_or_else(|| fast_parse(&path)) {
+            // Numbered from 0 within their file.
+            for mut m in modules {
+                m.id = ModuleId(design.modules.len() as u32);
+                design.modules.push(m);
             }
+            continue;
         }
         #[cfg(not(feature = "sv-parser"))]
         bail!(
@@ -180,6 +193,44 @@ fn parse_files_meta(
     design.cell_lib = lib;
     design.top_modules = select_tops(&design, opts.top.as_deref())?;
     Ok(design)
+}
+
+/// The modules the [`fast`] path reads from `path`, or `None` for sv-parser:
+/// the modules it read before it gave up are dropped.
+fn fast_parse(path: &Path) -> Option<Vec<Module>> {
+    let mut modules = Vec::new();
+    (fast::try_parse_file(path, &mut modules) == fast::FastOutcome::Parsed).then_some(modules)
+}
+
+/// [`fast_parse`] of every file on `w` threads, the caller and `w - 1`
+/// scoped ones, each taking the next file. Their reads count on the
+/// caller's read counter.
+fn fast_parse_all(files: &[PathBuf], w: usize) -> Vec<Option<Vec<Module>>> {
+    // Taken here: a new thread starts without the caller's counter.
+    let counter = read_counter();
+    let next = AtomicUsize::new(0);
+    let slots: Vec<OnceLock<_>> = files.iter().map(|_| OnceLock::new()).collect();
+    let run = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = files.get(i) else { break };
+            let _ = slots[i].set(fast_parse(path));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..w.min(files.len()) {
+            let counter = counter.clone();
+            s.spawn(move || {
+                let _counted = counter.map(install_read_counter);
+                run();
+            });
+        }
+        run();
+    });
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().flatten())
+        .collect()
 }
 
 /// Parses a single self-contained Verilog/SystemVerilog source string in memory
@@ -1492,6 +1543,133 @@ mod tests {
                 err.contains("more than 19 bytes of text for sv-parser"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn files_parse_on_several_threads_as_on_one() {
+        use std::sync::atomic::AtomicU64;
+
+        let dir = std::env::temp_dir().join(format!("sililand-par-files-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, text).unwrap();
+            path
+        };
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(
+            &mut gz,
+            b"`define W 3\nmodule wide(input [`W:0] x); endmodule\n",
+        )
+        .unwrap();
+        let structural = vec![
+            // Only the directives the fast path takes.
+            put(
+                "a.v",
+                b"`timescale 1ns / 1ps\n`default_nettype wire\n`celldefine\n\
+                  module inv(input a, output y); not g(y, a); endmodule\n`endcelldefine\n`resetall\n",
+            ),
+            put(
+                "b.v",
+                b"module top(input a, output y); wire n;\n\
+                  inv u0(.a(a), .y(n)); inv u1(.a(n), .y(y)); endmodule\n",
+            ),
+        ];
+        let mut mixed = structural.clone();
+        mixed.extend([
+            // A macro the fast path leaves to sv-parser, for a later file.
+            put("c.v.gz", &gz.finish().unwrap()),
+            put(
+                "d.v",
+                b"module uses(input [`W:0] y); inv u(.a(y[0]), .y()); endmodule\n",
+            ),
+            put(
+                "e.v",
+                b"module kept; endmodule\nmodule broken; assign = ; endmodule\n",
+            ),
+            put(
+                "f.v",
+                b"module seq(input c, output reg q); always @(posedge c) q <= c; endmodule\n",
+            ),
+            put(
+                "g.v",
+                b"module last(input a); top t(.a(a), .y()); endmodule\n",
+            ),
+        ]);
+        // The design or error, behavioral modules, sv-parser runs and bytes read.
+        let parse = |paths: &[PathBuf], w| {
+            let opts = ParseOptions {
+                paths: paths.to_vec(),
+                ..ParseOptions::default()
+            };
+            let counter = Arc::new(AtomicU64::new(0));
+            let _counted = install_read_counter(counter.clone());
+            let mut behavioral = HashSet::new();
+            #[cfg(feature = "sv-parser")]
+            let runs = || SV_PARSER_RUNS.with(|runs| runs.get());
+            #[cfg(not(feature = "sv-parser"))]
+            let runs = || 0;
+            let before = runs();
+            let design = parse_files_meta(&opts, None, true, w, &mut behavioral);
+            let design = design.map_err(|e| format!("{e:#}"));
+            let runs = runs() - before;
+            (design, behavioral, runs, counter.load(Ordering::Relaxed))
+        };
+        let [serial, serial_mixed] = [&structural, &mixed].map(|paths| {
+            let serial = parse(paths, 1);
+            for w in 2..=4 {
+                let (design, behavioral, runs, read) = parse(paths, w);
+                assert_eq!(
+                    (&design, &behavioral, runs),
+                    (&serial.0, &serial.1, serial.2),
+                    "{w} threads"
+                );
+                // Past a failure, files the serial parse never opens may be read.
+                if design.is_ok() {
+                    assert_eq!(read, serial.3, "{w} threads");
+                }
+            }
+            serial
+        });
+        let structural_size: u64 = structural
+            .iter()
+            .map(|p| fs::metadata(p).unwrap().len())
+            .sum();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let (design, behavioral, runs, read) = serial;
+        let design = design.unwrap();
+        assert!(behavioral.is_empty() && runs == 0);
+        assert_eq!(read, structural_size);
+        assert_eq!(design.modules[1].instances[1].module_id, ModuleId(0));
+
+        let (design, behavioral, runs, _) = serial_mixed;
+        #[cfg(not(feature = "sv-parser"))]
+        {
+            let err = design.unwrap_err();
+            assert!(err.starts_with(&mixed[2].display().to_string()), "{err}");
+            assert!(behavioral.is_empty() && runs == 0);
+        }
+        #[cfg(feature = "sv-parser")]
+        {
+            let design = design.unwrap();
+            let names: Vec<_> = design.modules.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, ["inv", "top", "wide", "uses", "seq", "last", "not"]);
+            assert!(
+                design
+                    .modules
+                    .iter()
+                    .enumerate()
+                    .all(|(i, m)| m.id.index() == i)
+            );
+            let uses = &design.modules[3];
+            assert_eq!(uses.ports[0].range.as_ref().unwrap().msb, Some(3));
+            assert_eq!(design.modules[5].instances[0].module_id, ModuleId(1));
+            assert_eq!(design.diagnostics.len(), 1);
+            assert_eq!(design.diagnostics[0].file, mixed[4]);
+            assert_eq!(behavioral, HashSet::from([SmolStr::new("seq")]));
+            assert!(runs > 0);
         }
     }
 

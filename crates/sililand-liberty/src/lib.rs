@@ -3,7 +3,9 @@
 
 use std::fmt::Display;
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use std::collections::HashMap;
 
@@ -11,7 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use memchr::{memchr, memchr_iter, memchr2, memchr3};
 use smol_str::SmolStr;
 
-use sililand_core::io::open_buf_tracked;
+use sililand_core::io::{install_read_counter, open_buf_tracked, read_counter};
 use sililand_core::ir::{
     CellLibrary, CellMeta, CellPinMeta, ClearPresetAction, GateKind, PortDir, SeqKind, SeqMeta,
 };
@@ -33,11 +35,24 @@ pub fn load_liberty_with_seq(paths: &[PathBuf]) -> Result<(CellLibrary, SeqCells
 
 /// Loads `paths` in order, building [`SeqCells`] only when `want_seq`.
 fn load(paths: &[PathBuf], want_seq: bool) -> Result<(CellLibrary, SeqCells)> {
+    load_on(paths, want_seq, sililand_core::worker_budget())
+}
+
+/// [`load`], parsing several files on `w` threads first; they still merge
+/// in order, and the first file in order that fails is the error.
+fn load_on(paths: &[PathBuf], want_seq: bool, w: usize) -> Result<(CellLibrary, SeqCells)> {
+    let mut parsed = if paths.len() >= 2 && w > 1 {
+        load_all(paths, want_seq, w)
+    } else {
+        Vec::new()
+    }
+    .into_iter();
     let (mut lib, mut seq) = (CellLibrary::default(), SeqCells::new());
     for path in paths {
-        let file = open_buf_tracked(path)
-            .with_context(|| format!("cannot read Liberty file {}", path.display()))?;
-        let (one, mut one_seq) = parse(file, &path.display().to_string(), want_seq)?;
+        let (one, mut one_seq) = match parsed.next() {
+            Some(slot) => slot.expect("every file before the first failure is parsed")?,
+            None => load_file(path, want_seq)?,
+        };
         if want_seq {
             for name in one.cells.keys() {
                 match one_seq.remove(name) {
@@ -49,6 +64,52 @@ fn load(paths: &[PathBuf], want_seq: bool) -> Result<(CellLibrary, SeqCells)> {
         lib.cells.extend(one.cells);
     }
     Ok((lib, seq))
+}
+
+fn load_file(path: &Path, want_seq: bool) -> Result<(CellLibrary, SeqCells)> {
+    let file = open_buf_tracked(path)
+        .with_context(|| format!("cannot read Liberty file {}", path.display()))?;
+    parse(file, &path.display().to_string(), want_seq)
+}
+
+/// [`load_file`] of every path on `w` threads, the caller and `w - 1`
+/// scoped ones, each taking the next file, their reads counted on the
+/// caller's read counter. Past a failure the files after it are skipped
+/// (`None`); every file before it is parsed.
+fn load_all(
+    paths: &[PathBuf],
+    want_seq: bool,
+    w: usize,
+) -> Vec<Option<Result<(CellLibrary, SeqCells)>>> {
+    // Taken here: a new thread starts without the caller's counter.
+    let counter = read_counter();
+    let (next, first_err) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+    let slots: Vec<OnceLock<_>> = paths.iter().map(|_| OnceLock::new()).collect();
+    let run = || {
+        loop {
+            // Files are taken in order, so a later one is past the failure too.
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= paths.len() || i > first_err.load(Ordering::Relaxed) {
+                break;
+            }
+            let one = load_file(&paths[i], want_seq);
+            if one.is_err() {
+                first_err.fetch_min(i, Ordering::Relaxed);
+            }
+            let _ = slots[i].set(one);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..w.min(paths.len()) {
+            let counter = counter.clone();
+            s.spawn(move || {
+                let _counted = counter.map(install_read_counter);
+                run();
+            });
+        }
+        run();
+    });
+    slots.into_iter().map(OnceLock::into_inner).collect()
 }
 
 /// Parses a Liberty library from an in-memory string.
@@ -913,6 +974,85 @@ mod tests {
             Ok(()) => format!("line {} opens {:?} rest {rest:?}", p.line, p.opens),
             Err(e) => e.to_string(),
         }
+    }
+
+    #[test]
+    fn files_load_on_several_threads_as_on_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = std::env::temp_dir().join(format!("sililand-par-lib-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let dff = "cell (DFF) { ff (IQ, IQN) { next_state : \"D\"; clocked_on : \"CK\"; }\n\
+                   pin (CK) { direction : input; } pin (D) { direction : input; }\n\
+                   pin (Q) { direction : output; function : \"IQ\"; } }\n";
+        let inv = |name: &str| {
+            format!(
+                "cell ({name}) {{ pin (A) {{ direction : input; }}\n\
+                 pin (Y) {{ direction : output; function : \"!A\"; }} }}\n"
+            )
+        };
+        let lat = "cell (LAT) { latch (IQ, IQN) { enable : \"G\"; data_in : \"D\"; }\n\
+                   pin (G) { direction : input; } pin (D) { direction : input; } }\n";
+        let a = put("a.lib", &format!("library (a) {{\n{dff}{}}}\n", inv("INV")));
+        // A combinational DFF after a's drops a's sequential one.
+        let b = put("b.lib", &format!("library (b) {{\n{}{lat}}}\n", inv("DFF")));
+        let c = put("c.lib", &format!("library (c) {{\n{}}}\n", inv("BUF")));
+        let bad = put(
+            "bad.lib",
+            "library (bad) {\n  cell (X) {\n    pin (A) { : }\n",
+        );
+        let missing = dir.join("missing.lib");
+
+        // The library, sequential cells or error, and the bytes read.
+        let load = |paths: &[PathBuf], w| {
+            let counter = Arc::new(AtomicU64::new(0));
+            let _counted = install_read_counter(counter.clone());
+            let got = load_on(paths, true, w).map_err(|e| format!("{e:#}"));
+            (got, counter.load(Ordering::Relaxed))
+        };
+        let sets = [
+            vec![a.clone(), c.clone(), b.clone(), c.clone()],
+            vec![a.clone(), bad.clone(), b.clone(), missing.clone()],
+            vec![a.clone(), missing.clone(), bad.clone(), c.clone()],
+        ];
+        let [ok, bad_first, missing_first] = sets.map(|paths| {
+            let serial = load(&paths, 1);
+            for w in 2..=4 {
+                let (got, read) = load(&paths, w);
+                assert_eq!(got, serial.0, "{w} threads");
+                // Past a failure, files the serial load never opens may be read.
+                if serial.0.is_ok() {
+                    assert_eq!(read, serial.1, "{w} threads");
+                }
+            }
+            serial
+        });
+        let size = |p: &PathBuf| std::fs::metadata(p).unwrap().len();
+        let all = [&a, &c, &b, &c].map(size).iter().sum::<u64>();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let ((lib, seq), read) = (ok.0.unwrap(), ok.1);
+        assert_eq!(read, all);
+        let mut names: Vec<_> = lib.cells.keys().map(SmolStr::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["BUF", "DFF", "INV", "LAT"]);
+        assert_eq!(lib.get("DFF").unwrap().gate_kind, GateKind::Not);
+        let mut seq: Vec<_> = seq.keys().map(SmolStr::as_str).collect();
+        seq.sort_unstable();
+        assert_eq!(seq, ["LAT"]);
+        let err = bad_first.0.unwrap_err();
+        assert!(err.starts_with(&format!("{}:", bad.display())), "{err}");
+        let err = missing_first.0.unwrap_err();
+        assert!(
+            err.starts_with("cannot read Liberty file") && err.contains("missing.lib"),
+            "{err}"
+        );
     }
 
     #[test]

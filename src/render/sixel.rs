@@ -1,7 +1,10 @@
 //! Sixel encoder for the rasterized canvas. Up to 256 colours keep their
 //! exact RGB; past that an RGB555 median cut picks the palette. Every pixel
 //! maps to one colour without dithering, so a still scene encodes the same
-//! way frame after frame. All buffers are kept from frame to frame.
+//! way frame after frame. All buffers are kept from frame to frame. A large
+//! frame's bands are encoded on several threads into the same bytes.
+
+use std::ops::Range;
 
 use ratatui::layout::Rect;
 use ratatui_image::picker::cap_parser::Parser;
@@ -13,6 +16,10 @@ const EMPTY: u32 = u32::MAX;
 /// RGB555 histogram buckets.
 const BUCKETS: usize = 1 << 15;
 const MAX_COLORS: usize = 256;
+/// A frame of at least this many bands and pixels splits its bands among
+/// [`sililand_core::worker_budget`] threads.
+const PAR_MIN_BANDS: usize = 64;
+const PAR_MIN_PIXELS: usize = 250_000;
 
 /// The 0..=100 Sixel colour component of an 8-bit channel, rounded.
 fn pct(v: u8) -> u32 {
@@ -195,13 +202,73 @@ impl Palette {
     }
 }
 
+/// What one thread needs to encode bands.
+#[derive(Debug, Default)]
+struct BandScratch {
+    /// One six-bit column mask per colour and column of the current band.
+    masks: Vec<u8>,
+    used_colors: Vec<u8>,
+}
+
+impl BandScratch {
+    /// Appends `bands` (six rows each, the image's last one maybe fewer) of
+    /// `px`, each ending in `-`, its colours in ascending order.
+    fn encode(
+        &mut self,
+        px: &[[u8; 4]],
+        width: usize,
+        height: usize,
+        bands: Range<usize>,
+        palette: &Palette,
+        out: &mut String,
+    ) {
+        let Self { masks, used_colors } = self;
+        masks.clear();
+        masks.resize(palette.colors.len() * width, 0);
+        // Only a cache of the last lookup: any start gives the same indices.
+        let (mut last_key, mut last_idx) = (EMPTY, 0);
+        for by in bands.map(|b| b * 6) {
+            let mut used = [0u64; 4];
+            used_colors.clear();
+            for dy in 0..(height - by).min(6) {
+                let row = (by + dy) * width;
+                for (x, p) in px[row..row + width].iter().enumerate() {
+                    let key = rgb_key(p);
+                    if key != last_key {
+                        (last_key, last_idx) = (key, palette.index_of(p));
+                    }
+                    let c = usize::from(last_idx);
+                    masks[c * width + x] |= 1 << dy;
+                    if used[c / 64] & (1 << (c % 64)) == 0 {
+                        used[c / 64] |= 1 << (c % 64);
+                        used_colors.push(last_idx);
+                    }
+                }
+            }
+            used_colors.sort_unstable();
+            for (n, &c) in used_colors.iter().enumerate() {
+                if n > 0 {
+                    out.push('$');
+                }
+                out.push('#');
+                push_num(out, c);
+                let row = &mut masks[usize::from(c) * width..][..width];
+                let end = row.iter().rposition(|&m| m != 0).map_or(0, |x| x + 1);
+                push_rle(out, &row[..end]);
+                row[..end].fill(0);
+            }
+            out.push('-');
+        }
+    }
+}
+
 /// What [`SixelScratch::encode`] keeps from frame to frame.
 #[derive(Debug, Default)]
 pub(super) struct SixelScratch {
     palette: Palette,
-    /// One six-bit column mask per colour and column of the current band.
-    band_masks: Vec<u8>,
-    used_colors: Vec<u8>,
+    band: BandScratch,
+    /// Each thread's buffers and text in a parallel encode, the caller's last.
+    workers: Vec<(BandScratch, String)>,
     /// The DCS without its ESC: `P9;1;0q"1;1;{w};{h}`, palette, bands.
     dcs_body: String,
     emit_buf: String,
@@ -217,12 +284,18 @@ fn push_num(out: &mut String, n: impl itoa::Integer) {
 impl SixelScratch {
     /// Encodes `rgba`, `width` × `height` opaque pixels, into the DCS body.
     pub(super) fn encode(&mut self, rgba: &[u8], width: usize, height: usize) {
+        self.encode_on(rgba, width, height, sililand_core::worker_budget());
+    }
+
+    /// [`Self::encode`], a large frame's bands split among `w` threads: the
+    /// caller does the last share and the texts join in order.
+    fn encode_on(&mut self, rgba: &[u8], width: usize, height: usize, w: usize) {
         let px = rgba.as_chunks::<4>().0;
         debug_assert_eq!(px.len(), width * height);
         let Self {
             palette,
-            band_masks,
-            used_colors,
+            band,
+            workers,
             dcs_body: out,
             ..
         } = self;
@@ -243,40 +316,28 @@ impl SixelScratch {
             out.push(';');
             push_num(out, pct(b));
         }
-        band_masks.clear();
-        band_masks.resize(palette.colors.len() * width, 0);
-        let (mut last_key, mut last_idx) = (EMPTY, 0);
-        for by in (0..height).step_by(6) {
-            let mut used = [0u64; 4];
-            used_colors.clear();
-            for dy in 0..(height - by).min(6) {
-                let row = (by + dy) * width;
-                for (x, p) in px[row..row + width].iter().enumerate() {
-                    let key = rgb_key(p);
-                    if key != last_key {
-                        (last_key, last_idx) = (key, palette.index_of(p));
-                    }
-                    let c = usize::from(last_idx);
-                    band_masks[c * width + x] |= 1 << dy;
-                    if used[c / 64] & (1 << (c % 64)) == 0 {
-                        used[c / 64] |= 1 << (c % 64);
-                        used_colors.push(last_idx);
-                    }
-                }
+        let bands = height.div_ceil(6);
+        if w < 2 || bands < PAR_MIN_BANDS || px.len() < PAR_MIN_PIXELS {
+            band.encode(px, width, height, 0..bands, palette, out);
+            return;
+        }
+        workers.resize_with(w, Default::default);
+        let palette = &*palette;
+        let share = |k: usize| k * bands / w..(k + 1) * bands / w;
+        let (theirs, mine) = workers.split_at_mut(w - 1);
+        std::thread::scope(|s| {
+            for (k, (scratch, text)) in theirs.iter_mut().enumerate() {
+                s.spawn(move || {
+                    text.clear();
+                    scratch.encode(px, width, height, share(k), palette, text);
+                });
             }
-            used_colors.sort_unstable();
-            for (n, &c) in used_colors.iter().enumerate() {
-                if n > 0 {
-                    out.push('$');
-                }
-                out.push('#');
-                push_num(out, c);
-                let row = &mut band_masks[usize::from(c) * width..][..width];
-                let end = row.iter().rposition(|&m| m != 0).map_or(0, |x| x + 1);
-                push_rle(out, &row[..end]);
-                row[..end].fill(0);
-            }
-            out.push('-');
+            let (scratch, text) = &mut mine[0];
+            text.clear();
+            scratch.encode(px, width, height, share(w - 1), palette, text);
+        });
+        for (_, text) in workers.iter() {
+            out.push_str(text);
         }
     }
 
@@ -537,7 +598,7 @@ mod tests {
         let held = |s: &SixelScratch| {
             [
                 (s.dcs_body.as_ptr() as usize, s.dcs_body.capacity()),
-                (s.band_masks.as_ptr() as usize, s.band_masks.capacity()),
+                (s.band.masks.as_ptr() as usize, s.band.masks.capacity()),
                 (s.palette.hist.as_ptr() as usize, s.palette.hist.capacity()),
                 (s.palette.lut.as_ptr() as usize, s.palette.lut.capacity()),
                 (s.emit_buf.as_ptr() as usize, s.emit_buf.capacity()),
@@ -550,5 +611,71 @@ mod tests {
         assert_eq!(held(&s), before);
         s.release();
         assert_eq!(s.dcs_body.capacity() + s.palette.hist.capacity(), 0);
+    }
+
+    #[test]
+    fn a_split_frame_encodes_the_serial_bytes_and_keeps_each_threads_buffers() {
+        // 80 bands, the last of five rows.
+        let (w, h) = (640_usize, 479_usize);
+        assert!(h.div_ceil(6) >= PAR_MIN_BANDS && w * h >= PAR_MIN_PIXELS);
+        let mut x = 1u32;
+        let mut noise = || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 24) as u8
+        };
+        // 200 exact colours in patches, then a gradient past 256 colours.
+        let exact: Vec<[u8; 3]> = (0..w * h)
+            .map(|i| {
+                let c = (i % w / 7 + i / w / 5 * 3 + usize::from(noise() < 8)) % 200;
+                [c as u8, (c * 3) as u8, 255 - c as u8]
+            })
+            .collect();
+        let gradient: Vec<[u8; 3]> = (0..w * h)
+            .map(|i| [(i % w * 255 / w) as u8, (i / w * 255 / h) as u8, noise()])
+            .collect();
+        for (rgb, quantized) in [(exact, false), (gradient, true)] {
+            let rgba: Vec<u8> = rgb.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+            let mut serial = SixelScratch::default();
+            serial.encode_on(&rgba, w, h, 1);
+            assert_eq!(serial.palette.quantized, quantized);
+            assert!(serial.workers.is_empty());
+            let body = serial.dcs_body;
+            // `encode` itself, on this machine's budget, decodes back.
+            assert!(roundtrip(&mut SixelScratch::default(), &rgb, w, h) == body);
+            for threads in 2..=4 {
+                let mut s = SixelScratch::default();
+                s.encode_on(&rgba, w, h, threads);
+                assert!(s.dcs_body == body, "{threads} threads differ");
+                // Every thread had bands; the serial buffers stayed unused.
+                assert_eq!(s.workers.len(), threads);
+                assert!(s.workers.iter().all(|(_, text)| text.ends_with('-')));
+                assert_eq!(s.band.masks.capacity(), 0);
+            }
+        }
+
+        // A second frame on four threads reuses every thread's buffers.
+        let rgba: Vec<u8> = (0..w * h)
+            .flat_map(|i| [(i % 251) as u8, (i % w) as u8, 9, 255])
+            .collect();
+        let mut s = SixelScratch::default();
+        let held = |s: &SixelScratch| {
+            let mut held = vec![(s.dcs_body.as_ptr() as usize, s.dcs_body.capacity())];
+            for (b, text) in &s.workers {
+                held.extend([
+                    (b.masks.as_ptr() as usize, b.masks.capacity()),
+                    (b.used_colors.as_ptr() as usize, b.used_colors.capacity()),
+                    (text.as_ptr() as usize, text.capacity()),
+                ]);
+            }
+            held
+        };
+        s.encode_on(&rgba, w, h, 4);
+        let (before, first) = (held(&s), s.dcs_body.clone());
+        s.encode_on(&rgba, w, h, 4);
+        assert_eq!(held(&s), before);
+        assert_eq!(before.len(), 1 + 4 * 3);
+        assert!(s.dcs_body == first);
+        s.release();
+        assert_eq!(s.workers.capacity() + s.dcs_body.capacity(), 0);
     }
 }
