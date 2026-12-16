@@ -132,7 +132,7 @@ jobs:
       - name: Build static Linux musl binary
         if: matrix.os == 'ubuntu-latest'
         shell: bash
-        run: cargo zigbuild -p sililand --release --locked --target "$MATRIX_TARGET"
+        run: cargo zigbuild -p sililand --release --locked --target "$MATRIX_TARGET" --features mimalloc
 
       - name: Build release binary
         if: matrix.os != 'ubuntu-latest'

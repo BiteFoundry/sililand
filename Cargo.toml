@@ -62,6 +62,12 @@ exclude = [
     "docs/SPEC*.md",
 ]
 
+[features]
+mimalloc = ["dep:mimalloc"]
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1.52", optional = true }
+
 [dependencies]
 sililand-core.workspace = true
 sililand-scene.workspace = true

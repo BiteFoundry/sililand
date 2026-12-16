@@ -1,3 +1,7 @@
+#[cfg(all(feature = "mimalloc", target_env = "musl"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::fmt::Display;
 use std::iter::once;
 use std::path::{Path, PathBuf};

@@ -1,6 +1,6 @@
 # sililand
 
-**Silicon + Land** — a terminal EDA schematic, built-in mini P&R, and physical IC layout (`GDSII` / `OASIS` / `DEF` / `LEF`) viewer in pure Rust (`unsafe_code = "forbid"` in `sililand`; gzip input/output and OASIS `C-BLOCK` DEFLATE use `flate2`'s pure-Rust `zlib-rs` backend — no C toolchain or `build.rs` — for static `musl` / AlmaLinux 8 builds).
+**Silicon + Land** — a terminal EDA schematic, built-in mini P&R, and physical IC layout (`GDSII` / `OASIS` / `DEF` / `LEF`) viewer in pure Rust by default (`unsafe_code = "forbid"` in `sililand`; gzip input/output and OASIS `C-BLOCK` DEFLATE use `flate2`'s pure-Rust `zlib-rs` backend — no C toolchain or `build.rs` in the default build; prebuilt static Linux `musl` release binaries enable the opt-in `mimalloc` C allocator feature, tunable via `MIMALLOC_ALLOW_THP=0` for minimal RSS).
 
 Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand` renders schematics, gate netlists, live place-and-route runs, and 100k+ polygon physical layouts through one layered 2D `Scene` pipeline onto Box-Drawing, Braille, Half-Block, Kitty/Sixel terminal graphics, layered/plotter and metal-stack cross-section SVG, and DEF 5.8, and writes simulated waveforms back out as VCD.
 

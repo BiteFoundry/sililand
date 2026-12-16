@@ -1,7 +1,7 @@
 {
   "name": "sililand",
   "version": "0.8.1",
-  "description": "Terminal EDA schematic, mini P&R, and physical IC layout (GDSII/DEF/LEF) viewer in pure Rust",
+  "description": "Terminal EDA schematic, mini P&R, and physical IC layout (GDSII/DEF/LEF) viewer in Rust (pure Rust by default; optional mimalloc on static Linux musl releases)",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/BiteFoundry/sililand.git"

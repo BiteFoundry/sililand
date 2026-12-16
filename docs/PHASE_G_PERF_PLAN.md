@@ -348,6 +348,19 @@ G0 (Cargo.toml x3, Cargo.lock)
 ### 2.10 `D3` 측정 게이트 — `mimalloc` on `musl` (`G3B` 이후, 별도 조건부 커밋)
 - `G3B` 병합 후 `x86_64-unknown-linux-musl`과 `aarch64-unknown-linux-musl`에서 **Zig `0.13.0` + `cargo-zigbuild`** 기준 동일 입력의 벽시계 시간·피크 RSS·정적 링크·스모크를 각각 측정·기록한다.
 - 두 타깃 모두 `>= 15%` 개선되고 스모크가 확인된 경우에만 소유자 승인 후 별도 opt-in feature 커밋(`Cargo.toml`, `Cargo.lock`, `src/main.rs`, `.github/workflows/release.yml:135`, `README.md:3`, `package.json:4`)으로 반영한다.
+- **실측 판정 (`cbc1fa0`, `rustc 1.99.1`, Zig `0.13.0`, `cargo-zigbuild 0.25.0`, `mimalloc 0.1.52` / `libmimalloc-sys 0.1.49` / 내장 `v3.3.2`) — PASS (소유자 승인으로 기본 `v3` opt-in 채택)**:
+  - **정적 링크·크기**: 6개 바이너리 모두 `statically linked, stripped`, `INTERP=0`, `NEEDED=0`. `x86_64` `17,533,544 B → 17,679,832 B` (`+142.9 KiB`), `aarch64` `14,740,872 B → 14,891,496 B` (`+147.1 KiB`). `Cargo.lock` 신규 추가 2개(`mimalloc`, `libmimalloc-sys`, 모두 MIT). 기본 빌드(`--features mimalloc` 미지정)는 `cc`/`psm`/`stacker` 0건 유지.
+  - **스모크·실행 범위**: `x86_64`는 WSL2 Ubuntu 네이티브(32 vCPU / 30 GiB RAM, `worker_budget=4`) + `AlmaLinux 8.10` Podman(`--network=none`), `aarch64`는 Apple Silicon 호스트의 가상화 ARM64 Linux VM(`libkrun`, `Linux 7.2.11-300.fc45.aarch64`, 4 vCPU / 13 GiB RAM, 4096 B 페이지, `worker_budget=3`, `AlmaLinux 8.10` Podman `--network=none`, 베어메탈 아님). 양쪽 모두 `--version`/`--help`/`lab --list`, `MIMALLOC_VERBOSE=1` 초기화, 출력 SVG SHA-256 100% 일치 확인.
+  - **대형(`large`, 총 415.5 MiB, 워밍업 1 + 교차 3회 중앙값) 요약 (`baseline` → `v3` 기본)**:
+    - `L1` Verilog 1M (8×125k): `x86_64` `5.789s → 0.614s` (`-89.4%`, RSS `-4.8%`), `aarch64` `3.018s → 0.905s` (`-70.0%`, RSS `-5.6%`)
+    - `L2` Liberty 64k (8×8k): `x86_64` `0.670s → 0.086s` (`-87.2%`, RSS `+84.3%`), `aarch64` `0.338s → 0.141s` (`-58.2%`, RSS `+72.1%`)
+    - `L3` SPEF.gz 500k (2T): `x86_64` `0.594s → 0.526s` (`-11.5%`), `aarch64` `0.762s → 0.643s` (`-15.7%`)
+    - `L4` VCD filter 10.4M (1T): `x86_64` `0.180s → 0.177s` (`-1.5%`), `aarch64` `0.134s → 0.133s` (`-0.9%`)
+    - `L5` SDF+SAIF 500k (1T): `x86_64` `2.604s → 1.761s` (`-32.4%`, RSS `+2.1%`), `aarch64` `3.182s → 1.911s` (`-39.9%`, RSS `+2.1%`)
+    - `L6` DEF+DRC 200k SVG (1T): `x86_64` `1.678s → 1.647s` (`-1.8%`, RSS `+20.9%`), `aarch64` `1.532s → 1.315s` (`-14.2%`, RSS `+21.0%`)
+    - `L7` DEF xsec 200k (1T): `x86_64` `0.307s → 0.181s` (`-41.0%`, RSS `+0.8%`), `aarch64` `0.266s → 0.205s` (`-22.8%`, RSS `+0.8%`)
+  - **중형(`med`, 각 5회)·`no_thp` 비교**: `v3` 기본은 `x86_64` 14/14, `aarch64` 14/14 전 케이스 회귀 없이 단축(`W1` `-89.8%`/`-80.0%`, `W2` `-88.6%`/`-85.5%`). `no_thp`(`MI_NO_THP=1`)는 소·중형 RSS를 낮추나 `aarch64` `L3`(`+5.0%`)·`L6`(`+1.8%`)·`W6`(`+4.8%`)에서 역전되고 `L2`/`L5`/`L7`이 11–22%p 느려져 기본 `v3`를 채택(저메모리 컨테이너에서는 런타임 `MIMALLOC_ALLOW_THP=0` 사용 가능).
+  - **유의사항**: `aarch64` `os.wait4` `ru_maxrss`는 부모 Python `fork()` 바닥값(`~16 MiB`)이 포함되어 `W4`/`L4`(`16.0 MiB`)에만 영향을 줌. `aarch64` 실행 중 동일 VM에 사전 활성 컨테이너 1건이 있었으며 교차 실행으로 상쇄. 비-TTY `sililand layout` 색인 기동 경로는 미포함.
 
 ---
 
