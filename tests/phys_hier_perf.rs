@@ -908,9 +908,8 @@ fn bounds_of_finds_off_screen_components_and_nets() {
     let rtl = DesignRef::Instance(ModuleId(0), InstanceId(2));
     assert_eq!(chip.bounds_of(rtl, None), None);
     let mut xprobe = CrossProbeMap::default();
-    xprobe
-        .rtl_to_phys
-        .insert(rtl, vec![PhysRef::Component(1), PhysRef::Net(4)]);
+    xprobe.insert_phys(PhysRef::Component(1), rtl);
+    xprobe.insert_phys(PhysRef::Net(4), rtl);
     assert_eq!(chip.bounds_of(rtl, Some(&xprobe)), Some(far.union(wire)));
 }
 

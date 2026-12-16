@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use gds21::{GdsBoundary, GdsElement, GdsLibrary, GdsPath, GdsPoint, GdsStruct, GdsStructRef};
-use sililand::ir::DesignRef;
+use sililand::ir::{DesignRef, InstanceId};
 use sililand::phys::{
     CrossProbeMap, DrcGeom, PdkPreset, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta,
     PhysRef, PhysShape, PhysicalLayout, build_die_map, chip_aabb_to_world, load_def, load_gds,
@@ -343,9 +343,35 @@ fn load_oas(name: &str, body: &[u8]) -> anyhow::Result<PhysicalLayout> {
     load_oasis(&path.0, None, PdkPreset::Generic)
 }
 
+/// Every copy's box, a repetition's row by row as the reader once expanded it.
+fn copy_boxes(shapes: &[PhysShape]) -> Vec<Aabb> {
+    let mut out = Vec::new();
+    for s in shapes {
+        let PhysGeom::Repeated(r) = &s.geom else {
+            out.push(s.geom.bbox());
+            continue;
+        };
+        let b = r.geom.bbox();
+        for row in 0..r.grid.rows {
+            for c in 0..r.grid.cols {
+                let (c, row) = (f64::from(c), f64::from(row));
+                let (cs, rs) = (r.grid.col_step, r.grid.row_step);
+                let (dx, dy) = (c * cs.x + row * rs.x, c * cs.y + row * rs.y);
+                out.push(Aabb::new(
+                    b.min_x + dx,
+                    b.min_y + dy,
+                    b.max_x + dx,
+                    b.max_y + dy,
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[test]
-fn oasis_grid_repetitions_share_one_expansion_budget() {
-    // 2 placements, then a 999 x 1001 grid: 999,999 alone, 1,000,001 together.
+fn oasis_grid_repetitions_load_as_one_shape_each() {
+    // 2 placements, then a 999 x 1001 grid: 1,000,001 copies, two shapes.
     let body = [
         &[
             0x14, 0x7F, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x02, 0x00, 0x01,
@@ -356,28 +382,42 @@ fn oasis_grid_repetitions_share_one_expansion_budget() {
         ],
     ]
     .concat();
-    let err = format!("{:#}", load_oas("budget.oas", &body).unwrap_err());
-    assert!(
-        err.contains("grid repetitions expand to more than 1000000 shapes"),
-        "{err}"
-    );
+    let layout = load_oas("budget.oas", &body).unwrap();
+    let shapes = &layout.cells[layout.top_cell].shapes;
+    assert_eq!(shapes.len(), 2);
+    let copies = |s: &PhysShape| match &s.geom {
+        PhysGeom::Repeated(r) => u64::from(r.grid.cols) * u64::from(r.grid.rows),
+        _ => 1,
+    };
+    assert_eq!(shapes.iter().map(copies).sum::<u64>(), 1_000_001);
+    assert_aabb(shapes[1].geom.bbox(), [0.0, 0.0, 999.0, 1001.0]);
 
-    // A u32::MAX x u32::MAX grid is counted without overflow and refused.
+    // A u32::MAX x u32::MAX grid loads; exporting it all is refused up front.
     let body = [
         0x14, 0x7F, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0xFD, 0xFF, 0xFF, 0xFF, 0x0F, 0xFD,
         0xFF, 0xFF, 0xFF, 0x0F, 0x01, 0x01,
     ];
-    let err = format!("{:#}", load_oas("huge.oas", &body).unwrap_err());
-    assert!(err.contains("grid repetitions expand"), "{err}");
+    let layout = load_oas("huge.oas", &body).unwrap();
+    let max = f64::from(u32::MAX);
+    assert_aabb(
+        layout.cells[layout.top_cell].shapes[0].geom.bbox(),
+        [0.0, 0.0, max, max],
+    );
+    let err = format!("{:#}", layout.export_scene(None).unwrap_err());
+    assert!(err.contains("shapes"), "{err}");
 
-    // Within the budget the grid still expands in place.
+    // A small grid's copies are the ones it expanded to, in the same order.
     let body = [
         0x14, 0x7F, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x02, 0x03,
     ];
     let layout = load_oas("small.oas", &body).unwrap();
-    let shapes = &layout.cells[layout.top_cell].shapes;
-    assert_eq!(shapes.len(), 6);
-    assert_aabb(shapes[5].geom.bbox(), [4.0, 3.0, 5.0, 4.0]);
+    let boxes = copy_boxes(&layout.cells[layout.top_cell].shapes);
+    let expected = [(0, 0), (2, 0), (4, 0), (0, 3), (2, 3), (4, 3)];
+    assert_eq!(boxes.len(), expected.len());
+    for (b, (x, y)) in boxes.into_iter().zip(expected) {
+        let (x, y) = (f64::from(x), f64::from(y));
+        assert_aabb(b, [x, y, x + 1.0, y + 1.0]);
+    }
 }
 
 #[test]
@@ -492,7 +532,11 @@ fn cross_probe_tables_grow_from_the_first_match() {
     let top = design.find_module("alu_top").unwrap();
 
     let map = CrossProbeMap::build(&design, top, &probe_layout("no_such_inst", "no_such_net"));
-    assert_eq!(map.rtl_to_phys.capacity(), 0);
+    assert_eq!(map.phys_len(), 0);
+    assert!(
+        map.phys_matches(DesignRef::Instance(top, InstanceId(0)))
+            .is_empty()
+    );
     assert_eq!(
         map.resolve(PhysRef::Component(0)),
         DesignRef::PhysicalCell(0)
@@ -508,5 +552,5 @@ fn cross_probe_tables_grow_from_the_first_match() {
         .id;
     let inst = DesignRef::Instance(top, u_rf);
     assert_eq!(map.resolve(PhysRef::Component(0)), inst);
-    assert_eq!(map.rtl_to_phys[&inst], [PhysRef::Component(0)]);
+    assert_eq!(map.phys_matches(inst), [PhysRef::Component(0)]);
 }

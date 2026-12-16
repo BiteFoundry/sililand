@@ -190,7 +190,7 @@ impl App {
         if self.pane_view(right) == ViewMode::Layout
             && matches!(sel, DesignRef::Port(..))
             && let Some(xprobe) = self.layout.xprobe.as_ref()
-            && let Some(&phys) = xprobe.rtl_to_phys.get(&sel).and_then(|v| v.first())
+            && let Some(&phys) = xprobe.phys_matches(sel).first()
         {
             return Some(xprobe.resolve(phys));
         }

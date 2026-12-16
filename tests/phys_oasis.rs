@@ -14,8 +14,8 @@ use gds21::{
     GdsStructRef, GdsTextElem,
 };
 use sililand::phys::{
-    PdkPreset, PdkStack, PhysGeom, PhysicalLayout, load_gds_with_stack, load_oasis,
-    load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
+    Affine2d, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout, load_gds_with_stack,
+    load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
 };
 use sililand::scene::{Aabb, LayerId, Point};
 
@@ -68,9 +68,44 @@ fn load_err(tag: &str, bytes: &[u8]) -> String {
     format!("{:#}", load(tag, bytes).unwrap_err())
 }
 
+/// The geometry of `s`, a repetition's copies row by row.
+fn copies(s: &PhysShape) -> Vec<PhysGeom> {
+    let PhysGeom::Repeated(r) = &s.geom else {
+        return vec![s.geom.clone()];
+    };
+    let (cs, rs) = (r.grid.col_step, r.grid.row_step);
+    let mut out = Vec::new();
+    for row in 0..r.grid.rows {
+        for c in 0..r.grid.cols {
+            let (c, row) = (f64::from(c), f64::from(row));
+            let at = Affine2d {
+                tx: c * cs.x + row * rs.x,
+                ty: c * cs.y + row * rs.y,
+                ..Affine2d::IDENTITY
+            };
+            out.push(match &r.geom {
+                PhysGeom::Rect(b) => PhysGeom::Rect(at.apply_aabb(*b)),
+                PhysGeom::Polygon(pts) => {
+                    PhysGeom::polygon(pts.iter().map(|&p| at.apply(p)).collect())
+                }
+                PhysGeom::Label(l) => PhysGeom::label(at.apply(l.pos), l.text.clone(), l.anchor),
+                g => panic!("OASIS repeats no {g:?}"),
+            });
+        }
+    }
+    out
+}
+
+/// The shapes of a cell with each repetition's copies, on their layers.
+fn expanded(shapes: &[PhysShape]) -> Vec<(LayerId, PhysGeom)> {
+    (shapes.iter())
+        .flat_map(|s| copies(s).into_iter().map(|g| (s.layer, g)))
+        .collect()
+}
+
 fn top_geoms(layout: &PhysicalLayout) -> Vec<PhysGeom> {
-    let top = &layout.cells[layout.top_cell];
-    top.shapes.iter().map(|s| s.geom.clone()).collect()
+    let top = &layout.cells[layout.top_cell].shapes;
+    expanded(top).into_iter().map(|(_, g)| g).collect()
 }
 
 fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> PhysGeom {
@@ -1281,10 +1316,11 @@ fn assert_same_layout(a: &PhysicalLayout, b: &PhysicalLayout) {
     for (ca, cb) in a.cells.iter().zip(&b.cells) {
         assert_eq!(ca.name, cb.name);
         assert_close(ca.local_bbox, cb.local_bbox);
-        assert_eq!(ca.shapes.len(), cb.shapes.len(), "shapes of {}", ca.name);
-        for (sa, sb) in ca.shapes.iter().zip(&cb.shapes) {
-            assert_eq!(layer_name(a, sa.layer), layer_name(b, sb.layer));
-            assert_same_geom(&sa.geom, &sb.geom);
+        let (sa, sb) = (expanded(&ca.shapes), expanded(&cb.shapes));
+        assert_eq!(sa.len(), sb.len(), "shapes of {}", ca.name);
+        for ((la, ga), (lb, gb)) in sa.iter().zip(&sb) {
+            assert_eq!(layer_name(a, *la), layer_name(b, *lb));
+            assert_same_geom(ga, gb);
         }
         assert_eq!(ca.refs.len(), cb.refs.len(), "refs of {}", ca.name);
         for (ra, rb) in ca.refs.iter().zip(&cb.refs) {
@@ -1356,14 +1392,13 @@ fn alu_top_fixture_matches_its_generator_and_the_def_floorplan() {
     assert_close(top.local_bbox, die);
 
     // The prBoundary die rectangle, and every top-level shape inside it.
-    let on = |name: &str| -> Vec<&PhysGeom> {
-        top.shapes
-            .iter()
-            .filter(|s| layer_name(&layout, s.layer) == name)
-            .map(|s| &s.geom)
+    let on = |name: &str| -> Vec<PhysGeom> {
+        (expanded(&top.shapes).into_iter())
+            .filter(|(l, _)| layer_name(&layout, *l) == name)
+            .map(|(_, g)| g)
             .collect()
     };
-    assert_eq!(on("prBoundary"), [&PhysGeom::Rect(die)]);
+    assert_eq!(on("prBoundary"), [PhysGeom::Rect(die)]);
     for s in &top.shapes {
         let b = s.bbox();
         assert!(

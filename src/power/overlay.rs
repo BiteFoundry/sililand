@@ -142,7 +142,7 @@ pub(crate) fn apply_layout_activity_overlay_clean(
             DesignRef::PhysicalCell(id) => of(PhysRef::Component(id)),
             DesignRef::PhysicalNet(id) => of(PhysRef::Net(id)),
             r => rtl.get(&r).copied().or_else(|| {
-                let refs = xprobe?.rtl_to_phys.get(&r)?;
+                let refs = xprobe?.phys_matches(r);
                 refs.iter().filter_map(|&p| phys(p)).reduce(f64::max)
             }),
         },

@@ -2,23 +2,20 @@
 //! records stream into the same lazy, hierarchical `PhysicalLayout` as GDSII, in
 //! authentic chip coordinates (`+Y` up, μm).
 
-use std::borrow::Cow;
-use std::collections::HashMap;
 use std::io::{BufRead, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::bufread::DeflateDecoder;
+use foldhash::{HashMap, HashMapExt};
 use smol_str::SmolStr;
 
 use crate::gds::{RawCell, RawRef, build_physical_layout, ribbon_polygon};
-use crate::{ArrayGrid, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout};
+use crate::{ArrayGrid, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout, RepeatedGeom};
 use sililand_core::io::{finish_gz, is_gz, open_buf_tracked};
 use sililand_scene::{Aabb, Anchor, LayerId, Point};
 
 const MAGIC: &[u8; 13] = b"%SEMI-OASIS\r\n";
-/// Most shapes and labels a file's grid repetitions may expand to, all told.
-const GRID_EXPANSION_MAX: u64 = 1_000_000;
 
 pub fn load_oasis(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
     read_oasis(path, top, PdkStack::from_preset(pdk), true)
@@ -104,30 +101,13 @@ enum Rep {
     List(Vec<(i64, i64)>),
 }
 
-/// Where a repeated element lands; `(0, 0)` alone without a repetition. A grid
-/// adds its placements to `expanded` first, which may not pass `GRID_EXPANSION_MAX`.
-fn offsets<'r>(rep: Option<&'r Rep>, expanded: &mut u64) -> Result<Cow<'r, [(i64, i64)]>> {
-    Ok(match rep {
-        None => Cow::Borrowed(&[(0, 0)]),
-        Some(Rep::List(v)) => Cow::Borrowed(v),
-        Some(&Rep::Grid {
-            cols,
-            rows,
-            col,
-            row,
-        }) => {
-            *expanded = expanded.saturating_add(u64::from(cols) * u64::from(rows));
-            if *expanded > GRID_EXPANSION_MAX {
-                bail!("grid repetitions expand to more than {GRID_EXPANSION_MAX} shapes");
-            }
-            (0..i64::from(rows))
-                .flat_map(|r| {
-                    (0..i64::from(cols))
-                        .map(move |c| (c * col.0 + r * row.0, c * col.1 + r * row.1))
-                })
-                .collect()
-        }
-    })
+/// Where a listed repetition puts its element; `(0, 0)` alone otherwise, a
+/// grid being kept whole ([`Reader::grid`]).
+fn offsets(rep: Option<&Rep>) -> &[(i64, i64)] {
+    match rep {
+        Some(Rep::List(v)) => v,
+        _ => &[(0, 0)],
+    }
 }
 
 /// The modal variables: `CELL` resets them to absolute mode, zero positions and
@@ -539,8 +519,6 @@ struct Reader<'a, R> {
     textstrings: HashMap<u64, SmolStr>,
     /// The next implicit `CELLNAME` and `TEXTSTRING` reference numbers.
     next_names: (u64, u64),
-    /// Shapes and labels grid repetitions have expanded to so far.
-    expanded: u64,
 }
 
 impl<'a, R: BufRead> Reader<'a, R> {
@@ -560,7 +538,6 @@ impl<'a, R: BufRead> Reader<'a, R> {
             cellnames: HashMap::new(),
             textstrings: HashMap::new(),
             next_names: (0, 0),
-            expanded: 0,
         }
     }
 
@@ -721,6 +698,24 @@ impl<'a, R: BufRead> Reader<'a, R> {
         Point::new(x as f64 * self.dbu, y as f64 * self.dbu)
     }
 
+    /// A grid repetition in μm, kept whole however many places it names.
+    fn grid(&self, rep: Option<&Rep>) -> Option<ArrayGrid> {
+        match *rep? {
+            Rep::Grid {
+                cols,
+                rows,
+                col,
+                row,
+            } => Some(ArrayGrid {
+                cols,
+                rows,
+                col_step: self.um(col),
+                row_step: self.um(row),
+            }),
+            Rep::List(_) => None,
+        }
+    }
+
     /// The display layer of an OASIS pair; numbers past `i16` become `L{layer}/{datatype}`.
     fn layer(&mut self, layer: u64, datatype: u64) -> LayerId {
         match (i16::try_from(layer), i16::try_from(datatype)) {
@@ -771,24 +766,14 @@ impl<'a, R: BufRead> Reader<'a, R> {
             .xy(info, 0x20, self.m.relative, &mut self.m.placement_xy)?;
         let rep = self.rep(info & 0x08 != 0)?;
         let strans = (angle, info & 1 != 0, mag);
-        let refs: Vec<RawRef> = match rep {
-            Some(Rep::Grid {
-                cols,
-                rows,
-                col,
-                row,
-            }) => vec![RawRef {
+        let refs: Vec<RawRef> = match self.grid(rep.as_ref()) {
+            Some(grid) => vec![RawRef {
                 name: SmolStr::default(),
                 origin: self.um((x, y)),
                 strans,
-                array: Some(Box::new(ArrayGrid {
-                    cols,
-                    rows,
-                    col_step: self.um(col),
-                    row_step: self.um(row),
-                })),
+                array: Some(Box::new(grid)),
             }],
-            rep => offsets(rep.as_ref(), &mut self.expanded)?
+            None => offsets(rep.as_ref())
                 .iter()
                 .map(|&(dx, dy)| RawRef {
                     name: SmolStr::default(),
@@ -831,14 +816,22 @@ impl<'a, R: BufRead> Reader<'a, R> {
             .src
             .xy(info, 0x10, self.m.relative, &mut self.m.text_xy)?;
         let rep = self.rep(info & 0x04 != 0)?;
-        let labels: Vec<PhysShape> = offsets(rep.as_ref(), &mut self.expanded)?
-            .iter()
-            .map(|&(dx, dy)| PhysShape {
-                layer,
-                ref_id: None,
-                geom: PhysGeom::label(self.um((x + dx, y + dy)), "", Anchor::Left),
-            })
-            .collect();
+        let label =
+            |(dx, dy): (i64, i64)| PhysGeom::label(self.um((x + dx, y + dy)), "", Anchor::Left);
+        let labels: Vec<PhysShape> = match self.grid(rep.as_ref()) {
+            Some(grid) => vec![PhysGeom::Repeated(Box::new(RepeatedGeom::new(
+                label((0, 0)),
+                grid,
+            )))],
+            None => offsets(rep.as_ref()).iter().map(|&d| label(d)).collect(),
+        }
+        .into_iter()
+        .map(|geom| PhysShape {
+            layer,
+            ref_id: None,
+            geom,
+        })
+        .collect();
         let cell = self.cell()?;
         cell.raw.elems += 1;
         for shape in labels {
@@ -956,7 +949,8 @@ impl<'a, R: BufRead> Reader<'a, R> {
             .src
             .xy(info, 0x10, self.m.relative, &mut self.m.geom_xy)?;
         let rep = self.rep(info & 0x04 != 0)?;
-        let offsets = offsets(rep.as_ref(), &mut self.expanded)?;
+        let grid = self.grid(rep.as_ref());
+        let offsets = offsets(rep.as_ref());
         let dbu = self.dbu;
         let cell = self.cell()?;
         cell.raw.elems += 1;
@@ -989,7 +983,10 @@ impl<'a, R: BufRead> Reader<'a, R> {
             cell.raw.shapes.extend(geom.map(|geom| PhysShape {
                 layer,
                 ref_id: None,
-                geom,
+                geom: match grid {
+                    Some(grid) => PhysGeom::Repeated(Box::new(RepeatedGeom::new(geom, grid))),
+                    None => geom,
+                },
             }));
         }
         Ok(())
@@ -1073,7 +1070,12 @@ impl<'a, R: BufRead> Reader<'a, R> {
                     r.name = name(n, &self.cellnames, "CELLNAME")?;
                 }
                 for (i, n) in &c.texts {
-                    if let PhysGeom::Label(l) = &mut raw.shapes[*i].geom {
+                    // A repeated label names all its copies at once.
+                    let geom = match &mut raw.shapes[*i].geom {
+                        PhysGeom::Repeated(r) => &mut r.geom,
+                        g => g,
+                    };
+                    if let PhysGeom::Label(l) = geom {
                         l.text = name(n, &self.textstrings, "TEXTSTRING")?;
                     }
                 }

@@ -4,10 +4,10 @@
 
 use smol_str::SmolStr;
 
-use crate::hier::{array_range, invert};
+use crate::hier::{array_range, grid_range, invert, row_cols};
 use crate::{
-    Affine2d, CellRef, CrossProbeMap, DrcReport, PhysGeom, PhysRef, PhysShape, PhysicalLayout,
-    world_to_chip,
+    Affine2d, ArrayGrid, CellRef, CrossProbeMap, DrcReport, ORIGIN, PhysGeom, PhysRef, PhysShape,
+    PhysicalLayout, RepeatedGeom, world_to_chip,
 };
 use sililand_core::ir::DesignRef;
 use sililand_scene::{Aabb, Layer, LayerId, Point, Rgba};
@@ -259,8 +259,7 @@ struct Slicer<'a> {
     /// Position in the stack by `LayerId::index()`; `None` skips the layer.
     slot: Vec<Option<usize>>,
     max_depth: Option<usize>,
-    /// `(slot, owner, t0, t1)`.
-    hits: Vec<(usize, Option<PhysRef>, f64, f64)>,
+    hits: Vec<Hit>,
 }
 
 impl Slicer<'_> {
@@ -361,33 +360,142 @@ impl Slicer<'_> {
             return;
         };
         let owner = s.ref_id.or(comp.map(PhysRef::Component));
-        let hits = &mut self.hits;
-        let mut push = |t0: f64, t1: f64| {
+        if let PhysGeom::Repeated(r) = &s.geom {
+            return self.repeated(slot, owner, r, la, lb, xform);
+        }
+        let (a, b, via_t, hits) = (self.a, self.b, self.via_t, &mut self.hits);
+        piece(&s.geom, (a, b, via_t), la, lb, xform, &mut |t0, t1| {
             let (t0, t1) = (t0.max(0.0), t1.min(1.0));
             if t0 <= t1 {
                 hits.push((slot, owner, t0, t1));
             }
-        };
-        match &s.geom {
-            PhysGeom::Rect(r) => {
-                if let Some((t0, t1)) = clip_rect(la, lb, *r) {
-                    push(t0, t1);
-                }
-            }
-            PhysGeom::Polygon(pts) => polygon_spans(la, lb, pts, &mut push),
-            PhysGeom::Via(p) => {
-                // Distance to the finite line in top-level micrometres.
-                let (a, b, p) = (self.a, self.b, xform.apply(*p));
-                let (dx, dy) = (b.x - a.x, b.y - a.y);
-                let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy);
-                let tc = t.clamp(0.0, 1.0);
-                let (nx, ny) = (a.x + tc * dx, a.y + tc * dy);
-                if (p.x - nx).hypot(p.y - ny) <= VIA_HALF_UM {
-                    push(t - self.via_t, t + self.via_t);
-                }
-            }
-            PhysGeom::Label(_) => {}
+        });
+    }
+
+    /// The pieces of repetition `r`: copies lying on one another once, and
+    /// a run of copies along the line as one translated range. Other copies
+    /// are found row by row, in the columns the line reaches within the row.
+    /// Overlapping pieces join as they come, as they would once sorted.
+    fn repeated(
+        &mut self,
+        slot: usize,
+        owner: Option<PhysRef>,
+        r: &RepeatedGeom,
+        la: Point,
+        lb: Point,
+        xform: Affine2d,
+    ) {
+        let g = &r.geom;
+        if matches!(g, PhysGeom::Label(_)) {
+            return;
         }
+        let mut grid = r.grid;
+        for (step, n) in [
+            (grid.col_step, &mut grid.cols),
+            (grid.row_step, &mut grid.rows),
+        ] {
+            if step == ORIGIN {
+                *n = 1;
+            }
+        }
+        let d = Point::new(lb.x - la.x, lb.y - la.y);
+        let along = |p: Point| p != ORIGIN && p.x * d.y == p.y * d.x;
+        if along(grid.row_step) && !along(grid.col_step) {
+            grid = ArrayGrid {
+                cols: grid.rows,
+                rows: grid.cols,
+                col_step: grid.row_step,
+                row_step: grid.col_step,
+            };
+        }
+        // A via reaches `VIA_HALF_UM` of the top frame, at most this far here.
+        let mut b0 = g.bbox();
+        if matches!(g, PhysGeom::Via(_)) {
+            let reach =
+                invert(xform).map_or(0.0, |i| (i.a.abs() + i.b.abs()).max(i.c.abs() + i.d.abs()));
+            b0 = grow(b0, VIA_HALF_UM * reach);
+        }
+        let line = Aabb::from_point(la).union(Aabb::from_point(lb));
+        let Some((rows, cols)) = grid_range(&grid, b0, line) else {
+            return;
+        };
+        let line_t = (self.a, self.b, self.via_t);
+        let mut join = Join::default();
+        let mut sink =
+            |t0: f64, t1: f64| join.add(t0.max(0.0), t1.min(1.0), &mut self.hits, (slot, owner));
+        let run = along(grid.col_step) && !matches!(g, PhysGeom::Via(_));
+        let len2 = d.x * d.x + d.y * d.y;
+        for row in rows {
+            let base = grid.offset(0, row);
+            let first = Aabb::new(
+                b0.min_x + base.x,
+                b0.min_y + base.y,
+                b0.max_x + base.x,
+                b0.max_y + base.y,
+            );
+            let last = grid.offset(grid.cols - 1, row);
+            let last = Aabb::new(
+                b0.min_x + last.x,
+                b0.min_y + last.y,
+                b0.max_x + last.x,
+                b0.max_y + last.y,
+            );
+            // The part of the line within the row's reach.
+            let Some((ta, tb)) = clip_rect(la, lb, first.union(last)) else {
+                continue;
+            };
+            let at = |t: f64| Point::new(la.x + t * d.x, la.y + t * d.y);
+            let reach = Aabb::from_point(at(ta)).union(Aabb::from_point(at(tb)));
+            let Some(cols) = row_cols(&grid, b0, reach, row, cols.clone()) else {
+                continue;
+            };
+            if run {
+                // Each column moves the pieces by `dt` along the line.
+                let (c0, n) = (*cols.start(), f64::from(cols.end() - cols.start()));
+                let dt = (grid.col_step.x * d.x + grid.col_step.y * d.y) / len2;
+                let o = grid.offset(c0, row);
+                let (pa, pb) = (
+                    Point::new(la.x - o.x, la.y - o.y),
+                    Point::new(lb.x - o.x, lb.y - o.y),
+                );
+                let mut spans = Vec::new();
+                piece_unclipped(g, pa, pb, &mut |t0, t1| spans.push((t0, t1)));
+                for (t0, t1) in spans {
+                    // Copies `k` whose piece meets `[0, 1]`.
+                    let (lo, hi) = if dt > 0.0 {
+                        ((-t1) / dt, (1.0 - t0) / dt)
+                    } else {
+                        ((1.0 - t0) / dt, (-t1) / dt)
+                    };
+                    let (lo, hi) = (lo.ceil().max(0.0), hi.floor().min(n));
+                    if lo > hi {
+                        continue;
+                    }
+                    if t1 - t0 + JOIN_EPS >= dt.abs() {
+                        let ends = [t0 + lo * dt, t1 + lo * dt, t0 + hi * dt, t1 + hi * dt];
+                        let min = ends.iter().copied().fold(f64::INFINITY, f64::min);
+                        let max = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        sink(min, max);
+                    } else {
+                        let mut k = lo;
+                        while k <= hi {
+                            sink(t0 + k * dt, t1 + k * dt);
+                            k += 1.0;
+                        }
+                    }
+                }
+                continue;
+            }
+            for c in cols {
+                let o = grid.offset(c, row);
+                let (pa, pb) = (
+                    Point::new(la.x - o.x, la.y - o.y),
+                    Point::new(lb.x - o.x, lb.y - o.y),
+                );
+                piece(g, line_t, pa, pb, xform.offset_by(o), &mut sink);
+            }
+        }
+        join.flush(&mut self.hits, (slot, owner));
     }
 
     fn at(&self, t: f64) -> Point {
@@ -398,6 +506,83 @@ impl Slicer<'_> {
     }
 }
 
+/// Overlapping pieces of one owner on one layer, joined as they come.
+#[derive(Default)]
+struct Join(Option<(f64, f64)>);
+
+impl Join {
+    fn add(&mut self, t0: f64, t1: f64, hits: &mut Vec<Hit>, key: (usize, Option<PhysRef>)) {
+        if t0 > t1 {
+            return;
+        }
+        match &mut self.0 {
+            Some((a, b)) if t0 <= *b + JOIN_EPS && t1 + JOIN_EPS >= *a => {
+                (*a, *b) = (a.min(t0), b.max(t1));
+            }
+            pending => {
+                if let Some((a, b)) = pending.replace((t0, t1)) {
+                    hits.push((key.0, key.1, a, b));
+                }
+            }
+        }
+    }
+
+    fn flush(self, hits: &mut Vec<Hit>, key: (usize, Option<PhysRef>)) {
+        if let Some((a, b)) = self.0 {
+            hits.push((key.0, key.1, a, b));
+        }
+    }
+}
+
+/// `(slot, owner, t0, t1)`.
+type Hit = (usize, Option<PhysRef>, f64, f64);
+
+/// The pieces of `g` placed by `xform`, the line running from `la` to `lb`
+/// in its frame and from `line.0` to `line.1` in the top's, a via's half
+/// side being `line.2` of it: given to `push` unclipped.
+fn piece(
+    g: &PhysGeom,
+    line: (Point, Point, f64),
+    la: Point,
+    lb: Point,
+    xform: Affine2d,
+    push: &mut impl FnMut(f64, f64),
+) {
+    match g {
+        PhysGeom::Rect(r) => {
+            if let Some((t0, t1)) = clip_rect(la, lb, *r) {
+                push(t0, t1);
+            }
+        }
+        PhysGeom::Via(p) => {
+            // Distance to the finite line in top-level micrometres.
+            let (a, b, p) = (line.0, line.1, xform.apply(*p));
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy);
+            let tc = t.clamp(0.0, 1.0);
+            let (nx, ny) = (a.x + tc * dx, a.y + tc * dy);
+            if (p.x - nx).hypot(p.y - ny) <= VIA_HALF_UM {
+                push(t - line.2, t + line.2);
+            }
+        }
+        g => piece_unclipped(g, la, lb, push),
+    }
+}
+
+/// The pieces of a rectangle or polygon on the whole line through `la` and
+/// `lb`, not only between them.
+fn piece_unclipped(g: &PhysGeom, la: Point, lb: Point, push: &mut impl FnMut(f64, f64)) {
+    match g {
+        PhysGeom::Rect(r) => {
+            if let Some(t) = clip_line(la, lb, *r, f64::NEG_INFINITY, f64::INFINITY) {
+                push(t.0, t.1);
+            }
+        }
+        PhysGeom::Polygon(pts) => polygon_spans(la, lb, pts, push),
+        _ => {}
+    }
+}
+
 fn grow(b: Aabb, by: f64) -> Aabb {
     Aabb::new(b.min_x - by, b.min_y - by, b.max_x + by, b.max_y + by)
 }
@@ -405,8 +590,12 @@ fn grow(b: Aabb, by: f64) -> Aabb {
 /// Liang-Barsky: the `t` range of `a + t (b - a)`, `t ∈ [0, 1]`, inside
 /// `r`, its edges included.
 fn clip_rect(a: Point, b: Point, r: Aabb) -> Option<(f64, f64)> {
+    clip_line(a, b, r, 0.0, 1.0)
+}
+
+/// Liang-Barsky within `t ∈ [t0, t1]`.
+fn clip_line(a: Point, b: Point, r: Aabb, mut t0: f64, mut t1: f64) -> Option<(f64, f64)> {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
     for (p, q) in [
         (-dx, a.x - r.min_x),
         (dx, r.max_x - a.x),

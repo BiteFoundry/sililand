@@ -380,7 +380,7 @@ fn cross_probe_maps_alu_hier_instances_and_nets_on_both_paths() {
         for name in ["u_dec", "u_rf", "u_alu"] {
             let rtl = DesignRef::Instance(top, inst(name));
             assert_eq!(map.resolve(PhysRef::Component(comp(name))), rtl);
-            assert_eq!(map.rtl_to_phys[&rtl], [PhysRef::Component(comp(name))]);
+            assert_eq!(map.phys_matches(rtl), [PhysRef::Component(comp(name))]);
         }
         // assign_0 stands for an assign, not an instance.
         let assign = comp("assign_0");

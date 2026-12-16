@@ -52,6 +52,33 @@ pub enum PhysGeom {
     Polygon(Box<[Point]>),
     Via(Point),
     Label(Box<PhysLabel>),
+    /// One element at every offset of an OASIS repetition grid, stored once.
+    Repeated(Box<RepeatedGeom>),
+}
+
+/// `geom` copied to each offset of `grid`; the copy at `(0, 0)` is `geom` itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepeatedGeom {
+    pub geom: PhysGeom,
+    pub grid: ArrayGrid,
+    /// Bounds of every copy.
+    pub bbox: Aabb,
+}
+
+impl RepeatedGeom {
+    /// `geom` over `grid`, bounded by its four corner copies.
+    pub fn new(geom: PhysGeom, grid: ArrayGrid) -> Self {
+        let b = geom.bbox();
+        let (c, r) = (grid.cols.max(1) - 1, grid.rows.max(1) - 1);
+        let bbox = [(0, 0), (c, 0), (0, r), (c, r)]
+            .map(|(c, r)| {
+                let o = grid.offset(c, r);
+                Aabb::new(b.min_x + o.x, b.min_y + o.y, b.max_x + o.x, b.max_y + o.y)
+            })
+            .into_iter()
+            .fold(b, Aabb::union);
+        Self { geom, grid, bbox }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +132,15 @@ impl PhysGeom {
             }
             PhysGeom::Via(p) => Aabb::from_point(*p),
             PhysGeom::Label(l) => Aabb::from_point(l.pos),
+            PhysGeom::Repeated(r) => r.bbox,
+        }
+    }
+
+    /// The geometry drawn at each place: a repeated element, else itself.
+    pub(crate) fn element(&self) -> &PhysGeom {
+        match self {
+            PhysGeom::Repeated(r) => r.geom.element(),
+            g => g,
         }
     }
 }
@@ -147,6 +183,17 @@ pub struct ArrayGrid {
     pub row_step: Point,
 }
 
+impl ArrayGrid {
+    /// Offset of instance `(col, row)`.
+    pub(crate) fn offset(&self, col: u32, row: u32) -> Point {
+        let (c, r) = (f64::from(col), f64::from(row));
+        Point::new(
+            c * self.col_step.x + r * self.row_step.x,
+            c * self.col_step.y + r * self.row_step.y,
+        )
+    }
+}
+
 impl CellRef {
     pub fn is_array(&self) -> bool {
         self.array.is_some()
@@ -169,7 +216,7 @@ impl CellRef {
     }
 }
 
-const ORIGIN: Point = Point::new(0.0, 0.0);
+pub(crate) const ORIGIN: Point = Point::new(0.0, 0.0);
 /// Most items a BVH leaf holds; smaller sets are scanned in order.
 const LEAF_MAX: usize = 16;
 /// Cells with more references than this find them through `ref_tree`.
@@ -266,7 +313,7 @@ pub(crate) enum ShapeKind {
 
 impl ShapeKind {
     fn of(geom: &PhysGeom) -> Self {
-        match geom {
+        match geom.element() {
             PhysGeom::Via(_) => ShapeKind::Via,
             PhysGeom::Label(_) => ShapeKind::Label,
             _ => ShapeKind::Sized,
@@ -297,6 +344,12 @@ impl ShapeIndex {
         }
         // The f64 boxes give the split centres, extents and ties; nodes keep `Aabb32`.
         let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
+        // A repetition splits and meets views by its whole box, but is seen
+        // at the size of one element.
+        let extent = |i: u32| match &shapes[i as usize].geom {
+            PhysGeom::Repeated(r) => side(r.geom.bbox()),
+            _ => side(boxes[i as usize]),
+        };
         let mut slots: HashMap<(LayerId, ShapeKind), u32> = HashMap::new();
         let mut keys: Vec<(LayerId, ShapeKind)> = Vec::new();
         let mut ends: Vec<usize> = Vec::new();
@@ -332,7 +385,7 @@ impl ShapeIndex {
             .into_iter()
             .zip(ends)
             .map(|((layer, kind), hi)| {
-                let root = tree.node(lo, hi, &boxes);
+                let root = tree.node(lo, hi, &boxes, &extent);
                 lo = hi;
                 (layer, kind, root)
             })
@@ -390,6 +443,11 @@ impl Aabb32 {
     }
 }
 
+/// The longer side of `b`.
+fn side(b: Aabb) -> f64 {
+    b.width().max(b.height())
+}
+
 /// The largest `f32` not above `x`.
 fn floor_f32(x: f64) -> f32 {
     let f = x as f32;
@@ -411,19 +469,18 @@ impl FlatBvh {
     pub(crate) fn add_tree(&mut self, items: impl IntoIterator<Item = u32>, boxes: &[Aabb]) -> u32 {
         let lo = self.indices.len();
         self.indices.extend(items);
-        self.node(lo, self.indices.len(), boxes)
+        self.node(lo, self.indices.len(), boxes, &|i| side(boxes[i as usize]))
     }
 
     /// Splits at the median centre along the longer side; equal centres keep
     /// their original order, and so does each leaf.
-    fn node(&mut self, lo: usize, hi: usize, boxes: &[Aabb]) -> u32 {
+    fn node(&mut self, lo: usize, hi: usize, boxes: &[Aabb], extent: &impl Fn(u32) -> f64) -> u32 {
         let items = &mut self.indices[lo..hi];
         let mut bbox = boxes[items[0] as usize];
         let mut max_extent = 0.0_f64;
         for &i in items.iter() {
-            let b = boxes[i as usize];
-            bbox = bbox.union(b);
-            max_extent = max_extent.max(b.width().max(b.height()));
+            bbox = bbox.union(boxes[i as usize]);
+            max_extent = max_extent.max(extent(i));
         }
         let at = self.nodes.len();
         self.nodes.push(BvhNode {
@@ -447,8 +504,8 @@ impl FlatBvh {
         };
         let mid = items.len() / 2;
         items.select_nth_unstable_by(mid, |a, b| centre(a).total_cmp(&centre(b)).then(a.cmp(b)));
-        self.node(lo, lo + mid, boxes);
-        let second = self.node(lo + mid, hi, boxes);
+        self.node(lo, lo + mid, boxes, extent);
+        let second = self.node(lo + mid, hi, boxes, extent);
         self.nodes[at].start = second;
         self.nodes[at].count = 0;
         at as u32
@@ -655,6 +712,15 @@ impl Affine2d {
             d: parent.c * self.b + parent.d * self.d,
             tx: parent.a * self.tx + parent.b * self.ty + parent.tx,
             ty: parent.c * self.tx + parent.d * self.ty + parent.ty,
+        }
+    }
+
+    /// A translation by `o` in the local frame, then this transform.
+    pub(crate) fn offset_by(self, o: Point) -> Self {
+        Self {
+            tx: self.a * o.x + self.b * o.y + self.tx,
+            ty: self.c * o.x + self.d * o.y + self.ty,
+            ..self
         }
     }
 

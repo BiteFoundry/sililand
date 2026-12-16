@@ -9,12 +9,12 @@
 
 use std::ops::{Range, RangeInclusive};
 
-use crate::hier::{array_range, invert};
+use crate::hier::{array_range, grid_blocks, invert, lattice_range};
 use crate::{
-    Affine2d, CellRef, PhysGeom, PhysShape, PhysicalLayout, chip_aabb_to_world, chip_to_world,
-    world_aabb_to_chip,
+    Affine2d, ArrayGrid, CellRef, PhysGeom, PhysicalLayout, RepeatedGeom, chip_aabb_to_world,
+    chip_to_world, world_aabb_to_chip,
 };
-use sililand_scene::{Aabb, Point};
+use sililand_scene::{Aabb, LayerId, Point};
 
 pub use sililand_scene::die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile};
 
@@ -198,8 +198,13 @@ impl Builder<'_> {
         let cell = &layout.cells[idx];
         let mut total = CellOpticalSummary::default();
         for s in &cell.shapes {
-            if let Some((_, a, m)) = self.footprint(s, Affine2d::IDENTITY) {
-                total.add(m, a);
+            // A repetition deposits once per copy.
+            let (g, n) = match &s.geom {
+                PhysGeom::Repeated(r) => (&r.geom, f64::from(r.grid.cols) * f64::from(r.grid.rows)),
+                g => (g, 1.0),
+            };
+            if let Some((_, a, m)) = self.footprint(s.layer, g, Affine2d::IDENTITY) {
+                total.add(m, a * n);
             }
         }
         for r in &cell.refs {
@@ -218,16 +223,17 @@ impl Builder<'_> {
         Some(s)
     }
 
-    /// `s` placed by `xform`: its footprint, area (μm²) and material per unit area;
-    /// `None` for labels and weightless layers.
+    /// `g` on `layer` placed by `xform`: its footprint, area (μm²) and material
+    /// per unit area; `None` for labels, repetitions and weightless layers.
     fn footprint(
         &self,
-        s: &PhysShape,
+        layer: LayerId,
+        g: &PhysGeom,
         xform: Affine2d,
     ) -> Option<(Footprint, f64, CellOpticalSummary)> {
-        let &(weight, height) = self.layers.get(s.layer.index()).filter(|l| l.0 > 0.0)?;
+        let &(weight, height) = self.layers.get(layer.index()).filter(|l| l.0 > 0.0)?;
         let world = |p: Point| chip_to_world(xform.apply(p));
-        let (fp, a, aniso) = match &s.geom {
+        let (fp, a, aniso) = match g {
             PhysGeom::Rect(b) => {
                 let b = chip_aabb_to_world(xform.apply_aabb(*b));
                 (Footprint::Box(b), area(b), lean(b.width(), b.height()))
@@ -251,11 +257,11 @@ impl Builder<'_> {
                 let b = Aabb::from_point(world(*p)).expand(VIA_SIDE * 0.5);
                 (Footprint::Box(b), VIA_SIDE * VIA_SIDE, 0.0)
             }
-            PhysGeom::Label(_) => return None,
+            PhysGeom::Label(_) | PhysGeom::Repeated(_) => return None,
         };
         let size = match &fp {
             Footprint::Box(b) => *b,
-            Footprint::Polygon(_) => chip_aabb_to_world(xform.apply_aabb(s.bbox())),
+            Footprint::Polygon(_) => chip_aabb_to_world(xform.apply_aabb(g.bbox())),
         };
         // A feature under half a tile on either axis diffracts like a grating line.
         let fine = size.width() < self.tile.0 * 0.5 || size.height() < self.tile.1 * 0.5;
@@ -273,19 +279,70 @@ impl Builder<'_> {
         let layout = self.layout;
         let cell = &layout.cells[idx];
         for s in &cell.shapes {
-            match self.footprint(s, xform) {
-                Some((Footprint::Box(b), _, m)) => {
-                    self.splat(self.to_tiles(b), m, 1.0, |_, _| true)
-                }
-                Some((Footprint::Polygon(pts), a, m)) => {
-                    self.splat_polygon(&pts, a / (self.tile.0 * self.tile.1), m);
-                }
-                None => {}
+            match &s.geom {
+                PhysGeom::Repeated(r) => self.place_repeated(s.layer, r, xform),
+                g => self.deposit(s.layer, g, xform),
             }
         }
         for r in &cell.refs {
             self.place_ref(r, xform);
         }
+    }
+
+    /// Splats `g` on `layer` placed by `xform`, a box or a polygon.
+    fn deposit(&mut self, layer: LayerId, g: &PhysGeom, xform: Affine2d) {
+        match self.footprint(layer, g, xform) {
+            Some((Footprint::Box(b), _, m)) => self.splat(self.to_tiles(b), m, 1.0, |_, _| true),
+            Some((Footprint::Polygon(pts), a, m)) => {
+                self.splat_polygon(&pts, a / (self.tile.0 * self.tile.1), m);
+            }
+            None => {}
+        }
+    }
+
+    /// Repetition `r` on `layer` placed by `xform`: copies more than
+    /// [`SPLAT_TILES`] apart deposit one by one where they meet the die, a
+    /// denser lattice spreads over the tiles it reaches like an array.
+    fn place_repeated(&mut self, layer: LayerId, r: &RepeatedGeom, xform: Affine2d) {
+        let Some((_, a, m)) = self.footprint(layer, &r.geom, xform) else {
+            return;
+        };
+        let Some(inv) = invert(xform) else {
+            return;
+        };
+        let grid = &r.grid;
+        // A step placed by `xform`, in tiles.
+        let tiles = |p: Point| {
+            let x = xform.a * p.x + xform.b * p.y;
+            let y = xform.c * p.x + xform.d * p.y;
+            Point::new(x / self.tile.0, y / self.tile.1)
+        };
+        let (cs, rs) = (tiles(grid.col_step), tiles(grid.row_step));
+        let apart = |p: Point, n: u32| n < 2 || p.x.hypot(p.y) > SPLAT_TILES;
+        // A thin lattice of long steps still packs its copies closely.
+        let det = (cs.x * rs.y - cs.y * rs.x).abs();
+        let flat = grid.cols < 2 || grid.rows < 2;
+        if apart(cs, grid.cols) && apart(rs, grid.rows) && (flat || det > SPLAT_TILES * SPLAT_TILES)
+        {
+            let (o, (tw, th)) = (self.origin, self.tile);
+            let die = Aabb::new(
+                o.x,
+                o.y,
+                o.x + tw * self.width as f64,
+                o.y + th * self.height as f64,
+            );
+            let die = inv.apply_aabb(world_aabb_to_chip(die));
+            grid_blocks(grid, r.geom.bbox(), Some(die), |(rows, cols)| {
+                for row in rows {
+                    for c in cols.clone() {
+                        self.deposit(layer, &r.geom, xform.offset_by(grid.offset(c, row)));
+                    }
+                }
+            });
+            return;
+        }
+        let local = a / (xform.a * xform.d - xform.b * xform.c).abs();
+        self.splat_grid(r.geom.bbox(), r.bbox, grid, xform, local, m);
     }
 
     /// Reference `r` of a cell placed by `parent`: expanded while an instance spans
@@ -362,25 +419,42 @@ impl Builder<'_> {
         parent: Affine2d,
         m: CellOpticalSummary,
     ) {
-        let Some(inv) = invert(parent) else {
+        let Some(grid) = r.array.as_deref() else {
             return;
         };
         let child = &self.layout.cells[r.cell_idx];
         let b0 = base.apply_aabb(child.local_bbox);
-        let (cs, rs) = (r.col_step(), r.row_step());
-        let count = (u64::from(r.cols()) * u64::from(r.rows())) as f64;
-        let det = (cs.x * rs.y - cs.y * rs.x).abs();
-        let lattice_cell = if det > 0.0 {
-            det
-        } else {
-            area(r.parent_bbox) / count
+        let a = area(child.local_bbox) * r.mag * r.mag;
+        self.splat_grid(b0, r.parent_bbox, grid, parent, a, m);
+    }
+
+    /// Spreads a lattice placed by `xform` over the tiles a copy reaches,
+    /// each the share of a lattice cell a copy fills: copy `(0, 0)` bounded
+    /// by `elem` and all by `whole`, each holding `a` μm² in that frame.
+    /// Steps without area spread over `whole` instead of a lattice cell.
+    fn splat_grid(
+        &mut self,
+        elem: Aabb,
+        whole: Aabb,
+        grid: &ArrayGrid,
+        xform: Affine2d,
+        a: f64,
+        m: CellOpticalSummary,
+    ) {
+        let Some(inv) = invert(xform) else {
+            return;
         };
-        let fill = (area(child.local_bbox) * r.mag * r.mag / lattice_cell).min(1.0);
-        let region = self.to_tiles(chip_aabb_to_world(parent.apply_aabb(r.parent_bbox)));
+        let (cs, rs) = (grid.col_step, grid.row_step);
+        let count = (u64::from(grid.cols) * u64::from(grid.rows)) as f64;
+        let det = (cs.x * rs.y - cs.y * rs.x).abs();
+        let lattice_cell = if det > 0.0 { det } else { area(whole) / count };
+        let fill = (a / lattice_cell).min(1.0);
+        let region = self.to_tiles(chip_aabb_to_world(xform.apply_aabb(whole)));
         let (origin, (tw, th)) = (self.origin, self.tile);
         self.splat(region, m, fill, |c, row| {
             let (x, y) = (origin.x + c as f64 * tw, origin.y + row as f64 * th);
-            lattice_reach(r, b0, inv, Aabb::new(x, y, x + tw, y + th)).is_some()
+            let tile = world_aabb_to_chip(Aabb::new(x, y, x + tw, y + th));
+            lattice_range(grid, elem, inv.apply_aabb(tile)).is_some()
         });
     }
 

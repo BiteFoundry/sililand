@@ -86,6 +86,8 @@ fn place(g: &PhysGeom, xf: Affine2d) -> PhysGeom {
         PhysGeom::Polygon(pts) => PhysGeom::polygon(pts.iter().map(|&p| xf.apply(p)).collect()),
         PhysGeom::Via(p) => PhysGeom::Via(xf.apply(*p)),
         PhysGeom::Label(l) => PhysGeom::label(xf.apply(l.pos), l.text.clone(), l.anchor),
+        // DEF repeats nothing.
+        PhysGeom::Repeated(r) => place(&r.geom, xf),
     }
 }
 
@@ -513,11 +515,11 @@ fn cross_probe_maps_alu_top_both_ways() {
 
     for name in ["u_dec", "u_rf", "u_alu"] {
         assert_eq!(map.resolve(comp(name)), inst(name));
-        assert_eq!(map.rtl_to_phys[&inst(name)], [comp(name)]);
+        assert_eq!(map.phys_matches(inst(name)), [comp(name)]);
     }
     assert_eq!(map.resolve(pnet("alu_result[0]")), rnet("alu_result"));
     assert_eq!(
-        map.rtl_to_phys[&rnet("alu_result")],
+        map.phys_matches(rnet("alu_result")),
         [pnet("alu_result[0]")]
     );
     for name in [
@@ -532,11 +534,11 @@ fn cross_probe_maps_alu_top_both_ways() {
         "result_out",
     ] {
         assert_eq!(map.resolve(pnet(name)), rnet(name), "{name}");
-        assert_eq!(map.rtl_to_phys[&rnet(name)], [pnet(name)], "{name}");
+        assert_eq!(map.phys_matches(rnet(name)), [pnet(name)], "{name}");
     }
     // Selecting a port pin in the schematic finds its routed net.
     let port = DesignRef::Port(top_id, top.find_port("zero_flag").unwrap());
-    assert_eq!(map.rtl_to_phys[&port], [pnet("zero_flag")]);
+    assert_eq!(map.phys_matches(port), [pnet("zero_flag")]);
     // Power straps have no RTL counterpart.
     for name in ["VDD", "VSS"] {
         let id = net(&layout, name).id;
@@ -561,9 +563,9 @@ fn cross_probe_map_insert_overwrites_and_resolves_sparse_ids() {
     assert_eq!(map.phys_len(), 2);
     assert_eq!(map.resolve(PhysRef::Component(5)), b);
     assert_eq!(map.resolve(PhysRef::Net(9)), b);
-    assert!(!map.rtl_to_phys.contains_key(&a));
+    assert!(map.phys_matches(a).is_empty());
     assert_eq!(
-        map.rtl_to_phys[&b],
+        map.phys_matches(b),
         [PhysRef::Net(9), PhysRef::Component(5)]
     );
     // Ids before, between and past the matched ones resolve to themselves.
@@ -616,7 +618,7 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
     // Unique hierarchical suffix and escaped exact name.
     assert_eq!(map.resolve(PhysRef::Component(0)), inst("u_dec"));
     assert_eq!(map.resolve(PhysRef::Component(1)), inst("u_rf"));
-    assert_eq!(map.rtl_to_phys[&inst("u_rf")], [PhysRef::Component(1)]);
+    assert_eq!(map.phys_matches(inst("u_rf")), [PhysRef::Component(1)]);
     // Two components claim u_alu by suffix: neither is guessed.
     assert_eq!(
         map.resolve(PhysRef::Component(2)),
@@ -626,7 +628,7 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
         map.resolve(PhysRef::Component(blk_b)),
         DesignRef::PhysicalCell(blk_b)
     );
-    assert!(!map.rtl_to_phys.contains_key(&inst("u_alu")));
+    assert!(map.phys_matches(inst("u_alu")).is_empty());
     // An escaped divider is part of the name, not a hierarchy boundary.
     let escaped = add_comp(&mut layout, "u_dec\\/x");
     let map = CrossProbeMap::build(&design, top_id, &layout);
@@ -646,7 +648,7 @@ fn cross_probe_matches_suffixes_and_bus_bits_only_when_unambiguous() {
     let bit1 = net(&layout, "alu_result\\[1\\]").id;
     assert_eq!(map.resolve(PhysRef::Net(bit1)), bus);
     assert_eq!(
-        map.rtl_to_phys[&bus],
+        map.phys_matches(bus),
         [PhysRef::Net(bit0), PhysRef::Net(bit1)]
     );
     let ghost = net(&layout, "ghost[0]").id;
@@ -681,7 +683,7 @@ fn cross_probe_maps_cells_under_an_instance_to_its_first_segment() {
         assert_eq!(map.resolve(PhysRef::Component(id)), inst("u_alu"));
     }
     assert_eq!(
-        map.rtl_to_phys[&inst("u_alu")],
+        map.phys_matches(inst("u_alu")),
         [PhysRef::Component(2), PhysRef::Component(cell)]
     );
     let bbox = |id: u32| layout.component(id).unwrap().bbox;
@@ -803,7 +805,7 @@ fn cross_probe_follows_hierarchical_nets_into_their_module() {
     let map = CrossProbeMap::build(&alu, alu.find_module("alu_top").unwrap(), &layout);
     let core = alu.find_module("alu_core").unwrap();
     let port = DesignRef::Port(core, alu.module(core).find_port("y").unwrap());
-    assert_eq!(map.rtl_to_phys[&port], [PhysRef::Net(0)]);
+    assert_eq!(map.phys_matches(port), [PhysRef::Net(0)]);
 
     let rv = parse_verilog(&ParseOptions {
         paths: vec![fixture("verilog/04_rv32i_mini")],
@@ -917,25 +919,25 @@ fn cross_probe_overwrite_moves_net_and_port_entries_together() {
 
     // The same pair again changes nothing.
     map.insert_phys(pnet("zero_flag"), rnet("zero_flag"));
-    assert_eq!(map.rtl_to_phys[&rnet("zero_flag")], [pnet("zero_flag")]);
-    assert_eq!(map.rtl_to_phys[&port("zero_flag")], [pnet("zero_flag")]);
+    assert_eq!(map.phys_matches(rnet("zero_flag")), [pnet("zero_flag")]);
+    assert_eq!(map.phys_matches(port("zero_flag")), [pnet("zero_flag")]);
 
     // Moving zero_flag onto result_out empties both of its old entries and
     // joins both of the new ones.
     map.insert_phys(pnet("zero_flag"), rnet("result_out"));
     assert_eq!(map.resolve(pnet("zero_flag")), rnet("result_out"));
-    assert!(!map.rtl_to_phys.contains_key(&rnet("zero_flag")));
-    assert!(!map.rtl_to_phys.contains_key(&port("zero_flag")));
+    assert!(map.phys_matches(rnet("zero_flag")).is_empty());
+    assert!(map.phys_matches(port("zero_flag")).is_empty());
     let both = [pnet("result_out"), pnet("zero_flag")];
-    assert_eq!(map.rtl_to_phys[&rnet("result_out")], both);
-    assert_eq!(map.rtl_to_phys[&port("result_out")], both);
+    assert_eq!(map.phys_matches(rnet("result_out")), both);
+    assert_eq!(map.phys_matches(port("result_out")), both);
 
     // Onto a net with no port, it leaves the port it had.
     map.insert_phys(pnet("zero_flag"), rnet("alu_result"));
-    assert_eq!(map.rtl_to_phys[&rnet("result_out")], [pnet("result_out")]);
-    assert_eq!(map.rtl_to_phys[&port("result_out")], [pnet("result_out")]);
+    assert_eq!(map.phys_matches(rnet("result_out")), [pnet("result_out")]);
+    assert_eq!(map.phys_matches(port("result_out")), [pnet("result_out")]);
     assert_eq!(
-        map.rtl_to_phys[&rnet("alu_result")],
+        map.phys_matches(rnet("alu_result")),
         [pnet("alu_result[0]"), pnet("zero_flag")]
     );
     assert_eq!(map.phys_len(), len);

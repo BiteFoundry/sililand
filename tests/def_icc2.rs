@@ -193,7 +193,7 @@ fn icc2_fixture_keeps_raw_names_and_cross_probes_them() {
     // Split at the unescaped divider: a cell under u_alu, not an alu_core instance.
     assert_eq!(map.resolve(comp(r"u_alu/u_add\/0")), inst("u_alu"));
     assert_eq!(
-        map.rtl_to_phys[&inst("u_alu")],
+        map.phys_matches(inst("u_alu")),
         [comp("u_alu"), comp(r"u_alu/u_add\/0")]
     );
     // An escaped divider is part of one name that alu_top does not have.

@@ -15,10 +15,10 @@
 use foldhash::HashSet;
 
 use crate::die_map::lattice_reach;
-use crate::hier::{array_range, invert};
+use crate::hier::{array_range, grid_blocks, grid_range, invert};
 use crate::{
-    Affine2d, CellRef, PhysGeom, PhysRef, PhysShape, PhysicalLayout, StackRole, chip_aabb_to_world,
-    chip_to_world, classify_stack, world_aabb_to_chip,
+    Affine2d, ArrayGrid, CellRef, ORIGIN, PhysGeom, PhysRef, PhysShape, PhysicalLayout,
+    RepeatedGeom, StackRole, chip_aabb_to_world, chip_to_world, classify_stack, world_aabb_to_chip,
 };
 use sililand_core::name::unescape_def;
 use sililand_scene::{Aabb, Layer, LayerId, Point, Primitive, Scene, SceneItem, rc_heat_color};
@@ -249,6 +249,13 @@ impl Load {
         self.n = self.n.saturating_add(o.n.saturating_mul(k));
     }
 
+    /// `k` of this load at once.
+    fn times(self, k: u64) -> Self {
+        let mut total = Self::default();
+        total.add(self, k);
+        total
+    }
+
     /// This cell-local load placed by `x`: scaled, and turned when `x`
     /// lays the local x axis closer to vertical.
     fn placed(self, x: Affine2d) -> Self {
@@ -318,8 +325,13 @@ impl Builder<'_> {
         let mut total = Load::default();
         let mut outline = std::mem::take(&mut self.outline);
         for s in &cell.shapes {
-            if let Some((_, l)) = self.footprint(s, Affine2d::IDENTITY, &mut outline) {
-                total.add(l, 1);
+            // A repetition loads once per copy.
+            let (g, n) = match &s.geom {
+                PhysGeom::Repeated(r) => (&r.geom, copies(&r.grid)),
+                g => (g, 1),
+            };
+            if let Some((_, l)) = self.footprint(s, g, Affine2d::IDENTITY, &mut outline) {
+                total.add(l, n);
             }
         }
         self.outline = outline;
@@ -335,11 +347,12 @@ impl Builder<'_> {
         Some(total)
     }
 
-    /// Where metal shape `s` placed by `x` lies and its load, a polygon's
-    /// world points in `world`; `None` for anything else.
+    /// Where `g`, metal of shape `s`, placed by `x` lies and its load, a
+    /// polygon's world points in `world`; `None` for anything else.
     fn footprint(
         &self,
         s: &PhysShape,
+        g: &PhysGeom,
         x: Affine2d,
         world: &mut Vec<Point>,
     ) -> Option<(Foot, Load)> {
@@ -358,7 +371,7 @@ impl Builder<'_> {
         };
         let placed = |&p: &Point| chip_to_world(x.apply(p));
         world.clear();
-        match &s.geom {
+        match g {
             PhysGeom::Rect(b) if axis_aligned(x) => {
                 let b = self.to_cells(chip_aabb_to_world(x.apply_aabb(*b)));
                 let (w, h) = (b.width() * self.cell.0, b.height() * self.cell.1);
@@ -375,7 +388,7 @@ impl Builder<'_> {
             // A turned rectangle is the polygon of its corners.
             PhysGeom::Rect(b) => world.extend(corners(*b).iter().map(placed)),
             PhysGeom::Polygon(pts) => world.extend(pts.iter().map(placed)),
-            PhysGeom::Via(_) | PhysGeom::Label(_) => return None,
+            PhysGeom::Via(_) | PhysGeom::Label(_) | PhysGeom::Repeated(_) => return None,
         }
         let (mut twice, mut run_x, mut run_y) = (0.0, 0.0, 0.0);
         for (i, p) in world.iter().enumerate() {
@@ -480,15 +493,12 @@ impl Builder<'_> {
             std::mem::take(&mut self.bands),
         );
         for s in &cell.shapes {
-            let added = match self.footprint(s, x, &mut outline) {
-                Some((Foot::Box(b), load)) => self.spread(&[b], load),
-                Some((Foot::Polygon, load)) => {
-                    self.bands(&mut outline, &mut bands);
-                    self.spread(&bands, load)
+            match &s.geom {
+                PhysGeom::Repeated(r) => self.place_repeated(s, r, x, &mut outline, &mut bands),
+                g => {
+                    self.deposit(s, g, x, 1, &mut outline, &mut bands);
                 }
-                None => false,
-            };
-            self.shapes += u64::from(added);
+            }
         }
         (self.outline, self.bands) = (outline, bands);
         for r in &cell.refs {
@@ -496,11 +506,120 @@ impl Builder<'_> {
         }
     }
 
+    /// Spreads `g` of shape `s` placed by `x`, `mult` copies lying on one
+    /// another; whether any GCell took a share.
+    fn deposit(
+        &mut self,
+        s: &PhysShape,
+        g: &PhysGeom,
+        x: Affine2d,
+        mult: u64,
+        outline: &mut Vec<Point>,
+        bands: &mut Vec<Aabb>,
+    ) -> bool {
+        let added = match self.footprint(s, g, x, outline) {
+            Some((Foot::Box(b), load)) => self.spread(&[b], load.times(mult)),
+            Some((Foot::Polygon, load)) => {
+                self.bands(outline, bands);
+                self.spread(bands, load.times(mult))
+            }
+            None => false,
+        };
+        if added {
+            self.shapes = self.shapes.saturating_add(mult);
+        }
+        added
+    }
+
+    /// Repetition `r` of shape `s` placed by `x`. Copies lying on one
+    /// another count as one placement of many; a repetition within a GCell
+    /// spreads whole; few placements meeting the die spread one by one, and
+    /// more share their total load among the GCells by how many copies
+    /// reach each.
+    fn place_repeated(
+        &mut self,
+        s: &PhysShape,
+        r: &RepeatedGeom,
+        x: Affine2d,
+        outline: &mut Vec<Point>,
+        bands: &mut Vec<Aabb>,
+    ) {
+        let Some((_, load)) = self.footprint(s, &r.geom, x, outline) else {
+            return;
+        };
+        let n = copies(&r.grid);
+        let whole = x.apply_aabb(r.bbox);
+        let span = self.to_cells(chip_aabb_to_world(whole));
+        if span.width() <= SPLAT_CELLS && span.height() <= SPLAT_CELLS {
+            return self.splat(whole, load.times(n));
+        }
+        let Some(inv) = invert(x) else {
+            return;
+        };
+        let local = |w: Aabb| inv.apply_aabb(world_aabb_to_chip(w));
+        let b0 = r.geom.bbox();
+        // One lattice point per place, its copies stacked `mult` deep.
+        let mut grid = r.grid;
+        let mut mult = 1;
+        if grid.col_step == ORIGIN {
+            (mult, grid.cols) = (mult * u64::from(grid.cols), 1);
+        }
+        if grid.row_step == ORIGIN {
+            (mult, grid.rows) = (mult * u64::from(grid.rows), 1);
+        }
+        let cells = self.width * self.height;
+        let elem = self.to_cells(chip_aabb_to_world(x.apply_aabb(b0)));
+        let per = (elem.width().ceil() + 1.0) * (elem.height().ceil() + 1.0);
+        let places = grid_range(&grid, b0, local(self.die())).map_or(0.0, |(rows, cols)| {
+            f64::from(rows.end() - rows.start() + 1) * f64::from(cols.end() - cols.start() + 1)
+        });
+        if places * per <= 4.0 * cells as f64 {
+            grid_blocks(&grid, b0, Some(local(self.die())), |(rows, cols)| {
+                for row in rows {
+                    for c in cols.clone() {
+                        let at = x.offset_by(grid.offset(c, row));
+                        self.deposit(s, &r.geom, at, mult, outline, bands);
+                    }
+                }
+            });
+            return;
+        }
+        // Copies reaching each GCell, of the whole lattice, then the share.
+        let (o, (cw, ch)) = (self.origin, self.cell);
+        let reach: Vec<u64> = (0..cells)
+            .map(|i| {
+                let (gx, gy) = ((i % self.width) as f64, (i / self.width) as f64);
+                let gcell = Aabb::new(
+                    o.x + gx * cw,
+                    o.y + gy * ch,
+                    o.x + (gx + 1.0) * cw,
+                    o.y + (gy + 1.0) * ch,
+                );
+                grid_range(&r.grid, b0, local(gcell)).map_or(0, |(rows, cols)| {
+                    u64::from(rows.end() - rows.start() + 1)
+                        * u64::from(cols.end() - cols.start() + 1)
+                })
+            })
+            .collect();
+        let sum: f64 = reach.iter().map(|&k| k as f64).sum();
+        if sum <= 0.0 {
+            return;
+        }
+        let total = load.times(n);
+        for (a, &k) in self.acc.iter_mut().zip(&reach).filter(|(_, k)| **k > 0) {
+            let share = k as f64 / sum;
+            a.h += total.h * share;
+            a.v += total.v * share;
+            a.n = a.n.saturating_add(u32::try_from(k).unwrap_or(u32::MAX));
+        }
+        self.shapes = self.shapes.saturating_add(n);
+    }
+
     /// Spreads the summary `load` of a placement covering chip box `chip`.
     fn splat(&mut self, chip: Aabb, load: Load) {
         let b = self.to_cells(chip_aabb_to_world(chip));
         if self.spread(&[b], load) {
-            self.shapes += load.n;
+            self.shapes = self.shapes.saturating_add(load.n);
         }
     }
 
@@ -604,6 +723,11 @@ fn is_pg(name: &str) -> bool {
 fn axis_aligned(x: Affine2d) -> bool {
     const EPS: f64 = 1e-9;
     (x.b.abs() < EPS && x.c.abs() < EPS) || (x.a.abs() < EPS && x.d.abs() < EPS)
+}
+
+/// Copies of a repetition.
+fn copies(grid: &ArrayGrid) -> u64 {
+    u64::from(grid.cols) * u64::from(grid.rows)
 }
 
 /// GCells `lo..hi` (GCell units) touches on an axis of `n`.

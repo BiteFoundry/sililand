@@ -1107,7 +1107,8 @@ impl<'a> Phys<'a> {
                         stroke: VIOLATED,
                     }
                 }
-                PhysGeom::Via(_) | PhysGeom::Label(_) => continue,
+                // A repetition is OASIS geometry, which names no net.
+                PhysGeom::Via(_) | PhysGeom::Label(_) | PhysGeom::Repeated(_) => continue,
             });
         }
         out

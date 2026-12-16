@@ -201,7 +201,7 @@ fn assert_def_split(layout: Layout) -> Design {
     let top = top(&design);
     let disk = CrossProbeMap::build(&design, top, &disk_def());
     assert_eq!(xprobe.module_id, Some(top));
-    assert_eq!(xprobe.rtl_to_phys, disk.rtl_to_phys);
+    assert_eq!(xprobe, disk);
     assert_eq!(xprobe.phys_len(), disk.phys_len());
 
     let m = design.module(top);

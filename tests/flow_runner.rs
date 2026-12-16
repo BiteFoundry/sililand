@@ -671,8 +671,8 @@ echo "[librelane] Flow complete."
     );
     let alu_result = DesignRef::Net(top, module.find_net("alu_result").unwrap());
     let xprobe = h.app.layout.xprobe.as_ref().unwrap();
-    assert!(xprobe.rtl_to_phys.contains_key(&u_alu));
-    assert!(xprobe.rtl_to_phys.contains_key(&alu_result));
+    assert!(!xprobe.phys_matches(u_alu).is_empty());
+    assert!(!xprobe.phys_matches(alu_result).is_empty());
     h.key('/');
     h.keys("u_alu");
     h.press(KeyCode::Enter);
@@ -720,13 +720,13 @@ echo "[librelane] Flow complete."
     assert_eq!(h.app.layout.layer_cursor, index(&h, "met2"));
     assert_eq!(h.app.selected, Some(u_alu));
     assert!(
-        h.app
+        !h.app
             .layout
             .xprobe
             .as_ref()
             .unwrap()
-            .rtl_to_phys
-            .contains_key(&u_alu)
+            .phys_matches(u_alu)
+            .is_empty()
     );
 
     // Routing and GDS arrive without moving the view off the floorplan.
@@ -790,13 +790,13 @@ echo "[librelane] Flow complete."
     h.key('[');
     assert_eq!(h.app.selected, Some(u_alu));
     assert!(
-        h.app
+        !h.app
             .layout
             .xprobe
             .as_ref()
             .unwrap()
-            .rtl_to_phys
-            .contains_key(&u_alu)
+            .phys_matches(u_alu)
+            .is_empty()
     );
 }
 

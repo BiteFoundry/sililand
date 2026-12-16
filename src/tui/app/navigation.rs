@@ -221,27 +221,40 @@ impl App {
             ViewMode::Split => true,
             _ => return,
         };
-        self.ensure_congestion();
-        self.ensure_vcd_activity();
-        let Some(phys) = &self.layout.phys else {
-            return;
-        };
-        let (w, h) = self.pane(right).canvas_size();
-        let camera = self.render_camera(right);
-        let view = camera.viewport_aabb(w, h);
         // A canvas without area lists the layout's layers; its query and
         // overlays wait for the canvas's first size.
+        let (w, h) = self.pane(right).canvas_size();
         if w == 0.0 || h == 0.0 {
+            let Some(phys) = &self.layout.phys else {
+                return;
+            };
             let pane = if right {
                 &mut self.right
             } else {
                 &mut self.left
             };
             let mut scene = std::mem::replace(&mut pane.scene, Scene::empty());
-            let (depth, xprobe) = (self.layout.max_depth, self.layout.xprobe.as_ref());
-            phys.query_viewport_budgeted_into(view, camera.zoom, depth, xprobe, 0, &mut scene);
+            scene.items.clear();
+            scene.module_id = ModuleId(0);
+            scene.title.clone_from(&phys.title);
+            scene.layers.clone_from(&phys.layers);
+            scene.bounds = phys.bounds;
+            scene.isotropic_svg = true;
+            // A depth limit hides the cells below it; the whole-die map would show them.
+            scene.die_map = if self.layout.max_depth.is_none() {
+                phys.die_map.clone()
+            } else {
+                None
+            };
             return self.put_scene(right, scene);
         }
+        self.ensure_congestion();
+        self.ensure_vcd_activity();
+        let Some(phys) = &self.layout.phys else {
+            return;
+        };
+        let camera = self.render_camera(right);
+        let view = camera.viewport_aabb(w, h);
         let key = (
             right,
             camera.zoom.to_bits(),

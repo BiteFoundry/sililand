@@ -114,8 +114,7 @@ pub(crate) fn apply_layout_rc_overlay_clean(
     // Highest rank = worst `elmore_ps`, ties in the summary's own order.
     let rtl = |key: DesignRef| {
         xprobe?
-            .rtl_to_phys
-            .get(&key)?
+            .phys_matches(key)
             .iter()
             .filter_map(|r| match *r {
                 PhysRef::Net(id) => bit(id),

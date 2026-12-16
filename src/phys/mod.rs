@@ -6,8 +6,8 @@ pub mod spef;
 
 pub use sililand_phys::{
     Affine2d, ArrayGrid, CellRef, PhysCellDef, PhysComponentMeta, PhysGeom, PhysLabel, PhysNetMeta,
-    PhysRef, PhysShape, PhysicalLayout, ShapeIndex, chip_aabb_to_world, chip_to_world,
-    world_aabb_to_chip, world_to_chip,
+    PhysRef, PhysShape, PhysicalLayout, RepeatedGeom, ShapeIndex, chip_aabb_to_world,
+    chip_to_world, world_aabb_to_chip, world_to_chip,
 };
 pub use sililand_phys::{
     CONGESTION_MAX_DIM, CongestionMap, CrossProbeMap, CrossSection, CrossSpan, DrcGeom, DrcReport,
