@@ -356,15 +356,15 @@ Built-in lab/ (10 in-memory lessons) ──┐
 Verilog/SV/VG + Liberty (.lib) ────────┤
 Yosys JSON / --yosys           ────────┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
 STA (.rpt/.sdc/.sdf) + SPEF    ────────┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-VCD (vcd/{parser,writer}.rs)   ────────┘   │                                                │                  └──▶ export/{svg,cross_section}.rs (Dark, Light, Plotter, Isotropic)
+VCD (crates/sililand-vcd)      ────────┘   │                                                │                  └──▶ export/{svg,cross_section}.rs (Dark, Light, Plotter, Isotropic)
 GDSII / OASIS / DEF+LEF + DRC  ────────────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────┘
                                                   ▲  └─ CrossProbeMap ◀──▶ DesignRef
                                                   └── pnr::export_def / to_physical_layout
 ```
 
-Rust library + binary crate (`sililand`, `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`, and `cargo bench --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
+Cargo workspace: the `sililand` library + binary crate over eight `crates/sililand-*` libraries (`core`, `scene`, `liberty`, `netlist`, `spef`, `vcd`, `timing`, `phys`; `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `cargo bench --workspace --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
 
-> **Library API note**: `RenderSurface::render` takes an explicit 5-field `FrameContext { scene_gen: 0, obscured: false, interactive: false, die_view: false, label_mode: LabelMode::Auto }` (`Default` values shown; 5-argument `rasterize_scene` defaults to `die_view: true` while 6-argument `rasterize_scene_with_context` takes an explicit `FrameContext`), `Primitive::Symbol(Box<SymbolData>)` keeps `SceneItem <= 64 B`, and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`).
+> **Library API note**: `RenderSurface::render` takes an explicit 5-field `FrameContext { scene_gen: 0, obscured: false, interactive: false, die_view: false, label_mode: LabelMode::Auto }` (`Default` values shown; 5-argument `rasterize_scene` defaults to `die_view: true` while 6-argument `rasterize_scene_with_context` takes an explicit `FrameContext`), `Primitive::Symbol(Box<SymbolData>)` keeps `SceneItem <= 64 B`, and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`). A die map is built with the free function `sililand::phys::build_die_map(&layout) -> Option<DieMap>` (formerly `DieMap::build`); `PhysicalLayout::build_die_map()` still caches it in `layout.die_map`.
 
 ## License
 

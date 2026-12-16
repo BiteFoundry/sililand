@@ -194,7 +194,7 @@ fn text_and_stream_formats_read_the_same_through_gzip() {
     for (rel, name) in [
         ("fixtures/synopsys/mini_pdk.tf", "pdk.tf"),
         (MAP, "pdk.map"),
-        ("src/phys/presets/sky130.toml", "pdk.toml"),
+        ("crates/sililand-phys/src/presets/sky130.toml", "pdk.toml"),
     ] {
         let (p, g) = pair(&dir, rel, name);
         let (a, b) = (

@@ -90,7 +90,7 @@ fn assert_error(err: anyhow::Error, path: &Path, want: &[&str]) {
 
 #[test]
 fn layer_map_file_dispatches_toml_tf_and_map_by_extension() {
-    let toml = root().join("src/phys/presets/sky130.toml");
+    let toml = root().join("crates/sililand-phys/src/presets/sky130.toml");
     let via_dispatch = PdkStack::from_layer_map_file(&toml).unwrap();
     let direct = PdkStack::from_toml_file(&toml).unwrap();
     assert_eq!(via_dispatch.preset, PdkPreset::Generic);

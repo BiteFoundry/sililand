@@ -1,0 +1,15 @@
+[package]
+name = "sililand-liberty"
+version.workspace = true
+edition.workspace = true
+description = "Liberty (.lib) standard-cell library parser for sililand"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+anyhow.workspace = true
+smol_str.workspace = true
+
+[lints]
+workspace = true

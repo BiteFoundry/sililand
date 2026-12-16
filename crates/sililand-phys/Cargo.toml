@@ -1,0 +1,19 @@
+[package]
+name = "sililand-phys"
+version.workspace = true
+edition.workspace = true
+description = "GDSII, OASIS, DEF/LEF physical layout model and PDK presets for sililand"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+sililand-scene.workspace = true
+anyhow.workspace = true
+flate2.workspace = true
+serde.workspace = true
+smol_str.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

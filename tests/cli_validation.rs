@@ -185,7 +185,7 @@ fn export_of_rtl_refuses_the_layout_options() {
             vec![
                 "fixtures/yosys/01_alu_gates.json",
                 "--layer-map",
-                "src/phys/presets/sg13g2.toml",
+                "crates/sililand-phys/src/presets/sg13g2.toml",
             ],
             "--layer-map",
         ),

@@ -2355,11 +2355,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sililand-core",
+ "sililand-liberty",
+ "sililand-netlist",
+ "sililand-phys",
  "sililand-scene",
+ "sililand-spef",
+ "sililand-timing",
+ "sililand-vcd",
  "smol_str",
- "sv-parser",
  "tiny-skia",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -2371,9 +2375,73 @@ dependencies = [
 ]
 
 [[package]]
+name = "sililand-liberty"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "sililand-core",
+ "smol_str",
+]
+
+[[package]]
+name = "sililand-netlist"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sililand-core",
+ "sililand-liberty",
+ "smol_str",
+ "sv-parser",
+]
+
+[[package]]
+name = "sililand-phys"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "serde",
+ "sililand-core",
+ "sililand-scene",
+ "smol_str",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "sililand-scene"
 version = "0.7.0"
 dependencies = [
+ "sililand-core",
+ "smol_str",
+]
+
+[[package]]
+name = "sililand-spef"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "sililand-core",
+ "smol_str",
+]
+
+[[package]]
+name = "sililand-timing"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "sililand-core",
+ "sililand-vcd",
+ "smol_str",
+]
+
+[[package]]
+name = "sililand-vcd"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
  "sililand-core",
  "smol_str",
 ]

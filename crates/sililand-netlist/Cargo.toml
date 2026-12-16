@@ -1,0 +1,27 @@
+[package]
+name = "sililand-netlist"
+version.workspace = true
+edition.workspace = true
+description = "Structural Verilog, SystemVerilog and Yosys JSON netlist readers for sililand"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+anyhow.workspace = true
+smol_str.workspace = true
+sv-parser = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+sililand-liberty.workspace = true
+flate2.workspace = true
+
+[features]
+default = []
+sv-parser = ["dep:sv-parser"]
+yosys = ["dep:serde", "dep:serde_json"]
+
+[lints]
+workspace = true

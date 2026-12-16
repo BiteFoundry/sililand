@@ -1,0 +1,15 @@
+[package]
+name = "sililand-spef"
+version.workspace = true
+edition.workspace = true
+description = "SPEF parasitics parser for sililand"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+anyhow.workspace = true
+smol_str.workspace = true
+
+[lints]
+workspace = true

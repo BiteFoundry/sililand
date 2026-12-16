@@ -1,0 +1,15 @@
+[package]
+name = "sililand-vcd"
+version.workspace = true
+edition.workspace = true
+description = "Streaming VCD waveform reader, writer and design linker for sililand"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+anyhow.workspace = true
+smol_str.workspace = true
+
+[lints]
+workspace = true

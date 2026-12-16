@@ -14,6 +14,12 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 sililand-core = { path = "crates/sililand-core", version = "0.7.0" }
 sililand-scene = { path = "crates/sililand-scene", version = "0.7.0" }
+sililand-liberty = { path = "crates/sililand-liberty", version = "0.7.0" }
+sililand-netlist = { path = "crates/sililand-netlist", version = "0.7.0", default-features = false }
+sililand-spef = { path = "crates/sililand-spef", version = "0.7.0" }
+sililand-vcd = { path = "crates/sililand-vcd", version = "0.7.0" }
+sililand-timing = { path = "crates/sililand-timing", version = "0.7.0", default-features = false }
+sililand-phys = { path = "crates/sililand-phys", version = "0.7.0" }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
@@ -54,10 +60,15 @@ exclude = [
 [dependencies]
 sililand-core.workspace = true
 sililand-scene.workspace = true
+sililand-liberty.workspace = true
+sililand-netlist = { workspace = true, features = ["sv-parser", "yosys"] }
+sililand-spef.workspace = true
+sililand-vcd.workspace = true
+sililand-timing = { workspace = true, features = ["vcd"] }
+sililand-phys.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
-flate2.workspace = true
 image.workspace = true
 notify.workspace = true
 ratatui.workspace = true
@@ -65,12 +76,11 @@ ratatui-image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true
-sv-parser.workspace = true
 tiny-skia.workspace = true
-toml.workspace = true
 
 [dev-dependencies]
 criterion = "0.5"
+flate2.workspace = true
 gds21 = "0.2"
 
 [[bench]]

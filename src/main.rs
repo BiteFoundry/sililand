@@ -1278,7 +1278,7 @@ mod tests {
     fn flow_pdk_extra_args_and_layer_map_wire_cleanly() {
         let root = env!("CARGO_MANIFEST_DIR");
         let v = format!("{root}/fixtures/verilog/01_counter.v");
-        let map = format!("{root}/src/phys/presets/sg13g2.toml");
+        let map = format!("{root}/crates/sililand-phys/src/presets/sg13g2.toml");
 
         // Omitting --pdk displays Sky130 without forcing LibreLane --pdk.
         let (cfg, _) = flow_setup(flow_args(&["sililand", "flow", &v])).unwrap();
