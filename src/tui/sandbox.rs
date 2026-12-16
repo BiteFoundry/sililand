@@ -15,10 +15,35 @@ use super::app::{App, Focus, file_stem, save_unique};
 use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
 use super::waveform::VcdState;
-use crate::ir::{DesignRef, PortDir};
+use crate::ir::{Design, DesignRef, ModuleId, ModuleKind, PortDir};
 use crate::lab::MissionGoal;
 use crate::sim::{Bit4, MAX_DELTA_CYCLES, SimSession, to_logic};
 use crate::vcd::{VcdData, write_vcd};
+
+/// The most cells (assigns and leaf instances, through every level) a
+/// sandbox simulates.
+const MAX_SANDBOX_CELLS: usize = 10_000;
+
+/// Cells `id` flattens to as [`SimSession`] builds it: its assigns and leaf
+/// instances, and those of every user module below; `memo` holds each
+/// module's count by index (0 while it is being counted, so a module inside
+/// itself, which does not build, adds nothing).
+fn flat_cells(design: &Design, id: ModuleId, memo: &mut [Option<usize>]) -> usize {
+    if let Some(n) = memo[id.index()] {
+        return n;
+    }
+    memo[id.index()] = Some(0);
+    let m = design.module(id);
+    let n = m.instances.iter().fold(m.assigns.len(), |n, inst| {
+        let child = design.module(inst.module_id);
+        n.saturating_add(match child.kind {
+            ModuleKind::UserModule => flat_cells(design, inst.module_id, memo),
+            _ => 1,
+        })
+    });
+    memo[id.index()] = Some(n);
+    n
+}
 
 /// A running sandbox.
 pub(super) struct SandboxState {
@@ -49,6 +74,20 @@ impl App {
     /// as `("Q0", Bit4::One)`; `false` when the design cannot run, which
     /// leaves the waveform as it was.
     pub(crate) fn enable_sandbox_with_seed(&mut self, seed: Vec<(SmolStr, Bit4)>) -> bool {
+        // Sized before the running sandbox stops, so a refusal keeps it.
+        let target = match &self.compare {
+            Some(c) => Some((&c.design, c.top)),
+            None => self.design.as_ref().map(|d| (d, self.top)),
+        };
+        if let Some((design, top)) = target {
+            let cells = flat_cells(design, top, &mut vec![None; design.modules.len()]);
+            if cells > MAX_SANDBOX_CELLS {
+                let name = &design.module(top).name;
+                self.status =
+                    format!("Sandbox: {name} flattens to {cells} cells, over {MAX_SANDBOX_CELLS}");
+                return false;
+            }
+        }
         self.exit_sandbox();
         let gate = self.compare.is_some();
         if self.design.is_none() || !self.sandbox_owner_shown(gate) {

@@ -15,12 +15,24 @@ use super::waveform::VCD_PLAY_MS;
 use crate::ir::{Design, ModuleId};
 use crate::lab::MissionGoal;
 use crate::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist};
+use crate::scene::Scene;
+
+/// Why the P&R view does not place `module_id`: more than
+/// [`MAX_PNR_CELLS`] cells, counted before anything is prepared.
+pub(super) fn pnr_refusal(design: &Design, module_id: ModuleId) -> Option<String> {
+    let m = design.module(module_id);
+    let cells = m.instances.len() + m.assigns.len();
+    (cells > MAX_PNR_CELLS)
+        .then(|| format!("P&R: {} has {cells} cells, over {MAX_PNR_CELLS}", m.name))
+}
 
 /// Playback interval per frame in ms, slowest first; `[` and `]` step through it.
 pub const SPEEDS_MS: [u64; 5] = [250, 120, 60, 30, 15];
 const DEFAULT_SPEED: usize = 2;
 /// How often a run that is still sending frames is checked when not playing.
 const RECEIVE_MS: u64 = 33;
+/// The most cells (instances and assigns) of a module the P&R view places.
+const MAX_PNR_CELLS: usize = 50_000;
 
 /// One P&R run of one module: the frames received so far and the playback
 /// position in them.
@@ -115,6 +127,10 @@ impl App {
     /// `seed`; `animate` plays each run from its first frame, otherwise the
     /// newest frame is shown.
     pub fn open_pnr(&mut self, seed: u64, animate: bool) {
+        if let Some(why) = (self.design.as_ref()).and_then(|d| pnr_refusal(d, self.module_id())) {
+            self.status = why;
+            return;
+        }
         self.pnr_seed = seed;
         self.pnr_animate = animate;
         self.pnr = None;
@@ -165,10 +181,11 @@ impl App {
                     .is_some_and(|s| s.playing || s.streaming()))
     }
 
-    /// Time between P&R/Flow ticks: the playback speed while playing.
+    /// Time between P&R/Flow ticks: the playback speed while playing on
+    /// screen; a hidden run does not set a flow's pace.
     pub fn pnr_flow_tick_interval(&self) -> Duration {
         match &self.pnr {
-            Some(s) if s.playing => Duration::from_millis(SPEEDS_MS[s.speed]),
+            Some(s) if s.playing && self.pnr_shown() => Duration::from_millis(SPEEDS_MS[s.speed]),
             _ if self.flow.is_some() => Duration::from_millis(FLOW_TICK_MS),
             _ => Duration::from_millis(RECEIVE_MS),
         }
@@ -290,6 +307,13 @@ impl App {
             .as_ref()
             .is_none_or(|s| s.netlist.module_id != module_id)
         {
+            if let Some(why) = (self.design.as_ref()).and_then(|d| pnr_refusal(d, module_id)) {
+                self.pnr = None;
+                self.status = why;
+                let empty = Scene::new(module_id, self.module().name.clone());
+                self.put_scene(self.view_mode == ViewMode::Split, empty);
+                return;
+            }
             self.pnr = Some(PnrSession::start(
                 self.rtl(),
                 module_id,

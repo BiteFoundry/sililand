@@ -34,12 +34,19 @@ pub struct FlowStageEntry {
     version: u64,
 }
 
-/// A stage being read again for `[` / `]`: shown once read, if it is still
-/// the latest stage asked for and still the same output.
-struct Reload {
+/// A stage asked for by `[` / `]`: shown once read, if it is still the
+/// latest ask (`ask`) and still the same output (`path`, `version`).
+#[derive(Clone, PartialEq)]
+struct Request {
     stage: FlowStage,
     path: PathBuf,
     version: u64,
+    ask: u64,
+}
+
+/// The one stage read under way.
+struct Reading {
+    request: Request,
     rx: Receiver<Result<PhysicalLayout>>,
 }
 
@@ -66,7 +73,13 @@ pub struct FlowSession {
     lef: Option<Arc<LefLibrary>>,
     pdk: PdkPreset,
     layer_stack: Option<PdkStack>,
-    reload: Option<Reload>,
+    /// The stage asked for last, until it shows or fails.
+    wanted: Option<Request>,
+    /// One read at a time; a newer ask waits in `wanted` until it ends.
+    reading: Option<Reading>,
+    /// Counts the moves of `[` / `]`, so a read asked for before the last
+    /// one is told apart.
+    asks: u64,
 }
 
 impl FlowSession {
@@ -85,7 +98,22 @@ impl FlowSession {
 
     /// Whether the run or a stage read is still under way.
     pub(super) fn busy(&self) -> bool {
-        self.running || self.reload.is_some()
+        self.running || self.reading.is_some()
+    }
+
+    /// Reads the stage asked for last on a thread, unless a read is under way.
+    fn start_read(&mut self) {
+        let (None, Some(request)) = (&self.reading, &self.wanted) else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        let (lef, pdk, stack) = (self.lef.clone(), self.pdk, self.layer_stack.clone());
+        let path = request.path.clone();
+        thread::spawn(move || {
+            let _ = tx.send(load_stage(&path, lef.as_deref(), pdk, stack.as_ref()));
+        });
+        let request = request.clone();
+        self.reading = Some(Reading { request, rx });
     }
 }
 
@@ -128,7 +156,9 @@ impl App {
             lef: run.lef,
             pdk: run.pdk,
             layer_stack: run.layer_stack,
-            reload: None,
+            wanted: None,
+            reading: None,
+            asks: 0,
         });
         let mode = if app.design.is_some() {
             ViewMode::Split
@@ -183,20 +213,27 @@ impl App {
 
     /// Shows the stage read again once it is read, if it is still the one
     /// asked for last and its output has not changed since; on failure, the
-    /// stage on screen stays and the status line says why.
+    /// stage on screen stays and the status line says why. A read asked for
+    /// before the last ask is dropped, and that ask read next.
     fn receive_reload(&mut self) -> bool {
         let Some(flow) = &mut self.flow else {
             return false;
         };
-        let Some(reload) = &flow.reload else {
+        let Some(reading) = &flow.reading else {
             return false;
         };
-        let read = match reload.rx.try_recv() {
+        let read = match reading.rx.try_recv() {
             Ok(read) => read,
             Err(TryRecvError::Empty) => return false,
             Err(TryRecvError::Disconnected) => Err(anyhow!("the read stopped")),
         };
-        let reload = flow.reload.take().expect("a read is waiting");
+        let reload = flow.reading.take().expect("a read is under way").request;
+        if flow.wanted.as_ref() != Some(&reload) {
+            drop(read);
+            flow.start_read();
+            return false;
+        }
+        flow.wanted = None;
         let index = flow.index(reload.stage);
         let entry = &flow.stages[index];
         let current = (&entry.path, entry.version) == (&reload.path, reload.version);
@@ -270,7 +307,7 @@ impl App {
             return;
         }
         let from = flow
-            .reload
+            .wanted
             .as_ref()
             .map_or(flow.cursor, |r| flow.index(r.stage));
         let last = flow.stages.len() - 1;
@@ -288,10 +325,12 @@ impl App {
     fn goto_stage(&mut self, index: usize) {
         let flow = self.flow.as_mut().expect("stages belong to a flow");
         let entry = &flow.stages[index];
-        if flow.reload.as_ref().is_some_and(|r| r.stage == entry.stage) {
+        if flow.wanted.as_ref().is_some_and(|r| r.stage == entry.stage) {
             return;
         }
-        flow.reload = None;
+        // Any move, to a layout at hand too, outdates the asks before it.
+        flow.asks += 1;
+        flow.wanted = None;
         if index == flow.cursor || entry.layout.is_some() {
             flow.follow = index == flow.stages.len() - 1;
             if index != flow.cursor {
@@ -299,20 +338,14 @@ impl App {
             }
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let path = entry.path.clone();
-        let (lef, pdk, stack) = (flow.lef.clone(), flow.pdk, flow.layer_stack.clone());
-        let read = path.clone();
-        thread::spawn(move || {
-            let _ = tx.send(load_stage(&read, lef.as_deref(), pdk, stack.as_ref()));
-        });
-        self.status = format!("Loading {}", path.display());
-        flow.reload = Some(Reload {
+        self.status = format!("Loading {}", entry.path.display());
+        flow.wanted = Some(Request {
             stage: entry.stage,
-            path,
+            path: entry.path.clone(),
             version: entry.version,
-            rx,
+            ask: flow.asks,
         });
+        flow.start_read();
     }
 
     /// Swaps the layout of stage `index` with the one on screen, which then
@@ -414,5 +447,102 @@ fn carry_selection(
                 .map(|n| DesignRef::PhysicalNet(n.id))
         }
         rtl => Some(rtl),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::mpsc::Sender;
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+
+    /// A run fed by hand with four stages of one DEF: the route on screen,
+    /// CTS kept off screen.
+    fn fed() -> (App, Sender<FlowEvent>) {
+        let def = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/layout/alu_sky130.def");
+        let (tx, events) = mpsc::channel();
+        let run = FlowRun {
+            tool: FlowTool::OpenRoad,
+            run_dir: def.parent().unwrap().to_path_buf(),
+            log: SharedLog::default(),
+            events,
+            handle: FlowHandle::idle(),
+            lef: None,
+            pdk: PdkPreset::Sky130,
+            layer_stack: None,
+        };
+        let surface = Box::<HalfBlockSurface>::default();
+        let mut app = App::flow_with_surface(run, None, TerminalCaps::default(), surface);
+        for stage in [
+            FlowStage::Floorplan,
+            FlowStage::Place,
+            FlowStage::Cts,
+            FlowStage::Route,
+        ] {
+            let layout = load_stage(&def, None, PdkPreset::Sky130, None).unwrap();
+            let path = def.clone();
+            tx.send(FlowEvent::Stage(FlowSnapshot {
+                stage,
+                path,
+                layout,
+            }))
+            .unwrap();
+        }
+        app.receive_flow();
+        (app, tx)
+    }
+
+    fn press(app: &mut App, c: char) {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+
+    /// Takes reads in until none is under way.
+    fn settle(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.flow().unwrap().reading.is_some() {
+            assert!(Instant::now() < deadline, "the read never ended");
+            app.receive_flow();
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn asked(app: &App) -> (Option<FlowStage>, Option<FlowStage>) {
+        let flow = app.flow().unwrap();
+        let reading = flow.reading.as_ref().map(|r| r.request.stage);
+        (reading, flow.wanted.as_ref().map(|r| r.stage))
+    }
+
+    #[test]
+    fn one_stage_is_read_at_a_time_and_only_the_last_ask_shows() {
+        use FlowStage::*;
+        let (mut app, _run) = fed();
+        assert_eq!(app.flow().unwrap().cursor, 3);
+
+        // [ to CTS at once; [ [ ask for Place, then Floorplan while Place is read.
+        press(&mut app, '[');
+        assert_eq!(app.flow().unwrap().cursor, 2);
+        press(&mut app, '[');
+        press(&mut app, '[');
+        assert_eq!(asked(&app), (Some(Place), Some(Floorplan)));
+        settle(&mut app);
+        let flow = app.flow().unwrap();
+        assert_eq!((flow.cursor, flow.stages[1].layout.is_some()), (0, false));
+        assert_eq!(asked(&app), (None, None));
+
+        // ] asks for Place; ] again reaches CTS, kept, at once: Place's read
+        // is then an older ask and never shows.
+        press(&mut app, ']');
+        assert_eq!(asked(&app), (Some(Place), Some(Place)));
+        press(&mut app, ']');
+        assert_eq!(app.flow().unwrap().cursor, 2);
+        assert_eq!(asked(&app), (Some(Place), None));
+        settle(&mut app);
+        let flow = app.flow().unwrap();
+        assert_eq!(flow.cursor, 2);
+        assert!(flow.stages[1].layout.is_none());
     }
 }

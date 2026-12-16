@@ -174,6 +174,17 @@ pub struct FlowHandle {
     supervisor: Option<JoinHandle<()>>,
 }
 
+impl FlowHandle {
+    /// A handle with no tool behind it, for a run fed by hand.
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            supervisor: None,
+        }
+    }
+}
+
 impl Drop for FlowHandle {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -471,6 +482,10 @@ enum Wake {
     Exit(io::Result<ExitStatus>),
 }
 
+/// How often [`supervise`] looks at the tool and its pipes: a cancel is
+/// answered within this, without waking the supervisor 100 times a second.
+const SUPERVISE_POLL: Duration = Duration::from_millis(50);
+
 /// Watches the tool: stops it at once on cancel, otherwise returns its exit
 /// status once the pipe readers have its last lines (or after a second).
 fn supervise(
@@ -486,7 +501,7 @@ fn supervise(
             return Err(ErrorKind::Interrupted.into());
         }
         match child.try_wait() {
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => thread::sleep(SUPERVISE_POLL),
             Ok(Some(status)) => break Ok(status),
             Err(err) => break Err(err),
         }
@@ -496,7 +511,7 @@ fn supervise(
         && Instant::now() < until
         && !cancel.load(Ordering::Relaxed)
     {
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(SUPERVISE_POLL);
     }
     status
 }

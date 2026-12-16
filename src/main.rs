@@ -33,6 +33,8 @@ use sililand::sta::{
 };
 use sililand::tui::{self, LoadConfig, LoadOutcome, ViewerAnalysis, ViewerOptions, parse_define};
 use sililand::vcd::{apply_vcd_to_schematic, load_vcd};
+use sililand::verilog::{ParseOptions, collect_files, parse_verilog_with_sim_meta};
+use sililand::yosys::parse_yosys_json_with_sim_meta;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -377,10 +379,16 @@ impl ActivityArgs {
         Ok((saif, power))
     }
 
-    /// The map `export` draws: `--power` over `--saif`, both read.
+    /// The map `export` draws: `--power` over `--saif`, both read in that
+    /// order so a bad `--saif` still fails; the SAIF map goes as soon as it
+    /// is read when `--power` replaces it.
     fn preferred(&self) -> Result<Option<ActivityMap>> {
-        let (saif, power) = self.load()?;
-        Ok(power.or(saif))
+        let saif = self.saif.as_deref().map(load_saif).transpose()?;
+        let Some(power) = self.power.as_deref() else {
+            return Ok(saif);
+        };
+        drop(saif);
+        load_report_power(power).map(Some)
     }
 }
 
@@ -604,11 +612,11 @@ fn main() -> Result<()> {
             }
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
+                let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let (sta_bundle, _) = sta.load()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
                 let drc_report = drc.as_deref().map(load_drc).transpose()?;
                 let activity_map = activity.preferred()?;
-                let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 let mut scene = phys.export_scene(filter)?;
                 if let Some(spef) = &spef_summary {
@@ -636,14 +644,14 @@ fn main() -> Result<()> {
                 }
                 (scene, String::new())
             } else {
-                let (sta_bundle, _) = sta.load()?;
-                let spef_summary = spef.as_deref().map(load_spef).transpose()?;
-                let vcd_data = vcd.as_deref().map(load_vcd).transpose()?;
-                let activity_map = activity.preferred()?;
                 let design = load_design(&load)?;
                 let top = design
                     .primary_top()
                     .context("the design has no module to export")?;
+                let (sta_bundle, _) = sta.load()?;
+                let spef_summary = spef.as_deref().map(load_spef).transpose()?;
+                let vcd_data = vcd.as_deref().map(load_vcd).transpose()?;
+                let activity_map = activity.preferred()?;
                 match mode {
                     ModeArg::Schematic => {
                         let mut scene = schematic::layout_module_with_pg(&design, top, show_pg);
@@ -775,11 +783,11 @@ fn open(view: ViewArgs) -> Result<()> {
             activity,
             ..
         } = view;
-        let loaded = load_for_viewer(bytes, bytes, false, surface, true, move || {
+        let loaded = load_for_viewer(bytes, bytes, surface, true, move || {
+            let phys = load_layout(&file, &PdkArgs::default(), load.top.as_deref(), true)?;
             let (sta, cts) = sta.load()?;
             let spef = spef.as_deref().map(load_spef).transpose()?;
             let (saif, power) = activity.load()?;
-            let phys = load_layout(&file, &PdkArgs::default(), load.top.as_deref(), true)?;
             let opts = ViewerOptions {
                 sta,
                 spef,
@@ -807,36 +815,31 @@ fn open(view: ViewArgs) -> Result<()> {
     if view.compare.len() > 1 && view.compare.iter().any(json) {
         bail!("--compare accepts a single Yosys JSON netlist file (cannot mix with other files)");
     }
-    let files = (view.load.paths.iter())
+    // `yosys` (whose own output shows) runs before the spinner, which counts
+    // only the files sililand reads.
+    let yosys = view.load.yosys;
+    let early = yosys.then(|| load_rtl(&view)).transpose()?;
+    let rtl = (view.load.paths.iter())
         .chain(&view.compare)
         .chain(&view.load.lib)
-        .chain(&view.spef)
-        .chain(&view.vcd);
+        .filter(|_| !yosys);
     let bytes = input_bytes(
-        files
+        (rtl.chain(&view.spef).chain(&view.vcd))
             .map(PathBuf::as_path)
             .chain(view.sta.paths())
             .chain(view.activity.paths()),
     );
-    // `--compare` reads `--lib` again for the gate-level netlist.
-    let expected = if view.compare.is_empty() {
-        bytes
-    } else {
-        bytes + input_bytes(view.load.lib.iter().map(PathBuf::as_path))
-    };
     // `--watch` reloads through the same inputs on the main thread.
     let (config, surface, watch) = (view.load.clone(), view.surface, view.watch);
-    let loaded = load_for_viewer(bytes, expected, config.yosys, surface, false, move || {
+    let loaded = load_for_viewer(bytes, bytes, surface, false, move || {
+        let (design, sim_meta, compare) = match early {
+            Some(rtl) => rtl,
+            None => load_rtl(&view)?,
+        };
         let (sta, cts) = view.sta.load()?;
         let spef = view.spef.as_deref().map(load_spef).transpose()?;
         let vcd = view.vcd.as_deref().map(load_vcd).transpose()?;
         let (saif, power) = view.activity.load()?;
-        let (design, sim_meta) = view.load.load_with_sim_meta()?;
-        let compare = if view.compare.is_empty() {
-            None
-        } else {
-            Some(load_compare(&view, &design)?)
-        };
         let opts = ViewerOptions {
             show_pg: view.show_pg,
             sta,
@@ -850,7 +853,7 @@ fn open(view: ViewArgs) -> Result<()> {
     let Some(((design, sim_meta, compare, mut opts, analysis), screen)) = loaded else {
         return Ok(());
     };
-    warn_diagnostics(&design);
+    let deferred = warnings_for(&design, &screen);
     let compare_sim_meta = match compare {
         Some((gate, top, meta)) => {
             opts.compare = Some((gate, top));
@@ -859,56 +862,99 @@ fn open(view: ViewArgs) -> Result<()> {
         None => SimMetadata::default(),
     };
     let meta = (sim_meta, compare_sim_meta);
-    tui::run_with_analysis(design, &config, screen, watch, opts, meta, analysis)
+    let result = tui::run_with_analysis(design, &config, screen, watch, opts, meta, analysis);
+    deferred.iter().for_each(|w| eprintln!("{w}"));
+    result
 }
 
-/// Runs `load` behind the loading spinner when the files named for it total
-/// `threshold_bytes`, at least [`tui::ASYNC_LOAD_MIN_BYTES`], and `yosys`
-/// (whose own output shows) is off, else in place. The spinner shows the
-/// share read of `expected_bytes`, what the load is expected to read: an
-/// estimate, as a load may read a file again or read files it finds itself.
-/// Either way the terminal is probed once for the viewer, before the spinner
-/// takes it. `None` when the spinner was cancelled.
+/// Runs `load` in place when the files it reads are known to total less
+/// than [`tui::ASYNC_LOAD_MIN_BYTES`] (`threshold_bytes`), else behind the
+/// loading spinner, which shows the share read of `expected_bytes`, what the
+/// load is expected to read: an estimate, as a load may read a file again or
+/// read files it finds itself. Either way the terminal is probed once for the
+/// viewer, before the spinner takes it. `None` when the spinner was cancelled.
 fn load_for_viewer<T: Send + 'static>(
-    threshold_bytes: u64,
-    expected_bytes: u64,
-    yosys: bool,
+    threshold_bytes: Option<u64>,
+    expected_bytes: Option<u64>,
     surface: SurfaceArg,
     layout: bool,
     load: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<Option<(T, tui::Screen)>> {
-    if yosys || threshold_bytes < tui::ASYNC_LOAD_MIN_BYTES {
+    if threshold_bytes.is_some_and(|b| b < tui::ASYNC_LOAD_MIN_BYTES) {
         let loaded = load()?;
         return Ok(Some((loaded, tui::Screen::probe(surface, layout)?)));
     }
-    let screen = tui::Screen::probe(surface, layout)?;
-    match tui::run_with_spinner("Loading design", Some(expected_bytes), load) {
+    let mut screen = tui::Screen::probe(surface, layout)?;
+    match screen.load_with_spinner("Loading design", expected_bytes, load) {
         LoadOutcome::Cancelled => Ok(None),
         LoadOutcome::Ready(loaded) => Ok(Some((loaded?, screen))),
     }
 }
 
-/// The bytes of the files named on the command line, for the spinner: no
-/// directory walk and no decompression.
-fn input_bytes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> u64 {
-    (paths.into_iter())
-        .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-        .sum()
+/// The bytes of the input files, for the spinner: a directory's are those of
+/// the Verilog files under it, found once; no decompression. `None` when a
+/// size cannot be read or the total does not fit.
+fn input_bytes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<u64> {
+    let mut total = 0u64;
+    for path in paths {
+        let files = match path.is_dir() {
+            true => collect_files(&[path.to_path_buf()]).ok()?,
+            false => vec![path.to_path_buf()],
+        };
+        for file in files {
+            total = total.checked_add(std::fs::metadata(file).ok()?.len())?;
+        }
+    }
+    Some(total)
 }
 
-/// The `--compare` netlist, read with the RTL's `-I`, `-D` and `--lib`,
-/// and its top: `--compare-top`, else its design module named like the RTL
-/// top, else its first top. Any parse diagnostic fails it.
-fn load_compare(view: &ViewArgs, rtl: &Design) -> Result<(Design, ModuleId, SimMetadata)> {
-    let (gate, meta) = LoadConfig {
-        paths: view.compare.clone(),
-        top: view.compare_top.clone(),
-        include_dirs: view.load.include_dirs.clone(),
-        defines: view.load.defines.clone(),
-        yosys: false,
-        lib: view.load.lib.clone(),
-    }
-    .load_with_sim_meta()?;
+/// The design with its sandbox metadata, and the `--compare` netlist with its
+/// top and metadata, read in that order.
+type Rtl = (Design, SimMetadata, Option<(Design, ModuleId, SimMetadata)>);
+
+fn load_rtl(view: &ViewArgs) -> Result<Rtl> {
+    let (design, meta) = view.load.load_with_sim_meta()?;
+    let compare = match view.compare.is_empty() {
+        true => None,
+        false => Some(load_compare(view, &design, &meta)?),
+    };
+    Ok((design, meta, compare))
+}
+
+/// The `--compare` netlist, read with the RTL's `-I`, `-D` and the `--lib`
+/// cells the RTL was read with (shared, not read again), and its top:
+/// `--compare-top`, else its design module named like the RTL top, else its
+/// first top. Any parse diagnostic fails it.
+fn load_compare(
+    view: &ViewArgs,
+    rtl: &Design,
+    rtl_meta: &SimMetadata,
+) -> Result<(Design, ModuleId, SimMetadata)> {
+    let mut meta = SimMetadata {
+        seq_cells: rtl_meta.seq_cells.clone(),
+        ..SimMetadata::default()
+    };
+    let lib = rtl.cell_lib.clone();
+    let top = view.compare_top.as_deref();
+    let json = |p: &Path| effective_extension(p).is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let gate = match view.compare.as_slice() {
+        [path] if json(path) => {
+            let mut gate = parse_yosys_json_with_sim_meta(path, top, &mut meta)?;
+            if let Some(lib) = lib {
+                gate.apply_cell_library(lib);
+            }
+            gate
+        }
+        paths => {
+            let opts = ParseOptions {
+                paths: paths.to_vec(),
+                include_dirs: view.load.include_dirs.clone(),
+                defines: view.load.defines.clone(),
+                top: view.compare_top.clone(),
+            };
+            parse_verilog_with_sim_meta(&opts, lib, &mut meta)?
+        }
+    };
     if let Some(d) = gate.diagnostics.first() {
         bail!(
             "--compare netlist has {} parse diagnostics: {}",
@@ -953,6 +999,13 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         )?;
     }
     let show_pg = rtl.show_pg;
+    let config = (!rtl.rtl.is_empty()).then(|| rtl.config(rtl.rtl.clone(), rtl.rtl_top.clone()));
+    // `yosys` (whose own output shows) runs before the spinner, which counts
+    // only the files sililand reads.
+    let early = (config.as_ref())
+        .filter(|c| c.yosys)
+        .map(LoadConfig::load)
+        .transpose()?;
     let files = [
         Some(&file),
         pdk.layer_map.as_ref(),
@@ -960,9 +1013,8 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         drc.as_ref(),
         vcd.as_ref(),
     ];
-    let files = (files.into_iter().flatten())
-        .chain(&rtl.rtl)
-        .chain(&rtl.lib);
+    let files =
+        (files.into_iter().flatten()).chain(rtl.rtl.iter().chain(&rtl.lib).filter(|_| !rtl.yosys));
     let bytes = input_bytes(
         files
             .map(PathBuf::as_path)
@@ -971,25 +1023,30 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     );
     // Only a DEF reads `--lef`.
     let lef = input_bytes(pdk.lef.iter().map(PathBuf::as_path));
+    let all = bytes.zip(lef).and_then(|(b, l)| b.checked_add(l));
     let def = effective_extension(&file).is_some_and(|e| e.eq_ignore_ascii_case("def"));
-    let expected = if def { bytes + lef } else { bytes };
-    let loaded = load_for_viewer(bytes + lef, expected, rtl.yosys, surface, true, move || {
+    let expected = if def { all } else { bytes };
+    let loaded = load_for_viewer(all, expected, surface, true, move || {
+        let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
+        let design = match early {
+            Some(design) => Some(design),
+            None => config.as_ref().map(LoadConfig::load).transpose()?,
+        };
+        let rtl = match design {
+            Some(design) => {
+                let top = design
+                    .primary_top()
+                    .context("the RTL has no module to cross-probe")?;
+                let xprobe = CrossProbeMap::build(&design, top, &phys);
+                Some((design, xprobe))
+            }
+            None => None,
+        };
         let (sta, cts) = sta.load()?;
         let spef = spef.as_deref().map(load_spef).transpose()?;
         let drc = drc.as_deref().map(load_drc).transpose()?;
         let vcd = vcd.as_deref().map(load_vcd).transpose()?;
         let (saif, power) = activity.load()?;
-        let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
-        let rtl = if rtl.rtl.is_empty() {
-            None
-        } else {
-            let design = rtl.config(rtl.rtl.clone(), rtl.rtl_top.clone()).load()?;
-            let top = design
-                .primary_top()
-                .context("the RTL has no module to cross-probe")?;
-            let xprobe = CrossProbeMap::build(&design, top, &phys);
-            Some((design, xprobe))
-        };
         let opts = ViewerOptions {
             show_pg,
             sta,
@@ -1003,10 +1060,13 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     let Some(((phys, rtl, opts, analysis), screen)) = loaded else {
         return Ok(());
     };
-    if let Some((design, _)) = &rtl {
-        warn_diagnostics(design);
-    }
-    tui::run_layout_with_analysis(phys, rtl, screen, opts, analysis)
+    let deferred = match &rtl {
+        Some((design, _)) => warnings_for(design, &screen),
+        None => Vec::new(),
+    };
+    let result = tui::run_layout_with_analysis(phys, rtl, screen, opts, analysis);
+    deferred.iter().for_each(|w| eprintln!("{w}"));
+    result
 }
 
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
@@ -1239,9 +1299,65 @@ fn warn_diagnostics(design: &Design) {
     }
 }
 
+/// [`warn_diagnostics`] now, or, while `screen` holds the terminal a
+/// loading card kept for the viewer, the same lines to print once the viewer
+/// gives it back.
+fn warnings_for(design: &Design, screen: &tui::Screen) -> Vec<String> {
+    if !screen.holds_terminal() {
+        warn_diagnostics(design);
+        return Vec::new();
+    }
+    let lines = design.diagnostics.iter();
+    lines
+        .map(|d| format!("warning: {}", tui::describe(d)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_bytes_count_the_verilog_found_under_a_directory() {
+        let dir = std::env::temp_dir().join(format!("sililand_f5b_bytes_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
+        std::fs::write(dir.join("a.v"), "module a; endmodule\n").unwrap();
+        std::fs::write(dir.join("sub/deeper/b.sv"), "module b; endmodule\n").unwrap();
+        std::fs::write(dir.join("sub/notes.txt"), "not a source").unwrap();
+        let file = dir.join("a.v");
+        let bytes = input_bytes([dir.as_path(), file.as_path()]);
+        let missing = input_bytes([dir.join("gone.v").as_path()]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bytes, Some(60));
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn compare_shares_the_cells_the_rtl_was_read_with() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let lib = format!("{root}/fixtures/synopsys/mini_stdcell.lib");
+        let rtl = format!("{root}/fixtures/verilog/02_alu_hier.v");
+        for gate in ["synopsys/alu_syn.vg", "yosys/01_alu_gates.json"] {
+            let gate = format!("{root}/fixtures/{gate}");
+            let args = [
+                "sililand",
+                "schematic",
+                &rtl,
+                "--compare",
+                &gate,
+                "--lib",
+                &lib,
+            ];
+            let view = match Cli::try_parse_from(args).unwrap().command {
+                Some(Command::Schematic(view)) => view,
+                other => panic!("not a schematic command: {other:?}"),
+            };
+            let (design, _, compare) = load_rtl(&view).unwrap();
+            let (netlist, _, _) = compare.expect("a gate netlist");
+            let (a, b) = (design.cell_lib.unwrap(), netlist.cell_lib.unwrap());
+            assert!(std::sync::Arc::ptr_eq(&a, &b), "{gate}");
+        }
+    }
 
     fn flow_args(args: &[&str]) -> FlowArgs {
         match Cli::try_parse_from(args).unwrap().command {

@@ -24,8 +24,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Once};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -209,6 +209,9 @@ pub fn run_with_sim_meta(
 pub struct Screen {
     caps: TerminalCaps,
     surface: Box<dyn RenderSurface>,
+    /// The loading card's terminal (raw mode, alternate screen), kept for
+    /// the viewer after a slow load; restored once when dropped.
+    handoff: Option<loading::ScreenGuard>,
 }
 
 impl Screen {
@@ -217,7 +220,43 @@ impl Screen {
     pub fn probe(arg: SurfaceArg, layout: bool) -> Result<Self> {
         let caps = TerminalCaps::for_surface(arg);
         let surface = resolve_lab_surface(arg, layout, &caps)?;
-        Ok(Self { caps, surface })
+        Ok(Self {
+            caps,
+            surface,
+            handoff: None,
+        })
+    }
+
+    /// [`run_with_spinner`] for the viewer this screen opens: the card of a
+    /// load that succeeds stays up until the viewer takes the terminal over,
+    /// so the screen never flashes back between them; a failure, a cancel or
+    /// a panic restores it at once.
+    pub fn load_with_spinner<T, F>(
+        &mut self,
+        label: &str,
+        size_bytes: Option<u64>,
+        load: F,
+    ) -> LoadOutcome<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T> + Send + 'static,
+    {
+        let (outcome, guard) = loading::load_keeping_screen(label, size_bytes, load);
+        self.handoff = guard;
+        outcome
+    }
+
+    /// Whether the loading card's terminal is held for the viewer, so a
+    /// warning printed now would land on its alternate screen.
+    pub fn holds_terminal(&self) -> bool {
+        self.handoff.is_some()
+    }
+
+    /// The held terminal, showing "Building view" while the viewer is built
+    /// on this thread; `None` (restored) when there is none or it fails.
+    fn take_building(&mut self) -> Option<loading::ScreenGuard> {
+        let mut guard = self.handoff.take()?;
+        guard.draw_building().ok().map(|()| guard)
     }
 }
 
@@ -233,6 +272,8 @@ pub fn run_with_analysis(
     sim_meta: (SimMetadata, SimMetadata),
     analysis: ViewerAnalysis,
 ) -> Result<()> {
+    let mut screen = screen;
+    let handoff = screen.take_building();
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
     let mut app = App::with_surface_unbuilt(design, screen.caps, screen.surface);
     app.set_sim_metadata(sim_meta.0);
@@ -243,12 +284,17 @@ pub fn run_with_analysis(
         let load = move || config.load_with_sim_meta().map(|(d, meta)| (d, Some(meta)));
         (watcher, spawn_loader(events, load))
     });
-    run_app(app, reloads.as_ref().map(|(_, designs)| designs))
+    run_app_on(app, reloads.as_ref().map(|(_, designs)| designs), handoff)
 }
 
 /// Opens the live P&R view of the top module with `seed`; `animate` plays
 /// it from the first frame.
 pub fn run_pnr(design: Design, surface: SurfaceArg, seed: u64, animate: bool) -> Result<()> {
+    // A top too large to place is refused before its schematic is laid out.
+    let top = design.primary_top();
+    if let Some(why) = top.and_then(|top| pnr_session::pnr_refusal(&design, top)) {
+        anyhow::bail!(why);
+    }
     let caps = TerminalCaps::for_surface(surface);
     let surface = resolve_pnr_surface(surface, &caps)?;
     let mut app = App::with_surface(design, caps, surface);
@@ -286,9 +332,11 @@ pub fn run_layout_with_analysis(
     opts: ViewerOptions,
     analysis: ViewerAnalysis,
 ) -> Result<()> {
+    let mut screen = screen;
+    let handoff = screen.take_building();
     let mut app = App::layout_with_surface_unbuilt(phys, rtl, screen.caps, screen.surface);
     app.apply_startup(opts, analysis);
-    run_app(app, None)
+    run_app_on(app, None, handoff)
 }
 
 /// Starts the LibreLane / OpenROAD run before taking the terminal, so a
@@ -524,13 +572,31 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
-fn run_app(mut app: App, reloads: Option<&Receiver<Result<Reloaded>>>) -> Result<()> {
+fn run_app(app: App, reloads: Option<&Latest<Reloaded>>) -> Result<()> {
+    run_app_on(app, reloads, None)
+}
+
+/// [`run_app`], on the terminal a loading card kept when `handoff` holds
+/// one: raw mode and the alternate screen are on already, so only mouse
+/// capture is added and the card is cleared away before the first frame.
+/// Restores the terminal once, whichever way it ends.
+fn run_app_on(
+    mut app: App,
+    reloads: Option<&Latest<Reloaded>>,
+    handoff: Option<loading::ScreenGuard>,
+) -> Result<()> {
     app.set_smooth_camera(true);
     let setup = (|| -> Result<_> {
-        enter_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
+        if handoff.is_none() {
+            enter_raw_mode()?;
+            execute!(io::stdout(), EnterAlternateScreen)?;
+        }
+        execute!(io::stdout(), EnableMouseCapture)?;
         let sink = FrameSink::new(io::stdout());
-        let terminal = Terminal::new(CrosstermBackend::new(sink.clone()))?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(sink.clone()))?;
+        if handoff.is_some() {
+            terminal.clear()?;
+        }
         Ok((terminal, sink))
     })();
     let (mut terminal, sink) = match setup {
@@ -601,7 +667,14 @@ impl CameraPacer {
         interval: Duration,
         pace_from_done: bool,
     ) {
-        let base = if pace_from_done { drawn_at } else { step_start };
+        // A step that drew within its interval keeps the steady beat from
+        // its start; one that overran waits a whole interval after drawing.
+        let overran = drawn_at.saturating_duration_since(step_start) > interval;
+        let base = if pace_from_done || overran {
+            drawn_at
+        } else {
+            step_start
+        };
         self.next_due = Some(base + interval);
     }
 
@@ -615,14 +688,13 @@ fn event_loop<W: Write>(
     terminal: &mut Terminal<CrosstermBackend<FrameSink<W>>>,
     sink: &FrameSink<W>,
     app: &mut App,
-    reloads: Option<&Receiver<Result<Reloaded>>>,
+    reloads: Option<&Latest<Reloaded>>,
 ) -> Result<()> {
     draw_frame(terminal, sink, app)?;
     // P&R/Flow and VCD playback keep their own clocks, so neither paces the other.
     let mut last_tick = Instant::now();
     let mut last_vcd_tick = Instant::now();
     let vcd_interval = Duration::from_millis(VCD_PLAY_MS);
-    let work_cap = Duration::from_millis(33);
     let mut pacer = CameraPacer::default();
     while !app.quit {
         let mut redraw = false;
@@ -632,16 +704,12 @@ fn event_loop<W: Write>(
         // reloaded design; with none, wait for input.
         let anim_wait = app.camera_animating().then(|| pacer.wait(Instant::now()));
         let pnr_wait = app.needs_pnr_flow_tick().then(|| {
-            let due = app
-                .pnr_flow_tick_interval()
-                .saturating_sub(last_tick.elapsed());
-            due.min(work_cap)
+            app.pnr_flow_tick_interval()
+                .saturating_sub(last_tick.elapsed())
         });
-        let vcd_wait = app.vcd_playing().then(|| {
-            vcd_interval
-                .saturating_sub(last_vcd_tick.elapsed())
-                .min(work_cap)
-        });
+        let vcd_wait = app
+            .vcd_playing()
+            .then(|| vcd_interval.saturating_sub(last_vcd_tick.elapsed()));
         let reload_wait = reloads.map(|_| Duration::from_millis(200));
         let wait = [anim_wait, pnr_wait, vcd_wait, reload_wait]
             .into_iter()
@@ -651,14 +719,18 @@ fn event_loop<W: Write>(
         let deadline = wait.map(|w| Instant::now() + w);
         let (before_pnr, before_vcd) = (playback(app), vcd_playback(app));
         if wait.map_or(Ok(true), event::poll)? {
-            let outcome = handle_events_detail(app, event::read()?, || {
-                let due = deadline.is_some_and(|d| Instant::now() >= d);
-                Ok(if !due && event::poll(Duration::ZERO)? {
-                    Some(event::read()?)
-                } else {
-                    None
-                })
-            })?;
+            let outcome = handle_events_detail(
+                app,
+                event::read()?,
+                capped(|| {
+                    let due = deadline.is_some_and(|d| Instant::now() >= d);
+                    Ok(if !due && event::poll(Duration::ZERO)? {
+                        Some(event::read()?)
+                    } else {
+                        None
+                    })
+                }),
+            )?;
             redraw = outcome.redraw_now;
         }
         // A new glide steps at once, a running one once its deadline is due,
@@ -674,7 +746,7 @@ fn event_loop<W: Write>(
                 }
             }
         }
-        if let Some(result) = reloads.and_then(|rx| rx.try_iter().last()) {
+        if let Some(result) = reloads.and_then(Latest::take) {
             app.reload_with_sim_meta(result);
             redraw = true;
         }
@@ -734,14 +806,76 @@ fn restarted(before: Option<(usize, bool)>, after: Option<(usize, bool)>) -> boo
 /// A design loaded again by `--watch`, with its sandbox metadata.
 type Reloaded = (Design, Option<SimMetadata>);
 
+/// Events one pass of the event loop handles at most.
+const DRAIN_CAP: usize = 256;
+
+/// `next` until a pass has [`DRAIN_CAP`] events, the first and the one read
+/// ahead included; the rest stay queued for the next pass.
+fn capped(
+    mut next: impl FnMut() -> io::Result<Option<Event>>,
+) -> impl FnMut() -> io::Result<Option<Event>> {
+    let mut drained = 1;
+    move || {
+        if drained >= DRAIN_CAP {
+            return Ok(None);
+        }
+        let event = next()?;
+        drained += usize::from(event.is_some());
+        Ok(event)
+    }
+}
+
+/// The newest result [`spawn_loader`] loaded, until taken: a newer one
+/// replaces it, so the loader never waits on the viewer.
+struct Latest<T> {
+    slot: Arc<Mutex<Option<Result<T>>>>,
+    /// A token per result stored; disconnected once the loader ends.
+    wake: Receiver<()>,
+}
+
+impl<T> Latest<T> {
+    /// The newest result, once one was stored since the last take.
+    fn take(&self) -> Option<Result<T>> {
+        self.wake.try_recv().ok()?;
+        self.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// The next result within `timeout`; `Err` on a timeout, or once the
+    /// loader ended with nothing left to take.
+    #[cfg(test)]
+    fn recv_timeout(&self, timeout: Duration) -> Result<Result<T>, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            (self.wake).recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+            if let Some(result) = self
+                .slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                return Ok(result);
+            }
+        }
+    }
+}
+
 /// Loads the design again after its inputs change, off the UI thread. Saves
 /// less than [`RELOAD_SETTLE`] apart load once, and a save during a load
-/// drops that load's result for a fresh one.
+/// drops that load's result for a fresh one. Every reload reads all inputs,
+/// `.lib` included, as nothing watches the `.lib`.
 fn spawn_loader<T: Send + 'static>(
     events: WatchEvents,
     mut load: impl FnMut() -> Result<T> + Send + 'static,
-) -> Receiver<Result<T>> {
-    let (tx, rx) = mpsc::channel();
+) -> Latest<T> {
+    let slot = Arc::new(Mutex::new(None));
+    let (wake_tx, wake) = mpsc::sync_channel(1);
+    let latest = Latest {
+        slot: Arc::clone(&slot),
+        wake,
+    };
     let changed = |e: &notify::Result<notify::Event>| e.as_ref().is_ok_and(is_reload_event);
     thread::spawn(move || {
         while let Ok(event) = events.recv() {
@@ -763,12 +897,14 @@ fn spawn_loader<T: Send + 'static>(
                     break result;
                 }
             };
-            if tx.send(result).is_err() {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            // A token already waiting wakes for this result too.
+            if let Err(TrySendError::Disconnected(())) = wake_tx.try_send(()) {
                 return;
             }
         }
     });
-    rx
+    latest
 }
 
 /// Quiet time after the last save before the design loads again.
@@ -803,7 +939,7 @@ fn handle_events_detail(
     first: Event,
     mut next: impl FnMut() -> io::Result<Option<Event>>,
 ) -> io::Result<EventOutcome> {
-    use MouseEventKind::{Drag, ScrollDown, ScrollUp};
+    use MouseEventKind::{Drag, Moved, ScrollDown, ScrollUp};
     let before_display = (app.render_camera(false), app.render_camera(true));
     let had_status = !app.status.is_empty();
     let (mut non_camera, mut moved, mut moved_any) = (false, false, false);
@@ -827,6 +963,8 @@ fn handle_events_detail(
                 moved |= k_moved;
                 moved_any |= k_moved;
             }
+            // A bare pointer move changes no layout: no re-query, pending or own.
+            Event::Mouse(m) if m.kind == Moved => non_camera |= app.apply_mouse(m),
             event => {
                 if std::mem::take(&mut moved) {
                     app.requery();
@@ -1108,6 +1246,84 @@ mod tests {
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         drop(tx);
         assert!(designs.recv_timeout(Duration::from_secs(2)).is_err());
+    }
+
+    fn saved() -> notify::Result<notify::Event> {
+        let kind = notify::EventKind::Modify(notify::event::ModifyKind::Any);
+        Ok(notify::Event::new(kind).add_path(PathBuf::from("top.v")))
+    }
+
+    #[test]
+    fn the_loader_keeps_the_newest_result_without_waiting_and_ends_with_the_viewer() {
+        let (tx, events) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let mut n = 0;
+        let latest = spawn_loader(events, move || {
+            n += 1;
+            let result = if n == 1 {
+                Err(anyhow::anyhow!("bad save"))
+            } else {
+                Ok(n)
+            };
+            done_tx.send(()).unwrap();
+            result
+        });
+        let secs = Duration::from_secs(10);
+        // A failed first load is handed over as one.
+        tx.send(saved()).unwrap();
+        done.recv_timeout(secs).unwrap();
+        assert!(latest.recv_timeout(secs).unwrap().is_err());
+
+        // Three loads before the viewer looks: none waits, the newest stays.
+        for _ in 0..3 {
+            tx.send(saved()).unwrap();
+            done.recv_timeout(secs).unwrap();
+        }
+        let deadline = Instant::now() + secs;
+        while !matches!(*latest.slot.lock().unwrap(), Some(Ok(4))) {
+            assert!(Instant::now() < deadline, "the newest load was not stored");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(latest.take(), Some(Ok(4))));
+        assert!(latest.take().is_none());
+
+        // With the viewer gone, the loader ends after its load in hand.
+        drop(latest);
+        tx.send(saved()).unwrap();
+        done.recv_timeout(secs).unwrap();
+        let access = notify::EventKind::Access(notify::event::AccessKind::Any);
+        let deadline = Instant::now() + secs;
+        while tx.send(Ok(notify::Event::new(access))).is_ok() {
+            assert!(Instant::now() < deadline, "the loader kept running");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_pass_handles_at_most_drain_cap_events_and_leaves_the_rest_queued() {
+        let mut app = counter();
+        let c = app.canvas();
+        let moved = mouse(MouseEventKind::Moved, c.x + 1, c.y + 1);
+        let mut queue = std::iter::repeat_n(moved, DRAIN_CAP + 10);
+        let first = queue.next().unwrap();
+        assert!(!handle_events(&mut app, first, capped(|| Ok(queue.next()))).unwrap());
+        assert_eq!(queue.len(), 10);
+    }
+
+    #[test]
+    fn camera_pacer_keeps_the_beat_for_quick_frames_and_rests_after_slow_ones() {
+        let ms = Duration::from_millis;
+        let mut pacer = CameraPacer::default();
+        let t0 = Instant::now();
+        pacer.due_dt(t0, CAMERA_FRAME);
+        // A 5 ms frame: the next step is due one interval after this one began.
+        pacer.on_step_drawn(t0, t0 + ms(5), CAMERA_FRAME, false);
+        assert_eq!(pacer.wait(t0 + ms(5)), CAMERA_FRAME - ms(5));
+        // A 30 ms frame overran: a whole interval after it was drawn.
+        let t1 = t0 + CAMERA_FRAME;
+        assert!(pacer.due_dt(t1, CAMERA_FRAME).is_some());
+        pacer.on_step_drawn(t1, t1 + ms(30), CAMERA_FRAME, false);
+        assert_eq!(pacer.wait(t1 + ms(30)), CAMERA_FRAME);
     }
 
     #[test]
