@@ -230,13 +230,10 @@ fn tint_all(
 #[inline(always)]
 fn tint([d, height, aniso, g]: [f32; 4], u: f32, v: f32) -> Rgba {
     let d = d * (1.0 / 255.0);
-    let (height, aniso, g) = (
-        height * (1.0 / 255.0),
-        aniso * (1.0 / 127.0),
-        g * (1.0 / 255.0),
-    );
+    // Each property's scale folded into the one constant that multiplies it.
     let angle = u * 0.55 + v * 0.35 - 0.45;
-    let phase = height * 0.72 + angle * (0.25 + 0.55 * g) + aniso * 0.16;
+    let phase =
+        height * (0.72 / 255.0) + angle * (0.25 + g * (0.55 / 255.0)) + aniso * (0.16 / 127.0);
     // `rem_euclid(1.0)`, i.e. `phase - phase.floor()`, step for step: a
     // float `1.5 * 2^23` above the phase keeps no fraction, so subtracting it
     // back rounds the phase to an integer, one too high when it rounded up.
@@ -254,7 +251,7 @@ fn tint([d, height, aniso, g]: [f32; 4], u: f32, v: f32) -> Rgba {
     };
     let (ir, ig, ib) = (irid(0), irid(1), irid(2));
     let luma = 0.30 * ir + 0.59 * ig + 0.11 * ib;
-    let sat = 0.3 + 0.7 * g;
+    let sat = 0.3 + g * (0.7 / 255.0);
     // Exactly the bare silicon at `d == 0`. A shade lies in `13..=186`, so
     // `2^23` above it the low mantissa byte is the shade rounded (ties to
     // even).

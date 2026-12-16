@@ -1,12 +1,14 @@
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-use super::FrameContext;
 use super::labels::{LabelPlacer, PlacedLabel};
 use super::pixel::BACKGROUND;
+use super::{FrameContext, LabelMode};
 use crate::ir::DesignRef;
-use crate::scene::{Camera, LayerLookup, MarkerKind, Point, Primitive, Rgba, Scene, SymbolData};
+use crate::scene::{
+    Camera, LayerLookup, MarkerKind, Point, Primitive, Rgba, Scene, SceneSortScratch, SymbolData,
+};
 
 pub(super) const HIGHLIGHT_RGBA: Rgba = Rgba::rgb(255, 214, 0);
 const HIGHLIGHT: Color = Color::Rgb(HIGHLIGHT_RGBA.r, HIGHLIGHT_RGBA.g, HIGHLIGHT_RGBA.b);
@@ -137,12 +139,99 @@ pub fn render_box(
     BoxScratch::default().render(scene, camera, highlight, area, buf, FrameContext::default());
 }
 
+/// Everything a text surface's frame depends on besides the cells it draws over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TextFrameKey {
+    scene_gen: u64,
+    camera: [u64; 3],
+    highlight: Option<DesignRef>,
+    area: Rect,
+    die_view: bool,
+    label_mode: LabelMode,
+}
+
+impl TextFrameKey {
+    pub(super) fn new(
+        camera: &Camera,
+        highlight: Option<DesignRef>,
+        area: Rect,
+        ctx: FrameContext,
+    ) -> Self {
+        Self {
+            scene_gen: ctx.scene_gen,
+            camera: [camera.offset_x, camera.offset_y, camera.zoom].map(f64::to_bits),
+            highlight,
+            area,
+            die_view: ctx.die_view,
+            label_mode: ctx.label_mode,
+        }
+    }
+}
+
+/// A text surface's last frame: its area's cells before it drew and after.
+/// The same key over the same cells draws the same cells, so such a frame
+/// copies them back row by row instead.
+#[derive(Debug, Default)]
+pub(super) struct TextFrameCache {
+    key: Option<TextFrameKey>,
+    before: Vec<Cell>,
+    after: Vec<Cell>,
+}
+
+impl TextFrameCache {
+    /// Puts the frame for `key` in `buf`: the cells of the last frame when
+    /// it had this key over these cells, else what `draw` draws. A scene
+    /// generation of 0 always draws.
+    pub(super) fn render(
+        &mut self,
+        key: TextFrameKey,
+        buf: &mut Buffer,
+        draw: impl FnOnce(&mut Buffer),
+    ) {
+        let area = key.area;
+        if key.scene_gen == 0 || area.is_empty() || buf.area.intersection(area) != area {
+            self.key = None;
+            draw(buf);
+            return;
+        }
+        let (stride, width) = (usize::from(buf.area.width), usize::from(area.width));
+        let origin = buf.index_of(area.x, area.y);
+        let rows = move || {
+            (0..usize::from(area.height))
+                .map(move |r| origin + r * stride..origin + r * stride + width)
+        };
+        let content = &mut buf.content;
+        if self.key == Some(key)
+            && rows()
+                .zip(self.before.chunks(width))
+                .all(|(r, b)| content[r] == *b)
+        {
+            for (r, a) in rows().zip(self.after.chunks(width)) {
+                content[r].clone_from_slice(a);
+            }
+            return;
+        }
+        self.key = None;
+        self.before.clear();
+        for r in rows() {
+            self.before.extend_from_slice(&buf.content[r]);
+        }
+        draw(buf);
+        self.after.clear();
+        for r in rows() {
+            self.after.extend_from_slice(&buf.content[r]);
+        }
+        self.key = Some(key);
+    }
+}
+
 /// What [`render_box`] needs besides the buffer, kept by the Box surface
 /// from frame to frame.
 #[derive(Debug, Default)]
 pub(super) struct BoxScratch {
     wires: Vec<WireCell>,
     visible: Vec<(i32, usize)>,
+    sort: SceneSortScratch,
     placer: LabelPlacer,
 }
 
@@ -163,7 +252,7 @@ impl BoxScratch {
             WireCell::default(),
         );
         self.placer.reset(area, false);
-        let layers = scene.visible_items_into(view, &mut self.visible);
+        let layers = scene.visible_items_into_with_scratch(view, &mut self.visible, &mut self.sort);
         let mut painter = Painter {
             camera,
             area,

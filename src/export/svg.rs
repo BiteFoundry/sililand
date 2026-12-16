@@ -1,5 +1,6 @@
 use std::fmt::{self, Display};
 use std::io;
+use std::ops::Range;
 
 use crate::ir::GateKind;
 use crate::render::geom::{GateBox, marker_shape};
@@ -33,6 +34,15 @@ const HATCH_DENSE: f64 = 8.0;
 const HATCH_WIDE: f64 = 12.0;
 /// Gap between hatch lines and outlines or text, in pixels.
 const HATCH_INSET: f64 = 4.0;
+/// Largest `width` or `height` the svg element states, in pixels; a larger
+/// document states both scaled down together, its coordinates unchanged.
+const MAX_DISPLAY: f64 = 8_388_607.0;
+
+/// The svg element's `width` and `height` for a document `w × h` pixels.
+fn display_size(w: f64, h: f64) -> (f64, f64) {
+    let k = (MAX_DISPLAY / w.max(h)).min(1.0);
+    (w * k, h * k)
+}
 
 /// Renders every visible layer of `scene` as a standalone SVG document with
 /// one `<g id="layer-...">` per layer in `z_order`.
@@ -49,10 +59,13 @@ pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::R
     }
     let b = scene.bounds.expand(PAD);
     let (x, y) = (Num1(b.min_x * CELL_W), Num1(b.min_y * CELL_H));
-    let (width, height) = (Num1(b.width() * CELL_W), Num1(b.height() * CELL_H));
+    let (width, height) = (b.width() * CELL_W, b.height() * CELL_H);
+    let (shown_w, shown_h) = display_size(width, height);
+    let (width, height, shown_w, shown_h) =
+        (Num1(width), Num1(height), Num1(shown_w), Num1(shown_h));
     writeln!(
         w,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{width}" height="{height}" font-family="monospace" font-size="16">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{shown_w}" height="{shown_h}" font-family="monospace" font-size="16">"#
     )?;
     writeln!(
         w,
@@ -91,13 +104,14 @@ pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::R
             }
         }
     }
+    let (masks, text, none) = (Near::new(masks), Near::new(text), Near::new(Vec::new()));
     for (layer, items) in groups.iter() {
         open_group(&mut w, layer, theme)?;
         // Overlay path lines run unbroken across the blocks they connect.
         let uncut = layer.id.is_layout() || layer.id.is_overlay();
-        let layer_masks: &[[f64; 4]] = if uncut { &[] } else { &masks };
+        let layer_masks = if uncut { &none } else { &masks };
         let hatched = theme == SvgTheme::Plotter && !layer.id.is_overlay();
-        for item in items {
+        for item in items.iter().filter(|i| i.layer == layer.id) {
             primitive(&mut w, &item.primitive, theme, hatched, layer_masks, &text)?;
         }
         w.write_all(b"  </g>\n")?;
@@ -112,42 +126,132 @@ pub(super) fn background(theme: SvgTheme) -> &'static str {
     }
 }
 
-/// Visible layers in paint order, each with its items in scene order, sorted
-/// out in one pass over the items.
+/// Visible layers in paint order and, per visible layer id, the items from
+/// its first to past its last: each group streams its items, those of the
+/// span on its layer, straight from the scene in scene order.
 struct Groups<'s> {
+    items: &'s [SceneItem],
     layers: Vec<&'s Layer>,
-    ids: Vec<LayerId>,
-    items: Vec<Vec<&'s SceneItem>>,
+    spans: Vec<(LayerId, Range<usize>)>,
 }
 
 impl<'s> Groups<'s> {
     fn new(scene: &'s Scene) -> Self {
         let mut layers: Vec<&Layer> = scene.layers.iter().filter(|l| l.visible).collect();
         layers.sort_by_key(|l| l.z_order);
-        let mut ids: Vec<LayerId> = layers.iter().map(|l| l.id).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut items = vec![Vec::new(); ids.len()];
-        for item in &scene.items {
-            if let Ok(i) = ids.binary_search(&item.layer) {
-                items[i].push(item);
+        let mut spans: Vec<(LayerId, Range<usize>)> = layers.iter().map(|l| (l.id, 0..0)).collect();
+        spans.sort_unstable_by_key(|s| s.0);
+        spans.dedup_by_key(|s| s.0);
+        for (i, item) in scene.items.iter().enumerate() {
+            if let Ok(k) = spans.binary_search_by_key(&item.layer, |s| s.0) {
+                let span = &mut spans[k].1;
+                *span = if span.end == 0 { i } else { span.start }..i + 1;
             }
         }
-        Self { layers, ids, items }
+        let items = &scene.items[..];
+        Self {
+            items,
+            layers,
+            spans,
+        }
     }
 
     fn shows(&self, id: LayerId) -> bool {
-        self.ids.binary_search(&id).is_ok()
+        self.spans.binary_search_by_key(&id, |s| s.0).is_ok()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&'s Layer, &[&'s SceneItem])> {
+    /// Each layer with the scene's items from its first to past its last.
+    fn iter(&self) -> impl Iterator<Item = (&'s Layer, &'s [SceneItem])> + '_ {
         self.layers.iter().map(|&l| {
-            let items = self
-                .ids
-                .binary_search(&l.id)
-                .map_or(&[][..], |i| &self.items[i]);
-            (l, items)
+            let k = self.spans.binary_search_by_key(&l.id, |s| s.0);
+            (
+                l,
+                k.map_or(&[][..], |k| &self.items[self.spans[k].1.clone()]),
+            )
         })
+    }
+}
+
+/// Boxes on a grid of about one bucket per box over their extent, so a
+/// lookup reads only the buckets its area covers. A box over more than
+/// `WIDE` buckets sits apart in `wide` and is checked by every lookup.
+struct Near {
+    boxes: Vec<[f64; 4]>,
+    origin: [f64; 2],
+    cell: [f64; 2],
+    n: usize,
+    /// The boxes of bucket `row * n + col` are `ids[starts[b]..starts[b + 1]]`.
+    starts: Vec<usize>,
+    ids: Vec<usize>,
+    wide: Vec<usize>,
+}
+
+impl Near {
+    const WIDE: usize = 16;
+
+    fn new(boxes: Vec<[f64; 4]>) -> Self {
+        let n = (boxes.len() as f64).sqrt().ceil().max(1.0) as usize;
+        let lo = |i: usize| (boxes.iter()).fold(f64::INFINITY, |m, b| m.min(b[i]).min(b[i + 2]));
+        let hi =
+            |i: usize| (boxes.iter()).fold(f64::NEG_INFINITY, |m, b| m.max(b[i]).max(b[i + 2]));
+        let origin = [lo(0), lo(1)];
+        // One bucket on an axis without a finite extent.
+        let cell = [0, 1]
+            .map(|i| Some((hi(i) - origin[i]) / n as f64).filter(|c| *c > 0.0 && c.is_finite()));
+        let cell = cell.map(|c| c.unwrap_or(f64::INFINITY));
+        let mut near = Self {
+            boxes,
+            origin,
+            cell,
+            n,
+            starts: Vec::new(),
+            ids: Vec::new(),
+            wide: Vec::new(),
+        };
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for (i, b) in near.boxes.iter().enumerate() {
+            let (cols, rows) = near.span(b);
+            if cols.len() * rows.len() > Self::WIDE {
+                near.wide.push(i);
+            } else {
+                pairs.extend(rows.flat_map(|r| cols.clone().map(move |c| (r * n + c, i))));
+            }
+        }
+        pairs.sort_unstable();
+        near.starts = (0..=n * n)
+            .map(|b| pairs.partition_point(|p| p.0 < b))
+            .collect();
+        near.ids = pairs.into_iter().map(|p| p.1).collect();
+        near
+    }
+
+    fn is_empty(&self) -> bool {
+        self.boxes.is_empty()
+    }
+
+    /// The bucket columns and rows `b` covers, either way round.
+    fn span(&self, b: &[f64; 4]) -> (Range<usize>, Range<usize>) {
+        let at = |v: f64, i: usize| {
+            (((v - self.origin[i]) / self.cell[i]).floor().max(0.0) as usize).min(self.n - 1)
+        };
+        let axis = |i: usize| at(b[i].min(b[i + 2]), i)..at(b[i].max(b[i + 2]), i) + 1;
+        (axis(0), axis(1))
+    }
+
+    /// The boxes that reach into `area`, in their order; the others cannot
+    /// cut anything inside it.
+    fn near(&self, area: [f64; 4]) -> Vec<[f64; 4]> {
+        let (cols, rows) = self.span(&area);
+        let mut ids = self.wide.clone();
+        for row in rows.map(|r| r * self.n) {
+            ids.extend_from_slice(
+                &self.ids[self.starts[row + cols.start]..self.starts[row + cols.end]],
+            );
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let boxes = ids.into_iter().map(|i| self.boxes[i]);
+        boxes.filter(|b| touches(b, &area)).collect()
     }
 }
 
@@ -172,8 +276,8 @@ fn primitive(
     p: &Primitive,
     theme: SvgTheme,
     hatched: bool,
-    masks: &[[f64; 4]],
-    text: &[[f64; 4]],
+    masks: &Near,
+    text: &Near,
 ) -> io::Result<()> {
     match p {
         Primitive::Rect {
@@ -205,7 +309,7 @@ fn primitive(
                 } else {
                     (HATCH_WIDE, &[-1.0])
                 };
-                hatch(w, b, None, gap, dirs, stroke, &near(text, b))?;
+                hatch(w, b, None, gap, dirs, stroke, &text.near(b))?;
             }
         }
         Primitive::Symbol(sym) => {
@@ -285,7 +389,7 @@ fn primitive(
                 )?;
             }
             if theme == SvgTheme::Plotter {
-                holes.extend(near(text, b));
+                holes.extend(text.near(b));
                 hatch(w, b, Some(&g), HATCH_WIDE, &[-1.0], stroke, &holes)?;
             }
         }
@@ -320,7 +424,7 @@ fn primitive(
                 polyline(w, points.iter().map(|p| px(*p)), stroke, width)?;
             } else {
                 let points: Vec<(f64, f64)> = points.iter().map(|p| px(*p)).collect();
-                let runs = cut(&points, masks);
+                let runs = cut(&points, |reach| masks.near(reach));
                 if runs.is_empty() {
                     return Ok(());
                 }
@@ -451,15 +555,6 @@ fn bbox(min: Point, max: Point) -> [f64; 4] {
 /// Whether two closed boxes share any point.
 fn touches(a: &[f64; 4], b: &[f64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
-}
-
-/// The `boxes` that reach into `area`; the others cannot cut anything inside it.
-fn near(boxes: &[[f64; 4]], area: [f64; 4]) -> Vec<[f64; 4]> {
-    boxes
-        .iter()
-        .filter(|b| touches(b, &area))
-        .copied()
-        .collect()
 }
 
 fn line(
@@ -708,7 +803,14 @@ fn hatch(
                 runs.extend(start.map(|a| (row(a), end(rows))));
             }
             for &(a, b) in runs.iter().filter(|(a, b)| b > a) {
-                for piece in cut(&[(dir * a + k, a), (dir * b + k, b)], holes) {
+                let near = |area| {
+                    holes
+                        .iter()
+                        .filter(|h| touches(h, &area))
+                        .copied()
+                        .collect()
+                };
+                for piece in cut(&[(dir * a + k, a), (dir * b + k, b)], near) {
                     line(w, piece[0], piece[1], stroke, "0.6")?;
                 }
             }
@@ -718,8 +820,12 @@ fn hatch(
 }
 
 /// Splits a polyline into the runs outside every mask's interior. Points on
-/// a mask's edge, such as pin ends, are kept.
-fn cut(points: &[(f64, f64)], masks: &[[f64; 4]]) -> Vec<Vec<(f64, f64)>> {
+/// a mask's edge, such as pin ends, are kept. `near` gives the masks that
+/// reach into an area; the others cannot cut anything inside it.
+fn cut(
+    points: &[(f64, f64)],
+    near: impl FnOnce([f64; 4]) -> Vec<[f64; 4]>,
+) -> Vec<Vec<(f64, f64)>> {
     let Some(&(x, y)) = points.first() else {
         return Vec::new();
     };
@@ -728,7 +834,7 @@ fn cut(points: &[(f64, f64)], masks: &[[f64; 4]]) -> Vec<Vec<(f64, f64)>> {
         .fold([x, y, x, y], |[x0, y0, x1, y1], &(x, y)| {
             [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
         });
-    let masks = near(masks, reach);
+    let masks = near(reach);
     let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut joined = false;
     let mut holes: Vec<(f64, f64)> = Vec::new();
@@ -797,16 +903,16 @@ fn write_physical_svg(scene: &Scene, theme: SvgTheme, w: &mut impl io::Write) ->
     let margin = (scene.bounds.width().max(scene.bounds.height()) * 0.04).max(1.0);
     let b = scene.bounds.expand(margin);
     let (x, y) = (Num3(b.min_x * scale), Num3(b.min_y * scale));
-    let (width, height) = (
-        Num3((b.width() * scale).max(1.0)),
-        Num3((b.height() * scale).max(1.0)),
-    );
+    let (width, height) = ((b.width() * scale).max(1.0), (b.height() * scale).max(1.0));
+    let (shown_w, shown_h) = display_size(width, height);
+    let (width, height, shown_w, shown_h) =
+        (Num3(width), Num3(height), Num3(shown_w), Num3(shown_h));
     let stroke_w = ((b.width().max(b.height()) * scale) / 1000.0).clamp(0.4, 2.0);
     let font_sz = ((b.width().max(b.height()) * scale) / 65.0).clamp(4.0, 24.0);
     let via_r = (stroke_w * 2.5).max(1.5);
     writeln!(
         w,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{width}" height="{height}" font-family="monospace" font-size="{font_sz:.2}">"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{shown_w}" height="{shown_h}" font-family="monospace" font-size="{font_sz:.2}">"#
     )?;
     writeln!(
         w,
@@ -815,7 +921,7 @@ fn write_physical_svg(scene: &Scene, theme: SvgTheme, w: &mut impl io::Write) ->
     )?;
     for (layer, items) in Groups::new(scene).iter() {
         open_group(w, layer, theme)?;
-        for item in items {
+        for item in items.iter().filter(|i| i.layer == layer.id) {
             phys_primitive(w, &item.primitive, theme, scale, stroke_w, via_r)?;
         }
         w.write_all(b"  </g>\n")?;
@@ -1077,5 +1183,69 @@ impl Display for Escaped<'_> {
             rest = &rest[i + 1..];
         }
         f.write_str(rest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`Near::near`] is the linear filter over every box, in box order:
+    /// inverted, degenerate, wide, NaN and infinite boxes and areas included.
+    #[test]
+    fn near_matches_the_linear_filter() {
+        let mut s = 0x9E37_79B9_u32;
+        let mut next = move |n: u32| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            f64::from(s % n)
+        };
+        let mut random_box = |span: u32| {
+            let (x, y) = (next(400) - 50.0, next(300) - 50.0);
+            let (w, h) = (next(span) - 4.0, next(span) - 4.0);
+            [x, y, x + w, y + h]
+        };
+        let odd = [
+            [f64::NAN, 0.0, 5.0, 5.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [f64::NEG_INFINITY, 10.0, f64::INFINITY, 12.0],
+            [30.0, 30.0, 20.0, 20.0],
+        ];
+        for (count, span) in [
+            (0, 10),
+            (1, 10),
+            (7, 40),
+            (300, 30),
+            (300, 400),
+            (2_000, 12),
+        ] {
+            let mut boxes: Vec<[f64; 4]> = (0..count).map(|_| random_box(span)).collect();
+            if count > 0 {
+                boxes.extend(odd);
+            }
+            let near = Near::new(boxes.clone());
+            let areas: Vec<[f64; 4]> = (0..200).map(|_| random_box(120)).chain(odd).collect();
+            for area in areas {
+                let want: Vec<[f64; 4]> = boxes
+                    .iter()
+                    .filter(|b| touches(b, &area))
+                    .copied()
+                    .collect();
+                let got = near.near(area);
+                let bits =
+                    |v: &[[f64; 4]]| v.iter().map(|b| b.map(f64::to_bits)).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&want), "{count} boxes, {area:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn display_size_scales_both_sides_past_the_limit_only() {
+        assert_eq!(display_size(640.0, 480.0), (640.0, 480.0));
+        assert_eq!(display_size(MAX_DISPLAY, 10.0), (MAX_DISPLAY, 10.0));
+        let (w, h) = display_size(2.0 * MAX_DISPLAY, MAX_DISPLAY);
+        assert_eq!((w, h), (MAX_DISPLAY, MAX_DISPLAY / 2.0));
+        assert_eq!(display_size(0.0, 0.0), (0.0, 0.0));
     }
 }

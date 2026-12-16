@@ -14,7 +14,9 @@ use super::labels::LabelPlacer;
 use crate::ir::DesignRef;
 use crate::phys::die_map::ROW_CHUNK;
 use crate::phys::{DieMap, die_blend};
-use crate::scene::{Camera, LayerLookup, Point, Primitive, Rgba, Scene, SceneItem};
+use crate::scene::{
+    Camera, LayerLookup, Point, Primitive, Rgba, Scene, SceneItem, SceneSortScratch,
+};
 
 /// Background behind the opaque pixel surfaces (Half-block, graphics).
 pub(super) const BACKGROUND: Rgba = Rgba::rgb(14, 16, 22);
@@ -42,6 +44,17 @@ pub(super) fn die_mix(scene: &Scene, camera: &Camera, area: Rect, ctx: FrameCont
     }
 }
 
+/// Dots `lo..hi` have their centres in `a..b`.
+fn dot_span(a: f64, b: f64) -> (i32, i32) {
+    ((a - 0.5).ceil() as i32, (b - 0.5).ceil() as i32)
+}
+
+/// Whether [`die_dots`] hands `put` every dot of the `w × h` canvas.
+pub(super) fn die_covers((x0, y0, x1, y1): (f64, f64, f64, f64), (w, h): (i32, i32)) -> bool {
+    let ((c0, c1), (r0, r1)) = (dot_span(x0, x1), dot_span(y0, y1));
+    c0 <= 0 && r0 <= 0 && c1 >= w && r1 >= h
+}
+
 /// Hands `put` the dots of a `w × h` canvas whose centre lies on the die
 /// projected to `x0..x1 × y0..y1` dots, each once, in runs along a row from
 /// `(x, y)`: the die's shade at each centre's place on the whole, unclipped
@@ -53,9 +66,7 @@ pub(super) fn die_dots(
     (w, h): (i32, i32),
     mut put: impl FnMut(i32, i32, &[Rgba]),
 ) {
-    // Dots `lo..hi` have their centres in `a..b`.
-    let span = |a: f64, b: f64| ((a - 0.5).ceil() as i32, (b - 0.5).ceil() as i32);
-    let ((c0, c1), (r0, r1)) = (span(x0, x1), span(y0, y1));
+    let ((c0, c1), (r0, r1)) = (dot_span(x0, x1), dot_span(y0, y1));
     let (cols, rows) = (c0.max(0)..c1.min(w), r0.max(0)..r1.min(h));
     if cols.is_empty() || rows.is_empty() {
         return;
@@ -187,6 +198,7 @@ pub(super) struct SymbolText {
 #[derive(Debug, Default)]
 pub(super) struct PixelScratch {
     pub visible: Vec<(i32, usize)>,
+    pub sort: SceneSortScratch,
     pub pen: PenScratch,
     pub placer: LabelPlacer,
     pub symbols: Vec<SymbolText>,
@@ -493,7 +505,8 @@ pub(super) fn draw_scene<C: Canvas>(
     }
     scratch.placer.reset(area, C::FILLS);
     scratch.symbols.clear();
-    let layers = scene.visible_items_into(view, &mut scratch.visible);
+    let layers =
+        scene.visible_items_into_with_scratch(view, &mut scratch.visible, &mut scratch.sort);
     for &(_, idx) in &scratch.visible {
         let item = &scene.items[idx];
         let (tone, layer_op) = item_style(item, highlight, layers.opacity(item.layer), die_mix);

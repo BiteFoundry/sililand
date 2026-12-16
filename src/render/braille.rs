@@ -4,7 +4,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 
-use super::box_tui::{draw_placed_label, rgb};
+use super::box_tui::{TextFrameCache, TextFrameKey, draw_placed_label, rgb};
 use super::pixel::{BACKGROUND, Canvas, Ink, PixelScratch, draw_scene};
 use super::{FrameContext, RenderSurface, SurfaceKind};
 use crate::ir::DesignRef;
@@ -85,11 +85,12 @@ impl Canvas for Dots {
     }
 }
 
-/// Keeps its dots and drawing buffers from frame to frame.
+/// Keeps its dots, drawing buffers and last frame from frame to frame.
 #[derive(Debug, Default)]
 pub struct BrailleSurface {
     dots: Dots,
     scratch: PixelScratch,
+    frame: TextFrameCache,
 }
 
 impl RenderSurface for BrailleSurface {
@@ -106,24 +107,27 @@ impl RenderSurface for BrailleSurface {
         buf: &mut Buffer,
         ctx: FrameContext,
     ) {
-        self.dots.reset(area);
-        let layers = draw_scene(
-            scene,
-            camera,
-            highlight,
-            (area, (2.0, 4.0)),
-            ctx,
-            &mut self.dots,
-            &mut self.scratch,
-        );
-        self.dots.flush(area, buf);
-        self.scratch.draw_symbol_texts(area, buf);
-        for p in self
-            .scratch
-            .placer
-            .place(scene, &layers, camera, highlight, ctx)
-        {
-            draw_placed_label(area, buf, p, p.text(scene), None);
-        }
+        let key = TextFrameKey::new(camera, highlight, area, ctx);
+        self.frame.render(key, buf, |buf| {
+            self.dots.reset(area);
+            let layers = draw_scene(
+                scene,
+                camera,
+                highlight,
+                (area, (2.0, 4.0)),
+                ctx,
+                &mut self.dots,
+                &mut self.scratch,
+            );
+            self.dots.flush(area, buf);
+            self.scratch.draw_symbol_texts(area, buf);
+            for p in self
+                .scratch
+                .placer
+                .place(scene, &layers, camera, highlight, ctx)
+            {
+                draw_placed_label(area, buf, p, p.text(scene), None);
+            }
+        });
     }
 }

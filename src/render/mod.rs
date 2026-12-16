@@ -107,10 +107,11 @@ pub trait RenderSurface {
     }
 }
 
-/// Keeps its wire cells and visible-item list from frame to frame.
+/// Keeps its wire cells, visible-item list and last frame from frame to frame.
 #[derive(Debug, Default)]
 pub struct BoxSurface {
     scratch: box_tui::BoxScratch,
+    frame: box_tui::TextFrameCache,
 }
 
 impl RenderSurface for BoxSurface {
@@ -127,8 +128,11 @@ impl RenderSurface for BoxSurface {
         buf: &mut Buffer,
         ctx: FrameContext,
     ) {
-        self.scratch
-            .render(scene, camera, highlight, area, buf, ctx);
+        let key = box_tui::TextFrameKey::new(camera, highlight, area, ctx);
+        self.frame.render(key, buf, |buf| {
+            self.scratch
+                .render(scene, camera, highlight, area, buf, ctx);
+        });
     }
 }
 
@@ -173,12 +177,28 @@ impl TerminalCaps {
         }
     }
 
-    /// Queries the terminal only when `arg` can select a graphics surface;
-    /// explicit text surfaces skip the stdio probe.
+    /// Queries the terminal only when `arg` can open a graphics surface
+    /// there: text surfaces, `Auto` in tmux and anything off a terminal
+    /// (stdin or stdout redirected) read the environment alone, so Kitty or
+    /// Sixel off a terminal fails to open.
     pub fn for_surface(arg: SurfaceArg) -> Self {
+        use std::io::IsTerminal;
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        Self::for_surface_when(arg, Self::from_env(), tty, Self::probe)
+    }
+
+    /// [`Self::for_surface`] with the environment's caps, whether stdin and
+    /// stdout are both a terminal, and the probe passed in.
+    fn for_surface_when(
+        arg: SurfaceArg,
+        env: Self,
+        tty: bool,
+        probe: impl FnOnce() -> Self,
+    ) -> Self {
         match arg {
-            SurfaceArg::Box | SurfaceArg::Braille | SurfaceArg::HalfBlock => Self::from_env(),
-            SurfaceArg::Auto | SurfaceArg::Kitty | SurfaceArg::Sixel => Self::probe(),
+            SurfaceArg::Box | SurfaceArg::Braille | SurfaceArg::HalfBlock => env,
+            _ if !tty || (arg == SurfaceArg::Auto && env.in_tmux) => env,
+            SurfaceArg::Auto | SurfaceArg::Kitty | SurfaceArg::Sixel => probe(),
         }
     }
 
@@ -237,4 +257,43 @@ pub fn create_surface(kind: SurfaceKind, caps: &TerminalCaps) -> Result<Box<dyn 
             ),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only Kitty, Sixel and `Auto` outside tmux, with stdin and stdout on
+    /// a terminal, reach the probe; Kitty or Sixel elsewhere fail to open.
+    #[test]
+    fn only_graphics_on_a_terminal_reach_the_probe() {
+        use SurfaceArg::{Auto, Braille, HalfBlock, Kitty, Sixel};
+        for arg in [Auto, SurfaceArg::Box, Braille, HalfBlock, Kitty, Sixel] {
+            for (in_tmux, tty) in [(false, false), (false, true), (true, false), (true, true)] {
+                let env = TerminalCaps {
+                    in_tmux,
+                    ..TerminalCaps::default()
+                };
+                let mut probed = false;
+                let caps = TerminalCaps::for_surface_when(arg, env, tty, || {
+                    probed = true;
+                    TerminalCaps {
+                        in_tmux,
+                        kitty: true,
+                        ..TerminalCaps::default()
+                    }
+                });
+                let graphics = matches!(arg, Kitty | Sixel) || (arg == Auto && !in_tmux);
+                let what = format!("{arg:?}, tmux {in_tmux}, tty {tty}");
+                assert_eq!(probed, tty && graphics, "{what}");
+                assert_eq!((caps.kitty, caps.in_tmux), (probed, in_tmux), "{what}");
+                if !tty && matches!(arg, Kitty | Sixel) {
+                    let err = resolve_surface(arg, &caps)
+                        .err()
+                        .expect("no graphics off a terminal");
+                    assert!(err.to_string().contains("--surface box"), "{what}: {err}");
+                }
+            }
+        }
+    }
 }

@@ -8,7 +8,7 @@ use ratatui::widgets::{Clear, Widget};
 use super::box_tui::{HIGHLIGHT_RGBA, Tone, rgb};
 use super::braille::Dots;
 use super::pixel::{BACKGROUND, Ink, Pen, PenScratch};
-use crate::scene::{Camera, Point, Primitive, Scene};
+use crate::scene::{Camera, Point, Primitive, Scene, SceneItem};
 
 /// Fits `scene.bounds` into `area` (2×4 dots per cell) and outlines what
 /// `camera` shows on a canvas of `canvas_area`'s size.
@@ -20,7 +20,7 @@ pub fn render_minimap(
     buf: &mut Buffer,
 ) {
     let mut dots = Dots::new(area);
-    let fit = draw_base(scene, area, &mut dots, &mut Vec::new());
+    let fit = draw_base(scene, area, &mut dots);
     draw_viewport(&mut dots, &fit, camera, canvas_area, area, buf);
 }
 
@@ -33,7 +33,6 @@ pub struct MinimapCache {
     base: Option<(u64, Rect, Camera, Dots)>,
     /// The base plus this frame's outline.
     scratch: Dots,
-    visible: Vec<(i32, usize)>,
 }
 
 impl MinimapCache {
@@ -51,7 +50,7 @@ impl MinimapCache {
             stale => {
                 let mut dots = stale.map(|(.., dots)| dots).unwrap_or_default();
                 dots.reset(area);
-                let fit = draw_base(scene, area, &mut dots, &mut self.visible);
+                let fit = draw_base(scene, area, &mut dots);
                 (source_gen, area, fit, dots)
             }
         };
@@ -62,13 +61,10 @@ impl MinimapCache {
 }
 
 /// Draws the scene fitted into `area` into the empty `dots`, without the
-/// viewport outline, and returns the fitting camera. `visible` is scratch.
-fn draw_base(
-    scene: &Scene,
-    area: Rect,
-    dots: &mut Dots,
-    visible: &mut Vec<(i32, usize)>,
-) -> Camera {
+/// viewport outline, and returns the fitting camera. Items go in drawing
+/// order, by z-order and then by index: one pass over the items for each
+/// z-order drawn, so nothing is collected per item.
+fn draw_base(scene: &Scene, area: Rect, dots: &mut Dots) -> Camera {
     let bounds = scene.bounds;
     let (w, h) = (f64::from(area.width), f64::from(area.height));
     let zoom = (w / bounds.width().max(1.0)).min(h / bounds.height().max(1.0));
@@ -87,23 +83,39 @@ fn draw_base(
         sy: 4.0,
         scratch: &mut scratch,
     };
-    scene.visible_items_into(bounds, visible);
-    for item in visible.iter().map(|&(_, idx)| &scene.items[idx]) {
-        let ink = |c| Ink::new(Tone::Dim, c);
-        match &item.primitive {
-            Primitive::Rect {
-                min, max, stroke, ..
-            } => pen.rect(*min, *max, false, ink(*stroke)),
-            Primitive::Symbol(sym) => pen.rect(sym.min, sym.max, false, ink(sym.stroke)),
-            Primitive::Polyline { points, stroke, .. } => {
-                pen.polyline(points, false, ink(*stroke));
-            }
-            Primitive::Polygon { points, stroke, .. } => {
-                if points.len() >= 2 {
-                    pen.polygon_outline(points, ink(*stroke));
+    let layers = scene.layer_lookup();
+    let drawn = |item: &SceneItem| {
+        !matches!(
+            item.primitive,
+            Primitive::Marker { .. } | Primitive::Label { .. }
+        ) && layers.visible(item.layer)
+            && item.intersects_aabb(bounds)
+    };
+    let mut zs: Vec<i32> = Vec::new();
+    for item in scene.items.iter().filter(|i| drawn(i)) {
+        if let Err(at) = zs.binary_search(&layers.z_order(item.layer)) {
+            zs.insert(at, layers.z_order(item.layer));
+        }
+    }
+    for z in zs {
+        let pass = scene.items.iter();
+        for item in pass.filter(|i| layers.z_order(i.layer) == z && drawn(i)) {
+            let ink = |c| Ink::new(Tone::Dim, c);
+            match &item.primitive {
+                Primitive::Rect {
+                    min, max, stroke, ..
+                } => pen.rect(*min, *max, false, ink(*stroke)),
+                Primitive::Symbol(sym) => pen.rect(sym.min, sym.max, false, ink(sym.stroke)),
+                Primitive::Polyline { points, stroke, .. } => {
+                    pen.polyline(points, false, ink(*stroke));
                 }
+                Primitive::Polygon { points, stroke, .. } => {
+                    if points.len() >= 2 {
+                        pen.polygon_outline(points, ink(*stroke));
+                    }
+                }
+                Primitive::Marker { .. } | Primitive::Label { .. } => {}
             }
-            Primitive::Marker { .. } | Primitive::Label { .. } => {}
         }
     }
     fit

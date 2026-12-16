@@ -711,6 +711,18 @@ impl Scene {
     /// that touch `view`, in drawing order: by z-order, then by index. The
     /// returned lookup serves the per-item layer opacity.
     pub fn visible_items_into(&self, view: Aabb, out: &mut Vec<(i32, usize)>) -> LayerLookup {
+        self.visible_items_into_with_scratch(view, out, &mut SceneSortScratch::default())
+    }
+
+    /// [`Self::visible_items_into`] sorting an out-of-order frame in
+    /// `scratch`, which a caller keeps from frame to frame so the sort does
+    /// not allocate. `out` keeps its own allocation.
+    pub fn visible_items_into_with_scratch(
+        &self,
+        view: Aabb,
+        out: &mut Vec<(i32, usize)>,
+        scratch: &mut SceneSortScratch,
+    ) -> LayerLookup {
         let layers = self.layer_lookup();
         out.clear();
         let mut prev_z = i32::MIN;
@@ -728,27 +740,30 @@ impl Scene {
         }
         // Stable counting sort by the rank of each z-order among the distinct
         // ones; an id with no `Layer` has z-order 0.
-        let mut zs: Vec<i32> = layers.0.iter().map(|p| p.z_order).chain([0]).collect();
+        let SceneSortScratch {
+            zs,
+            ranks,
+            offsets,
+            sorted,
+        } = scratch;
+        zs.clear();
+        zs.extend(layers.0.iter().map(|p| p.z_order).chain([0]));
         zs.sort_unstable();
         zs.dedup();
         let default_rank = zs.binary_search(&0).unwrap();
-        let ranks: Vec<usize> = layers
-            .0
-            .iter()
-            .map(|p| zs.binary_search(&p.z_order).unwrap())
-            .collect();
+        ranks.clear();
+        ranks.extend(
+            layers
+                .0
+                .iter()
+                .map(|p| zs.binary_search(&p.z_order).unwrap()),
+        );
         let rank = |idx: usize| {
             let id = self.items[idx].layer.index();
             ranks.get(id).copied().unwrap_or(default_rank)
         };
-        let mut stack = [0usize; 64];
-        let mut heap;
-        let offsets = if zs.len() <= stack.len() {
-            &mut stack[..zs.len()]
-        } else {
-            heap = vec![0usize; zs.len()];
-            &mut heap[..]
-        };
+        offsets.clear();
+        offsets.resize(zs.len(), 0);
         for &(_, idx) in out.iter() {
             offsets[rank(idx)] += 1;
         }
@@ -758,13 +773,14 @@ impl Scene {
             *offset = start;
             start += count;
         }
-        let mut sorted = vec![(0, 0); out.len()];
+        sorted.clear();
+        sorted.resize(out.len(), (0, 0));
         for &entry in out.iter() {
             let r = rank(entry.1);
             sorted[offsets[r]] = entry;
             offsets[r] += 1;
         }
-        out.copy_from_slice(&sorted);
+        out.copy_from_slice(sorted);
         layers
     }
 
@@ -775,14 +791,24 @@ impl Scene {
             .enumerate()
             .filter(|(_, item)| {
                 item.design_ref.is_some()
-                    && item.bounds().expand(tolerance).contains(world)
                     && layers.visible(item.layer)
+                    && item.bounds().expand(tolerance).contains(world)
                     && item.hits(world, tolerance)
             })
             .map(|(idx, item)| (layers.z_order(item.layer), idx, item))
             .max_by_key(|(z, idx, _)| (*z, *idx))
             .and_then(|(_, _, item)| item.design_ref)
     }
+}
+
+/// The buffers [`Scene::visible_items_into_with_scratch`] sorts an
+/// out-of-order frame in, kept from frame to frame.
+#[derive(Debug, Default, Clone)]
+pub struct SceneSortScratch {
+    zs: Vec<i32>,
+    ranks: Vec<usize>,
+    offsets: Vec<usize>,
+    sorted: Vec<(i32, usize)>,
 }
 
 #[derive(Debug, Clone, Copy)]

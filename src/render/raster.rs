@@ -11,10 +11,10 @@ use super::FrameContext;
 use super::box_tui::{Tone, symbol_text};
 use super::geom::{gate_outline, lead_ins, marker_outline};
 use super::labels::LabelPlacer;
-use super::pixel::{BACKGROUND, TRACE_ALPHA, die_dots, die_mix, faded, item_style};
+use super::pixel::{BACKGROUND, TRACE_ALPHA, die_covers, die_dots, die_mix, faded, item_style};
 use crate::ir::{DesignRef, GateKind};
 use crate::phys::DieMap;
-use crate::scene::{Camera, LayerId, Point, Primitive, Rgba, Scene};
+use crate::scene::{Camera, LayerId, Point, Primitive, Rgba, Scene, SceneSortScratch};
 
 /// The dark translucent pill under each label's cells, so text stays
 /// legible over bright metal and the optical die.
@@ -29,6 +29,7 @@ const LABEL_PILL_BG: Rgba = Rgba {
 #[derive(Debug, Default)]
 pub(super) struct RasterScratch {
     pub visible: Vec<(i32, usize)>,
+    pub sort: SceneSortScratch,
     pub placer: LabelPlacer,
     /// The last frame's pixels, for a surface that hands its pixmap back.
     pub pixmap: Option<Pixmap>,
@@ -113,18 +114,15 @@ pub(super) fn rasterize_to_pixmap(
     pixmap: Option<Pixmap>,
     scratch: &mut RasterScratch,
 ) -> Pixmap {
-    let (fw, fh) = (f64::from(font_size.0), f64::from(font_size.1));
-    let width = (u32::from(area.width) * u32::from(font_size.0)).max(1);
-    let height = (u32::from(area.height) * u32::from(font_size.1)).max(1);
-    let mut pixmap = match pixmap {
+    let (width, height, fw, fh) = pixmap_size(area, font_size);
+    let pixmap = match pixmap {
         Some(p) if (p.width(), p.height()) == (width, height) => p,
         other => {
             // The old frame goes before the new one is allocated.
             drop(other);
-            Pixmap::new(width, height).expect("non-zero pixmap size")
+            Pixmap::new(width, height).expect("pixmap_size keeps the frame within tiny-skia")
         }
     };
-    pixmap.fill(color(BACKGROUND));
 
     let mut r = Raster {
         pixmap,
@@ -134,14 +132,21 @@ pub(super) fn rasterize_to_pixmap(
         line: (fh / 14.0).max(1.0) as f32,
     };
     let die_mix = die_mix(scene, camera, area, ctx);
-    if let Some(die) = scene.die_map.as_deref().filter(|_| die_mix > 0.0) {
+    let die = scene.die_map.as_deref().filter(|_| die_mix > 0.0);
+    // An opaque die over every pixel writes the whole frame itself.
+    let bounds = (r.pixmap.width() as i32, r.pixmap.height() as i32);
+    if !die.is_some_and(|d| die_alpha(die_mix) >= 255 && die_covers(r.die_corners(d), bounds)) {
+        r.pixmap.fill(color(BACKGROUND));
+    }
+    if let Some(die) = die {
         r.die(die, die_mix);
     }
     let zoom = camera.zoom as f32;
     let zoom_scale = zoom.sqrt().clamp(0.55, 2.2);
     let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
     scratch.placer.reset(area, true);
-    let layers = scene.visible_items_into(view, &mut scratch.visible);
+    let layers =
+        scene.visible_items_into_with_scratch(view, &mut scratch.visible, &mut scratch.sort);
     for &(_, idx) in &scratch.visible {
         let item = &scene.items[idx];
         let (tone, layer_op) = item_style(item, highlight, layers.opacity(item.layer), die_mix);
@@ -347,16 +352,22 @@ impl Raster<'_> {
         (area.abs() / perimeter) as f32
     }
 
-    /// Blends the optical die view `mix` of the way over the background.
-    fn die(&mut self, die: &DieMap, mix: f32) {
+    /// The die's corners in pixels.
+    fn die_corners(&self, die: &DieMap) -> (f64, f64, f64, f64) {
         let (x0, y0) = self.px64(Point::new(die.bounds.min_x, die.bounds.min_y));
         let (x1, y1) = self.px64(Point::new(die.bounds.max_x, die.bounds.max_y));
-        let w = self.pixmap.width() as i32;
-        let bounds = (w, self.pixmap.height() as i32);
-        let k = (mix * 255.0 + 0.5) as u32;
+        (x0, y0, x1, y1)
+    }
+
+    /// Blends the optical die view `mix` of the way over the background.
+    fn die(&mut self, die: &DieMap, mix: f32) {
+        let corners = self.die_corners(die);
+        let w = self.pixmap.width() as usize;
+        let bounds = (w as i32, self.pixmap.height() as i32);
+        let k = die_alpha(mix);
         let px = self.pixmap.data_mut().as_chunks_mut::<4>().0;
-        die_dots(die, (x0, y0, x1, y1), bounds, |x, y, run| {
-            let at = (y * w + x) as usize;
+        die_dots(die, corners, bounds, |x, y, run| {
+            let at = y as usize * w + x as usize;
             for (px, &c) in px[at..at + run.len()].iter_mut().zip(run) {
                 blend(px, c, k);
             }
@@ -481,11 +492,35 @@ impl Raster<'_> {
     }
 }
 
-/// Moves the RGB of `px` `k / 255` of the way to `c`. Every pixel is
-/// opaque, so premultiplied is plain RGB.
+/// The share of the die over the background at `mix`, out of 255.
+fn die_alpha(mix: f32) -> u32 {
+    (mix * 255.0 + 0.5) as u32
+}
+
+/// The pixmap's sides for `area` at `font_size` pixels per cell, and the
+/// cell size drawn with. tiny-skia holds rows up to `i32::MAX` bytes and
+/// `usize::MAX` bytes in all, so a frame past either shrinks both sides by
+/// one factor.
+fn pixmap_size(area: Rect, font_size: (u16, u16)) -> (u32, u32, f64, f64) {
+    const ROW: u64 = (i32::MAX / 4) as u64;
+    let total = u64::try_from(usize::MAX).unwrap_or(u64::MAX) / 4;
+    let side = |cells: u16, px: f64| ((f64::from(cells) * px) as u64).max(1);
+    let (mut fw, mut fh) = (f64::from(font_size.0), f64::from(font_size.1));
+    loop {
+        let (w, h) = (side(area.width, fw), side(area.height, fh));
+        if w <= ROW && w * h <= total {
+            return (w as u32, h as u32, fw, fh);
+        }
+        let k = (ROW as f64 / w as f64).min((total as f64 / (w * h) as f64).sqrt());
+        (fw, fh) = (fw * k.min(0.999), fh * k.min(0.999));
+    }
+}
+
+/// Moves `px` `k / 255` of the way to `c`. Every pixel is opaque, so
+/// premultiplied is plain RGB; a full share writes the alpha too.
 fn blend(px: &mut [u8; 4], c: Rgba, k: u32) {
     if k >= 255 {
-        px[..3].copy_from_slice(&[c.r, c.g, c.b]);
+        *px = [c.r, c.g, c.b, 255];
         return;
     }
     for (d, s) in px.iter_mut().zip([c.r, c.g, c.b]) {

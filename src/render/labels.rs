@@ -133,11 +133,15 @@ struct OwnerBox {
 
 /// Owner boxes sorted by their low edge on the axis where they overlap least,
 /// with the running maximum of their high edges: a lookup costs O(log N + k)
-/// for the k boxes spanning the point on that axis.
+/// for the k boxes spanning the point on that axis. Boxes over 8 times the
+/// mean length on that axis (in world units) sit apart in `large`, indexed
+/// the same way, so they do not keep every lookup past them walking back.
 #[derive(Debug, Default)]
 struct OwnerIndex {
     boxes: Vec<OwnerBox>,
     prefix_max: Vec<f64>,
+    large: Vec<OwnerBox>,
+    large_max: Vec<f64>,
     by_y: bool,
     /// Ends of schematic bus polylines, by x.
     bus_ends: Vec<(Point, Option<DesignRef>)>,
@@ -168,13 +172,35 @@ impl OwnerIndex {
         });
         // Fewer boxes cover each coordinate where they stack up: y for one column.
         let by_y = sh * w < sw * h;
-        let lo = |b: &OwnerBox| if by_y { b.bounds.min_y } else { b.bounds.min_x };
-        self.boxes.sort_by(|a, b| lo(a).total_cmp(&lo(b)));
-        self.prefix_max.clear();
-        let mut max = f64::NEG_INFINITY;
-        for b in &self.boxes {
-            max = max.max(if by_y { b.bounds.max_y } else { b.bounds.max_x });
-            self.prefix_max.push(max);
+        let long = 8.0 * if by_y { sh } else { sw } / self.boxes.len().max(1) as f64;
+        let span = |b: &OwnerBox| {
+            let r = b.bounds;
+            if by_y {
+                (r.min_y, r.max_y)
+            } else {
+                (r.min_x, r.max_x)
+            }
+        };
+        self.large.clear();
+        self.boxes.retain(|b| {
+            let (lo, hi) = span(b);
+            let keep = hi - lo <= long;
+            if !keep {
+                self.large.push(*b);
+            }
+            keep
+        });
+        for (boxes, prefix_max) in [
+            (&mut self.boxes, &mut self.prefix_max),
+            (&mut self.large, &mut self.large_max),
+        ] {
+            boxes.sort_by(|a, b| span(a).0.total_cmp(&span(b).0));
+            prefix_max.clear();
+            let mut max = f64::NEG_INFINITY;
+            for b in boxes.iter() {
+                max = max.max(span(b).1);
+                prefix_max.push(max);
+            }
         }
         self.by_y = by_y;
     }
@@ -190,19 +216,24 @@ impl OwnerIndex {
     /// The box holding `p` that `want` accepts, highest priority then latest drawn.
     fn owner(&self, p: Point, want: impl Fn(&OwnerBox) -> bool) -> Option<OwnerBox> {
         let c = if self.by_y { p.y } else { p.x };
-        let mut i = self.boxes.partition_point(|b| self.lo(b) <= c);
         let mut best: Option<OwnerBox> = None;
-        while i > 0 {
-            i -= 1;
-            if self.prefix_max[i] < c {
-                break;
-            }
-            let b = self.boxes[i];
-            if b.bounds.contains(p)
-                && want(&b)
-                && best.is_none_or(|o| (o.priority, o.item) < (b.priority, b.item))
-            {
-                best = Some(b);
+        for (boxes, prefix_max) in [
+            (&self.boxes, &self.prefix_max),
+            (&self.large, &self.large_max),
+        ] {
+            let mut i = boxes.partition_point(|b| self.lo(b) <= c);
+            while i > 0 {
+                i -= 1;
+                if prefix_max[i] < c {
+                    break;
+                }
+                let b = boxes[i];
+                if b.bounds.contains(p)
+                    && want(&b)
+                    && best.is_none_or(|o| (o.priority, o.item) < (b.priority, b.item))
+                {
+                    best = Some(b);
+                }
             }
         }
         best
@@ -487,7 +518,13 @@ pub(crate) struct LabelPlacer {
     /// Bit ranges of gate symbol text, reserved right after overlays.
     symbols: Vec<(usize, usize)>,
     cands: Vec<Candidate>,
+    /// The scene's labels and the logic boxes that may own them, in item
+    /// order, collected for the scene generation `labels_gen`.
+    owner_labels: Vec<usize>,
+    labels_gen: u64,
     index: OwnerIndex,
+    /// The scene generation `index` was built for; 0 for none.
+    owner_gen: u64,
     /// One bit per area cell, row-major.
     occ: Vec<u64>,
     out: Vec<PlacedLabel>,
@@ -536,18 +573,33 @@ impl LabelPlacer {
         if ctx.label_mode == LabelMode::Off {
             return &self.out;
         }
+        // Equal non-zero generations are the same scene; 0 is unknown.
+        let scene_gen = ctx.scene_gen;
+        if scene_gen == 0 || self.labels_gen != scene_gen {
+            self.labels_gen = 0;
+            self.owner_labels.clear();
+            let kept = |(_, item): &(usize, &SceneItem)| {
+                matches!(item.primitive, Primitive::Label { .. }) || is_logic_box(item)
+            };
+            (self.owner_labels).extend(scene.items.iter().enumerate().filter(kept).map(|(i, _)| i));
+            self.labels_gen = scene_gen;
+        }
         let (mut prev_box, mut needs_owner) = (None, false);
-        for (idx, item) in scene.items.iter().enumerate() {
+        for &idx in &self.owner_labels {
+            let item = &scene.items[idx];
             let Primitive::Label {
                 pos, text, anchor, ..
             } = &item.primitive
             else {
-                if is_logic_box(item) {
-                    prev_box = Some(idx);
-                }
+                prev_box = Some(idx);
                 continue;
             };
             if !layers.visible(item.layer) {
+                continue;
+            }
+            // Off-screen rows go before their text is measured.
+            let row = camera.world_to_screen(*pos).1.floor();
+            if row < 0.0 || row >= f64::from(self.area.height) {
                 continue;
             }
             let len = text.chars().count() as i32;
@@ -571,8 +623,10 @@ impl LabelPlacer {
         if self.cands.is_empty() {
             return &self.out;
         }
-        if needs_owner {
+        if needs_owner && (scene_gen == 0 || self.owner_gen != scene_gen) {
+            self.owner_gen = 0;
             self.index.build(scene);
+            self.owner_gen = scene_gen;
         }
         let auto = ctx.label_mode == LabelMode::Auto;
         let frame = Frame {

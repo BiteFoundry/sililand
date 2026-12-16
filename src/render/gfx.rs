@@ -244,7 +244,7 @@ impl GfxSurface {
     /// Puts the last encoded Sixel image in the origin cell, with `clear_area`
     /// in front when `clear`, and skips the rest of `area`.
     fn emit_sixel(&mut self, area: Rect, buf: &mut Buffer, clear: bool) {
-        let symbol = self.sixel_scratch.frame(area, clear, self.in_tmux);
+        let symbol = (self.sixel_scratch).frame(area, clear, self.in_tmux, self.encoded);
         let emitted = Some((area, clear, self.encoded, self.origin_mark));
         self.redrew = std::mem::replace(&mut self.emitted, emitted) != emitted;
         let origin = (area.x, area.y);

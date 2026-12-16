@@ -3,8 +3,6 @@
 //! maps to one colour without dithering, so a still scene encodes the same
 //! way frame after frame. All buffers are kept from frame to frame.
 
-use std::fmt::Write as _;
-
 use ratatui::layout::Rect;
 use ratatui_image::picker::cap_parser::Parser;
 
@@ -207,6 +205,13 @@ pub(super) struct SixelScratch {
     /// The DCS without its ESC: `P9;1;0q"1;1;{w};{h}`, palette, bands.
     dcs_body: String,
     emit_buf: String,
+    /// Area, `clear`, tmux and image of the frame in `emit_buf`.
+    emit_key: Option<(Rect, bool, bool, u64)>,
+}
+
+/// Appends `n` in decimal.
+fn push_num(out: &mut String, n: impl itoa::Integer) {
+    out.push_str(itoa::Buffer::new().format(n));
 }
 
 impl SixelScratch {
@@ -221,11 +226,22 @@ impl SixelScratch {
             dcs_body: out,
             ..
         } = self;
+        self.emit_key = None;
         palette.build(px);
         out.clear();
-        let _ = write!(out, "P9;1;0q\"1;1;{width};{height}");
+        out.push_str("P9;1;0q\"1;1;");
+        push_num(out, width);
+        out.push(';');
+        push_num(out, height);
         for (i, &[r, g, b]) in palette.colors.iter().enumerate() {
-            let _ = write!(out, "#{i};2;{};{};{}", pct(r), pct(g), pct(b));
+            out.push('#');
+            push_num(out, i);
+            out.push_str(";2;");
+            push_num(out, pct(r));
+            out.push(';');
+            push_num(out, pct(g));
+            out.push(';');
+            push_num(out, pct(b));
         }
         band_masks.clear();
         band_masks.resize(palette.colors.len() * width, 0);
@@ -253,7 +269,8 @@ impl SixelScratch {
                 if n > 0 {
                     out.push('$');
                 }
-                let _ = write!(out, "#{c}");
+                out.push('#');
+                push_num(out, c);
                 let row = &mut band_masks[usize::from(c) * width..][..width];
                 let end = row.iter().rposition(|&m| m != 0).map_or(0, |x| x + 1);
                 push_rle(out, &row[..end]);
@@ -263,11 +280,18 @@ impl SixelScratch {
         }
     }
 
-    /// The origin cell's symbol for the last encoded image at `area`:
+    /// The origin cell's symbol for the last encoded image, the surface's
+    /// image number `encoded`, at `area`:
     /// `{start}[clear_area]{esc}{dcs_body}{esc}\{end}` and then, outside any
     /// tmux wrapper, a 1-based `CUP` to `(area.x + 1, area.y)`, so a
     /// first-row cell right of the origin lands on row 0, not below the image.
-    pub(super) fn frame(&mut self, area: Rect, clear: bool, in_tmux: bool) -> &str {
+    /// The same frame as last time is not assembled again.
+    pub(super) fn frame(&mut self, area: Rect, clear: bool, in_tmux: bool, encoded: u64) -> &str {
+        let key = Some((area, clear, in_tmux, encoded));
+        if self.emit_key == key {
+            return &self.emit_buf;
+        }
+        self.emit_key = key;
         let (start, esc, end) = Parser::tmux_start_escape_end(in_tmux);
         let out = &mut self.emit_buf;
         out.clear();
@@ -280,12 +304,11 @@ impl SixelScratch {
         out.push_str(esc);
         out.push('\\');
         out.push_str(end);
-        let _ = write!(
-            out,
-            "\x1b[{};{}H",
-            u32::from(area.y) + 1,
-            u32::from(area.x) + 2
-        );
+        out.push_str("\x1b[");
+        push_num(out, u32::from(area.y) + 1);
+        out.push(';');
+        push_num(out, u32::from(area.x) + 2);
+        out.push('H');
         out
     }
 
@@ -298,13 +321,24 @@ impl SixelScratch {
 /// `ECH` over each of `height` rows from the cursor, then back up: the
 /// text cells under the image would otherwise show through it.
 fn clear_area(out: &mut String, esc: &str, width: u16, height: u16) {
+    let ech = |out: &mut String| {
+        out.push_str(esc);
+        out.push('[');
+        push_num(out, width);
+        out.push('X');
+    };
     if height == 1 {
-        let _ = write!(out, "{esc}[{width}X");
+        ech(out);
     } else {
         for _ in 0..height {
-            let _ = write!(out, "{esc}[{width}X{esc}[1B");
+            ech(out);
+            out.push_str(esc);
+            out.push_str("[1B");
         }
-        let _ = write!(out, "{esc}[{height}A");
+        out.push_str(esc);
+        out.push('[');
+        push_num(out, height);
+        out.push('A');
     }
 }
 
@@ -316,7 +350,9 @@ fn push_rle(out: &mut String, masks: &[u8]) {
         let run = masks[x..].iter().take_while(|&&n| n == m).count();
         let ch = char::from(0x3F + m);
         if run >= 4 {
-            let _ = write!(out, "!{run}{ch}");
+            out.push('!');
+            push_num(out, run);
+            out.push(ch);
         } else {
             out.extend(std::iter::repeat_n(ch, run));
         }
@@ -507,10 +543,10 @@ mod tests {
                 (s.emit_buf.as_ptr() as usize, s.emit_buf.capacity()),
             ]
         };
-        s.frame(Rect::new(0, 0, 20, 6), true, false);
+        s.frame(Rect::new(0, 0, 20, 6), true, false, 1);
         let before = held(&s);
         roundtrip(&mut s, &skewed, 200, 110);
-        s.frame(Rect::new(0, 0, 20, 6), true, false);
+        s.frame(Rect::new(0, 0, 20, 6), true, false, 2);
         assert_eq!(held(&s), before);
         s.release();
         assert_eq!(s.dcs_body.capacity() + s.palette.hist.capacity(), 0);
