@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, anyhow};
+use memchr::{memchr, memchr_iter, memchr2, memchr3};
 use smol_str::SmolStr;
 
 use sililand_core::io::open_buf_tracked;
@@ -21,22 +22,29 @@ pub type SeqCells = HashMap<SmolStr, SeqMeta>;
 /// Loads and merges one or more Liberty (`.lib`) files in order (later cells
 /// override earlier ones with the same name).
 pub fn load_liberty(paths: &[PathBuf]) -> Result<CellLibrary> {
-    load_liberty_with_seq(paths).map(|(lib, _)| lib)
+    load(paths, false).map(|(lib, _)| lib)
 }
 
 /// [`load_liberty`] plus each sequential cell's `ff`/`latch` metadata. A later
 /// combinational cell of the same name drops the earlier sequential entry.
 pub fn load_liberty_with_seq(paths: &[PathBuf]) -> Result<(CellLibrary, SeqCells)> {
+    load(paths, true)
+}
+
+/// Loads `paths` in order, building [`SeqCells`] only when `want_seq`.
+fn load(paths: &[PathBuf], want_seq: bool) -> Result<(CellLibrary, SeqCells)> {
     let (mut lib, mut seq) = (CellLibrary::default(), SeqCells::new());
     for path in paths {
         let file = open_buf_tracked(path)
             .with_context(|| format!("cannot read Liberty file {}", path.display()))?;
-        let (one, mut one_seq) = parse_liberty_reader_with_seq(file, &path.display().to_string())?;
-        for name in one.cells.keys() {
-            match one_seq.remove(name) {
-                Some(meta) => seq.insert(name.clone(), meta),
-                None => seq.remove(name),
-            };
+        let (one, mut one_seq) = parse(file, &path.display().to_string(), want_seq)?;
+        if want_seq {
+            for name in one.cells.keys() {
+                match one_seq.remove(name) {
+                    Some(meta) => seq.insert(name.clone(), meta),
+                    None => seq.remove(name),
+                };
+            }
         }
         lib.cells.extend(one.cells);
     }
@@ -56,7 +64,7 @@ pub fn parse_liberty_str_with_seq(src: &str, name: &str) -> Result<(CellLibrary,
 /// Streams a Liberty library from `reader` without loading the full file into
 /// memory. Errors read `name:line: message` with 1-based line numbers.
 pub fn parse_liberty_reader<R: BufRead>(reader: R, name: &str) -> Result<CellLibrary> {
-    parse_liberty_reader_with_seq(reader, name).map(|(lib, _)| lib)
+    parse(reader, name, false).map(|(lib, _)| lib)
 }
 
 /// [`parse_liberty_reader`] plus sequential cell metadata.
@@ -64,6 +72,10 @@ pub fn parse_liberty_reader_with_seq<R: BufRead>(
     reader: R,
     name: &str,
 ) -> Result<(CellLibrary, SeqCells)> {
+    parse(reader, name, true)
+}
+
+fn parse<R: BufRead>(reader: R, name: &str, want_seq: bool) -> Result<(CellLibrary, SeqCells)> {
     let mut p = Parser {
         r: reader,
         name,
@@ -72,12 +84,14 @@ pub fn parse_liberty_reader_with_seq<R: BufRead>(
         stmt_line: 1,
         opens: Vec::new(),
         buf: Vec::new(),
+        stmt_name: Vec::new(),
         back: None,
+        want_seq,
     };
     let (mut lib, mut seq) = (CellLibrary::default(), SeqCells::new());
     let mut found = false;
     loop {
-        match p.stmt()? {
+        match p.stmt(&["library"])? {
             Stmt::Group(n, _) if n == "library" => {
                 found = true;
                 p.library(&mut lib, &mut seq)?;
@@ -124,8 +138,12 @@ struct Parser<'a, R> {
     opens: Vec<usize>,
     /// Text of the last `Word`/`Str` token.
     buf: Vec<u8>,
+    /// Name of the statement being read.
+    stmt_name: Vec<u8>,
     /// A token read ahead while looking for an optional `;`.
     back: Option<Tok>,
+    /// Whether to build `ff`/`latch` [`SeqMeta`].
+    want_seq: bool,
 }
 
 const DELIMS: &[u8] = b" \t\r\n\\\"(){}:;,";
@@ -281,21 +299,30 @@ impl<R: BufRead> Parser<'_, R> {
         }
     }
 
-    fn stmt(&mut self) -> Result<Stmt> {
-        let name = loop {
+    /// Reads one statement. A name outside `want` comes back empty, with no
+    /// value or arguments, since callers ignore or skip those statements.
+    fn stmt(&mut self, want: &[&str]) -> Result<Stmt> {
+        loop {
             match self.tok()? {
-                Tok::Word => break self.text(),
+                Tok::Word => break,
                 Tok::Punct(b';') => {}
                 Tok::Punct(b'}') => return Ok(Stmt::End),
                 Tok::Eof => return Ok(Stmt::Eof),
                 t => return Err(self.unexpected(t, "an attribute or group name")),
             }
+        }
+        std::mem::swap(&mut self.buf, &mut self.stmt_name);
+        let keep = want.iter().any(|w| w.as_bytes() == self.stmt_name);
+        let name = if keep {
+            String::from_utf8_lossy(&self.stmt_name).into_owned()
+        } else {
+            String::new()
         };
         self.stmt_line = self.tok_line;
         match self.tok()? {
             Tok::Punct(b':') => match self.tok()? {
                 Tok::Word | Tok::Str => {
-                    let value = self.text();
+                    let value = if keep { self.text() } else { String::new() };
                     let t = self.tok()?;
                     self.semi(t);
                     Ok(Stmt::Attr(name, value))
@@ -306,8 +333,8 @@ impl<R: BufRead> Parser<'_, R> {
                 let mut args = Vec::new();
                 loop {
                     match self.tok()? {
-                        Tok::Word | Tok::Str => args.push(self.text()),
-                        Tok::Punct(b',') => {}
+                        Tok::Word | Tok::Str if keep => args.push(self.text()),
+                        Tok::Word | Tok::Str | Tok::Punct(b',') => {}
                         Tok::Punct(b')') => break,
                         t => return Err(self.unexpected(t, "`)`")),
                     }
@@ -320,15 +347,73 @@ impl<R: BufRead> Parser<'_, R> {
                     }
                 }
             }
-            t => Err(self.unexpected(t, &format!("`:` or `(` after `{name}`"))),
+            t => {
+                let name = String::from_utf8_lossy(&self.stmt_name);
+                Err(self.unexpected(t, &format!("`:` or `(` after `{name}`")))
+            }
         }
     }
 
-    /// Skips the body of a group whose `{` was just read.
+    /// Consumes buffered bytes up to the first one `find` locates, counting
+    /// lines, and returns it unread; `None` at the end of the input.
+    fn scan_to(&mut self, find: impl Fn(&[u8]) -> Option<usize>) -> Result<Option<u8>> {
+        loop {
+            let (end, c) = match self.r.fill_buf() {
+                Ok([]) => return Ok(None),
+                Ok(buf) => {
+                    let end = find(buf).unwrap_or(buf.len());
+                    self.line += memchr_iter(b'\n', &buf[..end]).count();
+                    (end, buf.get(end).copied())
+                }
+                Err(e) => return Err(self.err(self.line, e)),
+            };
+            self.r.consume(end);
+            if c.is_some() {
+                return Ok(c);
+            }
+        }
+    }
+
+    /// Skips the body of a group whose `{` was just read (so no token is held
+    /// back), jumping between the bytes that matter to the tokens: braces,
+    /// quotes and comment slashes. Outside strings a `\` is blank; inside
+    /// them it escapes the next byte.
     fn skip(&mut self) -> Result<()> {
         let depth = self.opens.len();
+        let structural = |buf: &[u8]| {
+            let end = memchr3(b'{', b'}', b'"', buf);
+            memchr(b'/', &buf[..end.unwrap_or(buf.len())]).or(end)
+        };
         while self.opens.len() >= depth {
-            self.tok()?;
+            match self.scan_to(structural)? {
+                None => {
+                    let open = self.opens[self.opens.len() - 1];
+                    return Err(self.err(open, "unclosed `{`"));
+                }
+                Some(b'/') => _ = self.comment()?,
+                Some(b'"') => {
+                    let start = self.line;
+                    self.next()?;
+                    loop {
+                        let c = self.scan_to(|buf| memchr2(b'"', b'\\', buf))?;
+                        self.next()?;
+                        if c == Some(b'"') {
+                            break;
+                        }
+                        if c.is_none() || self.next()?.is_none() {
+                            return Err(self.err(start, "unterminated string"));
+                        }
+                    }
+                }
+                Some(c) => {
+                    self.next()?;
+                    if c == b'{' {
+                        self.opens.push(self.line);
+                    } else {
+                        self.opens.pop();
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -343,7 +428,7 @@ impl<R: BufRead> Parser<'_, R> {
         let mut unit_pf = 1.0;
         let mut cells = Vec::new();
         loop {
-            match self.stmt()? {
+            match self.stmt(&["capacitive_load_unit", "cell"])? {
                 Stmt::Complex(n, args) if n == "capacitive_load_unit" => {
                     let scale = match args.get(1).map(|u| u.to_ascii_lowercase()).as_deref() {
                         Some("ff") => 1e-3,
@@ -367,10 +452,12 @@ impl<R: BufRead> Parser<'_, R> {
         }
         // The unit applies library-wide wherever it is declared.
         for (mut cell, meta) in cells {
-            match meta {
-                Some(meta) => seq.insert(cell.name.clone(), meta),
-                None => seq.remove(&cell.name),
-            };
+            if self.want_seq {
+                match meta {
+                    Some(meta) => seq.insert(cell.name.clone(), meta),
+                    None => seq.remove(&cell.name),
+                };
+            }
             for cap in cell
                 .pins
                 .iter_mut()
@@ -387,8 +474,18 @@ impl<R: BufRead> Parser<'_, R> {
     fn cell(&mut self, name: String) -> Result<(CellMeta, Option<SeqMeta>)> {
         let (mut pins, mut pg, mut clocks) = (Vec::new(), Vec::new(), Vec::new());
         let (mut area, mut seq, mut meta) = (None, None, None);
+        let want = [
+            "area",
+            "pin",
+            "bus",
+            "pg_pin",
+            "ff",
+            "ff_bank",
+            "latch",
+            "latch_bank",
+        ];
         loop {
-            match self.stmt()? {
+            match self.stmt(&want)? {
                 Stmt::Attr(n, v) if n == "area" => area = Some(self.num(&v)?),
                 Stmt::Group(n, names) if matches!(n.as_str(), "pin" | "bus" | "pg_pin") => {
                     let mut pin = CellPinMeta {
@@ -419,7 +516,7 @@ impl<R: BufRead> Parser<'_, R> {
                     seq = Some(kind);
                     let m = self.seq(&mut clocks, kind, args)?;
                     // Banks drive bus outputs the simulator does not model.
-                    meta = (!n.ends_with("_bank")).then_some(m);
+                    meta = m.filter(|_| !n.ends_with("_bank"));
                 }
                 Stmt::Group(..) => self.skip()?,
                 Stmt::End | Stmt::Eof => break,
@@ -446,7 +543,7 @@ impl<R: BufRead> Parser<'_, R> {
     fn pin(&mut self, pin: &mut CellPinMeta, members: &mut Vec<CellPinMeta>) -> Result<bool> {
         let mut internal = false;
         loop {
-            match self.stmt()? {
+            match self.stmt(&["direction", "clock", "function", "capacitance", "pin"])? {
                 Stmt::Attr(n, v) => match n.as_str() {
                     "direction" => match v.as_str() {
                         "input" => pin.dir = PortDir::Input,
@@ -478,16 +575,16 @@ impl<R: BufRead> Parser<'_, R> {
     }
 
     /// Reads an `ff`/`latch` body (`args` are its `(IQ, IQN)` state variables)
-    /// into [`SeqMeta`], collecting the names its `clocked_on` and `enable`
-    /// expressions use as clock pins.
+    /// into [`SeqMeta`] when `want_seq`, always collecting the names its
+    /// `clocked_on` and `enable` expressions use as clock pins.
     fn seq(
         &mut self,
         clocks: &mut Vec<String>,
         kind: SeqKind,
         args: Vec<String>,
-    ) -> Result<SeqMeta> {
+    ) -> Result<Option<SeqMeta>> {
         let mut args = args.into_iter().map(SmolStr::from);
-        let mut m = SeqMeta {
+        let mut m = self.want_seq.then(|| SeqMeta {
             kind,
             state_var: args.next().unwrap_or_default(),
             state_inv_var: args.next(),
@@ -498,14 +595,30 @@ impl<R: BufRead> Parser<'_, R> {
             clear: None,
             preset: None,
             clear_preset: ClearPresetAction::default(),
+        });
+        let attrs = [
+            "clocked_on",
+            "enable",
+            "next_state",
+            "data_in",
+            "clear",
+            "preset",
+            "clear_preset_var1",
+            "clear_preset_var2",
+        ];
+        let want = if self.want_seq {
+            &attrs[..]
+        } else {
+            &attrs[..2]
         };
         loop {
-            match self.stmt()? {
+            match self.stmt(want)? {
                 Stmt::Attr(n, v) => {
                     if n == "clocked_on" || n == "enable" {
                         let names = v.split(|c: char| !(c.is_ascii() && is_ident(c as u8)));
                         clocks.extend(names.filter(|s| !s.is_empty()).map(String::from));
                     }
+                    let Some(m) = m.as_mut() else { continue };
                     let slot = match n.as_str() {
                         "clocked_on" => &mut m.clocked_on,
                         "next_state" => &mut m.next_state,
@@ -759,6 +872,65 @@ impl Expr<'_> {
             b"0" => Some(LibExpr::Const(false)),
             b"1" => Some(LibExpr::Const(true)),
             w => Some(LibExpr::Var(String::from_utf8_lossy(w).into())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufReader, Read};
+
+    use super::*;
+
+    /// The result, line, open braces and unread input after skipping the
+    /// group `src` opens, read `cap` bytes at a time.
+    fn skipped(src: &[u8], cap: usize, scan: bool) -> String {
+        let mut p = Parser {
+            r: BufReader::with_capacity(cap, src),
+            name: "t",
+            line: 1,
+            tok_line: 1,
+            stmt_line: 1,
+            opens: Vec::new(),
+            buf: Vec::new(),
+            stmt_name: Vec::new(),
+            back: None,
+            want_seq: false,
+        };
+        let out = p.tok().and_then(|_| {
+            if scan {
+                return p.skip();
+            }
+            // The token-by-token skip `skip` replaced.
+            while !p.opens.is_empty() {
+                p.tok()?;
+            }
+            Ok(())
+        });
+        let mut rest = Vec::new();
+        p.r.read_to_end(&mut rest).unwrap();
+        match out {
+            Ok(()) => format!("line {} opens {:?} rest {rest:?}", p.line, p.opens),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn scanning_skip_matches_the_token_skip_at_every_buffer_size() {
+        let alphabet = b"{}\"\\/*\n\ra ";
+        let mut x = 7u32;
+        for _ in 0..20_000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let len = (x >> 26) as usize;
+            let mut src = vec![b'{'];
+            for _ in 0..len {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                src.push(alphabet[(x >> 24) as usize % alphabet.len()]);
+            }
+            let want = skipped(&src, 64, false);
+            for cap in [1, 2, 3, 5, 64] {
+                assert_eq!(skipped(&src, cap, true), want, "{:?} cap {cap}", src);
+            }
         }
     }
 }

@@ -7,9 +7,11 @@
 //! a port's bits (an alias) therefore resolves to the port's net, which the
 //! schematic routes to the port box.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, BufRead, BufReader, ErrorKind, Read};
+use std::marker::PhantomData;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -17,30 +19,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::verilog::{ParseOptions, push_new};
+use sililand_core::io::open_buf_tracked;
 use sililand_core::ir::{
     AssignEdge, BitRange, Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind,
     Net, NetId, NetKind, Port, PortConn, PortDir, PortId, SimMetadata, SourceSpan,
 };
 
-#[derive(Deserialize)]
-struct JsonDesign {
-    #[serde(default)]
-    modules: BTreeMap<String, JsonModule>,
-}
-
-#[derive(Deserialize)]
+/// One entry of `"modules"`, read whole, built and dropped.
 struct JsonModule {
-    #[serde(default)]
-    attributes: BTreeMap<String, Value>,
-    #[serde(default)]
+    attrs: Attrs,
     ports: BTreeMap<String, JsonPort>,
-    #[serde(default)]
     cells: BTreeMap<String, JsonCell>,
-    #[serde(default)]
     netnames: BTreeMap<String, JsonNet>,
 }
 
@@ -54,18 +48,19 @@ struct JsonPort {
     upto: u8,
 }
 
-#[derive(Deserialize)]
 struct JsonCell {
-    #[serde(rename = "type")]
     cell_type: String,
-    #[serde(default)]
-    attributes: BTreeMap<String, Value>,
-    #[serde(default)]
+    attrs: Attrs,
     port_directions: BTreeMap<String, JsonPortDir>,
-    #[serde(default)]
     connections: BTreeMap<String, Vec<Bit>>,
-    #[serde(default)]
-    parameters: BTreeMap<String, Value>,
+    params: HashMap<SmolStr, SmolStr>,
+}
+
+/// The `attributes` read: the Yosys `top` mark and `src`.
+#[derive(Default)]
+struct Attrs {
+    top: bool,
+    src: Option<String>,
 }
 
 /// Cell parameters the simulator reads.
@@ -79,34 +74,6 @@ const SIM_PARAMS: [&str; 8] = [
     "SRST_POLARITY",
     "SRST_VALUE",
 ];
-
-/// Records `m`'s simulation parameters in `meta` as MSB-first binary text
-/// (JSON numbers are converted), and non-default port `offset`/`upto`.
-fn record_sim_params(module: &str, m: &JsonModule, meta: &mut SimMetadata) {
-    let text = |v: &Value| match v {
-        Value::Number(n) => n.as_u64().map(|n| format_smolstr!("{n:b}")),
-        Value::String(s) => Some(s.trim_end().into()),
-        _ => None,
-    };
-    for (cell_name, cell) in &m.cells {
-        let params: HashMap<SmolStr, SmolStr> = SIM_PARAMS
-            .iter()
-            .filter_map(|&k| Some((k.into(), text(cell.parameters.get(k)?)?)))
-            .collect();
-        if !params.is_empty() {
-            meta.yosys_cell_params
-                .insert((module.into(), cell_name.into()), params);
-        }
-    }
-    for (port_name, p) in m.ports.iter().filter(|(_, p)| p.offset != 0 || p.upto != 0) {
-        let params = HashMap::from([
-            ("PORT_OFFSET".into(), format_smolstr!("{}", p.offset)),
-            ("PORT_UPTO".into(), format_smolstr!("{}", p.upto)),
-        ]);
-        meta.yosys_cell_params
-            .insert((module.into(), port_name.into()), params);
-    }
-}
 
 #[derive(Deserialize)]
 struct JsonNet {
@@ -170,58 +137,461 @@ impl<'de> Deserialize<'de> for Bit {
     }
 }
 
+/// A value read from a JSON object entry by entry, with the [`Builder`] the
+/// netlist goes into.
+trait FromObj: Sized {
+    fn read<'de, A: MapAccess<'de>>(map: A, b: &mut Builder) -> Result<Self, A::Error>;
+}
+
+/// Reads a JSON object as a `T`.
+struct Obj<'b, T>(&'b mut Builder, PhantomData<T>);
+
+impl<'b, T> Obj<'b, T> {
+    fn new(b: &'b mut Builder) -> Self {
+        Self(b, PhantomData)
+    }
+}
+
+impl<'de, T: FromObj> DeserializeSeed<'de> for Obj<'_, T> {
+    type Value = T;
+    fn deserialize<D: de::Deserializer<'de>>(self, de: D) -> Result<T, D::Error> {
+        de.deserialize_map(self)
+    }
+}
+
+impl<'de, T: FromObj> Visitor<'de> for Obj<'_, T> {
+    type Value = T;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::read(map, self.0)
+    }
+}
+
+/// An object key: one of the names given, or `None` for a key to skip.
+struct Key(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for Key {
+    type Value = Option<&'static str>;
+    fn deserialize<D: de::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
+        de.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Key {
+    type Value = Option<&'static str>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("an object key")
+    }
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(self.0.iter().copied().find(|name| *name == key))
+    }
+}
+
+/// The top-level object: `"modules"` is built, other keys are skipped.
+struct Netlist;
+
+impl FromObj for Netlist {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, b: &mut Builder) -> Result<Self, A::Error> {
+        let mut modules = None;
+        while let Some(key) = map.next_key_seed(Key(&["modules"]))? {
+            match key {
+                Some(_) if modules.is_none() => {
+                    modules = Some(map.next_value_seed(Obj::<Modules>::new(b))?);
+                }
+                Some(field) => return Err(de::Error::duplicate_field(field)),
+                None => _ = map.next_value::<IgnoredAny>()?,
+            }
+        }
+        Ok(Netlist)
+    }
+}
+
+/// The `"modules"` object, each module built as soon as it is read.
+struct Modules;
+
+impl FromObj for Modules {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, b: &mut Builder) -> Result<Self, A::Error> {
+        while let Some(name) = map.next_key::<String>()? {
+            let module = map.next_value_seed(Obj::new(b))?;
+            b.stage(name, module);
+        }
+        Ok(Modules)
+    }
+}
+
+impl FromObj for JsonModule {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, b: &mut Builder) -> Result<Self, A::Error> {
+        let (mut attrs, mut ports, mut cells, mut netnames) = (None, None, None, None);
+        while let Some(key) =
+            map.next_key_seed(Key(&["attributes", "ports", "cells", "netnames"]))?
+        {
+            match key {
+                Some("attributes") if attrs.is_none() => {
+                    attrs = Some(map.next_value_seed(Obj::new(b))?)
+                }
+                Some("ports") if ports.is_none() => ports = Some(map.next_value()?),
+                Some("cells") if cells.is_none() => cells = Some(map.next_value_seed(Obj::new(b))?),
+                Some("netnames") if netnames.is_none() => netnames = Some(map.next_value()?),
+                Some(field) => return Err(de::Error::duplicate_field(field)),
+                None => _ = map.next_value::<IgnoredAny>()?,
+            }
+        }
+        Ok(Self {
+            attrs: attrs.unwrap_or_default(),
+            ports: ports.unwrap_or_default(),
+            cells: cells.unwrap_or_default(),
+            netnames: netnames.unwrap_or_default(),
+        })
+    }
+}
+
+impl FromObj for JsonCell {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, b: &mut Builder) -> Result<Self, A::Error> {
+        let (mut cell_type, mut attrs, mut dirs, mut conns, mut params) =
+            (None, None, None, None, None);
+        const KEYS: [&str; 5] = [
+            "type",
+            "attributes",
+            "port_directions",
+            "connections",
+            "parameters",
+        ];
+        while let Some(key) = map.next_key_seed(Key(&KEYS))? {
+            match key {
+                Some("type") if cell_type.is_none() => cell_type = Some(map.next_value()?),
+                Some("attributes") if attrs.is_none() => {
+                    attrs = Some(map.next_value_seed(Obj::new(b))?)
+                }
+                Some("port_directions") if dirs.is_none() => dirs = Some(map.next_value()?),
+                Some("connections") if conns.is_none() => conns = Some(map.next_value()?),
+                Some("parameters") if params.is_none() => {
+                    params = Some(map.next_value_seed(Obj::new(b))?)
+                }
+                Some(field) => return Err(de::Error::duplicate_field(field)),
+                None => _ = map.next_value::<IgnoredAny>()?,
+            }
+        }
+        Ok(Self {
+            cell_type: cell_type.ok_or_else(|| de::Error::missing_field("type"))?,
+            attrs: attrs.unwrap_or_default(),
+            port_directions: dirs.unwrap_or_default(),
+            connections: conns.unwrap_or_default(),
+            params: params.unwrap_or_default(),
+        })
+    }
+}
+
+/// Cell names to cells.
+impl<T: FromObj> FromObj for BTreeMap<String, T> {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, b: &mut Builder) -> Result<Self, A::Error> {
+        let mut out = BTreeMap::new();
+        while let Some(name) = map.next_key()? {
+            out.insert(name, map.next_value_seed(Obj::new(b))?);
+        }
+        Ok(out)
+    }
+}
+
+impl FromObj for Attrs {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, _: &mut Builder) -> Result<Self, A::Error> {
+        let mut attrs = Attrs::default();
+        while let Some(key) = map.next_key_seed(Key(&["top", "src"]))? {
+            match key {
+                // Yosys writes the mark as a bit string, "000...01".
+                Some("top") => {
+                    attrs.top = match map.next_value()? {
+                        Value::String(bits) => bits.ends_with('1'),
+                        Value::Number(n) => n.as_u64() == Some(1),
+                        _ => false,
+                    }
+                }
+                Some(_) => {
+                    attrs.src = match map.next_value()? {
+                        Value::String(src) => Some(src),
+                        _ => None,
+                    }
+                }
+                None => _ = map.next_value::<IgnoredAny>()?,
+            }
+        }
+        Ok(attrs)
+    }
+}
+
+/// A cell's `parameters`: the [`SIM_PARAMS`] as MSB-first binary text (JSON
+/// numbers are converted), read only for a caller's [`SimMetadata`].
+impl FromObj for HashMap<SmolStr, SmolStr> {
+    fn read<'de, A: MapAccess<'de>>(mut map: A, b: &mut Builder) -> Result<Self, A::Error> {
+        let mut params = HashMap::new();
+        let names: &'static [&'static str] = if b.sim { &SIM_PARAMS } else { &[] };
+        while let Some(key) = map.next_key_seed(Key(names))? {
+            let Some(key) = key else {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            let text = match map.next_value()? {
+                Value::Number(n) => n.as_u64().map(|n| format_smolstr!("{n:b}")),
+                Value::String(s) => Some(s.trim_end().into()),
+                _ => None,
+            };
+            match text {
+                Some(text) => params.insert(SmolStr::new_static(key), text),
+                None => params.remove(key),
+            };
+        }
+        Ok(params)
+    }
+}
+
+/// Passes on a buffered reader's bytes once they read as UTF-8: serde_json
+/// checks the strings it keeps, not the ones it skips. A character the inner
+/// buffer cuts off is joined with the bytes after it.
+struct Utf8Reader<R> {
+    inner: R,
+    /// Checked bytes at the front of the inner buffer.
+    checked: usize,
+    /// A joined character and how much of it is read.
+    joined: [u8; 4],
+    joined_pos: usize,
+    joined_len: usize,
+}
+
+impl<R: BufRead> Utf8Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            checked: 0,
+            joined: [0; 4],
+            joined_pos: 0,
+            joined_len: 0,
+        }
+    }
+
+    fn check(&mut self) -> io::Result<()> {
+        let invalid =
+            || io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8");
+        let buf = self.inner.fill_buf()?;
+        let cut = match std::str::from_utf8(buf) {
+            Ok(_) => buf.len(),
+            Err(e) if e.error_len().is_some() => return Err(invalid()),
+            Err(e) => e.valid_up_to(),
+        };
+        if cut > 0 || buf.is_empty() {
+            self.checked = cut;
+            return Ok(());
+        }
+        // The buffer holds only the start of a character.
+        let mut len = buf.len();
+        self.joined[..len].copy_from_slice(buf);
+        self.inner.consume(len);
+        loop {
+            let &[b, ..] = self.inner.fill_buf()? else {
+                return Err(invalid());
+            };
+            self.inner.consume(1);
+            self.joined[len] = b;
+            len += 1;
+            match std::str::from_utf8(&self.joined[..len]) {
+                Ok(_) => break,
+                Err(e) if e.error_len().is_none() => {}
+                Err(_) => return Err(invalid()),
+            }
+        }
+        (self.joined_pos, self.joined_len) = (0, len);
+        Ok(())
+    }
+}
+
+impl<R: BufRead> BufRead for Utf8Reader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.joined_pos == self.joined_len && self.checked == 0 {
+            self.check()?;
+        }
+        if self.joined_pos < self.joined_len {
+            return Ok(&self.joined[self.joined_pos..self.joined_len]);
+        }
+        Ok(&self.inner.fill_buf()?[..self.checked])
+    }
+
+    fn consume(&mut self, n: usize) {
+        if self.joined_pos < self.joined_len {
+            self.joined_pos += n;
+        } else {
+            self.checked -= n;
+            self.inner.consume(n);
+        }
+    }
+}
+
+impl<R: BufRead> Read for Utf8Reader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let buf = self.fill_buf()?;
+        let n = buf.len().min(out.len());
+        out[..n].copy_from_slice(&buf[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
 /// Reads a Yosys JSON netlist. `top` picks the top module by name; otherwise
 /// modules marked with the Yosys `top` attribute, else the modules no other
 /// module instantiates.
 pub fn parse_yosys_json(path: &Path, top: Option<&str>) -> Result<Design> {
-    parse_yosys_json_with_sim_meta(path, top, &mut SimMetadata::default())
+    parse(path, top, None)
 }
 
 /// [`parse_yosys_json`], also keeping the cell parameters and port bit order
-/// the simulator needs in `meta.yosys_cell_params`.
+/// the simulator needs in `meta.yosys_cell_params`, which a failed read
+/// leaves as it was.
 pub fn parse_yosys_json_with_sim_meta(
     path: &Path,
     top: Option<&str>,
     meta: &mut SimMetadata,
 ) -> Result<Design> {
-    let text = sililand_core::io::read_to_string_maybe_gz(path)
-        .with_context(|| format!("cannot read {}", path.display()))?;
-    let json: JsonDesign = serde_json::from_str(&text)
-        .with_context(|| format!("{} is not a Yosys JSON netlist", path.display()))?;
-    drop(text);
-    if json.modules.is_empty() {
-        bail!("{} contains no modules", path.display());
+    parse(path, top, Some(meta))
+}
+
+fn parse(path: &Path, top: Option<&str>, meta: Option<&mut SimMetadata>) -> Result<Design> {
+    let file = open_buf_tracked(path).with_context(|| format!("cannot read {}", path.display()))?;
+    // serde_json reads a byte at a time, which `BufReader` serves from memory.
+    let mut de = serde_json::Deserializer::from_reader(BufReader::new(Utf8Reader::new(file)));
+    let mut b = Builder::new(meta.is_some());
+    // `end` reads on to EOF: trailing bytes, a second value or a bad gzip
+    // trailer fail the whole read.
+    let read = Obj::<Netlist>::new(&mut b).deserialize(&mut de);
+    if let Err(e) = read.and_then(|_| de.end()) {
+        let context = if e.is_io() {
+            format!("cannot read {}", path.display())
+        } else {
+            format!("{} is not a Yosys JSON netlist", path.display())
+        };
+        return Err(anyhow::Error::new(e).context(context));
     }
-    // Module IDs, leaves' among them, stay below this count, so they fit.
-    let cells: usize = json.modules.values().map(|m| m.cells.len()).sum();
-    if u32::try_from(json.modules.len() + cells).is_err() {
-        bail!(
-            "{} has more than {} modules and cells",
-            path.display(),
-            u32::MAX
-        );
+    drop(de);
+    b.finish(path, top, meta)
+}
+
+/// Builds each module of a netlist as it is read. A module name read again
+/// replaces the earlier definition, so IDs and `meta` wait for the end.
+struct Builder {
+    sim: bool,
+    staged: BTreeMap<String, Staged>,
+    leaves: Leaves,
+    files: foldhash::HashMap<String, Arc<Path>>,
+}
+
+/// A built module, numbered once the netlist is read.
+struct Staged {
+    module: Result<Module>,
+    cells: usize,
+    top: bool,
+    /// Simulation parameters by cell, then port `offset`/`upto` by port.
+    params: Vec<(SmolStr, HashMap<SmolStr, SmolStr>)>,
+}
+
+impl Builder {
+    fn new(sim: bool) -> Self {
+        Self {
+            sim,
+            staged: BTreeMap::new(),
+            leaves: Leaves::default(),
+            files: foldhash::HashMap::default(),
+        }
     }
-    let ids: HashMap<&str, ModuleId> = json
-        .modules
-        .keys()
-        .enumerate()
-        .map(|(i, name)| (name.as_str(), ModuleId(i as u32)))
-        .collect();
-    let mut leaves = Leaves {
-        first_id: json.modules.len(),
-        ids: HashMap::new(),
-        modules: Vec::new(),
-    };
-    let mut design = Design::default();
-    let mut files = HashMap::new();
-    for (i, (name, m)) in json.modules.iter().enumerate() {
-        let module = build_module(ModuleId(i as u32), name, m, &ids, &mut leaves, &mut files)?;
-        design.modules.push(module);
-        record_sim_params(name, m, meta);
+
+    fn stage(&mut self, name: String, mut m: JsonModule) {
+        let mut params = Vec::new();
+        if self.sim {
+            for (cell_name, cell) in m.cells.iter_mut().filter(|(_, c)| !c.params.is_empty()) {
+                params.push((cell_name.into(), std::mem::take(&mut cell.params)));
+            }
+            for (port_name, p) in m.ports.iter().filter(|(_, p)| p.offset != 0 || p.upto != 0) {
+                let port = HashMap::from([
+                    ("PORT_OFFSET".into(), format_smolstr!("{}", p.offset)),
+                    ("PORT_UPTO".into(), format_smolstr!("{}", p.upto)),
+                ]);
+                params.push((port_name.into(), port));
+            }
+        }
+        let module = build_module(&name, &m, self);
+        let (cells, top) = (m.cells.len(), m.attrs.top);
+        drop(m);
+        let staged = Staged {
+            module,
+            cells,
+            top,
+            params,
+        };
+        self.staged.insert(name, staged);
     }
-    design.modules.extend(leaves.modules);
-    design.top_modules = select_tops(&design, &json.modules, top)?;
-    Ok(design)
+
+    /// Numbers the surviving modules by name, then the leaves in order of
+    /// first use by their instances, and only then fills `meta`.
+    fn finish(
+        self,
+        path: &Path,
+        top: Option<&str>,
+        meta: Option<&mut SimMetadata>,
+    ) -> Result<Design> {
+        if self.staged.is_empty() {
+            bail!("{} contains no modules", path.display());
+        }
+        // Module IDs, leaves' among them, stay below this count, so they fit.
+        let count =
+            (self.staged.values()).try_fold(self.staged.len(), |n, s| n.checked_add(s.cells));
+        if count.is_none_or(|n| u32::try_from(n).is_err()) {
+            bail!(
+                "{} has more than {} modules and cells",
+                path.display(),
+                u32::MAX
+            );
+        }
+        let users = self.staged.len();
+        let (names, staged): (Vec<String>, Vec<Staged>) = self.staged.into_iter().unzip();
+        let ids: foldhash::HashMap<&str, ModuleId> = (names.iter().enumerate())
+            .map(|(i, name)| (name.as_str(), ModuleId(i as u32)))
+            .collect();
+        let mut leaf_ids = vec![None; self.leaves.modules.len()];
+        let mut used = Vec::new();
+        let mut design = Design::default();
+        let (mut marked, mut params) = (Vec::new(), Vec::new());
+        for (i, s) in staged.into_iter().enumerate() {
+            let mut module = s.module?;
+            module.id = ModuleId(i as u32);
+            for inst in &mut module.instances {
+                let leaf = inst.module_id.index();
+                inst.module_id = match ids.get(inst.module_name.as_str()) {
+                    Some(&id) => id,
+                    None => *leaf_ids[leaf].get_or_insert_with(|| {
+                        used.push(leaf);
+                        ModuleId((users + used.len() - 1) as u32)
+                    }),
+                };
+            }
+            if s.top {
+                marked.push(module.id);
+            }
+            params.push(s.params);
+            design.modules.push(module);
+        }
+        let mut leaves: Vec<Option<Module>> = self.leaves.modules.into_iter().map(Some).collect();
+        for (i, leaf) in used.into_iter().enumerate() {
+            let mut module = leaves[leaf].take().expect("each leaf is numbered once");
+            module.id = ModuleId((users + i) as u32);
+            design.modules.push(module);
+        }
+        design.top_modules = select_tops(&design, users, marked, top)?;
+        if let Some(meta) = meta {
+            for (module, params) in names.iter().zip(params) {
+                for (name, p) in params {
+                    meta.yosys_cell_params.insert((module.into(), name), p);
+                }
+            }
+        }
+        Ok(design)
+    }
 }
 
 fn empty_module(id: ModuleId, name: &str, kind: ModuleKind) -> Module {
@@ -238,16 +608,10 @@ fn empty_module(id: ModuleId, name: &str, kind: ModuleKind) -> Module {
     }
 }
 
-fn build_module(
-    id: ModuleId,
-    name: &str,
-    m: &JsonModule,
-    ids: &HashMap<&str, ModuleId>,
-    leaves: &mut Leaves,
-    files: &mut HashMap<String, Arc<Path>>,
-) -> Result<Module> {
-    let mut module = empty_module(id, name, ModuleKind::UserModule);
-    module.source_span = source_span(&m.attributes, files);
+/// Builds `m`; [`Builder::finish`] numbers it and its instances' modules.
+fn build_module(name: &str, m: &JsonModule, b: &mut Builder) -> Result<Module> {
+    let mut module = empty_module(ModuleId(0), name, ModuleKind::UserModule);
+    module.source_span = source_span(m.attrs.src.as_deref(), &mut b.files);
     // Yosys numbers a module's bits from 2 up, so its IDs stay below the bit
     // count + 2 and all land in the dense table, as long as the largest of
     // them; other IDs go to `sparse`.
@@ -337,17 +701,20 @@ fn build_module(
                 net_ids: nets.ids(bits),
             })
             .collect();
-        let (module_id, module_name) = match ids.get(cell.cell_type.as_str()) {
-            Some(&id) => (id, cell.cell_type.as_str().into()),
-            None => leaves.get(cell),
+        // A provisional leaf number, unless the type is a module read
+        // already; module names are only all known at the end.
+        let module_id = if b.staged.contains_key(&cell.cell_type) {
+            ModuleId(u32::MAX)
+        } else {
+            ModuleId(b.leaves.get(cell))
         };
         module.instances.push(Instance {
             id: InstanceId(module.instances.len() as u32),
             name: cell_name.into(),
-            module_name,
+            module_name: cell.cell_type.as_str().into(),
             module_id,
             connections,
-            source_span: source_span(&cell.attributes, files),
+            source_span: source_span(cell.attrs.src.as_deref(), &mut b.files),
         });
     }
     module.nets = nets.nets;
@@ -358,13 +725,10 @@ fn build_module(
 /// `file:line.col-line.col` with ranges joined by `|`. The position is split
 /// off at the last `:`, so a Windows drive letter stays in the path.
 fn source_span(
-    attributes: &BTreeMap<String, Value>,
-    files: &mut HashMap<String, Arc<Path>>,
+    src: Option<&str>,
+    files: &mut foldhash::HashMap<String, Arc<Path>>,
 ) -> Option<SourceSpan> {
-    let Some(Value::String(src)) = attributes.get("src") else {
-        return None;
-    };
-    src.split('|').find_map(|range| {
+    src?.split('|').find_map(|range| {
         let (file, pos) = range.rsplit_once(':')?;
         let start = pos.split('-').next()?;
         let (line, col) = start.split_once('.').unwrap_or((start, "1"));
@@ -395,8 +759,8 @@ struct Nets {
     /// Owners of the bit IDs below its length.
     dense: Vec<Option<(NetId, u32)>>,
     /// Owners of larger bit IDs.
-    sparse: HashMap<u64, (NetId, u32)>,
-    used_names: HashSet<SmolStr>,
+    sparse: foldhash::HashMap<u64, (NetId, u32)>,
+    used_names: foldhash::HashSet<SmolStr>,
 }
 
 impl Nets {
@@ -540,39 +904,39 @@ impl Nets {
 }
 
 /// Primitive and black-box definitions, one per cell type and pin signature
-/// (names, the directions Yosys reports and widths).
+/// (names, the directions Yosys reports and widths), in order of definition.
+#[derive(Default)]
 struct Leaves {
-    first_id: usize,
     /// Definitions by cell type, one per pin signature.
-    ids: HashMap<String, Vec<ModuleId>>,
+    ids: foldhash::HashMap<String, Vec<u32>>,
     modules: Vec<Module>,
 }
 
 impl Leaves {
-    /// The definition for `cell`'s type and pins, and its name.
-    fn get(&mut self, cell: &JsonCell) -> (ModuleId, SmolStr) {
+    /// The number of the definition for `cell`'s type and pins.
+    fn get(&mut self, cell: &JsonCell) -> u32 {
         let dir = |pin: &str| {
             cell.port_directions
                 .get(pin)
                 .map_or(PortDir::InOut, |d| d.0)
         };
-        for &id in self.ids.get(&cell.cell_type).into_iter().flatten() {
-            let m = &self.modules[id.index() - self.first_id];
+        for &i in self.ids.get(&cell.cell_type).into_iter().flatten() {
+            let m = &self.modules[i as usize];
             if m.ports.len() == cell.connections.len()
                 && (m.ports.iter().zip(&cell.connections)).all(|(p, (pin, bits))| {
                     p.name == *pin && p.dir == dir(pin) && p.range == bus_range(bits.len())
                 })
             {
-                return (id, m.name.clone());
+                return i;
             }
         }
-        let id = ModuleId((self.first_id + self.modules.len()) as u32);
+        let i = self.modules.len() as u32;
         let kind = if cell.cell_type.starts_with('$') {
             ModuleKind::PrimitiveGate(gate_kind(&cell.cell_type))
         } else {
             ModuleKind::BlackBox
         };
-        let mut module = empty_module(id, &cell.cell_type, kind);
+        let mut module = empty_module(ModuleId(i), &cell.cell_type, kind);
         module.ports = (cell.connections.iter().enumerate())
             .map(|(i, (pin, bits))| Port {
                 id: PortId(i as u32),
@@ -582,10 +946,9 @@ impl Leaves {
                 net_id: None,
             })
             .collect();
-        let name = module.name.clone();
         self.modules.push(module);
-        self.ids.entry(cell.cell_type.clone()).or_default().push(id);
-        (id, name)
+        self.ids.entry(cell.cell_type.clone()).or_default().push(i);
+        i
     }
 }
 
@@ -617,12 +980,15 @@ fn gate_kind(cell_type: &str) -> GateKind {
     }
 }
 
+/// Picks the top modules among the first `users` of `design`; `marked`
+/// carry the Yosys `top` attribute.
 fn select_tops(
     design: &Design,
-    json: &BTreeMap<String, JsonModule>,
+    users: usize,
+    marked: Vec<ModuleId>,
     top: Option<&str>,
 ) -> Result<Vec<ModuleId>> {
-    let users = &design.modules[..json.len()];
+    let users = &design.modules[..users];
     if let Some(name) = top {
         let Some(module) = users.iter().find(|m| m.name == name) else {
             let names: Vec<&str> = users.iter().map(|m| m.name.as_str()).collect();
@@ -633,21 +999,10 @@ fn select_tops(
         };
         return Ok(vec![module.id]);
     }
-    // Yosys writes the attribute as a bit string, "000...01".
-    let marked: Vec<ModuleId> = json
-        .values()
-        .zip(users)
-        .filter(|(m, _)| match m.attributes.get("top") {
-            Some(Value::String(bits)) => bits.ends_with('1'),
-            Some(Value::Number(n)) => n.as_u64() == Some(1),
-            _ => false,
-        })
-        .map(|(_, m)| m.id)
-        .collect();
     if !marked.is_empty() {
         return Ok(marked);
     }
-    let instantiated: HashSet<ModuleId> = users
+    let instantiated: foldhash::HashSet<ModuleId> = users
         .iter()
         .flat_map(|m| &m.instances)
         .map(|i| i.module_id)
@@ -671,7 +1026,7 @@ static RUNS: AtomicUsize = AtomicUsize::new(0);
 /// with `yosys` (`prep`, generic RTL cells) and reads the netlist it writes to
 /// a temporary JSON file.
 pub fn run_yosys_verilog(opts: &ParseOptions) -> Result<Design> {
-    run_yosys_verilog_with_sim_meta(opts, &mut SimMetadata::default())
+    synthesize(opts, None)
 }
 
 /// [`run_yosys_verilog`], also keeping the simulator's cell parameters in `meta`.
@@ -679,6 +1034,10 @@ pub fn run_yosys_verilog_with_sim_meta(
     opts: &ParseOptions,
     meta: &mut SimMetadata,
 ) -> Result<Design> {
+    synthesize(opts, Some(meta))
+}
+
+fn synthesize(opts: &ParseOptions, meta: Option<&mut SimMetadata>) -> Result<Design> {
     // The top name goes into the yosys script.
     if let Some(top) = &opts.top
         && (top.is_empty()
@@ -700,7 +1059,7 @@ pub fn run_yosys_verilog_with_sim_meta(
     fs::File::create_new(&json).with_context(|| format!("cannot create {}", json.display()))?;
     let result = yosys_command(opts, &json)
         .and_then(run_yosys)
-        .and_then(|()| parse_yosys_json_with_sim_meta(&json, opts.top.as_deref(), meta));
+        .and_then(|()| parse(&json, opts.top.as_deref(), meta));
     let _ = fs::remove_file(&json);
     result
 }
@@ -803,6 +1162,52 @@ mod tests {
         expected.push(json.as_os_str());
         expected.extend(files.iter().map(|f| f.as_os_str()));
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn utf8_reader_joins_characters_cut_by_any_buffer_and_rejects_bad_bytes() {
+        let read = |bytes: &[u8], cap: usize| {
+            let mut out = Vec::new();
+            let inner = std::io::BufReader::with_capacity(cap, bytes);
+            Utf8Reader::new(inner).read_to_end(&mut out).map(|_| out)
+        };
+        let text = "a\u{e9}\u{20ac}\u{1f600}b".repeat(3);
+        for cap in 1..=9 {
+            assert_eq!(
+                read(text.as_bytes(), cap).unwrap(),
+                text.as_bytes(),
+                "{cap}"
+            );
+            let bad: [&[u8]; 4] = [b"ab\xffcd", b"a\xe2\x82", b"\xe2\x82x", b"\xed\xa0\x80"];
+            for bytes in bad {
+                let err = read(bytes, cap).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InvalidData, "{bytes:?} {cap}");
+            }
+        }
+    }
+
+    #[test]
+    fn simulation_parameters_are_read_only_for_a_caller_meta() {
+        let json = r#"{"modules": {"m": {
+            "ports": {"p": {"direction": "input", "bits": [2], "offset": 1}},
+            "cells": {"c": {"type": "$dff", "parameters": {"CLK_POLARITY": 1, "WIDTH": 8}}}
+        }}}"#;
+        for sim in [false, true] {
+            let mut b = Builder::new(sim);
+            let mut de = serde_json::Deserializer::from_str(json);
+            Obj::<Netlist>::new(&mut b).deserialize(&mut de).unwrap();
+            let params = &b.staged["m"].params;
+            if !sim {
+                assert!(params.is_empty());
+                continue;
+            }
+            let cell = HashMap::from([("CLK_POLARITY".into(), "1".into())]);
+            let port = HashMap::from([
+                ("PORT_OFFSET".into(), "1".into()),
+                ("PORT_UPTO".into(), "0".into()),
+            ]);
+            assert_eq!(*params, [("c".into(), cell), ("p".into(), port)]);
+        }
     }
 
     #[test]
