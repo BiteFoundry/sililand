@@ -116,18 +116,26 @@ impl LoadConfig {
     /// through `yosys` with `--yosys` or the built-in parser without. With
     /// `--lib`, cells the Liberty files describe become standard cells.
     pub fn load(&self) -> Result<Design> {
-        self.load_with_sim_meta().map(|(design, _)| design)
+        self.load_inner(false).map(|(design, _)| design)
     }
 
     /// [`Self::load`] plus the [`SimMetadata`] the logic sandbox needs.
     pub fn load_with_sim_meta(&self) -> Result<(Design, SimMetadata)> {
+        self.load_inner(true)
+    }
+
+    /// The design, and its [`SimMetadata`] only `with_sim`: without, the
+    /// loaders skip collecting it and it stays empty.
+    fn load_inner(&self, with_sim: bool) -> Result<(Design, SimMetadata)> {
         let mut meta = SimMetadata::default();
         let lib = if self.lib.is_empty() {
             None
-        } else {
+        } else if with_sim {
             let (lib, seq) = crate::liberty::load_liberty_with_seq(&self.lib)?;
             meta.seq_cells = seq;
             Some(Arc::new(lib))
+        } else {
+            Some(Arc::new(crate::liberty::load_liberty(&self.lib)?))
         };
         let with_lib = |mut design: Design| {
             if let Some(lib) = &lib {
@@ -139,9 +147,13 @@ impl LoadConfig {
             && !self.yosys
             && crate::io::effective_extension(path).is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            let design =
-                yosys::parse_yosys_json_with_sim_meta(path, self.top.as_deref(), &mut meta);
-            return Ok((with_lib(design?), meta));
+            let top = self.top.as_deref();
+            let design = if with_sim {
+                yosys::parse_yosys_json_with_sim_meta(path, top, &mut meta)?
+            } else {
+                yosys::parse_yosys_json(path, top)?
+            };
+            return Ok((with_lib(design), meta));
         }
         let opts = ParseOptions {
             paths: self.paths.clone(),
@@ -149,10 +161,11 @@ impl LoadConfig {
             defines: self.defines.clone(),
             top: self.top.clone(),
         };
-        let design = if self.yosys {
-            with_lib(yosys::run_yosys_verilog_with_sim_meta(&opts, &mut meta)?)
-        } else {
-            crate::verilog::parse_verilog_with_sim_meta(&opts, lib, &mut meta)?
+        let design = match (self.yosys, with_sim) {
+            (true, true) => with_lib(yosys::run_yosys_verilog_with_sim_meta(&opts, &mut meta)?),
+            (true, false) => with_lib(yosys::run_yosys_verilog(&opts)?),
+            (false, true) => crate::verilog::parse_verilog_with_sim_meta(&opts, lib, &mut meta)?,
+            (false, false) => crate::verilog::parse_verilog_with_lib(&opts, lib)?,
         };
         Ok((design, meta))
     }
@@ -1084,6 +1097,31 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
         term.draw(|f| app.render(f)).unwrap();
         app
+    }
+
+    #[test]
+    fn load_inner_reads_the_same_design_with_or_without_sim_metadata() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let lib = vec![root.join("synopsys/mini_stdcell.lib")];
+        let configs = [
+            (vec![root.join("verilog/02_alu_hier.v")], lib.clone()),
+            (vec![root.join("synopsys/alu_syn.vg")], lib.clone()),
+            (vec![root.join("yosys/01_alu_gates.json")], lib),
+            (vec![root.join("verilog/01_counter.v")], Vec::new()),
+        ];
+        for (paths, lib) in configs {
+            let config = LoadConfig {
+                paths,
+                lib,
+                ..LoadConfig::default()
+            };
+            let (with, meta) = config.load_inner(true).unwrap();
+            let (without, none) = config.load_inner(false).unwrap();
+            assert_eq!(without, with, "{:?}", config.paths);
+            assert_eq!(none, SimMetadata::default(), "{:?}", config.paths);
+            assert_eq!(config.load().unwrap(), with);
+            assert_eq!(config.load_with_sim_meta().unwrap(), (with, meta));
+        }
     }
 
     fn feed(app: &mut App, events: &[Event]) -> bool {

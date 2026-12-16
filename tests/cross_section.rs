@@ -26,7 +26,7 @@ use sililand::scene::{Aabb, Layer, LayerId, Point};
 use sililand::tui::{
     App, CrossSectionState, CutPick, Focus, Modal, Ruler, ViewMode, ViewerOptions,
 };
-use sililand::vcd::{LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdSignal};
+use sililand::vcd::{LogicVal, VcdData};
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 #[path = "common/gds_gen.rs"]
@@ -994,22 +994,15 @@ fn cross_section_tui_interaction_and_inspector_keys_select_rc_and_cache() {
 }
 
 fn tiny_vcd() -> VcdData {
-    VcdData {
-        timescale_unit: "ns".into(),
-        timestamps: vec![0, 10],
-        signals: vec![VcdSignal {
-            scope: vec!["alu_top".into()],
-            name: "clk".into(),
-            bit_range: None,
-            width: 1,
-            series: SignalSeriesId(0),
-        }],
-        series: vec![SignalSeries {
-            changes: vec![(0, LogicVal::scalar('0')), (10, LogicVal::scalar('1'))],
-            width: 1,
-        }],
-        ..VcdData::default()
+    let mut data = VcdData::default();
+    data.timescale_unit = "ns".into();
+    let top = data.add_scope_path(&["alu_top"]);
+    let clk = data.add_signal(top, "clk".into(), None, 1, None);
+    for (t, b) in [(0, '0'), (10, '1')] {
+        data.push_time(t);
+        data.push_change(clk, LogicVal::scalar(b));
     }
+    data
 }
 
 #[test]

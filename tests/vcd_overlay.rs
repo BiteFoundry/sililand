@@ -17,8 +17,8 @@ use sililand::sta::{
 };
 use sililand::vcd::{
     COLOR_BUS_KNOWN, COLOR_ONE, COLOR_X, COLOR_Z, COLOR_ZERO, LogicVal, MatchedSignal,
-    SignalSeries, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal, apply_vcd_to_schematic,
-    apply_vcd_with_link, strip_vcd_overlay,
+    SignalSeriesId, VcdData, VcdDesignLink, apply_vcd_to_schematic, apply_vcd_with_link,
+    strip_vcd_overlay,
 };
 use sililand::verilog::{ParseOptions, parse_verilog};
 
@@ -48,29 +48,18 @@ type Signal<'a> = (&'a str, u32, &'a [(u64, &'a str)]);
 /// One `alu_top` scope of `signals`.
 fn vcd(signals: &[Signal]) -> VcdData {
     let mut data = VcdData::default();
-    for (i, &(name, width, changes)) in signals.iter().enumerate() {
-        data.signals.push(VcdSignal {
-            scope: vec!["alu_top".into()],
-            name: name.into(),
-            bit_range: (width > 1).then(|| format!("[{}:0]", width - 1).into()),
-            width,
-            series: SignalSeriesId(i as u32),
-        });
-        let changes = changes
-            .iter()
-            .map(|&(t, b)| (t, LogicVal::from_bits(b, width)));
-        data.series.push(SignalSeries {
-            changes: changes.collect(),
-            width,
-        });
+    let top = data.add_scope_path(&["alu_top"]);
+    let mut all = Vec::new();
+    for &(name, width, changes) in signals {
+        let range = (width > 1).then(|| format!("[{}:0]", width - 1).into());
+        let id = data.add_signal(top, name.into(), range, width, None);
+        all.extend((changes.iter()).map(|&(t, b)| (t, id, LogicVal::from_bits(b, width))));
     }
-    let times = data
-        .series
-        .iter()
-        .flat_map(|s| s.changes.iter().map(|c| c.0));
-    data.timestamps = times.collect();
-    data.timestamps.sort_unstable();
-    data.timestamps.dedup();
+    all.sort_by_key(|c| c.0);
+    for (t, id, v) in all {
+        data.push_time(t);
+        data.push_change(id, v);
+    }
     data
 }
 

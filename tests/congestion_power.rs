@@ -21,9 +21,7 @@ use sililand::scene::{Aabb, Layer, LayerId, Point, Primitive, Rgba, Scene, Scene
 use sililand::schematic::layout_module;
 use sililand::sim::trim_vcd;
 use sililand::tui::LoadConfig;
-use sililand::vcd::{
-    LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal, load_vcd,
-};
+use sililand::vcd::{LogicVal, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal, load_vcd};
 use sililand::verilog::{ParseOptions, parse_verilog};
 
 const MET1: LayerId = LayerId(LayerId::PHYS_BASE.0);
@@ -571,29 +569,17 @@ fn release_500k_flat_and_large_aref() {
 /// One signal per series, \`(width, [(time, bits)])\`.
 fn vcd_of(series: &[(u32, &[(u64, &str)])]) -> VcdData {
     let mut data = VcdData::default();
+    let top = data.add_scope_path(&["top"]);
+    let mut all = Vec::new();
     for (i, &(width, changes)) in series.iter().enumerate() {
-        data.signals.push(VcdSignal {
-            scope: vec!["top".into()],
-            name: format!("s{i}").into(),
-            bit_range: None,
-            width,
-            series: SignalSeriesId(i as u32),
-        });
-        data.series.push(SignalSeries {
-            changes: changes
-                .iter()
-                .map(|&(t, b)| (t, LogicVal::from_bits(b, width)))
-                .collect(),
-            width,
-        });
+        let id = data.add_signal(top, format!("s{i}").into(), None, width, None);
+        all.extend((changes.iter()).map(|&(t, b)| (t, id, LogicVal::from_bits(b, width))));
     }
-    data.timestamps = data
-        .series
-        .iter()
-        .flat_map(|s| s.changes.iter().map(|c| c.0))
-        .collect();
-    data.timestamps.sort_unstable();
-    data.timestamps.dedup();
+    all.sort_by_key(|c| c.0);
+    for (t, id, v) in all {
+        data.push_time(t);
+        data.push_change(id, v);
+    }
     data
 }
 
@@ -602,8 +588,8 @@ fn alu_sim_clock_counts_once_per_series() {
     let vcd = load_vcd(&fixture("synopsys/alu_sim.vcd")).unwrap();
     let map = ActivityMap::from_vcd(&vcd, None);
     assert_eq!(map.source, Some(ActivitySource::Vcd));
-    assert_eq!(map.series_toggles.len(), vcd.series.len());
-    let clocks: Vec<&VcdSignal> = vcd.signals.iter().filter(|s| s.name == "clk").collect();
+    assert_eq!(map.series_toggles.len(), vcd.series_count());
+    let clocks: Vec<&VcdSignal> = vcd.signals().iter().filter(|s| s.name == "clk").collect();
     assert_eq!(clocks.len(), 3);
     assert!(clocks.iter().all(|s| s.series == clocks[0].series));
     assert_eq!(map.series_toggles[clocks[0].series.index()], 16);
@@ -638,9 +624,9 @@ fn a_trimmed_sandbox_anchor_is_a_baseline() {
     let refs: Vec<(u64, &str)> = clock.iter().map(|(t, b)| (*t, b.as_str())).collect();
     let mut vcd = vcd_of(&[(1, &refs)]);
     trim_vcd(&mut vcd);
-    let changes = &vcd.series[0].changes;
+    let changes: Vec<_> = vcd.changes(SignalSeriesId(0)).collect();
     assert!(changes[0].0 > 0, "not trimmed");
-    assert_eq!(changes[0].0, vcd.timestamps[0]);
+    assert_eq!(changes[0].0, vcd.timestamps()[0]);
     let map = ActivityMap::from_vcd(&vcd, None);
     assert_eq!(map.series_toggles[0], changes.len() as u64 - 1);
 }

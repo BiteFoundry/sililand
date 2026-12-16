@@ -87,14 +87,14 @@ impl H {
     }
 
     fn times(&self) -> Vec<u64> {
-        self.vcd().data.timestamps.clone()
+        self.vcd().data.timestamps().to_vec()
     }
 
     /// The top-level signal `name` at the cursor.
     fn value(&self, name: &str) -> LogicVal {
         let v = self.vcd();
-        let sig = (v.data.signals.iter())
-            .find(|s| s.name == name && s.scope.len() == 1)
+        let sig = (v.data.signals().iter())
+            .find(|s| s.name == name && v.data.scope_path(s.scope()).len() == 1)
             .unwrap_or_else(|| panic!("no signal {name}"));
         v.data.value_at(sig.series, v.cursor_time())
     }
@@ -119,7 +119,7 @@ fn sandbox_vcd_trim_compare_restore_and_input() {
     // Lab 6 at t=0: the dump, the sandbox, then the dump again. The time
     // never moves, and the Inspector still reads each one.
     let mut h = H::lesson(6, 160, 50);
-    let dump = (h.times(), h.vcd().data.signals.len());
+    let dump = (h.times(), h.vcd().data.signals().len());
     let top = h.app.module_id();
     let reg = (h.app.module().instances.iter())
         .find(|i| i.name == "u_rf/U_REG_0")
@@ -146,7 +146,7 @@ fn sandbox_vcd_trim_compare_restore_and_input() {
     assert_eq!(h.app.focus, Focus::CrossSection);
     h.resize(120, 40);
     h.press('S');
-    assert_eq!((h.times(), h.vcd().data.signals.len()), dump);
+    assert_eq!((h.times(), h.vcd().data.signals().len()), dump);
     assert_eq!(h.app.focus, Focus::CrossSection);
     assert!(!h.screen().contains("┌ Sandbox"));
     assert!(!h.line("1'b1").contains('='));

@@ -29,10 +29,12 @@ use sililand::schematic;
 use sililand::sim::SimMetadata;
 use sililand::sta::{
     CtsReport, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
-    apply_timing_to_layout, apply_timing_to_schematic, parse_timing_with_cts,
+    apply_timing_to_layout, apply_timing_to_schematic, load_timing_with_cts,
 };
 use sililand::tui::{self, LoadConfig, LoadOutcome, ViewerAnalysis, ViewerOptions, parse_define};
-use sililand::vcd::{apply_vcd_to_schematic, load_vcd};
+use sililand::vcd::{
+    VcdData, VcdDesignLink, apply_vcd_to_schematic, load_vcd, load_vcd_filtered, load_vcd_header,
+};
 use sililand::verilog::{ParseOptions, collect_files, parse_verilog_with_sim_meta};
 use sililand::yosys::parse_yosys_json_with_sim_meta;
 
@@ -331,18 +333,26 @@ impl StaArgs {
 
     /// The bundle, and the clock latencies of `--timing` from the same read.
     fn load(&self) -> Result<(Option<StaBundle>, Option<CtsReport>)> {
-        let (timing, cts) = match &self.timing {
-            Some(path) => {
-                let src = sililand::io::read_to_string_maybe_gz(path)
-                    .with_context(|| format!("cannot read timing report {}", path.display()))?;
-                let (timing, cts) = parse_timing_with_cts(&src, &path.display().to_string())?;
-                (Some(timing), Some(cts))
-            }
-            None => (None, None),
-        };
+        let (timing, cts) = self
+            .timing
+            .as_deref()
+            .map(load_timing_with_cts)
+            .transpose()?
+            .unzip();
         let mut bundle = StaBundle::load(None, self.sdc.as_deref(), self.sdf.as_deref())?;
         bundle.timing = timing;
         Ok(((!bundle.is_empty()).then_some(bundle), cts))
+    }
+
+    /// The bundle alone, for `export`, which draws no clock latencies.
+    fn bundle(&self) -> Result<Option<StaBundle>> {
+        let (timing, sdc, sdf) = (
+            self.timing.as_deref(),
+            self.sdc.as_deref(),
+            self.sdf.as_deref(),
+        );
+        let bundle = StaBundle::load(timing, sdc, sdf)?;
+        Ok((!bundle.is_empty()).then_some(bundle))
     }
 }
 
@@ -613,7 +623,7 @@ fn main() -> Result<()> {
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
                 let phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
-                let (sta_bundle, _) = sta.load()?;
+                let sta_bundle = sta.bundle()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
                 let drc_report = drc.as_deref().map(load_drc).transpose()?;
                 let activity_map = activity.preferred()?;
@@ -648,9 +658,11 @@ fn main() -> Result<()> {
                 let top = design
                     .primary_top()
                     .context("the design has no module to export")?;
-                let (sta_bundle, _) = sta.load()?;
+                let sta_bundle = sta.bundle()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
-                let vcd_data = vcd.as_deref().map(load_vcd).transpose()?;
+                let vcd_data = (vcd.as_deref())
+                    .map(|path| load_export_vcd(path, &design, top))
+                    .transpose()?;
                 let activity_map = activity.preferred()?;
                 match mode {
                     ModeArg::Schematic => {
@@ -1283,13 +1295,24 @@ fn load_layout(
 }
 
 fn load_design(config: &LoadConfig) -> Result<Design> {
-    load_design_with_sim_meta(config).map(|(design, _)| design)
+    let design = config.load()?;
+    warn_diagnostics(&design);
+    Ok(design)
 }
 
-fn load_design_with_sim_meta(config: &LoadConfig) -> Result<(Design, SimMetadata)> {
-    let (design, meta) = config.load_with_sim_meta()?;
-    warn_diagnostics(&design);
-    Ok((design, meta))
+/// The `export --vcd` dump: a file is read twice, its header to match
+/// `top` and then only the changes of the signals matched (every
+/// declaration and timestamp kept); a stream that cannot be read again is
+/// read whole.
+fn load_export_vcd(path: &Path, design: &Design, top: ModuleId) -> Result<VcdData> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return load_vcd(path);
+    }
+    let header = load_vcd_header(path)?;
+    let root = HierarchyPath::default();
+    let link = VcdDesignLink::match_module(header.data(), design, top, &root);
+    let keep: Vec<_> = link.matched.iter().map(|m| m.series).collect();
+    load_vcd_filtered(path, &header, &keep)
 }
 
 /// Prints the design's parse diagnostics as warnings, outside the viewer.
@@ -1316,6 +1339,66 @@ fn warnings_for(design: &Design, screen: &tui::Screen) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sililand::vcd::SignalSeriesId;
+
+    #[test]
+    fn export_vcd_reads_only_the_top_s_changes_and_draws_the_same_values() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let config = LoadConfig {
+            paths: vec![root.join("fixtures/verilog/02_alu_hier.v")],
+            ..LoadConfig::default()
+        };
+        let design = load_design(&config).unwrap();
+        let top = design.primary_top().unwrap();
+        let path = root.join("fixtures/synopsys/alu_sim.vcd");
+        let full = load_vcd(&path).unwrap();
+        let kept = load_export_vcd(&path, &design, top).unwrap();
+        let here = HierarchyPath::default();
+        let link = VcdDesignLink::match_module(&full, &design, top, &here);
+        assert_eq!(
+            VcdDesignLink::match_module(&kept, &design, top, &here),
+            link
+        );
+        assert_eq!(kept.timestamps(), full.timestamps());
+        assert_eq!(kept.signals(), full.signals());
+        let mut dropped = 0;
+        for i in 0..full.series_count() {
+            let id = SignalSeriesId(i as u32);
+            if link.matched.iter().any(|m| m.series == id) {
+                assert!(kept.changes(id).eq(full.changes(id)), "{i}");
+            } else {
+                dropped += full.changes(id).len();
+                assert_eq!(kept.changes(id).len(), 0, "{i}");
+            }
+        }
+        assert!(dropped > 0, "the dump has changes outside alu_top");
+        for &t in full.timestamps() {
+            let scene = |vcd: &VcdData| {
+                let mut scene = schematic::layout_module(&design, top);
+                apply_vcd_to_schematic(&mut scene, &design, top, &here, vcd, t, true);
+                scene
+            };
+            assert_eq!(scene(&kept), scene(&full), "#{t}");
+        }
+    }
+
+    #[test]
+    fn viewers_read_clock_latencies_with_the_timing_and_export_does_not() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/synopsys");
+        let sta = StaArgs {
+            timing: Some(root.join("alu_cts_timing.rpt")),
+            sdc: Some(root.join("alu.sdc")),
+            sdf: None,
+        };
+        let (viewer, cts) = sta.load().unwrap();
+        let (viewer, export) = (viewer.unwrap(), sta.bundle().unwrap().unwrap());
+        assert!(cts.is_some_and(|c| !c.domains.is_empty()));
+        assert!(viewer.timing.is_some() && viewer.sdc.is_some());
+        assert_eq!(export.timing, viewer.timing);
+        assert_eq!(export.sdc.is_some(), viewer.sdc.is_some());
+        assert!(StaArgs::default().bundle().unwrap().is_none());
+        assert!(matches!(StaArgs::default().load().unwrap(), (None, None)));
+    }
 
     #[test]
     fn input_bytes_count_the_verilog_found_under_a_directory() {

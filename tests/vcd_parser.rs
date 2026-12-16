@@ -40,15 +40,15 @@ fn design(rel: &str) -> (Design, ModuleId) {
 
 /// Series of the signal `name` declared directly in the dot-joined `scope`.
 fn series(vcd: &VcdData, scope: &str, name: &str) -> SignalSeriesId {
-    (vcd.signals.iter())
-        .find(|s| s.scope.join(".") == scope && s.name == name)
+    (vcd.signals().iter())
+        .find(|s| vcd.scope_path(s.scope()).join(".") == scope && s.name == name)
         .unwrap_or_else(|| panic!("no VCD signal {scope}.{name}"))
         .series
 }
 
 fn changes(vcd: &VcdData, id: SignalSeriesId) -> Vec<(u64, String)> {
-    (vcd.series[id.index()].changes.iter())
-        .map(|(t, v)| (*t, v.format_compact().to_string()))
+    vcd.changes(id)
+        .map(|(t, v)| (t, v.format_compact().to_string()))
         .collect()
 }
 
@@ -88,10 +88,13 @@ fn headers_span_lines_and_share_lines() {
         (vcd.timescale_num, vcd.timescale_unit.as_str()),
         (100, "ps")
     );
-    let sigs: Vec<_> = (vcd.signals.iter())
-        .map(|s| {
+    let paths: Vec<_> = (vcd.signals().iter())
+        .map(|s| vcd.scope_path(s.scope()))
+        .collect();
+    let sigs: Vec<_> = (vcd.signals().iter().zip(&paths))
+        .map(|(s, path)| {
             (
-                scope(&s.scope),
+                scope(path),
                 s.name.as_str(),
                 s.bit_range.as_deref(),
                 s.width,
@@ -105,7 +108,7 @@ fn headers_span_lines_and_share_lines() {
             (vec!["top"], "data", Some("[7:0]"), 8)
         ]
     );
-    assert_eq!(vcd.timestamps, [0, 5]);
+    assert_eq!(vcd.timestamps(), [0, 5]);
     assert_eq!(changes(&vcd, SignalSeriesId(0)), ch(&[(0, "1"), (5, "0")]));
     assert_eq!(changes(&vcd, SignalSeriesId(1)), ch(&[(0, "0xA")]));
 
@@ -142,7 +145,7 @@ fn identifier_codes_are_case_sensitive_and_may_be_hash_or_end() {
     assert_eq!(changes(&vcd, id("b")), ch(&[(0, "0x5"), (7, "4'b001x")]));
     assert_eq!(changes(&vcd, id("c")), ch(&[(0, "1")]));
     assert_eq!(changes(&vcd, id("d")), ch(&[(0, "0")]));
-    assert_eq!(vcd.timestamps, [0, 7]);
+    assert_eq!(vcd.timestamps(), [0, 7]);
 }
 
 #[test]
@@ -156,7 +159,7 @@ fn single_bit_indices_and_escaped_names_are_preserved() {
          $var wire 8 & baz[7:0] $end\n\
          $upscope $end $enddefinitions $end\n",
     );
-    let sigs: Vec<_> = (vcd.signals.iter())
+    let sigs: Vec<_> = (vcd.signals().iter())
         .map(|s| (s.name.as_str(), s.bit_range.as_deref(), s.series))
         .collect();
     assert_eq!(
@@ -178,9 +181,9 @@ fn real_variables_are_skipped_and_their_values_consumed() {
          $enddefinitions $end\n\
          #0 r1.5 ! R2.25 \" 1# #10 r3.0 ! 0#\n",
     );
-    assert_eq!(vcd.signals.len(), 1);
-    assert_eq!(vcd.series.len(), 1);
-    assert_eq!(vcd.signals[0].name, "w");
+    assert_eq!(vcd.signals().len(), 1);
+    assert_eq!(vcd.series_count(), 1);
+    assert_eq!(vcd.signals()[0].name, "w");
     assert_eq!(changes(&vcd, SignalSeriesId(0)), ch(&[(0, "1"), (10, "0")]));
 }
 
@@ -235,7 +238,7 @@ fn all_four_dump_blocks_record_values() {
          $comment #35 0! not a change $end\n\
          #40 0!\n",
     );
-    assert_eq!(vcd.timestamps, [0, 10, 20, 30, 40]);
+    assert_eq!(vcd.timestamps(), [0, 10, 20, 30, 40]);
     assert_eq!(
         changes(&vcd, SignalSeriesId(0)),
         ch(&[(0, "0"), (10, "X"), (20, "1"), (40, "0")])
@@ -250,18 +253,18 @@ fn all_four_dump_blocks_record_values() {
 fn out_of_order_and_duplicate_times_are_normalized() {
     let decl = "$var wire 1 ! a $end $enddefinitions $end\n";
     let vcd = parse(&format!("{decl}#10 0! #30 0! #20 1!"));
-    assert_eq!(vcd.timestamps, [10, 20, 30]);
+    assert_eq!(vcd.timestamps(), [10, 20, 30]);
     assert_eq!(
         changes(&vcd, SignalSeriesId(0)),
         ch(&[(10, "0"), (20, "1"), (30, "0")])
     );
 
     let vcd = parse(&format!("{decl}#0 0! #5 1! #5 0!"));
-    assert_eq!(vcd.timestamps, [0, 5]);
+    assert_eq!(vcd.timestamps(), [0, 5]);
     assert_eq!(changes(&vcd, SignalSeriesId(0)), ch(&[(0, "0")]));
 
     let vcd = parse(&format!("{decl}#0 0! #5 #5 0! #8 1!"));
-    assert_eq!(vcd.timestamps, [0, 5, 8]);
+    assert_eq!(vcd.timestamps(), [0, 5, 8]);
     assert_eq!(changes(&vcd, SignalSeriesId(0)), ch(&[(0, "0"), (8, "1")]));
     assert_eq!(vcd.prev_change(SignalSeriesId(0), 8), Some(0));
     assert_eq!(vcd.next_change(SignalSeriesId(0), 0), Some(8));
@@ -271,11 +274,11 @@ fn out_of_order_and_duplicate_times_are_normalized() {
 fn time_zero_is_added_only_for_changes_before_the_first_timestamp() {
     let decl = "$var wire 1 ! a $end $enddefinitions $end\n";
     let vcd = parse(&format!("{decl}#50 1! #60 0!"));
-    assert_eq!(vcd.timestamps, [50, 60]);
+    assert_eq!(vcd.timestamps(), [50, 60]);
     assert_eq!(vcd.start_time(), 50);
 
     let vcd = parse(&format!("{decl}$dumpvars 0! $end #10 1!"));
-    assert_eq!(vcd.timestamps, [0, 10]);
+    assert_eq!(vcd.timestamps(), [0, 10]);
     assert_eq!(changes(&vcd, SignalSeriesId(0)), ch(&[(0, "0"), (10, "1")]));
 }
 
@@ -283,12 +286,12 @@ fn time_zero_is_added_only_for_changes_before_the_first_timestamp() {
 fn single_and_empty_timestamp_files_parse() {
     let decl = "$var wire 1 ! a $end $enddefinitions $end\n";
     let vcd = parse(&format!("{decl}#0\n"));
-    assert_eq!(vcd.timestamps, [0]);
+    assert_eq!(vcd.timestamps(), [0]);
     assert_eq!((vcd.start_time(), vcd.end_time()), (0, 0));
 
     let vcd = parse(decl);
-    assert!(vcd.timestamps.is_empty());
-    assert!(vcd.series[0].changes.is_empty());
+    assert!(vcd.timestamps().is_empty());
+    assert!(vcd.changes(SignalSeriesId(0)).next().is_none());
     assert_eq!(vcd.value_at(SignalSeriesId(0), 0), LogicVal::x(1));
 }
 
@@ -365,9 +368,12 @@ fn flat_vcd_matches_at_the_empty_root_scope() {
 fn alu_sim_fixture_matches_02_alu_hier_rtl_every_cycle() {
     let vcd = alu_vcd();
     assert_eq!((vcd.timescale_num, vcd.timescale_unit.as_str()), (1, "ns"));
-    assert_eq!(vcd.timestamps, (0..=160).step_by(10).collect::<Vec<u64>>());
+    assert_eq!(
+        vcd.timestamps(),
+        (0..=160).step_by(10).collect::<Vec<u64>>()
+    );
     // 14 identifier codes; tb_alu, u_dec, u_rf and u_alu only alias them.
-    assert_eq!((vcd.signals.len(), vcd.series.len()), (37, 14));
+    assert_eq!((vcd.signals().len(), vcd.series_count()), (37, 14));
 
     let known = |name: &str, t: u64| match vcd.value_at(series(&vcd, "tb_alu.dut", name), t) {
         LogicVal::Bits64 { val, xz: 0, .. } => Some(val),
@@ -376,7 +382,7 @@ fn alu_sim_fixture_matches_02_alu_hier_rtl_every_cycle() {
     let field = |instr: u64, lsb: u32, bits: u32| (instr >> lsb) & ((1 << bits) - 1);
     let mut regs: [Option<u64>; 32] = [None; 32];
     let mut prev = None;
-    for &t in &vcd.timestamps {
+    for &t in vcd.timestamps() {
         let clk = known("clk", t).unwrap();
         assert_eq!(clk, (t / 10) % 2, "clk at #{t}");
         // Rising edge: u_rf latches the result computed in the cycle before.

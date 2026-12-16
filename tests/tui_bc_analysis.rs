@@ -374,7 +374,7 @@ fn a_sandbox_clock_pulse_counts_once() {
     press(&mut app, 'A');
     let clk = |app: &App| {
         let v = app.vcd().unwrap();
-        let sig = (v.data.signals.iter()).find(|s| s.name == "clk").unwrap();
+        let sig = (v.data.signals().iter()).find(|s| s.name == "clk").unwrap();
         app.activity().unwrap().series_toggles[sig.series.index()]
     };
     let before = clk(&app);

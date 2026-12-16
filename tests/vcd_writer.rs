@@ -6,8 +6,8 @@ use sililand::ir::HierarchyPath;
 use sililand::sim::{Bit4, MAX_SANDBOX_STEPS, SimSession, TRIM_STEPS, trim_vcd};
 use sililand::tui::LoadConfig;
 use sililand::vcd::{
-    LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal, export_vcd,
-    load_vcd, parse_vcd, write_vcd,
+    LogicVal, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal, export_vcd, load_vcd, parse_vcd,
+    write_vcd,
 };
 
 fn fixture(rel: &str) -> PathBuf {
@@ -26,40 +26,69 @@ fn body(text: &str) -> &str {
     text.split_once("$enddefinitions $end\n").unwrap().1
 }
 
-fn sig(scope: &[&str], name: &str, range: Option<&str>, width: u32, series: u32) -> VcdSignal {
-    VcdSignal {
+/// One declaration: its scope path, name, range and width, and its series.
+struct Sig {
+    scope: Vec<String>,
+    name: String,
+    range: Option<String>,
+    width: u32,
+    series: u32,
+}
+
+fn sig(scope: &[&str], name: &str, range: Option<&str>, width: u32, series: u32) -> Sig {
+    Sig {
         scope: scope.iter().map(|&s| s.into()).collect(),
         name: name.into(),
-        bit_range: range.map(Into::into),
+        range: range.map(Into::into),
         width,
-        series: SignalSeriesId(series),
+        series,
     }
 }
 
-fn series(width: u32, changes: &[(u64, LogicVal)]) -> SignalSeries {
-    SignalSeries {
-        changes: changes.to_vec(),
-        width,
-    }
+/// A series: its width and its changes.
+type Series = (u32, Vec<(u64, LogicVal)>);
+
+fn series(width: u32, changes: &[(u64, LogicVal)]) -> Series {
+    (width, changes.to_vec())
 }
 
 fn bit(c: char) -> LogicVal {
     LogicVal::scalar(c)
 }
 
-fn data(signals: Vec<VcdSignal>, series: Vec<SignalSeries>, timestamps: &[u64]) -> VcdData {
-    VcdData {
-        signals,
-        series,
-        timestamps: timestamps.to_vec(),
-        ..VcdData::default()
+/// `signals` declare the `series` in order (a series declared again is an
+/// alias), whose changes are all at `timestamps`.
+fn data(signals: Vec<Sig>, series: Vec<Series>, timestamps: &[u64]) -> VcdData {
+    let mut d = VcdData::default();
+    for s in signals {
+        let scope = d.add_scope_path(&s.scope);
+        let alias = ((s.series as usize) < d.series_count()).then_some(SignalSeriesId(s.series));
+        let (name, range) = (s.name.into(), s.range.map(Into::into));
+        let id = d.add_signal(scope, name, range, s.width, alias);
+        assert_eq!(id, SignalSeriesId(s.series), "series are declared in order");
     }
+    for (i, (width, changes)) in series.iter().enumerate() {
+        assert_eq!(d.series_width(SignalSeriesId(i as u32)), Some(*width));
+        assert!(changes.iter().all(|c| timestamps.contains(&c.0)));
+    }
+    for &t in timestamps {
+        d.push_time(t);
+        for (i, (_, changes)) in series.iter().enumerate() {
+            for (_, v) in changes.iter().filter(|c| c.0 == t) {
+                d.push_change(SignalSeriesId(i as u32), v.clone());
+            }
+        }
+    }
+    d
 }
 
 #[test]
 fn vcd_writer_alu_fixture_round_trips_exactly() {
     let original = load_vcd(&fixture("fixtures/synopsys/alu_sim.vcd")).unwrap();
-    assert!(original.signals.len() > original.series.len(), "aliases");
+    assert!(
+        original.signals().len() > original.series_count(),
+        "aliases"
+    );
     let (text, back) = round_trip(&original);
     assert_eq!(back, original);
     assert!(text.starts_with("$version sililand $end\n$timescale 1ns $end\n"));
@@ -90,7 +119,8 @@ fn vcd_writer_wide_and_scalar_values_on_128_bit_signals() {
         )],
         &[0, 3, 5],
     );
-    assert!(matches!(wide.series[0].changes[0].1, LogicVal::Wide(_)));
+    let first = wide.changes(SignalSeriesId(0)).next().unwrap();
+    assert!(matches!(first.1, LogicVal::Wide(_)));
     let (text, back) = round_trip(&wide);
     assert_eq!(back, wide);
     assert_eq!(
@@ -291,23 +321,30 @@ fn vcd_writer_sandbox_alu_waveform_round_trips_values_and_link() {
         s.pulse(&mut vcd);
     }
     s.reset(false, &mut vcd);
-    assert!(vcd.timestamps.len() > 10);
+    assert!(vcd.timestamps().len() > 10);
 
     let (_, back) = round_trip(&vcd);
     assert_eq!(
-        (back.timescale_num, &back.timescale_unit, &back.timestamps),
-        (vcd.timescale_num, &vcd.timescale_unit, &vcd.timestamps)
+        (back.timescale_num, &back.timescale_unit, back.timestamps()),
+        (vcd.timescale_num, &vcd.timescale_unit, vcd.timestamps())
     );
-    assert_eq!(back.series, vcd.series, "every value at every time");
-    assert_eq!(back.signals.len(), vcd.signals.len());
-    for (a, b) in vcd.signals.iter().zip(&back.signals) {
+    assert_eq!(back.series_count(), vcd.series_count());
+    for id in (0..vcd.series_count()).map(|i| SignalSeriesId(i as u32)) {
+        assert_eq!(back.series_width(id), vcd.series_width(id));
+        assert!(
+            back.changes(id).eq(vcd.changes(id)),
+            "every value at every time"
+        );
+    }
+    assert_eq!(back.signals().len(), vcd.signals().len());
+    for (a, b) in vcd.signals().iter().zip(back.signals()) {
         assert_eq!(
-            (&a.scope, a.width, a.series, norm(a)),
-            (&b.scope, b.width, b.series, norm(b))
+            (vcd.scope_path(a.scope()), a.width, a.series, norm(a)),
+            (back.scope_path(b.scope()), b.width, b.series, norm(b))
         );
     }
     // Flattened register bits name the same net after the round trip.
-    assert!(vcd.signals.iter().any(|s| norm(s) == "u_rf/regs[0][0]"));
+    assert!(vcd.signals().iter().any(|s| norm(s) == "u_rf/regs[0][0]"));
 
     let path = HierarchyPath::default();
     let link = VcdDesignLink::match_module(&vcd, &design, top, &path);
@@ -343,7 +380,7 @@ fn vcd_writer_seeded_sandbox_waveform_round_trips_exactly() {
     s.reset(true, &mut vcd);
 
     // Flattened bits keep their `\` so `[0]` is no bit index.
-    let regs = (vcd.signals.iter()).find(|s| s.name.ends_with("regs[0][0]"));
+    let regs = (vcd.signals().iter()).find(|s| s.name.ends_with("regs[0][0]"));
     assert_eq!(regs.unwrap().name, "\\u_rf/regs[0][0]");
     assert_eq!(s.net_value("u_rf/regs[0][0]").map(|v| v.len()), Some(1));
     let (text, back) = round_trip(&vcd);

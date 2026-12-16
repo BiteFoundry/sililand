@@ -12,15 +12,15 @@ use ratatui::widgets::{Block, Paragraph};
 use super::app::{App, Focus};
 use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
-use std::collections::HashMap;
 
+use foldhash::HashMap;
 use smol_str::SmolStr;
 
 use crate::ir::{HierarchyPath, ModuleId};
 use crate::lab::MissionGoal;
 use crate::scene::{LayerId, Rgba, Scene};
 use crate::vcd::overlay::apply_vcd_with_link_clean;
-use crate::vcd::{BitState, SignalSeriesId, VcdData, VcdDesignLink, logic_color};
+use crate::vcd::{BitState, ScopeId, SignalSeriesId, VcdData, VcdDesignLink, logic_color};
 
 /// Time between the steps of VCD playback (`Space` in the waveform panel).
 pub const VCD_PLAY_MS: u64 = 250;
@@ -60,6 +60,8 @@ pub struct VcdState {
     pub(super) root_scopes: [Option<(ModuleId, Vec<SmolStr>)>; 2],
     /// The signals by name and innermost scope, in dump order.
     pub(super) scope_index: Option<HashMap<(SmolStr, SmolStr), Vec<usize>>>,
+    /// Bumped whenever either link changes: what VCD activity counts.
+    pub(super) link_gen: u64,
 }
 
 impl VcdState {
@@ -77,6 +79,7 @@ impl VcdState {
             view_end,
             root_scopes: Default::default(),
             scope_index: None,
+            link_gen: 0,
             visible: true,
             overlay_visible: true,
             playing: false,
@@ -99,14 +102,14 @@ impl VcdState {
     }
 
     pub fn cursor_time(&self) -> u64 {
-        (self.data.timestamps.get(self.cursor_idx).copied())
+        (self.data.timestamps().get(self.cursor_idx).copied())
             .unwrap_or_else(|| self.data.start_time())
     }
 
     /// Moves the cursor to timestamp `idx`, the last one past the end, and
     /// slides the window, at its zoom, to keep it in view; whether it moved.
     pub fn seek(&mut self, idx: usize) -> bool {
-        let idx = idx.min(self.data.timestamps.len().saturating_sub(1));
+        let idx = idx.min(self.data.timestamps().len().saturating_sub(1));
         let moved = idx != self.cursor_idx;
         self.cursor_idx = idx;
         let (t, span) = (self.cursor_time(), self.view_end - self.view_start);
@@ -144,7 +147,7 @@ impl VcdState {
     /// `Space`: plays from the cursor, from the first timestamp at the last;
     /// a VCD with one timestamp or none stays paused. Whether the cursor moved.
     pub fn toggle_play(&mut self) -> bool {
-        let last = self.data.timestamps.len().saturating_sub(1);
+        let last = self.data.timestamps().len().saturating_sub(1);
         if self.playing || last == 0 {
             self.playing = false;
             return false;
@@ -156,7 +159,7 @@ impl VcdState {
     /// One playback step, ending playback on the last timestamp.
     fn advance(&mut self) -> bool {
         let moved = self.step(1);
-        if self.cursor_idx + 1 >= self.data.timestamps.len() {
+        if self.cursor_idx + 1 >= self.data.timestamps().len() {
             self.playing = false;
         }
         moved
@@ -248,11 +251,7 @@ impl VcdState {
                 ),
             ]);
             buf.set_line(inner.x, y, &label, name_w);
-            let cells = if data
-                .series
-                .get(m.series.index())
-                .is_some_and(|s| s.width == 1)
-            {
+            let cells = if data.series_width(m.series) == Some(1) {
                 bit_cells(data, m.series, track.width, start, end)
             } else {
                 bus_cells(data, m.series, track.width, start, end)
@@ -431,7 +430,7 @@ impl App {
             return;
         };
         // Compare's sandbox runs the Gate netlist: nothing of it is the RTL's.
-        vcd.rtl_link = if self.sandbox.as_ref().is_some_and(|sb| sb.gate) {
+        let rtl_link = if self.sandbox.as_ref().is_some_and(|sb| sb.gate) {
             VcdDesignLink::default()
         } else {
             link(
@@ -442,18 +441,20 @@ impl App {
                 &self.path,
             )
         };
-        vcd.gate_link = (self.compare.as_ref()).map_or_else(VcdDesignLink::default, |c| {
+        let gate_link = (self.compare.as_ref()).map_or_else(VcdDesignLink::default, |c| {
             let top = HierarchyPath::default();
             link(&vcd.data, &mut vcd.root_scopes[1], &c.design, c.top, &top)
         });
+        if (&rtl_link, &gate_link) != (&vcd.rtl_link, &vcd.gate_link) {
+            vcd.link_gen = vcd.link_gen.wrapping_add(1);
+        }
+        (vcd.rtl_link, vcd.gate_link) = (rtl_link, gate_link);
         if vcd.scope_index.is_none() {
-            let mut index: HashMap<(SmolStr, SmolStr), Vec<usize>> = HashMap::new();
-            for (i, s) in vcd.data.signals.iter().enumerate() {
-                if let Some(last) = s.scope.last() {
-                    index
-                        .entry((s.name.clone(), last.clone()))
-                        .or_default()
-                        .push(i);
+            let mut index: HashMap<(SmolStr, SmolStr), Vec<usize>> = HashMap::default();
+            for (i, s) in vcd.data.signals().iter().enumerate() {
+                if s.scope() != ScopeId::ROOT {
+                    let scope = vcd.data.scope_name(s.scope()).clone();
+                    index.entry((s.name.clone(), scope)).or_default().push(i);
                 }
             }
             vcd.scope_index = Some(index);

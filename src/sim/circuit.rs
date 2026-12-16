@@ -20,7 +20,6 @@ use crate::ir::{
     AssignEdge, CellMeta, CellPinMeta, Design, Instance, Module, ModuleId, ModuleKind, NetId,
     NetKind, PortDir, SeqKind,
 };
-use crate::vcd::{SignalSeriesId, VcdSignal};
 use Bit4::{One, X, Z, Zero};
 
 /// Rounds a combinational feedback loop may take before its changing bits go `X`.
@@ -130,11 +129,19 @@ pub(crate) struct Circuit {
     vals: Vec<Bit4>,
 }
 
+/// A net of one module instance: the waveform signal it records into.
+pub(crate) struct SimSignal {
+    /// Instance names from the top module's own name down.
+    pub scope: Vec<SmolStr>,
+    pub name: SmolStr,
+    pub bit_range: Option<SmolStr>,
+}
+
 /// Everything [`build`] produces.
 pub(crate) struct Built {
     pub circuit: Circuit,
     /// Every net of every module instance, with its nodes LSB-first.
-    pub signals: Vec<(VcdSignal, Vec<u32>)>,
+    pub signals: Vec<(SimSignal, Vec<u32>)>,
     /// Top-level input and inout ports, with their driver slots LSB-first.
     pub ports: Vec<(SimPort, Vec<u32>)>,
     /// Flip-flop/latch instance paths (`u_rf/U_REG_0`) to their state index.
@@ -155,7 +162,7 @@ struct B<'a> {
     /// Liberty cell programs by cell name.
     cache: HashMap<SmolStr, u32>,
     stack: Vec<ModuleId>,
-    signals: Vec<(VcdSignal, Vec<u32>)>,
+    signals: Vec<(SimSignal, Vec<u32>)>,
     clk_bits: Vec<u32>,
     ff_paths: HashMap<SmolStr, u32>,
     bb_inout: Vec<u32>,
@@ -300,12 +307,10 @@ impl B<'_> {
             let w = msb.abs_diff(lsb) + 1;
             let b = self.alloc(w);
             base.push(b);
-            let signal = VcdSignal {
+            let signal = SimSignal {
                 scope: scope.to_vec(),
                 name: net.name.clone(),
                 bit_range: net.range.as_ref().map(|r| r.label()),
-                width: w,
-                series: SignalSeriesId(self.signals.len() as u32),
             };
             self.signals.push((signal, (b..b + w).collect()));
             let v = match net.kind {

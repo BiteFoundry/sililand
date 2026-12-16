@@ -53,9 +53,9 @@ pub struct ViewerAnalysis {
     pub cts: Option<CtsReport>,
 }
 
-/// What VCD activity was counted over: the dump's generation, the waveform
-/// window, and the dump's timestamps and series.
-pub(super) type VcdActivityKey = (u64, u64, u64, usize, usize);
+/// What VCD activity was counted over: the dump's generation, the links'
+/// generation, the waveform window, and the dump's timestamps and series.
+pub(super) type VcdActivityKey = (u64, u64, u64, u64, usize, usize);
 
 impl App {
     /// Attaches SAIF or `report_power` activity, replacing only the slot of
@@ -221,10 +221,11 @@ impl App {
         let data = &vcd.data;
         Some((
             self.vcd_gen,
+            vcd.link_gen,
             vcd.view_start,
             vcd.view_end,
-            data.timestamps.len(),
-            data.series.len(),
+            data.timestamps().len(),
+            data.series_count(),
         ))
     }
 
@@ -235,8 +236,8 @@ impl App {
             && self.activity_vcd_cache.as_ref().map(|(k, _)| *k) != self.vcd_activity_key()
     }
 
-    /// Counts the VCD's toggles over the waveform window when `A` shows VCD
-    /// and the count is stale.
+    /// Counts the toggles of the series the RTL and Gate links match over
+    /// the waveform window when `A` shows VCD and the count is stale.
     pub(super) fn ensure_vcd_activity(&mut self) {
         if !self.vcd_activity_stale() {
             return;
@@ -244,7 +245,12 @@ impl App {
         let key = self.vcd_activity_key();
         self.activity_vcd_cache = (self.vcd.as_ref()).zip(key).map(|(vcd, key)| {
             let window = Some((vcd.view_start, vcd.view_end));
-            (key, ActivityMap::from_vcd(&vcd.data, window))
+            let linked = (vcd.rtl_link.matched.iter()).chain(&vcd.gate_link.matched);
+            let series = linked.map(|m| m.series);
+            (
+                key,
+                ActivityMap::from_vcd_filtered(&vcd.data, window, series),
+            )
         });
     }
 
@@ -538,4 +544,69 @@ fn watts(w: f64) -> String {
         (w * 1e9, "nW")
     };
     format!("{v:.3} {unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::ir::Design;
+    use crate::vcd::{LogicVal, VcdData, VcdDesignLink};
+    use crate::verilog::{ParseOptions, parse_verilog};
+
+    fn counter() -> Design {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/verilog/01_counter.v");
+        let opts = ParseOptions {
+            paths: vec![path],
+            ..Default::default()
+        };
+        parse_verilog(&opts).unwrap()
+    }
+
+    /// `clk` of `counter` toggling every 10 ns and `noise` outside it every 1 ns.
+    fn dump() -> VcdData {
+        let mut data = VcdData::default();
+        let counter = data.add_scope_path(&["counter"]);
+        let clk = data.add_signal(counter, "clk".into(), None, 1, None);
+        let other = data.add_scope_path(&["tb_noise"]);
+        let noise = data.add_signal(other, "noise".into(), None, 1, None);
+        for t in 0..=100u64 {
+            data.push_time(t);
+            let bit = |b: bool| LogicVal::scalar(if b { '1' } else { '0' });
+            data.push_change(noise, bit(t % 2 == 1));
+            if t % 10 == 0 {
+                data.push_change(clk, bit(t % 20 == 10));
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn vcd_activity_counts_linked_series_and_keys_on_links_not_the_cursor() {
+        let mut app = App::new(counter());
+        app.set_vcd(dump());
+        app.activity_mode = ActivityMode::Vcd;
+        app.ensure_vcd_activity();
+        let map = app.activity().unwrap();
+        assert_eq!(
+            map.series_toggles,
+            [10, 0],
+            "the unlinked series is not counted"
+        );
+        assert_eq!(map.max_toggles, 10);
+        let key = app.vcd_activity_key();
+
+        // Moving the cursor or matching the same links again keeps the count.
+        app.vcd.as_mut().unwrap().step(3);
+        app.relink_vcd();
+        assert_eq!(app.vcd_activity_key(), key);
+        assert!(!app.vcd_activity_stale());
+
+        // Other links are another generation.
+        app.vcd.as_mut().unwrap().rtl_link = VcdDesignLink::default();
+        app.relink_vcd();
+        assert_ne!(app.vcd_activity_key(), key);
+        assert!(app.vcd_activity_stale());
+    }
 }

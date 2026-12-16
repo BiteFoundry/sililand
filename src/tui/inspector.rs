@@ -364,19 +364,19 @@ impl App {
         }
         let (data, now) = (&vcd.data, vcd.cursor_time());
         let pin = conn_label(design.module(inst.module_id), conn);
+        let target = data.find_scope(&link.target_scope);
         let is_pin = |s: &&crate::vcd::VcdSignal| {
             s.name == pin
-                && s.scope.len() == link.target_scope.len() + 1
-                && s.scope.starts_with(&link.target_scope)
-                && s.scope.last() == Some(&inst.name)
+                && target.is_some_and(|t| data.scope_parent(s.scope()) == Some(t))
+                && *data.scope_name(s.scope()) == inst.name
         };
         let dumped = match &vcd.scope_index {
             Some(index) => (index.get(&(SmolStr::new(&pin), inst.name.clone())))
                 .into_iter()
                 .flatten()
-                .filter_map(|&i| data.signals.get(i))
+                .filter_map(|&i| data.signals().get(i))
                 .find(is_pin),
-            None => data.signals.iter().find(is_pin),
+            None => data.signals().iter().find(is_pin),
         };
         if let Some(sig) = dumped {
             return Some(data.value_at(sig.series, now));

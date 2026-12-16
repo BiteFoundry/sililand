@@ -8,7 +8,7 @@ use sililand::ir::Design;
 use sililand::liberty::{load_liberty_with_seq, parse_liberty_str_with_seq};
 use sililand::sim::{Bit4, MAX_SANDBOX_STEPS, SimMetadata, SimSession, TRIM_STEPS};
 use sililand::tui::LoadConfig;
-use sililand::vcd::{LogicVal, VcdData};
+use sililand::vcd::{LogicVal, SignalSeriesId, VcdData};
 use sililand::verilog::parse_verilog_str_with_sim_meta;
 
 use Bit4::{One, X, Z, Zero};
@@ -588,35 +588,36 @@ fn sandbox_vcd_trim_boundary_keeps_constants() {
     let mut s = Sim::new(&d, "alu_top", &meta);
     let vdd = s
         .vcd
-        .signals
+        .signals()
         .iter()
         .find(|g| g.name == "VDD")
         .unwrap()
         .series;
     let step = |s: &mut Sim, k: u64| s.set("instr", (k & 1) << 5);
     let mut k = 1;
-    while s.vcd.timestamps.len() < MAX_SANDBOX_STEPS - 1 {
+    while s.vcd.timestamps().len() < MAX_SANDBOX_STEPS - 1 {
         step(&mut s, k);
         k += 1;
     }
-    assert_eq!(s.vcd.timestamps.len(), 2_047);
+    assert_eq!(s.vcd.timestamps().len(), 2_047);
     step(&mut s, k);
     k += 1;
-    assert_eq!(s.vcd.timestamps.len(), 2_048, "the limit itself is kept");
-    assert_eq!(s.vcd.timestamps[0], 0);
-    let keep = s.vcd.timestamps[TRIM_STEPS];
+    assert_eq!(s.vcd.timestamps().len(), 2_048, "the limit itself is kept");
+    assert_eq!(s.vcd.timestamps()[0], 0);
+    let keep = s.vcd.timestamps()[TRIM_STEPS];
     step(&mut s, k);
-    assert_eq!(s.vcd.timestamps.len(), 2_049 - TRIM_STEPS);
-    assert_eq!(s.vcd.timestamps[0], keep);
-    let changes = &s.vcd.series[vdd.index()].changes;
+    assert_eq!(s.vcd.timestamps().len(), 2_049 - TRIM_STEPS);
+    assert_eq!(s.vcd.timestamps()[0], keep);
+    let changes: Vec<_> = s.vcd.changes(vdd).collect();
     assert_eq!(
         changes.as_slice(),
         [(keep, LogicVal::scalar('1'))],
         "VDD anchored, never X"
     );
     assert_eq!(s.vcd.value_at(vdd, keep), LogicVal::scalar('1'));
-    for series in &s.vcd.series {
-        assert!(series.changes.first().is_some_and(|c| c.0 >= keep));
+    for i in 0..s.vcd.series_count() {
+        let mut changes = s.vcd.changes(SignalSeriesId(i as u32));
+        assert!(changes.next().is_some_and(|c| c.0 >= keep));
     }
 }
 
@@ -699,7 +700,7 @@ fn sandbox_release_timing() {
 
     // The trim boundary: the steps that make 2,048 and then 2,049 timestamps.
     let mut k = 0;
-    while s.vcd.timestamps.len() < MAX_SANDBOX_STEPS - 1 {
+    while s.vcd.timestamps().len() < MAX_SANDBOX_STEPS - 1 {
         k += 1;
         s.set("instr", (k & 1) << 5);
     }
@@ -707,7 +708,7 @@ fn sandbox_release_timing() {
         k += 1;
         let t = Instant::now();
         s.set("instr", (k & 1) << 5);
-        (s.vcd.timestamps.len(), per(t, 1))
+        (s.vcd.timestamps().len(), per(t, 1))
     };
     let (at_limit, over) = (step(&mut s), step(&mut s));
     assert_eq!((at_limit.0, over.0), (2_048, 2_049 - TRIM_STEPS));

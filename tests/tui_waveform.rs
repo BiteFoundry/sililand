@@ -20,7 +20,7 @@ use sililand::phys::load_spef;
 use sililand::scene::LayerId;
 use sililand::sta::StaBundle;
 use sililand::tui::{App, Focus, LoadConfig, VCD_PLAY_MS, VcdState, ViewMode, ViewerOptions};
-use sililand::vcd::{LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal};
+use sililand::vcd::{LogicVal, VcdData, VcdDesignLink};
 
 const ALU_RTL: &str = "fixtures/verilog/02_alu_hier.v";
 const ALU_VG: &str = "fixtures/synopsys/alu_syn.vg";
@@ -80,26 +80,20 @@ fn word(scope: &[&'static str], name: &'static str, changes: &[(u64, Option<u64>
 
 /// A VCD in ns of \`sigs\`, with a timestamp at every change.
 fn vcd(sigs: Vec<Sig>) -> VcdData {
-    let mut data = VcdData {
-        timescale_unit: "ns".into(),
-        ..VcdData::default()
-    };
-    for (i, s) in sigs.into_iter().enumerate() {
-        data.timestamps.extend(s.changes.iter().map(|c| c.0));
-        data.signals.push(VcdSignal {
-            scope: s.scope.iter().map(|&n| n.into()).collect(),
-            name: s.name.into(),
-            bit_range: (s.width > 1).then(|| format!("[{}:0]", s.width - 1).into()),
-            width: s.width,
-            series: SignalSeriesId(i as u32),
-        });
-        data.series.push(SignalSeries {
-            changes: s.changes,
-            width: s.width,
-        });
+    let mut data = VcdData::default();
+    data.timescale_unit = "ns".into();
+    let mut all = Vec::new();
+    for s in sigs {
+        let scope = data.add_scope_path(&s.scope);
+        let range = (s.width > 1).then(|| format!("[{}:0]", s.width - 1).into());
+        let id = data.add_signal(scope, s.name.into(), range, s.width, None);
+        all.extend(s.changes.into_iter().map(|(t, v)| (t, id, v)));
     }
-    data.timestamps.sort_unstable();
-    data.timestamps.dedup();
+    all.sort_by_key(|c| c.0);
+    for (t, id, v) in all {
+        data.push_time(t);
+        data.push_change(id, v);
+    }
     data
 }
 
@@ -409,7 +403,7 @@ fn tracks_draw_levels_edges_x_pulses_buses_and_the_cursor() {
 #[test]
 fn waveform_keys_step_zoom_fit_play_and_rewind_with_the_cursor_in_view() {
     let mut h = Harness::rtl(alu_vcd(), 120, 40);
-    let last = h.vcd().data.timestamps.len() - 1;
+    let last = h.vcd().data.timestamps().len() - 1;
     h.focus(Focus::Waveform);
     let camera = h.app.left.camera;
     h.press('l');
@@ -522,7 +516,7 @@ fn panel_presses_select_rows_and_seek_without_a_canvas_drag() {
 
     // A track press seeks to the timestamp under it.
     h.click((track.x + track.width - 1, track.y + 1));
-    assert_eq!(h.vcd().cursor_idx, h.vcd().data.timestamps.len() - 1);
+    assert_eq!(h.vcd().cursor_idx, h.vcd().data.timestamps().len() - 1);
     h.click((track.x, track.y));
     assert_eq!(h.vcd().cursor_idx, 0);
     assert_eq!(h.app.selected, Some(link.matched[0].design_ref));
@@ -694,7 +688,7 @@ fn layers_keep_rc_clock_waveform_timing_cone_order_and_resync_hidden_wires() {
 #[test]
 fn vcd_and_pnr_playback_tick_on_their_own_intervals() {
     let mut h = Harness::rtl(alu_vcd(), 120, 40);
-    let last = h.vcd().data.timestamps.len() - 1;
+    let last = h.vcd().data.timestamps().len() - 1;
     assert!(!h.app.needs_tick());
     h.focus(Focus::Waveform);
     h.press(' ');

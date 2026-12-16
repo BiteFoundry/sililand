@@ -167,7 +167,7 @@ impl H {
     fn regs(&self) -> (LogicVal, LogicVal) {
         let v = self.app.vcd().expect("the sandbox waveform");
         let at = |name: &str| {
-            let sig = (v.data.signals.iter())
+            let sig = (v.data.signals().iter())
                 .find(|s| s.name == name)
                 .unwrap_or_else(|| panic!("no signal {name}"));
             v.data.value_at(sig.series, v.cursor_time())

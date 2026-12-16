@@ -434,7 +434,7 @@ fn vcd_links_reuse_one_root_scope() {
 #[test]
 fn filtered_activity_counts_only_listed_series_once() {
     let vcd = load_vcd(&fixture("synopsys/alu_sim.vcd")).unwrap();
-    let n = vcd.series.len();
+    let n = vcd.series_count();
     assert!(n >= 4);
     let listed = [0, 2, 2, n - 1];
     for range in [None, Some((0, 50)), Some((20, 20))] {

@@ -359,11 +359,11 @@ fn lab7_sandbox_e_and_the_palette_save_numbered_vcds_beside_a_dump() {
     assert_eq!(fs::read(&second).unwrap(), fs::read(&first).unwrap());
 
     // While a value is typed, e is a hex digit: it drives the input.
-    let steps = h.vcd().timestamps.len();
+    let steps = h.vcd().timestamps().len();
     h.key(KeyCode::Enter);
     h.type_text("0xe");
     h.key(KeyCode::Enter);
-    assert_eq!(h.vcd().timestamps.len(), steps + 1);
+    assert_eq!(h.vcd().timestamps().len(), steps + 1);
     assert_eq!(
         files(&dir),
         ["alu_top.vcd", "alu_top_1.vcd", "alu_top_2.vcd"]

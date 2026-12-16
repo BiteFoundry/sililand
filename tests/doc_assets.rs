@@ -206,7 +206,7 @@ fn generate_tui_sandbox_svg() {
     tui.keys("0x20042001");
     tui.key(KeyCode::Enter);
     tui.keys(".");
-    assert!(tui.app.vcd().is_some_and(|v| v.data.timestamps.len() > 1));
+    assert!(tui.app.vcd().is_some_and(|v| v.data.timestamps().len() > 1));
     tui.save("tui_sandbox.svg");
 }
 

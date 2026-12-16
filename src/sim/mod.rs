@@ -15,8 +15,8 @@ use std::fmt;
 use smol_str::SmolStr;
 
 use crate::ir::{Design, ModuleId};
-use crate::vcd::{LogicVal, SignalSeries, VcdData, VcdSignal};
-use circuit::Circuit;
+use crate::vcd::{LogicVal, SignalSeriesId, VcdData};
+use circuit::{Circuit, SimSignal};
 
 pub use crate::ir::{ClearPresetAction, SeqMeta, SimMetadata};
 use Bit4::{One, X, Z, Zero};
@@ -106,7 +106,7 @@ impl SimSession {
     ) -> Result<(Self, VcdData), NotSimulatable> {
         let built = circuit::build(design, top, meta).map_err(NotSimulatable)?;
         let (ports, port_slots) = built.ports.into_iter().unzip();
-        let (mut signals, series_nodes): (Vec<VcdSignal>, Vec<Vec<u32>>) =
+        let (signals, series_nodes): (Vec<SimSignal>, Vec<Vec<u32>>) =
             built.signals.into_iter().unzip();
         let mut node_series = vec![Vec::new(); built.circuit.node_val.len()];
         for (i, nodes) in series_nodes.iter().enumerate() {
@@ -114,23 +114,12 @@ impl SimSession {
                 node_series[n as usize].push(i as u32);
             }
         }
-        let path = |s: &VcdSignal| {
+        let path = |s: &SimSignal| {
             let names = s.scope[1..].iter().chain([&s.name]);
             SmolStr::from(names.map(SmolStr::as_str).collect::<Vec<_>>().join("/"))
         };
         let by_path = signals.iter().enumerate().map(|(i, s)| (path(s), i));
         let by_path = by_path.collect();
-        // A flattened bit (`u_rf/regs[0][0]`) is one escaped name: without its
-        // `\` a VCD reader splits `[0]` off as a bit index.
-        for s in &mut signals {
-            if s.bit_range.is_none()
-                && !s.name.starts_with('\\')
-                && s.name.ends_with(']')
-                && s.name.contains('[')
-            {
-                s.name = format!("\\{}", s.name).into();
-            }
-        }
         let mut session = SimSession {
             circuit: built.circuit,
             ports,
@@ -146,17 +135,26 @@ impl SimSession {
         };
         session.apply_reset(false);
         session.circuit.take_changed();
-        let series = (0..session.series_nodes.len()).map(|i| SignalSeries {
-            changes: vec![(0, session.series_value(i))],
-            width: session.series_nodes[i].len() as u32,
-        });
-        let vcd = VcdData {
-            timescale_unit: "ns".into(),
-            series: series.collect(),
-            signals,
-            timestamps: vec![0],
-            ..VcdData::default()
-        };
+        let mut vcd = VcdData::default();
+        vcd.timescale_unit = "ns".into();
+        vcd.push_time(0);
+        for (i, s) in signals.into_iter().enumerate() {
+            let scope = vcd.add_scope_path(&s.scope);
+            // A flattened bit (`u_rf/regs[0][0]`) is one escaped name: without
+            // its `\` a VCD reader splits `[0]` off as a bit index.
+            let name = if s.bit_range.is_none()
+                && !s.name.starts_with('\\')
+                && s.name.ends_with(']')
+                && s.name.contains('[')
+            {
+                format!("\\{}", s.name).into()
+            } else {
+                s.name
+            };
+            let width = session.series_nodes[i].len() as u32;
+            let id = vcd.add_signal(scope, name, s.bit_range, width, None);
+            vcd.push_change(id, session.series_value(i));
+        }
         Ok((session, vcd))
     }
 
@@ -253,16 +251,19 @@ impl SimSession {
     /// Appends timestamp `sim_time + dt` with every series that changed.
     fn record(&mut self, vcd: &mut VcdData, dt: u64) {
         self.sim_time += dt;
-        let t = self.sim_time;
-        vcd.timestamps.push(t);
+        vcd.push_time(self.sim_time);
         let mut seen = HashSet::new();
         for n in self.circuit.take_changed() {
             let series = self.node_series[n as usize].iter();
             for &s in series.filter(|&&s| seen.insert(s)) {
                 let v = self.series_value(s as usize);
-                let changes = &mut vcd.series[s as usize].changes;
-                if changes.last().is_none_or(|(_, last)| *last != v) {
-                    changes.push((t, v));
+                let id = SignalSeriesId(s);
+                if vcd
+                    .changes(id)
+                    .next_back()
+                    .is_none_or(|(_, last)| last != v)
+                {
+                    vcd.push_change(id, v);
                 }
             }
         }
@@ -274,18 +275,9 @@ impl SimSession {
 /// drops the oldest [`TRIM_STEPS`], anchoring each series at the first kept
 /// time so values recorded once (supplies) survive.
 pub fn trim_vcd(vcd: &mut VcdData) {
-    if vcd.timestamps.len() <= MAX_SANDBOX_STEPS {
-        return;
+    if vcd.timestamps().len() > MAX_SANDBOX_STEPS {
+        vcd.trim_oldest(TRIM_STEPS);
     }
-    let keep = vcd.timestamps[TRIM_STEPS];
-    for s in &mut vcd.series {
-        let pos = s.changes.partition_point(|(t, _)| *t <= keep);
-        if pos > 0 {
-            s.changes[pos - 1].0 = keep;
-            s.changes.drain(..pos - 1);
-        }
-    }
-    vcd.timestamps.drain(..TRIM_STEPS);
 }
 
 /// LSB-first bits as a [`LogicVal`].

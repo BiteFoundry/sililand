@@ -3,13 +3,14 @@
 //! nets of the drilled-down module by name, escaped flattened names included.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
+use foldhash::{HashMap as FastMap, HashSet as FastSet};
 use smol_str::SmolStr;
 
 use sililand_core::ir::{Design, DesignRef, HierarchyPath, ModuleId};
 
-use super::{MatchedSignal, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal};
+use super::{MatchedSignal, ScopeId, SignalSeriesId, VcdData, VcdDesignLink, VcdSignal};
 
 /// Instance names testbenches commonly give the design under test.
 const DUT_NAMES: [&str; 4] = ["dut", "uut", "u_dut", "top"];
@@ -53,24 +54,26 @@ pub fn match_module_with_root(
 
     // Signals directly in the target scope win over ones below it, which are
     // keyed by their relative path (`u_rf/regs[0][0]`) as flattened netlists name them.
-    let mut direct: HashMap<Cow<str>, SignalSeriesId> = HashMap::new();
-    let mut relative: HashMap<String, SignalSeriesId> = HashMap::new();
-    for sig in &vcd.signals {
-        let Some(below) = sig.scope.strip_prefix(target_scope.as_slice()) else {
-            continue;
-        };
-        let name = norm_signal_name(sig);
-        if below.is_empty() {
-            direct.entry(name).or_insert(sig.series);
-        } else if flattened {
-            let key = format!("{}/{name}", below.join("/"));
+    let mut direct: FastMap<Cow<str>, SignalSeriesId> = FastMap::default();
+    let mut relative: FastMap<String, SignalSeriesId> = FastMap::default();
+    // The path below the target of each scope under it.
+    let mut below: FastMap<ScopeId, Option<String>> = FastMap::default();
+    let target = vcd.find_scope(&target_scope);
+    for sig in vcd.signals().iter().filter(|_| target.is_some()) {
+        if Some(sig.scope()) == target {
+            direct.entry(norm_signal_name(sig)).or_insert(sig.series);
+        } else if flattened
+            && let Some(path) =
+                (below.entry(sig.scope())).or_insert_with(|| path_below(vcd, sig.scope(), target))
+        {
+            let key = format!("{path}/{}", norm_signal_name(sig));
             relative.entry(key).or_insert(sig.series);
         }
     }
     let lookup = |name: &str| direct.get(name).or_else(|| relative.get(name)).copied();
 
     let mut matched = Vec::new();
-    let mut port_nets = HashSet::new();
+    let mut port_nets = FastSet::default();
     for port in &module.ports {
         let Some(series) = lookup(&port.name) else {
             continue;
@@ -108,44 +111,66 @@ pub fn match_module_with_root(
     link
 }
 
+/// The names from below `target` down to `scope`, `/`-joined, when `scope`
+/// is under `target`.
+fn path_below(vcd: &VcdData, mut scope: ScopeId, target: Option<ScopeId>) -> Option<String> {
+    let mut names = Vec::new();
+    while Some(scope) != target {
+        names.push(vcd.scope_name(scope).as_str());
+        scope = vcd.scope_parent(scope)?;
+    }
+    names.reverse();
+    Some(names.join("/"))
+}
+
 /// The VCD scope standing for `root_top`, ranked by: distinct direct signal names
 /// shared with the top module, scope named like the top module, child scopes
 /// named like its instances, DUT-like scope name, then first declaration.
 fn best_root_scope(vcd: &VcdData, design: &Design, root_top: ModuleId) -> Vec<SmolStr> {
     struct Candidate<'a> {
-        scope: &'a [SmolStr],
-        hits: HashSet<Cow<'a, str>>,
-        kids: HashSet<&'a str>,
+        scope: ScopeId,
+        hits: FastSet<Cow<'a, str>>,
+        kids: FastSet<&'a str>,
     }
 
     let top = design.module(root_top);
-    let names: HashSet<&str> = (top.ports.iter().map(|p| p.name.as_str()))
+    let names: FastSet<&str> = (top.ports.iter().map(|p| p.name.as_str()))
         .chain(top.nets.iter().map(|n| n.name.as_str()))
         .collect();
-    let insts: HashSet<&str> = top.instances.iter().map(|i| i.name.as_str()).collect();
+    let insts: FastSet<&str> = top.instances.iter().map(|i| i.name.as_str()).collect();
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    let mut index: HashMap<&[SmolStr], usize> = HashMap::new();
-    for sig in &vcd.signals {
-        for depth in 0..=sig.scope.len() {
-            let scope = &sig.scope[..depth];
+    let mut index: FastMap<ScopeId, usize> = FastMap::default();
+    // Each signal's scope and its ancestors, root first.
+    let mut chain = Vec::new();
+    for sig in vcd.signals() {
+        chain.clear();
+        chain.push(sig.scope());
+        while let Some(parent) = vcd.scope_parent(chain[chain.len() - 1]) {
+            chain.push(parent);
+        }
+        chain.reverse();
+        for (depth, &scope) in chain.iter().enumerate() {
             let i = *index.entry(scope).or_insert_with(|| {
                 candidates.push(Candidate {
                     scope,
-                    hits: HashSet::new(),
-                    kids: HashSet::new(),
+                    hits: FastSet::default(),
+                    kids: FastSet::default(),
                 });
                 candidates.len() - 1
             });
-            match sig.scope.get(depth) {
+            match chain
+                .get(depth + 1)
+                .map(|&kid| vcd.scope_name(kid).as_str())
+            {
                 None => {
                     let name = norm_signal_name(sig);
                     if names.contains(name.as_ref()) {
                         candidates[i].hits.insert(name);
                     }
                 }
-                Some(kid) if insts.contains(kid.as_str()) => {
-                    candidates[i].kids.insert(kid.as_str());
+                Some(kid) if insts.contains(kid) => {
+                    candidates[i].kids.insert(kid);
                 }
                 Some(_) => {}
             }
@@ -155,7 +180,7 @@ fn best_root_scope(vcd: &VcdData, design: &Design, root_top: ModuleId) -> Vec<Sm
     // `max_by_key` keeps the last maximum, so walk backwards to keep the first declared.
     (candidates.iter().rev())
         .max_by_key(|c| {
-            let last = c.scope.last().map(SmolStr::as_str);
+            let last = (c.scope != ScopeId::ROOT).then(|| vcd.scope_name(c.scope).as_str());
             let is_dut = last.is_some_and(|n| DUT_NAMES.iter().any(|d| n.eq_ignore_ascii_case(d)));
             (
                 c.hits.len(),
@@ -164,11 +189,11 @@ fn best_root_scope(vcd: &VcdData, design: &Design, root_top: ModuleId) -> Vec<Sm
                 is_dut,
             )
         })
-        .map(|c| c.scope.to_vec())
+        .map(|c| vcd.scope_path(c.scope))
         .unwrap_or_default()
 }
 
-/// Design-side spelling of a VCD signal: leading `\` dropped (the rest of an
+/// Design-side spelling of a VCD signal: leading `` dropped (the rest of an
 /// escaped name, brackets included, kept) and a single-bit index kept (`sig[0]`).
 fn norm_signal_name(sig: &VcdSignal) -> Cow<'_, str> {
     let name = sig.name.strip_prefix('\\').unwrap_or(&sig.name);

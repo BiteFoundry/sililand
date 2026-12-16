@@ -1067,27 +1067,16 @@ fn the_gate_netlist_alone_takes_its_own_sta_and_spef_overlays() {
 }
 #[test]
 fn a_vcd_step_beside_a_still_layout_leaves_its_query_alone() {
-    use crate::vcd::{LogicVal, SignalSeries, SignalSeriesId, VcdData, VcdSignal};
+    use crate::vcd::{LogicVal, VcdData};
     let levels = [(0, '0'), (5, '1'), (10, '0')];
-    let data = VcdData {
-        timescale_unit: "ns".into(),
-        timestamps: levels.iter().map(|l| l.0).collect(),
-        signals: vec![VcdSignal {
-            scope: vec!["counter".into()],
-            name: "clk".into(),
-            bit_range: None,
-            width: 1,
-            series: SignalSeriesId(0),
-        }],
-        series: vec![SignalSeries {
-            changes: levels
-                .iter()
-                .map(|&(t, b)| (t, LogicVal::scalar(b)))
-                .collect(),
-            width: 1,
-        }],
-        ..VcdData::default()
-    };
+    let mut data = VcdData::default();
+    data.timescale_unit = "ns".into();
+    let counter = data.add_scope_path(&["counter"]);
+    let clk = data.add_signal(counter, "clk".into(), None, 1, None);
+    for (t, b) in levels {
+        data.push_time(t);
+        data.push_change(clk, LogicVal::scalar(b));
+    }
     let mut app = split();
     app.set_vcd(data);
     let (mut app, mut term) = drawn(app, 160, 50);

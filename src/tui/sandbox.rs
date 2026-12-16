@@ -175,7 +175,7 @@ impl App {
         if !f(&mut sb.session, &mut vcd.data) {
             return false;
         }
-        vcd.cursor_idx = vcd.data.timestamps.len() - 1;
+        vcd.cursor_idx = vcd.data.timestamps().len() - 1;
         let (start, t) = (vcd.data.start_time(), vcd.cursor_time());
         if full {
             vcd.fit();
