@@ -11,6 +11,7 @@ use super::app::{App, Focus, Scroll, ViewMode};
 use super::cross_section::CutPick;
 use super::modals::Modal;
 use super::palette::CommandId;
+use super::pnr_session::pnr_refusal;
 use super::ruler::Ruler;
 use super::search::Search;
 use crate::ir::DesignRef;
@@ -414,7 +415,22 @@ impl App {
             cmp.solo_gate = solo;
             mode
         } else {
-            self.next_view()
+            let mut mode = self.next_view();
+            let no_layout = self.layout.phys.is_none() && self.flow.is_none();
+            let shows_pnr = mode == ViewMode::Pnr || (mode == ViewMode::Split && no_layout);
+            if shows_pnr
+                && let Some(why) = self
+                    .design
+                    .as_ref()
+                    .and_then(|d| pnr_refusal(d, self.module_id()))
+            {
+                self.status = why;
+                if self.view_mode == ViewMode::Schematic {
+                    return;
+                }
+                mode = ViewMode::Schematic;
+            }
+            mode
         };
         self.set_view(mode);
         self.mark_mission(MissionGoal::CycleView);

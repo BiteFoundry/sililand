@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use sililand::tui::App;
+use sililand::tui::{App, ViewMode};
 use sililand::verilog::parse_verilog_str;
 
 const VG: &str = "fixtures/synopsys/alu_syn.vg";
@@ -129,4 +129,18 @@ fn the_sandbox_refuses_a_design_over_10000_flat_cells() {
         app.status
     );
     assert!(app.vcd().is_none(), "no sandbox waveform");
+}
+
+#[test]
+fn view_cycle_refuses_a_module_over_50000_cells_before_switching() {
+    let design = parse_verilog_str(&chain(50_000), "chain.v", None).unwrap();
+    let mut app = App::new(design);
+    assert_eq!(app.view_mode(), ViewMode::Schematic);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.view_mode(), ViewMode::Schematic);
+    assert!(
+        app.status.contains("chain has 50001 cells, over 50000"),
+        "{}",
+        app.status
+    );
 }

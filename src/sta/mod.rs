@@ -18,6 +18,7 @@ pub use cts::{
     ClockDomainSkew, ClockEdge, ClockSink, CtsReport, PathSkew, apply_cts_to_layout,
     apply_cts_to_schematic,
 };
+pub(crate) use cts_overlay::{apply_cts_to_layout_clean, apply_cts_to_schematic_clean};
 pub use overlay::{
     MatchKind, OverlaySummary, ResolvedPoint, apply_clocks_to_layout, apply_clocks_to_schematic,
     apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,

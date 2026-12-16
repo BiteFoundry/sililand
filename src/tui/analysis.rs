@@ -18,7 +18,7 @@ use crate::power::overlay::{
 };
 use crate::power::{ActivityMap, ActivitySource};
 use crate::scene::{Layer, LayerId, Scene};
-use crate::sta::{CtsReport, apply_cts_to_layout, apply_cts_to_schematic};
+use crate::sta::{CtsReport, apply_cts_to_layout_clean, apply_cts_to_schematic_clean};
 
 /// The activity source `A` draws; it cycles Off, Power, SAIF, VCD past the
 /// sources not loaded.
@@ -285,7 +285,7 @@ impl App {
         let (design, module) = self.design_of(gate);
         let top = HierarchyPath::default();
         let path = if gate { &top } else { &self.path };
-        apply_cts_to_schematic(
+        apply_cts_to_schematic_clean(
             scene,
             design,
             module,
@@ -314,7 +314,7 @@ impl App {
             .zip(xprobe)
             .map(|(d, x)| (d, self.top, x));
         let (cts, active) = (self.cts.as_ref(), self.active_path());
-        apply_cts_to_layout(scene, phys, rtl, cts, active, true);
+        apply_cts_to_layout_clean(scene, phys, rtl, cts, active, true);
     }
 
     /// The Inspector's congestion, activity and clock skew readouts, each
