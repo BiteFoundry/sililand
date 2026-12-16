@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use smol_str::SmolStr;
+use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Focus};
 use super::flow_session::FlowSession;
@@ -25,6 +26,7 @@ use crate::lab::{LAB_LESSONS, LabGuide};
 use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::schematic::CompareSummary;
 use crate::sim::{BitSrc, conn_bits};
+use crate::sta::sdc::SdcIndex;
 use crate::sta::{
     EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
 };
@@ -32,6 +34,9 @@ use crate::vcd::{LogicVal, logic_color};
 
 /// Log lines under the flow's stages in the Inspector.
 const INSPECTOR_LOG_LINES: usize = 8;
+
+/// Entries a list in the Inspector shows before it counts the rest.
+const LIST_ROWS: usize = 200;
 
 /// What the Inspector's item lines depend on: selection, whether it reads the
 /// Gate netlist, level, layout, shared analysis overlay generation, the
@@ -46,24 +51,44 @@ pub(super) type InspectorKey = (
     u8,
 );
 
+/// The Inspector's lines, wrapped to the width they were made for: the lab
+/// card and item lines, which follow the VCD cursor, then the cone, compare,
+/// RC, STA, DRC and analysis lines, which do not.
+pub(in crate::tui) struct InspectorCache {
+    key: InspectorKey,
+    width: u16,
+    item: Vec<Line<'static>>,
+    rest: Vec<Line<'static>>,
+}
+
 impl App {
-    /// The Inspector in `area`, wrapped to its width and scrolled.
+    /// The Inspector in `area`, wrapped to its width and scrolled: only the
+    /// rows on screen are handed on.
     pub(super) fn render_inspector(&mut self, frame: &mut Frame, area: Rect) {
         let block = self.pane_block(Focus::Inspector, " Inspector ");
         let rows = block.inner(area);
-        let lines = wrap(self.inspector_lines(), rows.width);
-        self.inspector_scroll.fit(lines.len(), rows.height);
-        frame.render_widget(
-            Paragraph::new(lines)
-                .scroll((self.inspector_scroll.at, 0))
-                .block(block),
-            area,
-        );
+        self.refresh_inspector(rows.width);
+        // The cross-section follows its cursor, the flow its log, every frame.
+        let mut live = self.xsec_lines();
+        if let Some(flow) = &self.flow {
+            live.extend(flow_lines(flow, self.layout.phys.is_some()));
+        }
+        let live = wrap(live, rows.width);
+        let cache = self.inspector_cache.as_ref().expect("refreshed above");
+        let total = cache.item.len() + cache.rest.len() + live.len();
+        self.inspector_scroll.fit(total, rows.height);
+        let shown = self.inspector_scroll.shown(total);
+        let lines: Vec<Line<'static>> = (cache.item.iter().chain(&cache.rest).chain(&live))
+            .skip(shown.start)
+            .take(shown.len())
+            .cloned()
+            .collect();
+        frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
-    /// The item lines, made again only for a new selection, level or layout,
-    /// then the flow's stages and latest log.
-    fn inspector_lines(&mut self) -> Vec<Line<'static>> {
+    /// Makes the item lines again for a new selection, level, layout or VCD
+    /// time, and the others only when what they show changed.
+    fn refresh_inspector(&mut self, width: u16) {
         let key = (
             self.selected,
             self.inspect_gate(),
@@ -73,35 +98,42 @@ impl App {
             self.vcd.as_ref().map(VcdState::cursor_time),
             self.lab_missions_done,
         );
-        if self.inspector_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            // A new item shows from its top; new overlays or VCD times on it
-            // keep the place.
-            let same_item = (self.inspector_cache.as_ref())
-                .is_some_and(|(k, _)| (k.0, k.1, &k.2, k.3) == (key.0, key.1, &key.2, key.3));
-            if !same_item {
-                self.inspector_scroll.at = 0;
+        let cache = self.inspector_cache.take();
+        let same = |c: &InspectorCache| {
+            (c.key.0, c.key.1, &c.key.2, c.key.3) == (key.0, key.1, &key.2, key.3)
+        };
+        // A new item shows from its top; new overlays or VCD times on it
+        // keep the place.
+        if !cache.as_ref().is_some_and(same) {
+            self.inspector_scroll.at = 0;
+        }
+        let rest =
+            cache.filter(|c| same(c) && c.width == width && (c.key.4, c.key.6) == (key.4, key.6));
+        if rest.as_ref().is_some_and(|c| c.key.5 == key.5) {
+            self.inspector_cache = rest;
+            return;
+        }
+        let done = self.lab_missions_done;
+        let mut item = (self.lab_guide).map_or_else(Vec::new, |g| lab_guide_lines(g, done));
+        item.extend(self.item_lines());
+        let rest = match rest {
+            Some(c) => c.rest,
+            None => {
+                let mut lines = self.cone_lines();
+                lines.extend(self.compare_lines());
+                lines.extend(self.rc_lines());
+                lines.extend(self.sta_lines());
+                lines.extend(self.drc_lines());
+                lines.extend(self.analysis_lines());
+                wrap(lines, width)
             }
-            let done = self.lab_missions_done;
-            let mut lines = (self.lab_guide).map_or_else(Vec::new, |g| lab_guide_lines(g, done));
-            lines.extend(self.item_lines());
-            lines.extend(self.cone_lines());
-            lines.extend(self.compare_lines());
-            lines.extend(self.rc_lines());
-            lines.extend(self.sta_lines());
-            lines.extend(self.drc_lines());
-            lines.extend(self.analysis_lines());
-            self.inspector_cache = Some((key, lines));
-        }
-        let mut out = self
-            .inspector_cache
-            .as_ref()
-            .map_or_else(Vec::new, |(_, lines)| lines.clone());
-        // The cross-section follows its cursor without a new cache.
-        out.extend(self.xsec_lines());
-        if let Some(flow) = &self.flow {
-            out.extend(flow_lines(flow, self.layout.phys.is_some()));
-        }
-        out
+        };
+        self.inspector_cache = Some(InspectorCache {
+            key,
+            width,
+            item: wrap(item, width),
+            rest,
+        });
     }
 
     /// The selected item, the current module, or the chip of a lone layout.
@@ -211,23 +243,28 @@ impl App {
                 if let Some(pf) = load {
                     out.push(field("Load Cap", cap(pf)));
                 }
-                let mut ends = Vec::new();
-                if net.is_port {
-                    ends.push(format!("port {}", net.name));
-                }
-                for inst in &module.instances {
-                    let child = design.module(inst.module_id);
-                    for conn in inst.connections.iter().filter(|c| c.net_ids.contains(&id)) {
-                        ends.push(format!("{}.{}", inst.name, conn_label(child, conn)));
-                    }
-                }
-                for a in &module.assigns {
-                    if a.lhs_nets.contains(&id) || a.rhs_nets.contains(&id) {
-                        ends.push(format!("assign {} = {}", a.lhs_expr, a.rhs_expr));
-                    }
-                }
-                out.push(Line::from(format!("Endpoints ({})", ends.len())).bold());
-                out.extend(ends.into_iter().map(|e| Line::from(format!(" {e}"))));
+                let port = net.is_port.then(|| format!("port {}", net.name));
+                let pins = (module.instances.iter()).flat_map(|inst| {
+                    let on = inst
+                        .connections
+                        .iter()
+                        .filter(move |c| c.net_ids.contains(&id));
+                    on.map(move |conn| (inst, conn))
+                });
+                let assigns = (module.assigns.iter())
+                    .filter(|a| a.lhs_nets.contains(&id) || a.rhs_nets.contains(&id));
+                let total =
+                    usize::from(port.is_some()) + pins.clone().count() + assigns.clone().count();
+                out.push(Line::from(format!("Endpoints ({total})")).bold());
+                let ends = port
+                    .into_iter()
+                    .chain(pins.map(|(inst, conn)| {
+                        let child = design.module(inst.module_id);
+                        format!("{}.{}", inst.name, conn_label(child, conn))
+                    }))
+                    .chain(assigns.map(|a| format!("assign {} = {}", a.lhs_expr, a.rhs_expr)));
+                out.extend(ends.take(LIST_ROWS).map(|e| Line::from(format!(" {e}"))));
+                out.extend(more(total));
             }
             Some(DesignRef::Port(mod_id, id)) => {
                 let port = design.module(mod_id).port(id);
@@ -279,7 +316,9 @@ impl App {
                             .fg(Color::Yellow)
                             .bold(),
                     );
-                    out.extend(diags.iter().map(|d| Line::from(super::describe(d))));
+                    let shown = diags.iter().take(LIST_ROWS);
+                    out.extend(shown.map(|d| Line::from(super::describe(d))));
+                    out.extend(more(diags.len()));
                 }
             }
         }
@@ -324,12 +363,20 @@ impl App {
         }
         let (data, now) = (&vcd.data, vcd.cursor_time());
         let pin = conn_label(design.module(inst.module_id), conn);
-        let dumped = data.signals.iter().find(|s| {
+        let is_pin = |s: &&crate::vcd::VcdSignal| {
             s.name == pin
                 && s.scope.len() == link.target_scope.len() + 1
                 && s.scope.starts_with(&link.target_scope)
                 && s.scope.last() == Some(&inst.name)
-        });
+        };
+        let dumped = match &vcd.scope_index {
+            Some(index) => (index.get(&(SmolStr::new(&pin), inst.name.clone())))
+                .into_iter()
+                .flatten()
+                .filter_map(|&i| data.signals.get(i))
+                .find(is_pin),
+            None => data.signals.iter().find(is_pin),
+        };
         if let Some(sig) = dumped {
             return Some(data.value_at(sig.series, now));
         }
@@ -492,8 +539,8 @@ impl App {
             out.extend(path_lines(sta, path));
         }
         let target = self.sta_target();
-        if let Some(sdc) = &sta.bundle.sdc {
-            out.extend(sdc_lines(sdc, target.as_ref()));
+        if let (Some(sdc), Some(index)) = (&sta.bundle.sdc, &sta.sdc_index) {
+            out.extend(sdc_lines(sdc, index, target.as_ref()));
         }
         if let (Some(sdf), Some(target)) = (&sta.bundle.sdf, &target) {
             out.extend(sdf_lines(sdf, target));
@@ -510,6 +557,15 @@ impl App {
         };
         let selected = self.selected?;
         let design = || self.inspected_design().0;
+        // Only SDF delays name a net by its pins.
+        let sdf = self.sta.as_ref().is_some_and(|s| s.bundle.sdf.is_some());
+        let net_pins = |m, id| {
+            if sdf {
+                self.net_pins(m, id)
+            } else {
+                Vec::new()
+            }
+        };
         let is_top = |m| {
             let (_, shown, gate) = self.inspected_design();
             m == if gate { shown } else { self.top }
@@ -530,8 +586,7 @@ impl App {
             DesignRef::Port(m, id) => {
                 let module = design().module(m);
                 let port = module.port(id);
-                let pins =
-                    (module.find_net(&port.name)).map_or_else(Vec::new, |n| self.net_pins(m, n));
+                let pins = (module.find_net(&port.name)).map_or_else(Vec::new, |n| net_pins(m, n));
                 let dir = is_top(m).then_some(port.dir);
                 target(self.hier_name(m, &port.name), dir, false, pins)
             }
@@ -542,12 +597,7 @@ impl App {
                     .then(|| module.find_port(&net.name))
                     .flatten()
                     .map(|p| module.port(p).dir);
-                target(
-                    self.hier_name(m, &net.name),
-                    dir,
-                    false,
-                    self.net_pins(m, id),
-                )
+                target(self.hier_name(m, &net.name), dir, false, net_pins(m, id))
             }
             DesignRef::Module(_) => return None,
         })
@@ -578,9 +628,15 @@ impl App {
         let module = design.module(m);
         let mut pins = Vec::new();
         for inst in &module.instances {
+            let mut on = (inst.connections.iter())
+                .filter(|c| c.net_ids.contains(&id))
+                .peekable();
+            if on.peek().is_none() {
+                continue;
+            }
             let child = design.module(inst.module_id);
             let name = SmolStr::from(self.hier_name(m, &inst.name));
-            for conn in inst.connections.iter().filter(|c| c.net_ids.contains(&id)) {
+            for conn in on {
                 pins.push((name.clone(), SmolStr::from(conn_label(child, conn))));
             }
         }
@@ -621,9 +677,19 @@ impl App {
             return Vec::new();
         };
         let module = self.design_of(gate).0.module(cone.module_id);
-        let sorted = |mut names: Vec<String>| {
-            names.sort();
-            names.join(", ")
+        // The first names in order, the rest counted.
+        let sorted = |mut names: Vec<&str>| {
+            let total = names.len();
+            if total > LIST_ROWS {
+                names.select_nth_unstable(LIST_ROWS);
+                names.truncate(LIST_ROWS);
+            }
+            names.sort_unstable();
+            let mut text = names.join(", ");
+            if total > LIST_ROWS {
+                text.push_str(&format!(", … {} more", total - LIST_ROWS));
+            }
+            text
         };
         let sides = [
             (
@@ -652,11 +718,11 @@ impl App {
                 format!("{cells} cells, {nets} nets, depth {depth}"),
             ));
             if !stops.is_empty() {
-                let names = stops.iter().map(|&i| module.instance(i).name.to_string());
+                let names = stops.iter().map(|&i| module.instance(i).name.as_str());
                 out.push(field(" [FF]", sorted(names.collect())));
             }
             if !ports.is_empty() {
-                let names = ports.iter().map(|&p| module.port(p).name.to_string());
+                let names = ports.iter().map(|&p| module.port(p).name.as_str());
                 out.push(field(" Ports", sorted(names.collect())));
             }
         }
@@ -821,7 +887,11 @@ fn path_lines(sta: &StaState, p: &TimingPath) -> Vec<Line<'static>> {
 
 /// The SDC clocks, I/O delays and exceptions naming the selected item, or a
 /// summary of the file with nothing selected.
-fn sdc_lines(sdc: &SdcConstraints, target: Option<&StaTarget>) -> Vec<Line<'static>> {
+fn sdc_lines(
+    sdc: &SdcConstraints,
+    index: &SdcIndex,
+    target: Option<&StaTarget>,
+) -> Vec<Line<'static>> {
     let mut out = vec![Line::default()];
     let Some(t) = target else {
         out.push(heading("SDC", &sdc.source));
@@ -871,7 +941,7 @@ fn sdc_lines(sdc: &SdcConstraints, target: Option<&StaTarget>) -> Vec<Line<'stat
             format!("{:.3} ns @{}{bound}", d.delay_ns, d.clock),
         ));
     }
-    for e in sdc.exceptions_for(&t.name) {
+    for e in index.exceptions_for(sdc, &t.name) {
         let kind = match e.kind {
             TimingExceptionKind::FalsePath => "False Path".to_string(),
             TimingExceptionKind::MulticyclePath {
@@ -1130,11 +1200,12 @@ fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
             out.push(line);
             continue;
         }
+        let mut buf = [0; 4];
         let cells: Vec<(char, Style, usize)> = line
             .spans
             .iter()
             .flat_map(|s| s.content.chars().map(move |c| (c, s.style)))
-            .map(|(c, style)| (c, style, Span::raw(c.to_string()).width()))
+            .map(|(c, style)| (c, style, UnicodeWidthStr::width(&*c.encode_utf8(&mut buf))))
             .collect();
         let mut start = 0;
         while start < cells.len() {
@@ -1161,6 +1232,11 @@ fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+/// `… N more` under a list of `total` entries cut at [`LIST_ROWS`].
+fn more(total: usize) -> Option<Line<'static>> {
+    (total > LIST_ROWS).then(|| Line::from(format!(" … {} more", total - LIST_ROWS)).fg(MUTED))
 }
 
 fn source(span: Option<&SourceSpan>) -> String {

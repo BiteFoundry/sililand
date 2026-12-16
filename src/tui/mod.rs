@@ -234,11 +234,10 @@ pub fn run_with_analysis(
     analysis: ViewerAnalysis,
 ) -> Result<()> {
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
-    let mut app = App::with_surface(design, screen.caps, screen.surface);
-    app.apply_options(opts);
+    let mut app = App::with_surface_unbuilt(design, screen.caps, screen.surface);
     app.set_sim_metadata(sim_meta.0);
     app.set_compare_sim_metadata(sim_meta.1);
-    app.apply_analysis(analysis);
+    app.apply_startup(opts, analysis);
     let reloads = watcher.map(|(watcher, events)| {
         let config = config.clone();
         let load = move || config.load_with_sim_meta().map(|(d, meta)| (d, Some(meta)));
@@ -287,9 +286,8 @@ pub fn run_layout_with_analysis(
     opts: ViewerOptions,
     analysis: ViewerAnalysis,
 ) -> Result<()> {
-    let mut app = App::layout_with_surface(phys, rtl, screen.caps, screen.surface);
-    app.apply_options(opts);
-    app.apply_analysis(analysis);
+    let mut app = App::layout_with_surface_unbuilt(phys, rtl, screen.caps, screen.surface);
+    app.apply_startup(opts, analysis);
     run_app(app, None)
 }
 

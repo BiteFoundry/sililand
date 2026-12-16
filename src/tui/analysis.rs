@@ -13,10 +13,11 @@ use super::view::{MUTED, field, heading};
 use crate::ir::{DesignRef, HierarchyPath};
 use crate::phys::congestion::CONGESTION_SCOPE;
 use crate::phys::{CongestionMap, apply_congestion_overlay};
-use crate::power::{
-    ActivityMap, ActivitySource, apply_layout_activity_overlay, apply_schematic_activity_overlay,
+use crate::power::overlay::{
+    apply_layout_activity_overlay_clean, apply_schematic_activity_overlay_clean,
 };
-use crate::scene::{LayerId, Scene};
+use crate::power::{ActivityMap, ActivitySource};
+use crate::scene::{Layer, LayerId, Scene};
 use crate::sta::{CtsReport, apply_cts_to_layout, apply_cts_to_schematic};
 
 /// The activity source `A` draws; it cycles Off, Power, SAIF, VCD past the
@@ -134,7 +135,9 @@ impl App {
     pub(super) fn toggle_congestion(&mut self) {
         self.show_congestion = !self.show_congestion;
         self.ensure_congestion();
-        self.refresh_overlays();
+        // Only a layout draws the map.
+        self.bump_overlay();
+        self.requery();
         self.status = match (self.show_congestion, self.congestion()) {
             (false, _) => "Congestion: OFF".into(),
             (true, Some(m)) => format!(
@@ -159,7 +162,7 @@ impl App {
         }
         self.activity_mode = next;
         self.ensure_vcd_activity();
-        self.refresh_overlays();
+        self.refresh_slot(LayerId::ACTIVITY_POWER);
         let label = next.label();
         self.status = match self.activity() {
             None => format!("Activity: {label}"),
@@ -179,7 +182,7 @@ impl App {
             return;
         }
         self.show_cts_skew = !self.show_cts_skew;
-        self.refresh_overlays();
+        self.refresh_slot(LayerId::CLOCK_SKEW);
         let domain = (self.cts.as_ref()).and_then(|c| c.domain_for(self.active_path()));
         self.status = match (self.show_cts_skew, domain) {
             (false, _) => "CTS skew: OFF".into(),
@@ -245,25 +248,52 @@ impl App {
         });
     }
 
-    /// A pane's schematic with the activity of `A`, then the clock skew of
-    /// `Y`, after its other overlays.
-    pub(super) fn schematic_analysis(&self, scene: &mut Scene, right: bool) {
+    /// The activity of `A` on a pane's schematic.
+    pub(super) fn schematic_activity(&self, scene: &mut Scene, right: bool) {
         if self.design.is_none() {
             return;
         }
         let gate = self.is_gate_pane(right);
         let (design, module) = self.design_of(gate);
-        let top = HierarchyPath::default();
-        let (scope, path) = if gate {
-            (String::new(), &top)
+        let scope = if gate {
+            String::new()
         } else {
-            (self.path_names('/'), &self.path)
+            self.path_names('/')
         };
         let link = self.vcd.as_ref().map(|v| v.link(gate));
-        apply_schematic_activity_overlay(scene, self.activity(), design, module, &scope, link);
-        let cts = self.cts.as_ref();
-        let active = self.active_path();
-        apply_cts_to_schematic(scene, design, module, path, cts, active, self.show_cts_skew);
+        apply_schematic_activity_overlay_clean(
+            scene,
+            self.activity(),
+            design,
+            module,
+            &scope,
+            link,
+        );
+    }
+
+    /// The clock skew of `Y` on a pane's schematic. Hidden, only its layer
+    /// is there, for its number key: `Y` draws it when it shows.
+    pub(super) fn schematic_cts(&self, scene: &mut Scene, right: bool) {
+        let Some(cts) = self.cts.as_ref().filter(|_| self.design.is_some()) else {
+            return;
+        };
+        if !self.show_cts_skew {
+            scene.layers.push(Layer::clock_skew(false));
+            return;
+        }
+        let gate = self.is_gate_pane(right);
+        let (design, module) = self.design_of(gate);
+        let top = HierarchyPath::default();
+        let path = if gate { &top } else { &self.path };
+        apply_cts_to_schematic(
+            scene,
+            design,
+            module,
+            path,
+            Some(cts),
+            self.active_path(),
+            true,
+        );
     }
 
     /// The congestion map of `C`, the activity of `A` and the clock skew of
@@ -275,12 +305,16 @@ impl App {
         };
         let xprobe = self.layout.xprobe.as_ref();
         let link = self.vcd.as_ref().map(|v| &v.rtl_link);
-        apply_layout_activity_overlay(scene, self.activity(), phys, xprobe, link);
+        apply_layout_activity_overlay_clean(scene, self.activity(), phys, xprobe, link);
+        // Hidden, the skew is drawn when `Y` shows it and queries again.
+        if !self.show_cts_skew {
+            return;
+        }
         let rtl = (self.design.as_ref())
             .zip(xprobe)
             .map(|(d, x)| (d, self.top, x));
         let (cts, active) = (self.cts.as_ref(), self.active_path());
-        apply_cts_to_layout(scene, phys, rtl, cts, active, self.show_cts_skew);
+        apply_cts_to_layout(scene, phys, rtl, cts, active, true);
     }
 
     /// The Inspector's congestion, activity and clock skew readouts, each
@@ -450,14 +484,33 @@ impl App {
     }
 }
 
-/// Moves the activity and clock skew layers after the others, so a redrawn
-/// cone keeps its number key.
-pub(super) fn analysis_layers_last(scene: &mut Scene) {
-    for id in [LayerId::ACTIVITY_POWER, LayerId::CLOCK_SKEW] {
-        if let Some(at) = scene.layers.iter().position(|l| l.id == id) {
-            let layer = scene.layers.remove(at);
-            scene.layers.push(layer);
-        }
+/// The overlays of a schematic in the order it draws them, after its own
+/// layers; activity and clock skew come last, so a redrawn cone keeps its
+/// number key.
+pub(super) const OVERLAY_SLOTS: [LayerId; 7] = [
+    LayerId::PARASITIC_RC,
+    LayerId::CLOCK_TREE,
+    LayerId::WAVEFORM,
+    LayerId::TIMING_PATH,
+    LayerId::LOGIC_CONE,
+    LayerId::ACTIVITY_POWER,
+    LayerId::CLOCK_SKEW,
+];
+
+/// Puts the layers and items of a scene with a redrawn overlay back in the
+/// order a whole redraw gives: its own first, as they were, then each
+/// overlay in [`OVERLAY_SLOTS`] order, DRC markers last; ties keep their order.
+pub(super) fn order_overlays(scene: &mut Scene) {
+    scene.layers.sort_by_key(|l| overlay_rank(l.id));
+    scene.items.sort_by_key(|it| overlay_rank(it.layer));
+}
+
+/// Where layer `id` comes in [`order_overlays`]' order: 0 for a scene's own.
+pub(super) fn overlay_rank(id: LayerId) -> usize {
+    match OVERLAY_SLOTS.iter().position(|s| *s == id) {
+        Some(at) => at + 1,
+        None if id == LayerId::DRC_MARKERS => OVERLAY_SLOTS.len() + 1,
+        None => 0,
     }
 }
 

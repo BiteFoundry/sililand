@@ -12,13 +12,15 @@ use ratatui::widgets::{Block, Paragraph};
 use super::app::{App, Focus};
 use super::cross_section::BottomDock;
 use super::view::{ACCENT, MUTED};
-use crate::ir::HierarchyPath;
+use std::collections::HashMap;
+
+use smol_str::SmolStr;
+
+use crate::ir::{HierarchyPath, ModuleId};
 use crate::lab::MissionGoal;
 use crate::scene::{LayerId, Rgba, Scene};
-use crate::vcd::{
-    BitState, SignalSeriesId, VcdData, VcdDesignLink, apply_vcd_with_link, logic_color,
-    strip_vcd_overlay,
-};
+use crate::vcd::overlay::apply_vcd_with_link_clean;
+use crate::vcd::{BitState, SignalSeriesId, VcdData, VcdDesignLink, logic_color};
 
 /// Time between the steps of VCD playback (`Space` in the waveform panel).
 pub const VCD_PLAY_MS: u64 = 250;
@@ -53,6 +55,11 @@ pub struct VcdState {
     /// The panel and its tracks as last drawn; empty while it does not show.
     pub area: Rect,
     pub track_area: Rect,
+    /// The VCD scope each design's top was matched under, RTL then Gate,
+    /// so moving through the hierarchy ranks the scopes once.
+    pub(super) root_scopes: [Option<(ModuleId, Vec<SmolStr>)>; 2],
+    /// The signals by name and innermost scope, in dump order.
+    pub(super) scope_index: Option<HashMap<(SmolStr, SmolStr), Vec<usize>>>,
 }
 
 impl VcdState {
@@ -68,6 +75,8 @@ impl VcdState {
             signal_scroll: 0,
             view_start,
             view_end,
+            root_scopes: Default::default(),
+            scope_index: None,
             visible: true,
             overlay_visible: true,
             playing: false,
@@ -418,40 +427,47 @@ impl App {
     /// Matches the VCD to the RTL module shown and to the top of the Gate
     /// netlist, keeping the panel's row in range.
     pub(super) fn relink_vcd(&mut self) {
-        let (Some(vcd), Some(design)) = (&self.vcd, &self.design) else {
+        let (Some(vcd), Some(design)) = (&mut self.vcd, &self.design) else {
             return;
         };
         // Compare's sandbox runs the Gate netlist: nothing of it is the RTL's.
-        let rtl = if self.sandbox.as_ref().is_some_and(|sb| sb.gate) {
+        vcd.rtl_link = if self.sandbox.as_ref().is_some_and(|sb| sb.gate) {
             VcdDesignLink::default()
         } else {
-            VcdDesignLink::match_module(&vcd.data, design, self.top, &self.path)
+            link(
+                &vcd.data,
+                &mut vcd.root_scopes[0],
+                design,
+                self.top,
+                &self.path,
+            )
         };
-        let gate = (self.compare.as_ref()).map(|c| {
-            VcdDesignLink::match_module(&vcd.data, &c.design, c.top, &HierarchyPath::default())
+        vcd.gate_link = (self.compare.as_ref()).map_or_else(VcdDesignLink::default, |c| {
+            let top = HierarchyPath::default();
+            link(&vcd.data, &mut vcd.root_scopes[1], &c.design, c.top, &top)
         });
-        if let Some(vcd) = &mut self.vcd {
-            vcd.rtl_link = rtl;
-            vcd.gate_link = gate.unwrap_or_default();
-            vcd.clamp_signals();
+        if vcd.scope_index.is_none() {
+            let mut index: HashMap<(SmolStr, SmolStr), Vec<usize>> = HashMap::new();
+            for (i, s) in vcd.data.signals.iter().enumerate() {
+                if let Some(last) = s.scope.last() {
+                    index
+                        .entry((s.name.clone(), last.clone()))
+                        .or_default()
+                        .push(i);
+                }
+            }
+            vcd.scope_index = Some(index);
         }
+        vcd.clamp_signals();
     }
 
     /// A pane's schematic with the VCD values at the cursor, through its
     /// design's link; without a VCD, none.
     pub(super) fn schematic_vcd(&self, scene: &mut Scene, right: bool) {
-        match &self.vcd {
-            Some(vcd) => {
-                let link = vcd.link(self.is_gate_pane(right));
-                apply_vcd_with_link(
-                    scene,
-                    link,
-                    &vcd.data,
-                    vcd.cursor_time(),
-                    vcd.overlay_visible,
-                );
-            }
-            None => strip_vcd_overlay(scene),
+        if let Some(vcd) = &self.vcd {
+            let link = vcd.link(self.is_gate_pane(right));
+            let (time, visible) = (vcd.cursor_time(), vcd.overlay_visible);
+            apply_vcd_with_link_clean(scene, link, &vcd.data, time, visible);
         }
     }
 
@@ -464,22 +480,7 @@ impl App {
         if self.vcd_activity_stale() {
             return self.refresh_overlays();
         }
-        for right in [false, true] {
-            if !self.schematic_shown(right) {
-                continue;
-            }
-            let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
-            let slot = scene.layers.iter().position(|l| l.id == LayerId::WAVEFORM);
-            self.schematic_vcd(&mut scene, right);
-            if let Some(slot) = slot
-                && let Some(at) = scene.layers.iter().position(|l| l.id == LayerId::WAVEFORM)
-            {
-                let layer = scene.layers.remove(at);
-                scene.layers.insert(slot.min(scene.layers.len()), layer);
-            }
-            self.pane_mut(right).scene = scene;
-            self.touch(right);
-        }
+        self.redraw_slot(LayerId::WAVEFORM);
     }
 
     /// `,` / `;`: the cursor `delta` timestamps on.
@@ -659,6 +660,23 @@ impl App {
         }
         true
     }
+}
+
+/// The link of `design`'s module at `path` below `top`, under the root
+/// scope found for `top` before, kept in `root`.
+fn link(
+    vcd: &VcdData,
+    root: &mut Option<(ModuleId, Vec<SmolStr>)>,
+    design: &crate::ir::Design,
+    top: ModuleId,
+    path: &HierarchyPath,
+) -> VcdDesignLink {
+    if let Some((m, scope)) = root.as_ref().filter(|(m, _)| *m == top) {
+        return VcdDesignLink::match_module_with_root(vcd, design, *m, path, scope.clone());
+    }
+    let link = VcdDesignLink::match_module(vcd, design, top, path);
+    *root = Some((top, link.root_scope.clone()));
+    link
 }
 
 #[cfg(test)]

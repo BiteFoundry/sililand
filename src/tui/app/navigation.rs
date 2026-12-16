@@ -43,6 +43,10 @@ impl App {
             solo_gate: false,
             cone: None,
         });
+        self.cone_graphs = Default::default();
+        if let Some(vcd) = &mut self.vcd {
+            vcd.root_scopes[1] = None;
+        }
         self.set_view(ViewMode::Split);
     }
 
@@ -146,6 +150,70 @@ impl App {
         out
     }
 
+    /// How many rows [`Self::tree_rows`] has: the top, then the children of
+    /// each module on the current path.
+    pub fn tree_row_count(&self) -> usize {
+        let path = &self.path.0;
+        let children = (0..=path.len()).map(|k| {
+            self.rtl()
+                .module(self.module_at(&path[..k]))
+                .instances
+                .len()
+        });
+        1 + children.sum::<usize>()
+    }
+
+    /// The rows of [`Self::tree_rows`] from `offset`, at most `len` of them,
+    /// skipping the others without listing them.
+    pub(in crate::tui) fn tree_rows_slice(&self, offset: usize, len: usize) -> Vec<TreeRow> {
+        let path = &self.path.0;
+        let modules: Vec<&Module> = (0..=path.len())
+            .map(|k| self.rtl().module(self.module_at(&path[..k])))
+            .collect();
+        // Each level lists its children up to the next instance on the path,
+        // the levels below it, then its other children.
+        let split: Vec<usize> = (0..path.len())
+            .map(|k| {
+                let at = modules[k].instances.iter().position(|i| i.id == path[k]);
+                at.map_or(0, |at| at + 1)
+            })
+            .collect();
+        let deepest = (path.len(), 0..modules[path.len()].instances.len());
+        let segments = (0..path.len())
+            .map(|k| (k, 0..split[k]))
+            .chain([deepest])
+            .chain(
+                (0..path.len())
+                    .rev()
+                    .map(|k| (k, split[k]..modules[k].instances.len())),
+            );
+        let mut out = Vec::new();
+        let mut skip = offset;
+        if skip == 0 && len > 0 {
+            out.push(TreeRow { path: Vec::new() });
+        } else {
+            skip -= 1;
+        }
+        for (k, range) in segments {
+            if out.len() >= len {
+                break;
+            }
+            if skip >= range.len() {
+                skip -= range.len();
+                continue;
+            }
+            for i in range.skip(std::mem::take(&mut skip)) {
+                if out.len() >= len {
+                    break;
+                }
+                let mut row = path[..k].to_vec();
+                row.push(modules[k].instances[i].id);
+                out.push(TreeRow { path: row });
+            }
+        }
+        out
+    }
+
     /// Rebuilds the layout pane's scene for its camera, layers and depth.
     pub(in crate::tui) fn requery(&mut self) {
         let right = match self.view_mode {
@@ -161,6 +229,19 @@ impl App {
         let (w, h) = self.pane(right).canvas_size();
         let camera = self.render_camera(right);
         let view = camera.viewport_aabb(w, h);
+        // A canvas without area lists the layout's layers; its query and
+        // overlays wait for the canvas's first size.
+        if w == 0.0 || h == 0.0 {
+            let pane = if right {
+                &mut self.right
+            } else {
+                &mut self.left
+            };
+            let mut scene = std::mem::replace(&mut pane.scene, Scene::empty());
+            let (depth, xprobe) = (self.layout.max_depth, self.layout.xprobe.as_ref());
+            phys.query_viewport_budgeted_into(view, camera.zoom, depth, xprobe, 0, &mut scene);
+            return self.put_scene(right, scene);
+        }
         let key = (
             right,
             camera.zoom.to_bits(),
@@ -335,11 +416,18 @@ impl App {
     /// Shows the module at `self.path` in the current view.
     pub(super) fn relayout(&mut self) {
         self.show_module();
-        self.tree_cursor = self
-            .tree_rows()
-            .iter()
-            .position(|p| *p == self.path.0)
-            .unwrap_or(0);
+        // Each level's row comes after the rows of its parent's earlier children.
+        let path = &self.path.0;
+        self.tree_cursor = (0..path.len())
+            .map(|k| {
+                let parent = self.rtl().module(self.module_at(&path[..k]));
+                1 + parent
+                    .instances
+                    .iter()
+                    .position(|i| i.id == path[k])
+                    .unwrap_or(0)
+            })
+            .sum();
     }
 
     /// Shows the current module in `mode`, fitted and centred on the
@@ -397,10 +485,15 @@ impl App {
                 continue;
             }
             let (design, module) = self.design_of(self.is_gate_pane(right));
-            let mut scene = layout_module_with_pg(design, module, self.show_pg);
-            for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
-                layer.visible = visible;
-            }
+            let scene = if too_large(design.module(module)) {
+                summary_scene(design, module)
+            } else {
+                let mut scene = layout_module_with_pg(design, module, self.show_pg);
+                for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
+                    layer.visible = visible;
+                }
+                scene
+            };
             self.put_schematic(right, scene);
         }
     }
@@ -410,9 +503,10 @@ impl App {
     /// schematic next shows.
     pub fn set_show_pg(&mut self, show: bool) {
         self.show_pg = show;
+        self.cone_graphs = Default::default();
         for gate in [false, true] {
-            if let Some(c) = self.cone_of(gate) {
-                let cone = self.pane_cone(gate, c.seed, c.dir);
+            if let Some((seed, dir)) = self.cone_of(gate).map(|c| (c.seed, c.dir)) {
+                let cone = self.pane_cone(gate, seed, dir);
                 *self.cone_slot(gate) = Some(cone);
             }
         }
@@ -462,14 +556,24 @@ impl App {
             (Some(phys), ViewMode::Layout) => (targets.iter())
                 .filter_map(|t| phys.bounds_of(*t, self.layout.xprobe.as_ref()))
                 .reduce(Aabb::union),
-            _ => self
-                .pane(right)
-                .scene
-                .items
-                .iter()
-                .filter(|i| i.design_ref.is_some_and(|r| targets.contains(&r)))
-                .filter_map(|i| i.try_bounds())
-                .reduce(Aabb::union),
+            _ => {
+                let set: foldhash::HashSet<DesignRef> = if targets.len() > 16 {
+                    targets.iter().copied().collect()
+                } else {
+                    foldhash::HashSet::default()
+                };
+                let hit = |r: &DesignRef| {
+                    if set.is_empty() {
+                        targets.contains(r)
+                    } else {
+                        set.contains(r)
+                    }
+                };
+                (self.pane(right).scene.items.iter())
+                    .filter(|i| i.design_ref.as_ref().is_some_and(hit))
+                    .filter_map(|i| i.try_bounds())
+                    .reduce(Aabb::union)
+            }
         };
         let Some(b) = bounds else { return false };
         let pane = self.pane_mut(right);
@@ -535,12 +639,28 @@ impl App {
     /// visible layers, with the RC, STA and every shown DRC marker.
     pub(in crate::tui) fn export(&mut self) {
         let right = self.right_active();
+        self.status = match self.write_export(right) {
+            Ok(path) => format!("Saved {}", path.display()),
+            Err(err) => format!("Export failed: {err:#}"),
+        };
+    }
+
+    /// Writes [`Self::export`]'s SVG and names it; a scene that cannot be
+    /// made fails before any file is created.
+    fn write_export(&mut self, right: bool) -> Result<PathBuf> {
         self.ensure_congestion();
         self.ensure_vcd_activity();
         let whole;
         let scene = match (&self.layout.phys, self.pane_view(right)) {
+            (_, ViewMode::Schematic) if self.pane_too_large(right) => {
+                let (design, module) = self.design_of(self.is_gate_pane(right));
+                anyhow::bail!(
+                    "{} has more than {MAX_SCHEMATIC_NODES} instances, assigns and ports to lay out",
+                    design.module(module).name
+                );
+            }
             (Some(phys), ViewMode::Layout) => {
-                let mut scene = phys.export_scene(None).expect("no layer filter to reject");
+                let mut scene = phys.export_scene(None)?;
                 self.layout_rc(&mut scene);
                 self.layout_overlays(&mut scene);
                 self.layout_analysis(&mut scene);
@@ -559,9 +679,21 @@ impl App {
         let path = self
             .export_dir
             .join(format!("{}{side}.svg", file_stem(&scene.title)));
-        self.status = match fs::write(&path, export_svg(scene, SvgTheme::Dark)) {
-            Ok(()) => format!("Saved {}", path.display()),
-            Err(err) => format!("Export failed: {}: {err}", path.display()),
+        let write = || -> io::Result<()> {
+            let mut out = BufWriter::new(File::create(&path)?);
+            write_svg(scene, SvgTheme::Dark, &mut out)?;
+            out.flush()
         };
+        write().map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Whether a pane's schematic is a module too large to lay out, shown
+    /// by its summary card.
+    pub(in crate::tui) fn pane_too_large(&self, right: bool) -> bool {
+        self.design.is_some() && self.pane_view(right) == ViewMode::Schematic && {
+            let (design, module) = self.design_of(self.is_gate_pane(right));
+            too_large(design.module(module))
+        }
     }
 }

@@ -77,7 +77,7 @@ impl App {
         };
         self.status = format!("RC heatmap: {state}");
         self.mark_mission(MissionGoal::ToggleRc);
-        self.refresh_overlays();
+        self.refresh_slot(LayerId::PARASITIC_RC);
     }
 
     /// Attaches an STA bundle (`--timing` / `--sdc` / `--sdf`) to the viewer
@@ -176,61 +176,119 @@ impl App {
         self.requery();
     }
 
-    /// The schematics on screen with their RC, clock and timing overlays again.
+    /// [`Self::refresh_overlays`] for the one overlay `id`: the schematics
+    /// on screen keep their other overlays.
+    pub(in crate::tui) fn refresh_slot(&mut self, id: LayerId) {
+        self.bump_overlay();
+        self.redraw_slot(id);
+        self.requery();
+    }
+
+    /// The schematics on screen with every overlay drawn again.
     pub(in crate::tui) fn reapply_schematic_overlays(&mut self) {
         for right in [false, true] {
             if self.schematic_shown(right) {
                 let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
-                strip_sta_overlays(&mut scene);
+                scene.items.retain(|it| !it.layer.is_overlay());
+                scene.layers.retain(|l| !l.id.is_overlay());
                 self.put_schematic(right, scene);
             }
         }
     }
 
+    /// Overlay `id` of each schematic on screen drawn again in its slot.
+    pub(in crate::tui) fn redraw_slot(&mut self, id: LayerId) {
+        for right in [false, true] {
+            self.redraw_pane_slot(right, id);
+        }
+    }
+
+    /// Overlay `id` of one pane's schematic drawn again, its other layers and
+    /// items kept, in the order [`Self::put_schematic`] draws them.
+    pub(in crate::tui) fn redraw_pane_slot(&mut self, right: bool, id: LayerId) {
+        if !self.schematic_shown(right) || self.pane_too_large(right) {
+            return;
+        }
+        let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
+        scene.items.retain(|it| it.layer != id);
+        scene.layers.retain(|l| l.id != id);
+        // The overlays drawn after it wait aside, so it sees what a whole
+        // redraw shows it.
+        let rank = overlay_rank(id);
+        let at = (scene.items).partition_point(|it| overlay_rank(it.layer) <= rank);
+        let later = scene.items.split_off(at);
+        self.draw_slot(&mut scene, right, id);
+        scene.items.extend(later);
+        order_overlays(&mut scene);
+        self.pane_mut(right).scene = scene;
+        self.touch(right);
+    }
+
+    /// `t` / `x`: shows or hides overlay `id` where it is drawn, Split's
+    /// and Compare's panes alike; a schematic without it draws it.
+    pub(in crate::tui) fn show_overlay(&mut self, id: LayerId, visible: bool) {
+        for right in [false, true] {
+            let schematic = self.schematic_shown(right);
+            let layout = self.layout_shown()
+                && self.pane_view(right) == ViewMode::Layout
+                && (!right || self.view_mode == ViewMode::Split);
+            let layer = (self.pane_mut(right).scene.layers.iter_mut()).find(|l| l.id == id);
+            match layer {
+                Some(layer) if schematic || layout => {
+                    layer.visible = visible;
+                    self.touch(right);
+                }
+                None if schematic => self.redraw_pane_slot(right, id),
+                _ => {}
+            }
+        }
+        self.bump_inspector_overlay();
+    }
+
     /// The RC heatmap on a pane's schematic while it shows.
     fn schematic_rc(&self, scene: &mut Scene, right: bool) {
-        match &self.spef {
-            Some(spef) if self.show_rc_heatmap && self.design.is_some() => {
-                let gate = self.is_gate_pane(right);
-                let (design, module) = self.design_of(gate);
-                let prefix = if gate {
-                    String::new()
-                } else {
-                    self.path_names(spef.divider)
-                };
-                apply_schematic_rc_overlay(scene, design, module, &prefix, spef);
-            }
-            _ => strip_rc_overlay(scene),
-        }
+        let Some(spef) =
+            (self.spef.as_ref()).filter(|_| self.show_rc_heatmap && self.design.is_some())
+        else {
+            return;
+        };
+        let gate = self.is_gate_pane(right);
+        let (design, module) = self.design_of(gate);
+        let prefix = if gate {
+            String::new()
+        } else {
+            self.path_names(spef.divider)
+        };
+        apply_schematic_rc_overlay_clean(scene, design, module, &prefix, spef);
     }
 
     /// The RC heatmap on a layout scene while it shows.
     pub(super) fn layout_rc(&self, scene: &mut Scene) {
-        match (&self.spef, &self.layout.phys) {
-            (Some(spef), Some(phys)) if self.show_rc_heatmap => {
-                apply_layout_rc_overlay(scene, phys, self.layout.xprobe.as_ref(), spef);
-            }
-            _ => strip_rc_overlay(scene),
+        if let (Some(spef), Some(phys)) = (&self.spef, &self.layout.phys)
+            && self.show_rc_heatmap
+        {
+            apply_layout_rc_overlay_clean(scene, phys, self.layout.xprobe.as_ref(), spef);
         }
     }
 
-    /// The SDC clock overlay, the VCD values, then the timing overlay, on a
-    /// pane's schematic: the layer order the number keys reach them in.
-    fn schematic_overlays(&self, scene: &mut Scene, right: bool) -> Option<OverlaySummary> {
-        let sta = self.sta.as_ref().filter(|_| self.design.is_some());
-        let gate = self.is_gate_pane(right);
-        if let Some(sta) = sta
+    /// The SDC clock overlay on a pane's schematic.
+    fn schematic_clocks(&self, scene: &mut Scene, right: bool) {
+        if let Some(sta) = self.sta.as_ref().filter(|_| self.design.is_some())
             && let Some(sdc) = &sta.bundle.sdc
         {
-            let (design, module) = self.design_of(gate);
-            apply_clocks_to_schematic(scene, design, module, sdc, sta.show_clocks);
+            let (design, module) = self.design_of(self.is_gate_pane(right));
+            apply_clocks_to_schematic_clean(scene, design, module, sdc, sta.show_clocks);
         }
-        self.schematic_vcd(scene, right);
-        let sta = sta?;
+    }
+
+    /// The timing overlay on a pane's schematic, and what it matched.
+    fn schematic_timing(&self, scene: &mut Scene, right: bool) -> Option<OverlaySummary> {
+        let sta = self.sta.as_ref().filter(|_| self.design.is_some())?;
+        let gate = self.is_gate_pane(right);
         let (design, module) = self.design_of(gate);
         let top = HierarchyPath::default();
         let path = if gate { &top } else { &self.path };
-        Some(apply_timing_to_schematic(
+        Some(apply_timing_to_schematic_clean(
             scene,
             design,
             module,
@@ -251,9 +309,9 @@ impl App {
             .zip(self.layout.xprobe.as_ref())
             .map(|(design, xprobe)| (design, self.top, xprobe));
         if let Some(sdc) = &sta.bundle.sdc {
-            apply_clocks_to_layout(scene, phys, rtl, sdc, sta.show_clocks);
+            apply_clocks_to_layout_clean(scene, phys, rtl, sdc, sta.show_clocks);
         }
-        Some(apply_timing_to_layout(
+        Some(apply_timing_to_layout_clean(
             scene,
             phys,
             rtl,
@@ -266,26 +324,45 @@ impl App {
 
     /// Shows a schematic in a pane with its RC, clock, VCD, timing, cone, then
     /// activity and clock skew overlays; the main pane's timing summary is
-    /// the one kept.
+    /// the one kept. The summary card of a module too large to lay out takes none.
     pub(super) fn put_schematic(&mut self, right: bool, mut scene: Scene) {
         self.ensure_vcd_activity();
-        self.schematic_rc(&mut scene, right);
-        let summary = self.schematic_overlays(&mut scene, right);
         if !right && let Some(sta) = &mut self.sta {
-            sta.schematic_summary = summary;
+            sta.schematic_summary = None;
         }
-        self.cone_overlay(right, &mut scene);
-        self.schematic_analysis(&mut scene, right);
+        if !self.pane_too_large(right) {
+            for id in OVERLAY_SLOTS {
+                self.draw_slot(&mut scene, right, id);
+            }
+        }
         self.put_scene(right, scene);
+    }
+
+    /// Draws overlay `id` onto a pane's schematic that has none.
+    fn draw_slot(&mut self, scene: &mut Scene, right: bool, id: LayerId) {
+        match id {
+            LayerId::PARASITIC_RC => self.schematic_rc(scene, right),
+            LayerId::CLOCK_TREE => self.schematic_clocks(scene, right),
+            LayerId::WAVEFORM => self.schematic_vcd(scene, right),
+            LayerId::TIMING_PATH => {
+                let summary = self.schematic_timing(scene, right);
+                if !right && let Some(sta) = &mut self.sta {
+                    sta.schematic_summary = summary;
+                }
+            }
+            LayerId::LOGIC_CONE => self.cone_overlay(right, scene),
+            LayerId::ACTIVITY_POWER => self.schematic_activity(scene, right),
+            LayerId::CLOCK_SKEW => self.schematic_cts(scene, right),
+            _ => {}
+        }
     }
 
     /// A pane's `LayerId::LOGIC_CONE` items: its design's cone, then the
     /// frames of an RTL selection that matches several gates.
     fn cone_overlay(&self, right: bool, scene: &mut Scene) {
         let gate = self.is_gate_pane(right);
-        match self.cone_of(gate) {
-            Some(cone) => apply_cone_overlay(scene, cone),
-            None => strip_cone_overlay(scene),
+        if let Some(cone) = self.cone_of(gate) {
+            apply_cone_overlay_clean(scene, cone);
         }
         if gate
             && let (Some(cmp), Some(sel)) = (&self.compare, self.selected)
@@ -300,11 +377,7 @@ impl App {
 
     /// Draws a pane's cone layer again, and the pane with it.
     pub(in crate::tui) fn sync_cone_layer(&mut self, right: bool) {
-        let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
-        self.cone_overlay(right, &mut scene);
-        analysis_layers_last(&mut scene);
-        self.pane_mut(right).scene = scene;
-        self.touch(right);
+        self.redraw_pane_slot(right, LayerId::LOGIC_CONE);
     }
 
     /// Direction of the RTL schematic's logic cone, or of the Gate one.
@@ -417,9 +490,25 @@ impl App {
             .then_some(seed)
     }
 
-    pub(super) fn pane_cone(&self, gate: bool, seed: DesignRef, dir: ConeDir) -> ConeResult {
-        let (design, module) = self.design_of(gate);
-        compute_cone(design, module, seed, dir, self.show_pg)
+    /// The cone of `seed` in a pane's design, walked on the connectivity
+    /// kept for its module; none on a module too large to lay out.
+    pub(super) fn pane_cone(&mut self, gate: bool, seed: DesignRef, dir: ConeDir) -> ConeResult {
+        let module_id = self.design_of(gate).1;
+        let in_module = matches!(seed, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if m == module_id);
+        let design = match &self.compare {
+            Some(cmp) if gate => &cmp.design,
+            _ => self.design.as_ref().expect("RTL views have a design"),
+        };
+        let module = design.module(module_id);
+        if !dir.is_active() || !in_module || too_large(module) {
+            return ConeResult::empty(module_id, seed, dir);
+        }
+        let slot = &mut self.cone_graphs[usize::from(gate)];
+        if slot.as_ref().is_none_or(|(m, _)| *m != module_id) {
+            *slot = Some((module_id, Graph::new(design, module)));
+        }
+        let (_, graph) = slot.as_mut().expect("filled above");
+        graph.cone(module, module_id, seed, dir)
     }
 
     /// `B` / `F`: turns the fanin or fanout side of a schematic pane's
@@ -434,7 +523,11 @@ impl App {
                 } else {
                     cur.toggle_fanout()
                 };
-                dir.is_active().then(|| self.pane_cone(gate, seed, dir))
+                if dir.is_active() {
+                    Some(self.pane_cone(gate, seed, dir))
+                } else {
+                    None
+                }
             }
             None if cur.is_active() => None,
             None => {

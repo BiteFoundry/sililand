@@ -353,7 +353,8 @@ impl App {
     }
 
     fn open_search(&mut self) {
-        let search = Search::new(self.search_entries(), self.layout.overview_gen);
+        let mut search = Search::new(self.layout.overview_gen);
+        self.fill_search(&mut search);
         self.modal = Some(Modal::Search(search));
         self.mark_mission(MissionGoal::OpenSearch);
     }
@@ -710,25 +711,33 @@ impl App {
         let vcd_resync = self.vcd.is_some()
             && matches!(id, Some(LayerId::PORTS | LayerId::WIRES | LayerId::BUSES));
         if resync {
-            self.reapply_schematic_overlays();
+            self.redraw_slot(LayerId::PARASITIC_RC);
         } else if vcd_resync {
             self.apply_vcd_step();
         }
     }
 
     fn tree_key(&mut self, code: KeyCode) -> bool {
-        let rows = self.tree_rows();
+        let last = self.tree_row_count() - 1;
         match code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.tree_cursor = self.tree_cursor.saturating_sub(1)
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.tree_cursor = (self.tree_cursor + 1).min(rows.len() - 1)
+                self.tree_cursor = (self.tree_cursor + 1).min(last)
             }
-            KeyCode::Enter => self.open_path(rows[self.tree_cursor.min(rows.len() - 1)].clone()),
+            KeyCode::Enter => {
+                let row = self.tree_rows_slice(self.tree_cursor.min(last), 1);
+                self.open_path(row.into_iter().next().map(|r| r.path).unwrap_or_default());
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Whether a pane is being dragged, so its frames draw quickly.
+    pub(super) fn is_dragging(&self) -> bool {
+        self.drag.is_some_and(|d| d.moved)
     }
 
     /// Steps the selection through the instances, then ports, then nets shown
@@ -740,10 +749,11 @@ impl App {
         let scene = &pane.scene;
         let view = self.render_camera(right).viewport_aabb(w, h);
         let mut seen = HashSet::new();
+        let layers = scene.layer_lookup();
         let mut refs: Vec<DesignRef> = scene
             .items
             .iter()
-            .filter(|i| scene.layer_visible(i.layer))
+            .filter(|i| layers.visible(i.layer))
             .filter(|i| i.try_bounds().is_some_and(|b| b.intersects(view)))
             .filter_map(|i| i.design_ref)
             .filter(|r| seen.insert(*r))

@@ -505,6 +505,11 @@ pub fn strip_cone_overlay(scene: &mut Scene) {
 /// bounds stay as they are.
 pub fn apply_cone_overlay(scene: &mut Scene, cone: &ConeResult) {
     strip_cone_overlay(scene);
+    apply_cone_overlay_clean(scene, cone);
+}
+
+/// [`apply_cone_overlay`] on a scene that has no cone layer.
+pub(crate) fn apply_cone_overlay_clean(scene: &mut Scene, cone: &ConeResult) {
     if !cone.dir.is_active() || scene.module_id != cone.module_id {
         return;
     }

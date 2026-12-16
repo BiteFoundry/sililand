@@ -99,14 +99,12 @@ impl App {
         let [input, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         frame.render_widget(Paragraph::new(format!("/{}", search.query)), input);
-        let hits = search.matches();
         // Only the rows on screen, scrolled so the cursor's row is the last.
         let height = usize::from(list.height);
         let offset = (search.cursor + 1).saturating_sub(height);
+        let hits = search.visible(offset, height);
         let items: Vec<ListItem> = hits
             .iter()
-            .skip(offset)
-            .take(height)
             .map(|hit| {
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{:<7}", hit.kind), Style::new().fg(MUTED)),
@@ -193,7 +191,7 @@ pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool
     }
     let area = centered(frame.area(), 66, rows.len() as u16 + 2);
     scroll.fit(rows.len(), area.height.saturating_sub(2));
-    let lines: Vec<Line> = rows
+    let lines: Vec<Line> = rows[scroll.shown(rows.len())]
         .iter()
         .map(|(keys, what)| {
             Line::from(vec![
@@ -209,10 +207,7 @@ pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool
         block = block.title_bottom(" j/k: Scroll ");
     }
     frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines).scroll((scroll.at, 0)).block(block),
-        area,
-    );
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// The lesson list, `cursor` highlighted and the lesson shown marked, over

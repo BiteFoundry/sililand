@@ -4,6 +4,8 @@
 
 use super::app::App;
 use crate::lab::MissionGoal;
+use crate::scene::LayerId;
+use crate::sta::sdc::SdcIndex;
 use crate::sta::{OverlaySummary, SdcConstraints, StaBundle, TimingPath};
 
 #[derive(Debug, Clone)]
@@ -18,6 +20,8 @@ pub struct StaState {
     /// What the overlays matched on the last schematic and layout scenes.
     pub schematic_summary: Option<OverlaySummary>,
     pub layout_summary: Option<OverlaySummary>,
+    /// The SDC exceptions by the names they target, for the Inspector.
+    pub(in crate::tui) sdc_index: Option<SdcIndex>,
 }
 
 impl StaState {
@@ -29,6 +33,7 @@ impl StaState {
                 .sdc
                 .as_ref()
                 .is_some_and(SdcConstraints::has_clock_overlay),
+            sdc_index: bundle.sdc.as_ref().map(SdcIndex::new),
             bundle,
             active_path: 0,
             schematic_summary: None,
@@ -71,9 +76,10 @@ impl App {
     pub(super) fn toggle_timing_overlay(&mut self) {
         if let Some(sta) = &mut self.sta {
             sta.show_timing = !sta.show_timing;
-            self.status = format!("Timing overlay: {}", shown(sta.show_timing));
+            let show = sta.show_timing;
+            self.status = format!("Timing overlay: {}", shown(show));
             self.mark_mission(MissionGoal::ToggleTiming);
-            self.refresh_overlays();
+            self.show_overlay(LayerId::TIMING_PATH, show);
         }
     }
 
@@ -81,9 +87,10 @@ impl App {
     pub(super) fn toggle_clock_overlay(&mut self) {
         if let Some(sta) = &mut self.sta {
             sta.show_clocks = !sta.show_clocks;
-            self.status = format!("Clock overlay: {}", shown(sta.show_clocks));
+            let show = sta.show_clocks;
+            self.status = format!("Clock overlay: {}", shown(show));
             self.mark_mission(MissionGoal::ToggleClock);
-            self.refresh_overlays();
+            self.show_overlay(LayerId::CLOCK_TREE, show);
         }
     }
 
@@ -104,7 +111,11 @@ impl App {
             );
             self.mark_mission(MissionGoal::StepStaPath);
         }
-        self.refresh_overlays();
+        // The path drawn and the skew along it.
+        self.bump_overlay();
+        self.redraw_slot(LayerId::TIMING_PATH);
+        self.redraw_slot(LayerId::CLOCK_SKEW);
+        self.requery();
     }
 }
 

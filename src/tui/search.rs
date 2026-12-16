@@ -5,7 +5,7 @@ use smol_str::SmolStr;
 
 use super::app::{App, ViewMode};
 use super::modals::Modal;
-use crate::ir::{DesignRef, HierarchyPath};
+use crate::ir::{DesignRef, HierarchyPath, InstanceId, ModuleId};
 use crate::phys::PhysRef;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,156 +27,232 @@ impl SearchHit {
     }
 }
 
+/// Matches Search lists before `Down` past the last one finds more.
+const SEARCH_PAGE: usize = 200;
+
 #[derive(Debug, Clone)]
 pub struct Search {
     pub query: String,
     pub cursor: usize,
-    entries: Vec<SearchHit>,
-    /// The lowercased label of each entry, and the entries matching `query`.
-    keys: Vec<String>,
-    hits: Vec<usize>,
+    /// The first matches, in list order.
+    hits: Vec<SearchHit>,
+    /// Whether an entry past `hits` matches too.
+    truncated: bool,
+    /// How many matches `hits` holds at most.
+    limit: usize,
     /// `LayoutState::overview_gen` of the layout the physical entries come from.
     layout_gen: u64,
 }
 
 impl Search {
-    pub(super) fn new(entries: Vec<SearchHit>, layout_gen: u64) -> Self {
+    pub(super) fn new(layout_gen: u64) -> Self {
         Self {
             query: String::new(),
             cursor: 0,
+            hits: Vec::new(),
+            truncated: false,
+            limit: SEARCH_PAGE,
             layout_gen,
-            keys: entries.iter().map(|e| e.label.to_lowercase()).collect(),
-            hits: (0..entries.len()).collect(),
-            entries,
         }
     }
 
-    /// Entries whose label contains the query, ignoring case.
+    /// Entries whose label contains the query, ignoring case, as far as
+    /// they have been found.
     pub fn matches(&self) -> Vec<&SearchHit> {
-        self.hits.iter().map(|&i| &self.entries[i]).collect()
+        self.hits.iter().collect()
     }
 
-    /// Matches the edited query again, from the first hit.
-    fn refilter(&mut self) {
-        let query = self.query.to_lowercase();
-        self.hits = (0..self.keys.len())
-            .filter(|&i| self.keys[i].contains(&query))
-            .collect();
-        self.cursor = 0;
+    /// Whether more entries match than [`Self::matches`] lists.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// The matches from `offset`, at most `len` of them.
+    pub(in crate::tui) fn visible(&self, offset: usize, len: usize) -> &[SearchHit] {
+        let start = offset.min(self.hits.len());
+        &self.hits[start..(start + len).min(self.hits.len())]
+    }
+}
+
+/// The matches of one query, entry by entry, up to a limit.
+struct Finder {
+    needle: String,
+    limit: usize,
+    hits: Vec<SearchHit>,
+    truncated: bool,
+}
+
+impl Finder {
+    /// Takes the entry labelled `label` when it matches; `false` once a
+    /// match past the limit shows that more entries match.
+    fn offer(&mut self, label: &str, hit: impl FnOnce() -> SearchHit) -> bool {
+        if !contains_folded(label, &self.needle) {
+            return true;
+        }
+        if self.hits.len() == self.limit {
+            self.truncated = true;
+            return false;
+        }
+        self.hits.push(hit());
+        true
+    }
+}
+
+/// Whether `hay` lowercased contains `needle`, itself lowercase; ASCII
+/// labels are compared in place.
+fn contains_folded(hay: &str, needle: &str) -> bool {
+    if hay.is_ascii() {
+        needle.is_ascii()
+            && (needle.is_empty()
+                || (hay.as_bytes().windows(needle.len()))
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes())))
+    } else {
+        hay.to_lowercase().contains(needle)
     }
 }
 
 impl App {
-    /// Search rows: the RTL hierarchy, then the cells and nets of a layout on
-    /// screen that have no RTL match, as the others are found by RTL name.
-    pub(super) fn search_entries(&self) -> Vec<SearchHit> {
-        let mut out = if self.design.is_some() {
-            self.rtl_entries()
-        } else {
-            Vec::new()
+    /// Lists the matches of `search`'s query: the RTL hierarchy, then the
+    /// cells and nets of a layout on screen that have no RTL match, as the
+    /// others are found by RTL name.
+    pub(super) fn fill_search(&self, search: &mut Search) {
+        let mut find = Finder {
+            needle: search.query.to_lowercase(),
+            limit: search.limit,
+            hits: Vec::new(),
+            truncated: false,
         };
-        let Some(phys) = self.layout.phys.as_ref().filter(|_| self.layout_shown()) else {
-            return out;
-        };
-        let unmatched = |r: PhysRef| {
-            self.layout.xprobe.as_ref().is_none_or(|x| {
-                matches!(
-                    x.resolve(r),
-                    DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
-                )
-            })
-        };
-        let hit = |kind, label: &SmolStr, target| SearchHit {
-            kind,
-            label: label.to_string(),
-            path: HierarchyPath::default(),
-            target: Some(target),
-        };
-        out.extend(
-            phys.components
-                .iter()
+        if (self.design.is_none() || self.find_rtl(&mut find))
+            && let Some(phys) = (self.layout.phys.as_ref()).filter(|_| self.layout_shown())
+        {
+            let unmatched = |r: PhysRef| {
+                self.layout.xprobe.as_ref().is_none_or(|x| {
+                    matches!(
+                        x.resolve(r),
+                        DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
+                    )
+                })
+            };
+            let hit = |kind, label: &SmolStr, target| SearchHit {
+                kind,
+                label: label.to_string(),
+                path: HierarchyPath::default(),
+                target: Some(target),
+            };
+            let cells = (phys.components.iter())
                 .filter(|c| unmatched(PhysRef::Component(c.id)))
-                .map(|c| hit("cell", &c.inst_name, DesignRef::PhysicalCell(c.id))),
-        );
-        out.extend(
-            phys.nets
-                .iter()
+                .map(|c| ("cell", &c.inst_name, DesignRef::PhysicalCell(c.id)));
+            let nets = (phys.nets.iter())
                 .filter(|n| unmatched(PhysRef::Net(n.id)))
-                .map(|n| hit("net", &n.net_name, DesignRef::PhysicalNet(n.id))),
-        );
-        out
-    }
-
-    /// A flow stage replaced the layout under an open Search: list the new
-    /// layout's items for the same query, so no row names an old item.
-    pub(super) fn refresh_search(&mut self) {
-        let Some(Modal::Search(search)) = &self.modal else {
-            return;
-        };
-        if search.layout_gen == self.layout.overview_gen {
-            return;
+                .map(|n| ("net", &n.net_name, DesignRef::PhysicalNet(n.id)));
+            for (kind, label, target) in cells.chain(nets) {
+                if !find.offer(label, || hit(kind, label, target)) {
+                    break;
+                }
+            }
         }
-        let query = search.query.clone();
-        let mut fresh = Search::new(self.search_entries(), self.layout.overview_gen);
-        fresh.query = query;
-        fresh.refilter();
-        self.modal = Some(Modal::Search(fresh));
+        search.hits = find.hits;
+        search.truncated = find.truncated;
     }
 
-    fn rtl_entries(&self) -> Vec<SearchHit> {
+    /// The RTL rows of [`Self::fill_search`]: the top, then for each path of
+    /// [`Self::hierarchy`] in its order, its instance and the ports and nets
+    /// of a module it opens; `false` once the limit is passed.
+    fn find_rtl(&self, find: &mut Finder) -> bool {
         let top = self.rtl().module(self.top);
-        let mut out = vec![SearchHit {
+        let found = find.offer(&top.name, || SearchHit {
             kind: "module",
             label: top.name.to_string(),
             path: HierarchyPath::default(),
             target: None,
-        }];
-        for path in self.hierarchy() {
-            if let Some(inst) = self.instance_at(&path) {
-                let parent = &path[..path.len() - 1];
-                out.push(SearchHit {
-                    kind: "inst",
-                    label: format!("{} : {}", inst.name, inst.module_name),
-                    path: HierarchyPath(parent.to_vec()),
-                    target: Some(DesignRef::Instance(self.module_at(parent), inst.id)),
-                });
-            }
-            let id = self.module_at(&path);
-            let module = self.rtl().module(id);
-            if module.kind.is_leaf() {
+        });
+        if !found || !self.find_ports_and_nets(find, &[], self.top) {
+            return false;
+        }
+        // The modules open from the top down, each with the next child to visit.
+        let mut frames = vec![(self.top, 0)];
+        let mut path: Vec<InstanceId> = Vec::new();
+        let mut label = String::new();
+        while let Some((module_id, next)) = frames.last_mut() {
+            let module = self.rtl().module(*module_id);
+            let Some(inst) = module.instances.get(*next) else {
+                frames.pop();
+                path.pop();
                 continue;
+            };
+            *next += 1;
+            let parent = *module_id;
+            label.clear();
+            label.push_str(&inst.name);
+            label.push_str(" : ");
+            label.push_str(&inst.module_name);
+            let found = find.offer(&label, || SearchHit {
+                kind: "inst",
+                label: label.clone(),
+                path: HierarchyPath(path.clone()),
+                target: Some(DesignRef::Instance(parent, inst.id)),
+            });
+            path.push(inst.id);
+            if !found || !self.find_ports_and_nets(find, &path, inst.module_id) {
+                return false;
             }
-            for port in &module.ports {
-                out.push(SearchHit {
-                    kind: "port",
-                    label: port.name.to_string(),
-                    path: HierarchyPath(path.clone()),
-                    target: Some(DesignRef::Port(id, port.id)),
-                });
-            }
-            for net in &module.nets {
-                out.push(SearchHit {
-                    kind: "net",
-                    label: net.name.to_string(),
-                    path: HierarchyPath(path.clone()),
-                    target: Some(DesignRef::Net(id, net.id)),
-                });
+            // A module already open above it is listed, not opened again.
+            if frames.iter().any(|(m, _)| *m == inst.module_id) {
+                path.pop();
+            } else {
+                frames.push((inst.module_id, 0));
             }
         }
-        out
+        true
+    }
+
+    /// The ports and nets of module `id` at `path`, unless it is a leaf.
+    fn find_ports_and_nets(&self, find: &mut Finder, path: &[InstanceId], id: ModuleId) -> bool {
+        let module = self.rtl().module(id);
+        if module.kind.is_leaf() {
+            return true;
+        }
+        let at = || HierarchyPath(path.to_vec());
+        let ports = (module.ports.iter()).map(|p| ("port", &p.name, DesignRef::Port(id, p.id)));
+        let nets = (module.nets.iter()).map(|n| ("net", &n.name, DesignRef::Net(id, n.id)));
+        ports.chain(nets).all(|(kind, label, target)| {
+            find.offer(label, || SearchHit {
+                kind,
+                label: label.to_string(),
+                path: at(),
+                target: Some(target),
+            })
+        })
+    }
+
+    /// A flow stage replaced the layout under an open Search: list the new
+    /// layout's items for the same query and place, so no row names an old item.
+    pub(super) fn refresh_search(&mut self) {
+        let stale = matches!(&self.modal, Some(Modal::Search(s)) if s.layout_gen != self.layout.overview_gen);
+        if !stale {
+            return;
+        }
+        let Some(Modal::Search(mut search)) = self.modal.take() else {
+            return;
+        };
+        search.layout_gen = self.layout.overview_gen;
+        self.fill_search(&mut search);
+        search.cursor = search.cursor.min(search.hits.len().saturating_sub(1));
+        self.modal = Some(Modal::Search(search));
     }
 
     pub(super) fn search_key(&mut self, code: KeyCode) {
         self.refresh_search();
-        let Some(Modal::Search(search)) = &mut self.modal else {
+        if !matches!(self.modal, Some(Modal::Search(_))) {
+            return;
+        }
+        let Some(Modal::Search(mut search)) = self.modal.take() else {
             return;
         };
         match code {
-            KeyCode::Esc => self.modal = None,
+            KeyCode::Esc => return,
             KeyCode::Enter => {
-                if let Some(&i) = search.hits.get(search.cursor) {
-                    let hit = search.entries[i].clone();
-                    self.modal = None;
+                if let Some(hit) = search.hits.get(search.cursor).cloned() {
                     match hit.target {
                         // A layout item: select it and centre the layout on it
                         // when it has an extent; the RTL level stays.
@@ -186,21 +262,30 @@ impl App {
                         }
                         _ => self.goto(hit.path, hit.target),
                     }
+                    return;
                 }
             }
             KeyCode::Up => search.cursor = search.cursor.saturating_sub(1),
             KeyCode::Down => {
+                // Past the last match found, the next ones are found.
+                if search.cursor + 1 >= search.hits.len() && search.truncated {
+                    search.limit += SEARCH_PAGE;
+                    self.fill_search(&mut search);
+                }
                 search.cursor = (search.cursor + 1).min(search.hits.len().saturating_sub(1));
             }
-            KeyCode::Backspace => {
-                search.query.pop();
-                search.refilter();
-            }
-            KeyCode::Char(c) => {
-                search.query.push(c);
-                search.refilter();
+            KeyCode::Backspace | KeyCode::Char(_) => {
+                if let KeyCode::Char(c) = code {
+                    search.query.push(c);
+                } else {
+                    search.query.pop();
+                }
+                search.cursor = 0;
+                search.limit = SEARCH_PAGE;
+                self.fill_search(&mut search);
             }
             _ => {}
         }
+        self.modal = Some(Modal::Search(search));
     }
 }

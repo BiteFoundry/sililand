@@ -4,7 +4,7 @@ mod pane;
 #[cfg(test)]
 mod tests;
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,45 +12,48 @@ use std::time::Duration;
 use anyhow::Result;
 use crossterm::event::KeyCode;
 use ratatui::layout::Rect;
-use ratatui::text::Line;
 use smol_str::SmolStr;
 
 use super::ViewerOptions;
-use super::analysis::{ActivityMode, VcdActivityKey, analysis_layers_last};
+use super::analysis::{
+    ActivityMode, OVERLAY_SLOTS, VcdActivityKey, ViewerAnalysis, order_overlays, overlay_rank,
+};
 use super::cross_section::{BottomDock, CrossSectionState, CutOverlay};
 use super::flow_session::FlowSession;
 use super::input::Drag;
-use super::inspector::InspectorKey;
+use super::inspector::InspectorCache;
 use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
 use super::sandbox::SandboxState;
 use super::sta_state::StaState;
 use super::waveform::VcdState;
-use crate::export::svg::{SvgTheme, export_svg};
+use crate::export::svg::{SvgTheme, write_svg};
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
 };
 use crate::lab::{LabGuide, LessonPayload, LoadedLesson, MissionGoal};
 use crate::phys::hier::VIEWPORT_ITEM_BUDGET;
-use crate::phys::spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay, strip_rc_overlay};
+use crate::phys::spef::{apply_layout_rc_overlay_clean, apply_schematic_rc_overlay_clean};
 use crate::phys::{CongestionMap, CrossProbeMap, DrcReport, PhysicalLayout, SpefSummary};
 use crate::pnr::PnrConfig;
-use crate::power::ActivityMap;
+use crate::power::{ActivityMap, ActivitySource};
 use crate::render::{
     BoxSurface, HalfBlockSurface, LabelMode, MinimapCache, RenderSurface, SurfaceArg, SurfaceKind,
     TerminalCaps, available_surfaces, create_surface,
 };
-use crate::scene::{Aabb, Camera, Layer, Point, Scene};
+use crate::scene::{Aabb, Camera, Layer, LayerId, Point, Scene};
+use crate::schematic::cone::{Graph, apply_cone_overlay_clean};
 use crate::schematic::{
-    CompareMap, ConeDir, ConeResult, append_compare_highlights, apply_cone_overlay, compute_cone,
-    layout_module_with_pg, strip_cone_overlay,
+    CompareMap, ConeDir, ConeResult, MAX_SCHEMATIC_NODES, append_compare_highlights,
+    layout_module_with_pg, summary_scene,
 };
 use crate::sim::{Bit4, SimMetadata};
-use crate::sta::{
-    CtsReport, OverlaySummary, StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic,
-    apply_timing_to_layout, apply_timing_to_schematic, strip_sta_overlays,
+use crate::sta::overlay::{
+    apply_clocks_to_layout_clean, apply_clocks_to_schematic_clean, apply_timing_to_layout_clean,
+    apply_timing_to_schematic_clean,
 };
+use crate::sta::{CtsReport, OverlaySummary, StaBundle};
 
 pub use pane::PaneState;
 
@@ -155,9 +158,9 @@ pub struct CompareState {
 /// value, and the rows on screen.
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct Scroll {
-    pub(super) at: u16,
-    pub(super) max: u16,
-    page: u16,
+    pub(super) at: usize,
+    pub(super) max: usize,
+    page: usize,
 }
 
 impl Scroll {
@@ -180,12 +183,27 @@ impl Scroll {
 
     /// Takes the frame's line count and rows, keeping the offset in range.
     pub(super) fn fit(&mut self, lines: usize, rows: u16) {
-        self.page = rows;
-        self.max = u16::try_from(lines)
-            .unwrap_or(u16::MAX)
-            .saturating_sub(rows);
+        self.page = usize::from(rows);
+        self.max = lines.saturating_sub(self.page);
         self.at = self.at.min(self.max);
     }
+
+    /// The range of `lines` lines shown, as of the last [`Self::fit`].
+    pub(super) fn shown(&self, lines: usize) -> std::ops::Range<usize> {
+        let at = self.at.min(lines);
+        at..(at + self.page).min(lines)
+    }
+}
+
+/// A row of the module tree: the instance path it opens.
+pub(in crate::tui) struct TreeRow {
+    pub(in crate::tui) path: Vec<InstanceId>,
+}
+
+/// Whether a module has more instances, assigns and ports than a schematic
+/// lays out; it shows as its summary card.
+pub(super) fn too_large(module: &Module) -> bool {
+    module.instances.len() + module.assigns.len() + module.ports.len() > MAX_SCHEMATIC_NODES
 }
 
 pub struct App {
@@ -243,7 +261,7 @@ pub struct App {
     pub(super) inspector_scroll: Scroll,
     pub(super) help_scroll: Scroll,
     /// The Inspector's item lines and what they were made for.
-    pub(super) inspector_cache: Option<(InspectorKey, Vec<Line<'static>>)>,
+    pub(super) inspector_cache: Option<InspectorCache>,
     /// Generation shared across STA / SPEF / DRC overlays to invalidate layout
     /// viewport queries and Inspector caches cleanly without separate counters.
     pub(super) overlay_gen: u64,
@@ -274,6 +292,9 @@ pub struct App {
     pub label_mode: LabelMode,
     /// Active logic cone for the RTL schematic (`None` == `ConeDir::Off`).
     pub cone: Option<ConeResult>,
+    /// The connectivity cones walk, of the RTL module shown and of the Gate
+    /// top, each with the module it was built for.
+    pub(super) cone_graphs: [Option<(ModuleId, Graph)>; 2],
     /// The `--compare` netlist shown beside the RTL.
     pub compare: Option<CompareState>,
     /// The `--vcd` waveform, its panel and where it matches each design.
@@ -308,19 +329,29 @@ impl App {
         caps: TerminalCaps,
         surface: Box<dyn RenderSurface>,
     ) -> Self {
+        let mut app = Self::with_surface_unbuilt(design, caps, surface);
+        app.rebuild_schematic();
+        app
+    }
+
+    /// [`Self::with_surface`] before its schematic is laid out, which
+    /// [`Self::apply_startup`] does once.
+    pub(in crate::tui) fn with_surface_unbuilt(
+        design: Design,
+        caps: TerminalCaps,
+        surface: Box<dyn RenderSurface>,
+    ) -> Self {
         let top = design.primary_top().expect("a parsed design has a module");
         let status = match design.diagnostics.len() {
             0 => String::new(),
             n => format!("{n} parse diagnostics, see Inspector"),
         };
-        let mut app = Self {
+        Self {
             design: Some(design),
             top,
             status,
             ..Self::blank(caps, surface)
-        };
-        app.rebuild_schematic();
-        app
+        }
     }
 
     /// A viewer on `phys` alone in the Layout view, or beside its RTL design
@@ -340,21 +371,92 @@ impl App {
         caps: TerminalCaps,
         surface: Box<dyn RenderSurface>,
     ) -> Self {
+        let mut app = Self::layout_with_surface_unbuilt(phys, rtl, caps, surface);
+        app.set_view(app.view_mode);
+        app
+    }
+
+    /// [`Self::layout_with_surface`] before either pane is built, which
+    /// [`Self::apply_startup`] does once.
+    pub(in crate::tui) fn layout_with_surface_unbuilt(
+        phys: PhysicalLayout,
+        rtl: Option<(Design, CrossProbeMap)>,
+        caps: TerminalCaps,
+        surface: Box<dyn RenderSurface>,
+    ) -> Self {
         let (design, xprobe) = rtl.unzip();
         let mut app = match design {
-            Some(design) => Self::with_surface(design, caps, surface),
+            Some(design) => Self::with_surface_unbuilt(design, caps, surface),
             None => Self::blank(caps, surface),
         };
         app.layout.phys_levels = ref_levels(&phys);
         app.layout.phys = Some(phys);
         app.layout.xprobe = xprobe;
-        let mode = if app.design.is_some() {
+        app.view_mode = if app.design.is_some() {
             ViewMode::Split
         } else {
             ViewMode::Layout
         };
-        app.set_view(mode);
         app
+    }
+
+    /// What [`Self::apply_options`] then [`Self::apply_analysis`] attach to
+    /// a viewer from [`Self::with_surface_unbuilt`] or
+    /// [`Self::layout_with_surface_unbuilt`], each pane on screen then built
+    /// once. The clock latencies go in after the STA bundle, which drops them.
+    pub(in crate::tui) fn apply_startup(&mut self, opts: ViewerOptions, analysis: ViewerAnalysis) {
+        let ViewerOptions {
+            show_pg,
+            sta,
+            spef,
+            drc,
+            compare,
+            vcd,
+        } = opts;
+        if show_pg {
+            self.show_pg = true;
+        }
+        if let Some((gate, top)) = compare {
+            let map = CompareMap::build(self.rtl(), self.top, &gate, top);
+            self.compare = Some(CompareState {
+                design: gate,
+                top,
+                map,
+                selected_is_gate: false,
+                solo_gate: false,
+                cone: None,
+            });
+            self.view_mode = ViewMode::Split;
+        }
+        if let Some(sta) = sta {
+            self.sta = (!sta.is_empty()).then(|| StaState::from_bundle(sta));
+            self.cts = None;
+        }
+        if let Some(spef) = spef {
+            self.spef = Some(spef);
+            self.show_rc_heatmap = true;
+        }
+        if let Some(drc) = drc {
+            self.layout.drc_visible = true;
+            self.layout.drc_cursor = (!drc.violations.is_empty()).then_some(0);
+            self.layout.drc = Some(drc);
+        }
+        let ViewerAnalysis { saif, power, cts } = analysis;
+        for map in [saif, power].into_iter().flatten() {
+            match map.source {
+                Some(ActivitySource::ReportPower) => self.activity_power = Some(map),
+                Some(ActivitySource::Saif) => self.activity_saif = Some(map),
+                Some(ActivitySource::Vcd) | None => {}
+            }
+        }
+        if cts.is_some() {
+            self.cts = cts;
+        }
+        if let Some(vcd) = vcd {
+            self.vcd = Some(VcdState::new(vcd));
+            self.bump_vcd_gen();
+        }
+        self.set_view(self.view_mode);
     }
 
     /// Every field at its starting value, without a design or layout.
@@ -416,6 +518,7 @@ impl App {
             smooth_camera: false,
             label_mode: LabelMode::Auto,
             cone: None,
+            cone_graphs: Default::default(),
             compare: None,
             vcd: None,
             sim_meta: SimMetadata::default(),
@@ -741,12 +844,23 @@ impl App {
         if let Some(meta) = meta {
             self.sim_meta = meta;
         }
+        // The old design and what was made from it go before the new one's
+        // matches are built, so the two designs alone are held together.
+        self.design = None;
+        self.cone = None;
+        self.cone_graphs = Default::default();
+        if let Some(vcd) = &mut self.vcd {
+            vcd.root_scopes = Default::default();
+        }
+        self.pnr = None;
+        self.inspector_cache = None;
+        self.left.scene = Scene::empty();
+        self.right.scene = Scene::empty();
         if let Some(cmp) = &mut self.compare {
-            cmp.map = CompareMap::build(&design, top, &cmp.design, cmp.top);
             cmp.selected_is_gate = false;
             cmp.cone = None;
+            cmp.map = CompareMap::build(&design, top, &cmp.design, cmp.top);
         }
-        self.cone = None;
         self.top = top;
         self.design = Some(design);
         let mut module = self.top;
@@ -765,8 +879,6 @@ impl App {
             .collect();
 
         self.selected = None;
-        self.pnr = None;
-        self.inspector_cache = None;
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.modal = None;
         }

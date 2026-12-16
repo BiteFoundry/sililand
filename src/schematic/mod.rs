@@ -1260,13 +1260,11 @@ impl BitGroups {
 
 /// Instances, assigns and ports past which a module shows [`summary_scene`]
 /// instead of its schematic.
-#[cfg_attr(not(test), expect(dead_code))] // wired in F5A
 pub(crate) const MAX_SCHEMATIC_NODES: usize = 50_000;
 
 /// A card summing up `module_id` without laying it out: its instance,
 /// assign, port and pin counts, its most used child modules, and the keys
 /// that reach its parts.
-#[cfg_attr(not(test), expect(dead_code))] // wired in F5A
 pub(crate) fn summary_scene(design: &Design, module_id: ModuleId) -> Scene {
     const CHILD_ROWS: usize = 24;
     let module = design.module(module_id);

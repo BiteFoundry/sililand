@@ -90,7 +90,7 @@ impl App {
             let ctx = FrameContext {
                 scene_gen: self.pane(right).scene_gen,
                 obscured: modal,
-                interactive: self.pane_animating(right),
+                interactive: self.pane_animating(right) || self.is_dragging(),
                 die_view: self.pane_optical_active(right),
                 label_mode: self.label_mode,
             };
@@ -585,7 +585,9 @@ impl App {
 
     fn render_sidebar(&self, frame: &mut Frame, area: Rect) {
         let layer_list = self.layer_list();
-        let mut layers_height = layer_list.len() as u16 + 2;
+        let mut layers_height = u16::try_from(layer_list.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(2);
         // Below a hierarchy the layers take at most half the column.
         if self.design.is_some() {
             layers_height = layers_height.min(area.height / 2);
@@ -657,22 +659,24 @@ impl App {
         }
     }
 
+    /// The rows of the tree on screen, scrolled so the cursor's row is the
+    /// last when it is below the first screenful.
     fn render_tree(&self, frame: &mut Frame, tree_area: Rect) {
-        let rows: Vec<ListItem> = self
-            .tree_rows()
-            .iter()
-            .map(|p| ListItem::new(self.tree_label(p)))
+        let block = self.pane_block(Focus::Hierarchy, " Hierarchy ");
+        let height = usize::from(block.inner(tree_area).height);
+        let cursor = self.tree_cursor.min(self.tree_row_count() - 1);
+        let offset = (cursor + 1).saturating_sub(height);
+        let rows: Vec<ListItem> = (self.tree_rows_slice(offset, height).iter())
+            .map(|r| ListItem::new(self.tree_label(&r.path)))
             .collect();
-        let cursor = if self.focus == Focus::Hierarchy {
+        let style = if self.focus == Focus::Hierarchy {
             Style::new().reversed()
         } else {
             Style::new()
         };
-        let mut state = ListState::default().with_selected(Some(self.tree_cursor));
+        let mut state = ListState::default().with_selected(Some(cursor - offset));
         frame.render_stateful_widget(
-            List::new(rows)
-                .block(self.pane_block(Focus::Hierarchy, " Hierarchy "))
-                .highlight_style(cursor),
+            List::new(rows).block(block).highlight_style(style),
             tree_area,
             &mut state,
         );
