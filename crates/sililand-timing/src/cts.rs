@@ -9,6 +9,9 @@
 //! explicitly ideal side; only expanded reports
 //! (`-path_type full_clock_expanded`) name the buffers between root and pin.
 
+use std::collections::{HashMap, HashSet};
+
+use foldhash::fast::RandomState;
 use smol_str::SmolStr;
 
 use super::timing::{EdgeDir, PathType, TimingPath, TimingPoint};
@@ -97,7 +100,30 @@ struct Sample {
 /// A side's clock and cohort edge (the pin's own transition, else the clock row's).
 type Clocked = (SmolStr, EdgeDir, Side);
 
-impl CtsReport {
+/// A [`CtsReport`] being read, with each cohort's sinks, arcs and latency
+/// range indexed until `finish`.
+#[derive(Default)]
+pub(crate) struct CtsBuilder {
+    report: CtsReport,
+    domains: HashMap<(SmolStr, PathType, EdgeDir), usize, RandomState>,
+    /// Per `report.domains` entry.
+    seen: Vec<Seen>,
+}
+
+/// What one cohort holds so far.
+struct Seen {
+    sinks: HashMap<SmolStr, usize, RandomState>,
+    edges: HashSet<(SmolStr, SmolStr), RandomState>,
+    /// Earliest and latest latency of any sink, as `ClockDomainSkew::span`.
+    lo: f64,
+    hi: f64,
+}
+
+impl CtsBuilder {
+    pub(crate) fn finish(self) -> CtsReport {
+        self.report
+    }
+
     /// Adds the slot of accepted `path`, whose capture clock rows are `capture`.
     pub(crate) fn record(&mut self, path: &TimingPath, capture: &[TimingPoint]) {
         let pin_of = |p: &TimingPoint, owner: &str| {
@@ -139,17 +165,15 @@ impl CtsReport {
         for s in [launch, capture].into_iter().flatten() {
             self.add(path.path_type, s);
         }
-        self.path_skews.push(skew);
+        self.report.path_skews.push(skew);
     }
 
     fn add(&mut self, path_type: PathType, (clock, edge, side): Clocked) {
-        let same =
-            |d: &ClockDomainSkew| d.clock == clock && d.path_type == path_type && d.edge == edge;
-        let i = match self.domains.iter().position(same) {
-            Some(i) => i,
-            None => {
-                self.domains.push(ClockDomainSkew {
-                    clock,
+        let (domains, seen) = (&mut self.report.domains, &mut self.seen);
+        let i =
+            *(self.domains.entry((clock, path_type, edge))).or_insert_with_key(|(clock, ..)| {
+                domains.push(ClockDomainSkew {
+                    clock: clock.clone(),
                     path_type,
                     edge,
                     sinks: Vec::new(),
@@ -157,33 +181,44 @@ impl CtsReport {
                     observed_skew_ns: None,
                     is_ideal: true,
                 });
-                self.domains.len() - 1
-            }
-        };
-        let d = &mut self.domains[i];
+                seen.push(Seen {
+                    sinks: HashMap::default(),
+                    edges: HashSet::default(),
+                    lo: f64::INFINITY,
+                    hi: f64::NEG_INFINITY,
+                });
+                domains.len() - 1
+            });
+        let (d, seen) = (&mut domains[i], &mut seen[i]);
         d.is_ideal &= matches!(side, Side::ExplicitIdeal);
         let Side::ValidSink(s) = side else { return };
-        match d.sinks.iter_mut().find(|k| k.pin == s.pin) {
-            Some(k) => {
+        match seen.sinks.get(&s.pin) {
+            Some(&k) => {
+                let k = &mut d.sinks[k];
                 k.min_latency_ns = k.min_latency_ns.min(s.latency);
                 k.max_latency_ns = k.max_latency_ns.max(s.latency);
             }
-            None => d.sinks.push(ClockSink {
-                pin: s.pin,
-                min_latency_ns: s.latency,
-                max_latency_ns: s.latency,
-                source_ns: s.source,
-            }),
+            None => {
+                seen.sinks.insert(s.pin.clone(), d.sinks.len());
+                d.sinks.push(ClockSink {
+                    pin: s.pin,
+                    min_latency_ns: s.latency,
+                    max_latency_ns: s.latency,
+                    source_ns: s.source,
+                });
+            }
         }
         for e in s.tree {
-            if !d.edges.iter().any(|x| x.from == e.from && x.to == e.to) {
+            if seen.edges.insert((e.from.clone(), e.to.clone())) {
                 d.edges.push(e);
             }
         }
-        let (lo, hi) = d.span();
-        d.observed_skew_ns = (d.sinks.len() >= 2).then(|| tidy(hi - lo));
+        (seen.lo, seen.hi) = (seen.lo.min(s.latency), seen.hi.max(s.latency));
+        d.observed_skew_ns = (d.sinks.len() >= 2).then(|| tidy(seen.hi - seen.lo));
     }
+}
 
+impl CtsReport {
     /// The cohort the overlay shows for `paths[active]`: its capture sink's, else
     /// the first with sinks, else the first.
     pub fn domain_for(&self, active: usize) -> Option<&ClockDomainSkew> {

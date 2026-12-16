@@ -89,10 +89,10 @@ fn split_number(s: &str) -> (Option<f64>, &str) {
     (s[..at].parse().ok(), s[at..].trim())
 }
 
-fn tokenize<'a>(src: &'a str, name: &str) -> Result<Vec<(Tok<'a>, u32)>> {
+fn tokenize<'a>(src: &'a str, name: &str) -> Result<Vec<(Tok<'a>, u64)>> {
     let b = src.as_bytes();
-    let (mut i, mut line, mut out) = (0, 1u32, Vec::new());
-    let lines = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as u32;
+    let (mut i, mut line, mut out) = (0, 1u64, Vec::new());
+    let lines = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as u64;
     while i < b.len() {
         let at = |k: usize| b.get(i + k).copied();
         match b[i] {
@@ -143,10 +143,10 @@ fn tokenize<'a>(src: &'a str, name: &str) -> Result<Vec<(Tok<'a>, u32)>> {
 }
 
 struct Parser<'a> {
-    toks: Vec<(Tok<'a>, u32)>,
+    toks: Vec<(Tok<'a>, u64)>,
     i: usize,
     /// Lines of the groups open at `i`.
-    open: Vec<u32>,
+    open: Vec<u64>,
     name: &'a str,
     divider: char,
 }

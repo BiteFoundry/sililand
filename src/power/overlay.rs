@@ -2,8 +2,10 @@
 //! `LayerId::ACTIVITY_POWER` outlines and badges: power on cells, toggles on
 //! nets and ports. Overlay items select nothing and `scene.bounds` stays.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
+use foldhash::fast::RandomState;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{BitRange, Design, DesignRef, ModuleId};
@@ -41,10 +43,23 @@ pub fn apply_schematic_activity_overlay(
     link: Option<&VcdDesignLink>,
 ) -> usize {
     strip_activity_overlay(scene);
+    apply_schematic_activity_overlay_clean(scene, map, design, module, scope, link)
+}
+
+/// [`apply_schematic_activity_overlay`] on a `scene` already without an activity layer.
+pub(crate) fn apply_schematic_activity_overlay_clean(
+    scene: &mut Scene,
+    map: Option<&ActivityMap>,
+    design: &Design,
+    module: ModuleId,
+    scope: &str,
+    link: Option<&VcdDesignLink>,
+) -> usize {
     let Some(map) = map else {
         return 0;
     };
     let mut values = vcd_values(map, link);
+    let cells = Power::new(&map.cell_power_w);
     let m = design.module(module);
     let scope = scope.trim_matches('/');
     let rel = |n: &str| {
@@ -71,7 +86,7 @@ pub fn apply_schematic_activity_overlay(
         }
     }
     for inst in &m.instances {
-        if let Some(w) = power(&map.cell_power_w, &rel(&inst.name)) {
+        if let Some(w) = cells.get(&rel(&inst.name)) {
             values.insert(DesignRef::Instance(module, inst.id), w);
         }
     }
@@ -90,27 +105,36 @@ pub fn apply_layout_activity_overlay(
     link: Option<&VcdDesignLink>,
 ) -> usize {
     strip_activity_overlay(scene);
+    apply_layout_activity_overlay_clean(scene, map, layout, xprobe, link)
+}
+
+/// [`apply_layout_activity_overlay`] on a `scene` already without an activity layer.
+pub(crate) fn apply_layout_activity_overlay_clean(
+    scene: &mut Scene,
+    map: Option<&ActivityMap>,
+    layout: &PhysicalLayout,
+    xprobe: Option<&CrossProbeMap>,
+    link: Option<&VcdDesignLink>,
+) -> usize {
     let Some(map) = map else {
         return 0;
     };
     let rtl = vcd_values(map, link);
     let div = layout.divider_char;
-    let mut phys = HashMap::new();
-    for c in &layout.components {
-        if let Some(w) = power(&map.cell_power_w, &hier_name(&c.inst_name, div)) {
-            phys.insert(PhysRef::Component(c.id), w);
-        }
-    }
+    let cells = Power::new(&map.cell_power_w);
     let nets: Vec<String> = (layout.nets.iter())
         .map(|n| hier_name(&n.net_name, div))
         .collect();
     let wrap = wrapper(map.net_toggles.keys(), &nets);
-    for (n, key) in layout.nets.iter().zip(&nets) {
-        if let Some(&tc) = map.net_toggles.get(format!("{wrap}{key}").as_str()) {
-            phys.insert(PhysRef::Net(n.id), tc as f64);
+    // Only what the scene shows is looked up, once per reference (`paint`).
+    let phys = |p: PhysRef| match p {
+        PhysRef::Component(id) => cells.get(&hier_name(&layout.component(id)?.inst_name, div)),
+        PhysRef::Net(id) => {
+            let key = format!("{wrap}{}", hier_name(&layout.net(id)?.net_name, div));
+            map.net_toggles.get(key.as_str()).map(|&tc| tc as f64)
         }
-    }
-    let of = |p: PhysRef| (phys.get(&p).copied()).or_else(|| rtl.get(&xprobe?.resolve(p)).copied());
+    };
+    let of = |p: PhysRef| phys(p).or_else(|| rtl.get(&xprobe?.resolve(p)).copied());
     let z_order = scene.max_base_z().saturating_add(12);
     paint(
         scene,
@@ -119,10 +143,7 @@ pub fn apply_layout_activity_overlay(
             DesignRef::PhysicalNet(id) => of(PhysRef::Net(id)),
             r => rtl.get(&r).copied().or_else(|| {
                 let refs = xprobe?.rtl_to_phys.get(&r)?;
-                refs.iter()
-                    .filter_map(|p| phys.get(p))
-                    .copied()
-                    .reduce(f64::max)
+                refs.iter().filter_map(|&p| phys(p)).reduce(f64::max)
             }),
         },
         z_order,
@@ -180,25 +201,48 @@ fn toggles(map: &ActivityMap, key: &str, range: Option<&BitRange>) -> Option<u64
         .reduce(|a, b| a + b)
 }
 
-/// The reported power of instance `key`; for an unreported hierarchy, the
-/// sum of its outermost reported descendants (never a parent and its child).
-fn power(cells: &HashMap<SmolStr, f64>, key: &str) -> Option<f64> {
-    if let Some(&w) = cells.get(key) {
-        return Some(w);
+/// Reported power per instance name.
+struct Power<'m> {
+    cells: &'m HashMap<SmolStr, f64>,
+    /// The names in hierarchy order (`a`, `a/b`, `a/b/c`, `a/b-c`): each
+    /// subtree right after its root. Built by the first unreported lookup.
+    tree: OnceCell<Vec<&'m str>>,
+}
+
+impl<'m> Power<'m> {
+    fn new(cells: &'m HashMap<SmolStr, f64>) -> Self {
+        Self {
+            cells,
+            tree: OnceCell::new(),
+        }
     }
-    let prefix = format!("{key}/");
-    let under: Vec<&str> = (cells.keys())
-        .map(SmolStr::as_str)
-        .filter(|k| k.starts_with(&prefix))
-        .collect();
-    let inner = |k: &str| {
-        (under.iter())
-            .any(|a| k.len() > a.len() && k.starts_with(a) && k.as_bytes()[a.len()] == b'/')
-    };
-    (under.iter())
-        .filter(|k| !inner(k))
-        .map(|k| cells[*k])
-        .reduce(|a, b| a + b)
+
+    /// The reported power of instance `key`; for an unreported hierarchy, the
+    /// sum of its outermost reported descendants (never a parent and its child).
+    fn get(&self, key: &str) -> Option<f64> {
+        if let Some(&w) = self.cells.get(key) {
+            return Some(w);
+        }
+        let tree = self.tree.get_or_init(|| {
+            let mut tree: Vec<&str> = self.cells.keys().map(SmolStr::as_str).collect();
+            tree.sort_unstable_by(|a, b| a.split('/').cmp(b.split('/')));
+            tree
+        });
+        let below = |k: &str, root: &str| {
+            k.len() > root.len() && k.starts_with(root) && k.as_bytes()[root.len()] == b'/'
+        };
+        let start = tree.partition_point(|k| k.split('/').le(key.split('/')));
+        let (mut sum, mut outer) = (None, None);
+        for &k in tree[start..].iter().take_while(|k| below(k, key)) {
+            if outer.is_some_and(|o| below(k, o)) {
+                continue;
+            }
+            outer = Some(k);
+            let w = self.cells.get(k).copied().unwrap_or_default();
+            sum = Some(sum.map_or(w, |s| s + w));
+        }
+        sum
+    }
 }
 
 /// Outlines every item on a visible layer whose reference has a value,
@@ -211,9 +255,13 @@ fn paint(
     map: &ActivityMap,
 ) -> usize {
     let layers = scene.layer_lookup();
+    let mut memo = HashMap::<DesignRef, Option<f64>, RandomState>::default();
     let hits: Vec<(&SceneItem, DesignRef, f64)> = (scene.items.iter())
         .filter(|it| layers.visible(it.layer))
-        .filter_map(|it| Some((it, it.design_ref?, value(it.design_ref?)?)))
+        .filter_map(|it| {
+            let r = it.design_ref?;
+            Some((it, r, (*memo.entry(r).or_insert_with(|| value(r)))?))
+        })
         .collect();
     let max = hits.iter().map(|h| h.2).fold(0.0, f64::max);
     let color = |v: f64| {
@@ -224,7 +272,7 @@ fn paint(
         }
     };
     let mut items = Vec::new();
-    let mut targets: HashMap<DesignRef, (f64, crate::scene::Aabb)> = HashMap::new();
+    let mut targets = HashMap::<DesignRef, (f64, crate::scene::Aabb), RandomState>::default();
     for &(it, r, v) in &hits {
         let stroke = color(v);
         let b = it.bounds();
@@ -259,13 +307,18 @@ fn paint(
         return 0;
     }
     let mut top: Vec<_> = targets.values().copied().collect();
-    top.sort_by(|a, b| {
+    let hottest = |a: &(f64, crate::scene::Aabb), b: &(f64, crate::scene::Aabb)| {
         (b.0.total_cmp(&a.0))
             .then(a.1.min_y.total_cmp(&b.1.min_y))
             .then(a.1.min_x.total_cmp(&b.1.min_x))
-    });
+    };
+    if top.len() > BADGES {
+        top.select_nth_unstable_by(BADGES, hottest);
+        top.truncate(BADGES);
+    }
+    top.sort_by(hottest);
     let watts = map.source == Some(ActivitySource::ReportPower);
-    for &(v, b) in top.iter().take(BADGES) {
+    for &(v, b) in &top {
         items.push(SceneItem {
             layer: LayerId::ACTIVITY_POWER,
             design_ref: None,

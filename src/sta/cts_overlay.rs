@@ -1,15 +1,17 @@
 //! Dual-domain overlay of a [`CtsReport`] cohort on [`LayerId::CLOCK_SKEW`]:
 //! sink latency dots and range labels, plus tree arcs between resolved pins.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+
+use foldhash::fast::RandomState;
 
 use crate::ir::{Design, DesignRef, HierarchyPath, ModuleId};
 use crate::phys::{CrossProbeMap, PhysicalLayout};
 use crate::scene::{Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
 use super::cts::{ClockDomainSkew, ClockSink, CtsReport};
-use super::overlay::{Mark, MatchKind, Phys, ResolvedPoint, Sch, sch_mark};
+use super::overlay::{Mark, MatchKind, Phys, ResolvedPoint, Sch, WireMap, sch_marks};
 use super::timing::{EdgeDir, PathType};
 
 /// Early, middle and late ends of the latency ramp.
@@ -32,14 +34,30 @@ pub fn apply_cts_to_schematic(
     visible: bool,
 ) -> Vec<ResolvedPoint> {
     strip(scene);
+    apply_cts_to_schematic_clean(scene, design, module_id, path, cts, active_path, visible)
+}
+
+/// [`apply_cts_to_schematic`] on a `scene` already without a CTS layer.
+pub(crate) fn apply_cts_to_schematic_clean(
+    scene: &mut Scene,
+    design: &Design,
+    module_id: ModuleId,
+    path: &HierarchyPath,
+    cts: Option<&CtsReport>,
+    active_path: usize,
+    visible: bool,
+) -> Vec<ResolvedPoint> {
     let Some(cts) = cts else { return Vec::new() };
     let sch = Sch::new(design, module_id, &path.0);
     let corner = Point::new(scene.bounds.min_x, scene.bounds.max_y + 2.0);
-    let find = |name: &str| {
-        let (r, kind) = sch.find(name);
-        (r, kind, r.and_then(|r| sch_mark(scene, r)))
-    };
-    let (prims, resolved) = draw(cts, active_path, find, 1.0, corner);
+    let refs: Vec<_> = (pins(cts, active_path).into_iter())
+        .map(|name| (name, sch.find(name)))
+        .collect();
+    let marks = sch_marks(scene, refs.iter().filter_map(|(_, (r, _))| *r));
+    let table = (refs.into_iter())
+        .map(|(name, (r, kind))| (name, (r, kind, r.and_then(|r| marks.get(&r).cloned()))))
+        .collect();
+    let (prims, resolved) = draw(cts, active_path, &table, 1.0, corner);
     push(scene, 915, visible, prims);
     resolved
 }
@@ -55,19 +73,34 @@ pub fn apply_cts_to_layout(
     visible: bool,
 ) -> Vec<ResolvedPoint> {
     strip(scene);
+    apply_cts_to_layout_clean(scene, phys, rtl_ctx, cts, active_path, visible)
+}
+
+/// [`apply_cts_to_layout`] on a `scene` already without a CTS layer.
+pub(crate) fn apply_cts_to_layout_clean(
+    scene: &mut Scene,
+    phys: &PhysicalLayout,
+    rtl_ctx: Option<(&Design, ModuleId, &CrossProbeMap)>,
+    cts: Option<&CtsReport>,
+    active_path: usize,
+    visible: bool,
+) -> Vec<ResolvedPoint> {
     let Some(cts) = cts else { return Vec::new() };
     let ph = Phys::new(phys, rtl_ctx);
-    let no_wires = HashMap::new();
-    let find = |name: &str| {
-        let (r, kind) = ph.find(name);
-        (
-            r.map(|r| ph.key(r)),
-            kind,
-            r.and_then(|r| ph.mark(r, &no_wires)),
-        )
-    };
+    let no_wires = WireMap::default();
+    let table = (pins(cts, active_path).into_iter())
+        .map(|name| {
+            let (r, kind) = ph.find(name);
+            let found = (
+                r.map(|r| ph.key(r)),
+                kind,
+                r.and_then(|r| ph.mark(r, &no_wires)),
+            );
+            (name, found)
+        })
+        .collect();
     let corner = Point::new(phys.bounds.min_x, phys.bounds.max_y + 2.0 * ph.unit);
-    let (prims, resolved) = draw(cts, active_path, find, ph.unit, corner);
+    let (prims, resolved) = draw(cts, active_path, &table, ph.unit, corner);
     let z = scene.max_base_z().saturating_add(25);
     push(scene, z, visible, prims);
     resolved
@@ -92,6 +125,21 @@ fn push(scene: &mut Scene, z_order: i32, visible: bool, prims: Vec<Primitive>) {
 }
 
 type Found = (Option<DesignRef>, Option<MatchKind>, Option<Mark>);
+/// How each sink and tree pin of the drawn cohort resolves.
+type Table<'c> = HashMap<&'c str, Found, RandomState>;
+
+/// Every sink and tree pin name of the cohort `draw` shows, once.
+fn pins(cts: &CtsReport, active: usize) -> HashSet<&str, RandomState> {
+    let dom = cts.domain_for(active).into_iter();
+    dom.flat_map(|d| {
+        let ends = d
+            .edges
+            .iter()
+            .flat_map(|e| [e.from.as_str(), e.to.as_str()]);
+        d.sinks.iter().map(|s| s.pin.as_str()).chain(ends)
+    })
+    .collect()
+}
 
 /// Summary lines, one dot and label per object the sinks land on (sinks
 /// projected onto one block share a range label), and tree arcs between
@@ -99,13 +147,15 @@ type Found = (Option<DesignRef>, Option<MatchKind>, Option<Mark>);
 fn draw(
     cts: &CtsReport,
     active: usize,
-    find: impl Fn(&str) -> Found,
+    table: &Table<'_>,
     unit: f64,
     corner: Point,
 ) -> (Vec<Primitive>, Vec<ResolvedPoint>) {
     let Some(dom) = cts.domain_for(active) else {
         return Default::default();
     };
+    let none: Found = (None, None, None);
+    let find = |name: &str| table.get(name).unwrap_or(&none);
     let mut lines = vec![domain_text(dom)];
     if let Some(s) = cts.path_skews.get(active).and_then(Option::as_ref) {
         let mut text = format!(
@@ -121,18 +171,23 @@ fn draw(
         .map(|(k, text)| label(Point::new(corner.x, corner.y + k as f64 * unit), text, MID))
         .collect();
 
-    let found: Vec<Found> = dom.sinks.iter().map(|s| find(&s.pin)).collect();
+    let found: Vec<&Found> = dom.sinks.iter().map(|s| find(&s.pin)).collect();
     let mut groups: Vec<(DesignRef, Mark, Vec<&ClockSink>)> = Vec::new();
+    let mut group_of = HashMap::<DesignRef, usize, RandomState>::default();
     for (s, (key, _, mark)) in dom.sinks.iter().zip(&found) {
         let (Some(key), Some(mark)) = (*key, mark) else {
             continue;
         };
-        match groups.iter_mut().find(|g| g.0 == key) {
-            Some(g) => {
-                g.1 = g.1.clone().merge(mark);
+        match group_of.get(&key) {
+            Some(&i) => {
+                let g = &mut groups[i];
+                g.1 = std::mem::replace(&mut g.1, Mark::Wires(Vec::new())).merge(mark);
                 g.2.push(s);
             }
-            None => groups.push((key, mark.clone(), vec![s])),
+            None => {
+                group_of.insert(key, groups.len());
+                groups.push((key, mark.clone(), vec![s]));
+            }
         }
     }
     let (lo, hi) = dom.span();
@@ -147,7 +202,7 @@ fn draw(
         holds(lo, |s| s.min_latency_ns),
         holds(hi, |s| s.max_latency_ns),
     );
-    let mut placed: Vec<(DesignRef, Point, Rgba)> = Vec::new();
+    let mut placed = HashMap::<DesignRef, (Point, Rgba), RandomState>::default();
     for (i, (key, mark, sinks)) in groups.iter().enumerate() {
         let Some(at) = mark.anchor() else { continue };
         let (g_lo, g_hi) = sinks.iter().fold((hi, lo), |(a, b), s| {
@@ -159,7 +214,7 @@ fn draw(
             0.5
         };
         let ink = ramp(t);
-        placed.push((*key, at, ink));
+        placed.entry(*key).or_insert((at, ink));
         out.push(Primitive::Marker {
             pos: at,
             kind: MarkerKind::Junction,
@@ -184,20 +239,19 @@ fn draw(
 
     let point = |name: &str| {
         let (key, _, mark) = find(name);
-        let key = key?;
-        let own = placed.iter().find(|p| p.0 == key);
-        let at = own.map(|p| p.1).or_else(|| mark?.anchor())?;
-        Some((key, at, own.map_or(TREE, |p| p.2)))
+        let key = (*key)?;
+        let own = placed.get(&key);
+        let at = own.map(|p| p.0).or_else(|| mark.as_ref()?.anchor())?;
+        Some((key, at, own.map_or(TREE, |p| p.1)))
     };
-    let mut drawn = Vec::new();
+    let mut drawn = HashSet::<_, RandomState>::default();
     for e in &dom.edges {
         let (Some((ka, a, _)), Some((kb, b, ink))) = (point(&e.from), point(&e.to)) else {
             continue;
         };
-        if ka == kb || a == b || drawn.contains(&(ka, kb)) {
+        if ka == kb || a == b || !drawn.insert((ka, kb)) {
             continue;
         }
-        drawn.push((ka, kb));
         out.push(Primitive::Polyline {
             points: vec![a, b],
             is_bus: false,
@@ -209,8 +263,8 @@ fn draw(
         .map(|(i, (s, (key, kind, _)))| ResolvedPoint {
             stage_index: i,
             raw_point: s.pin.clone(),
-            design_ref: key,
-            match_kind: kind,
+            design_ref: *key,
+            match_kind: *kind,
         })
         .collect();
     (out, resolved)

@@ -22,6 +22,20 @@ pub fn match_module(
     root_top: ModuleId,
     path: &HierarchyPath,
 ) -> VcdDesignLink {
+    let root_scope = best_root_scope(vcd, design, root_top);
+    match_module_with_root(vcd, design, root_top, path, root_scope)
+}
+
+/// [`match_module`] under a `root_scope` already found for `root_top` (the
+/// `root_scope` of an earlier link to it), so matching many modules of one
+/// top ranks the VCD scopes once.
+pub fn match_module_with_root(
+    vcd: &VcdData,
+    design: &Design,
+    root_top: ModuleId,
+    path: &HierarchyPath,
+    root_scope: Vec<SmolStr>,
+) -> VcdDesignLink {
     let mut mod_id = root_top;
     let mut inst_names = Vec::with_capacity(path.0.len());
     for &inst_id in &path.0 {
@@ -29,9 +43,13 @@ pub fn match_module(
         inst_names.push(inst.name.clone());
         mod_id = inst.module_id;
     }
-    let root_scope = best_root_scope(vcd, design, root_top);
     let mut target_scope = root_scope.clone();
     target_scope.extend(inst_names);
+    let module = design.module(mod_id);
+    // Only a port or net named with `/` can match a signal below the target scope.
+    let flattened = (module.ports.iter().map(|p| &p.name))
+        .chain(module.nets.iter().map(|n| &n.name))
+        .any(|name| name.contains('/'));
 
     // Signals directly in the target scope win over ones below it, which are
     // keyed by their relative path (`u_rf/regs[0][0]`) as flattened netlists name them.
@@ -44,14 +62,13 @@ pub fn match_module(
         let name = norm_signal_name(sig);
         if below.is_empty() {
             direct.entry(name).or_insert(sig.series);
-        } else {
+        } else if flattened {
             let key = format!("{}/{name}", below.join("/"));
             relative.entry(key).or_insert(sig.series);
         }
     }
     let lookup = |name: &str| direct.get(name).or_else(|| relative.get(name)).copied();
 
-    let module = design.module(mod_id);
     let mut matched = Vec::new();
     let mut port_nets = HashSet::new();
     for port in &module.ports {

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use foldhash::fast::RandomState;
 use smol_str::SmolStr;
 
 use crate::ir::{Design, DesignRef, ModuleId};
@@ -26,12 +27,48 @@ pub fn apply_schematic_rc_overlay(
     spef: &SpefSummary,
 ) {
     strip_rc_overlay(scene);
+    apply_schematic_rc_overlay_clean(scene, design, module_id, hier_prefix, spef);
+}
+
+/// [`apply_schematic_rc_overlay`] on a `scene` already without an RC layer.
+pub(crate) fn apply_schematic_rc_overlay_clean(
+    scene: &mut Scene,
+    design: &Design,
+    module_id: ModuleId,
+    hier_prefix: &str,
+    spef: &SpefSummary,
+) {
     let module = design.module(module_id);
+    let shown = [LayerId::WIRES, LayerId::BUSES].map(|l| scene.layer_visible(l));
+    // `<hier_prefix><divider>`, then each net name in turn.
+    let mut hier = String::new();
+    if !hier_prefix.is_empty() {
+        hier.extend([hier_prefix, spef.divider.encode_utf8(&mut [0; 4])]);
+    }
+    let base = hier.len();
+    // Per net: its heat colour, the hierarchical name before the local one.
+    let mut memo = HashMap::with_hasher(RandomState::default());
+    let mut heat = |net| {
+        *memo.entry(net).or_insert_with(|| {
+            let name = &module.net(net).name;
+            let hit = if base > 0 {
+                hier.truncate(base);
+                hier.push_str(name);
+                spef.lookup(&hier)
+            } else {
+                None
+            };
+            hit.or_else(|| spef.lookup(name))
+                .map(|n| rc_heat_color(n.rank_pct))
+        })
+    };
     let prims = scene
         .items
         .iter()
-        .filter(|it| {
-            matches!(it.layer, LayerId::WIRES | LayerId::BUSES) && scene.layer_visible(it.layer)
+        .filter(|it| match it.layer {
+            LayerId::WIRES => shown[0],
+            LayerId::BUSES => shown[1],
+            _ => false,
         })
         .filter_map(|it| {
             let (Some(DesignRef::Net(_, net)), Primitive::Polyline { points, is_bus, .. }) =
@@ -39,15 +76,10 @@ pub fn apply_schematic_rc_overlay(
             else {
                 return None;
             };
-            let name = &module.net(net).name;
-            let hit = Some(hier_prefix)
-                .filter(|p| !p.is_empty())
-                .and_then(|p| spef.lookup(&format!("{p}{}{name}", spef.divider)))
-                .or_else(|| spef.lookup(name))?;
             Some(Primitive::Polyline {
                 points: points.clone(),
                 is_bus: *is_bus,
-                stroke: rc_heat_color(hit.rank_pct),
+                stroke: heat(net)?,
             })
         })
         .collect();
@@ -68,6 +100,16 @@ pub fn apply_layout_rc_overlay(
     spef: &SpefSummary,
 ) {
     strip_rc_overlay(scene);
+    apply_layout_rc_overlay_clean(scene, phys, xprobe, spef);
+}
+
+/// [`apply_layout_rc_overlay`] on a `scene` already without an RC layer.
+pub(crate) fn apply_layout_rc_overlay_clean(
+    scene: &mut Scene,
+    phys: &PhysicalLayout,
+    xprobe: Option<&CrossProbeMap>,
+    spef: &SpefSummary,
+) {
     let bit = |id: u32| phys.net(id).and_then(|n| spef.lookup(&n.net_name));
     // Highest rank = worst `elmore_ps`, ties in the summary's own order.
     let rtl = |key: DesignRef| {
@@ -92,7 +134,7 @@ pub fn apply_layout_rc_overlay(
         }
         .map(|n| rc_heat_color(n.rank_pct))
     };
-    let mut memo: HashMap<DesignRef, Option<Rgba>> = HashMap::new();
+    let mut memo: HashMap<DesignRef, Option<Rgba>, RandomState> = HashMap::default();
     let prims = scene
         .items
         .iter()

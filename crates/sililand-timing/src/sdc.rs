@@ -1,8 +1,10 @@
 //! Static SDC (Synopsys Design Constraints) 6-command parser.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use foldhash::fast::RandomState;
 use smol_str::SmolStr;
 
 use sililand_core::ir::PortDir;
@@ -168,6 +170,113 @@ impl SdcConstraints {
             })
             .collect()
     }
+}
+
+/// Name lookups over one [`SdcConstraints`], answering as its
+/// `clocks_for_port`, `io_delays_for_port` and `exceptions_for` do (bus base,
+/// instance of a pin, `all_inputs`/`all_outputs` by port direction), in
+/// constraint order without repeats. It keeps positions, so it answers only
+/// for the constraints it was built from, unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct SdcIndex {
+    clocks: Names,
+    io_delays: Names,
+    all_inputs: Vec<usize>,
+    all_outputs: Vec<usize>,
+    exceptions: Names,
+}
+
+/// Positions per name a target matches, each list ascending.
+type Names = HashMap<SmolStr, Vec<usize>, RandomState>;
+
+impl SdcIndex {
+    pub fn new(sdc: &SdcConstraints) -> Self {
+        let mut ix = Self::default();
+        for (i, c) in sdc.clocks.iter().enumerate() {
+            for t in &c.targets {
+                if let SdcTarget::Port(s) | SdcTarget::Bare(s) = t {
+                    index_name(&mut ix.clocks, s, i);
+                }
+            }
+        }
+        for (i, d) in sdc.io_delays.iter().enumerate() {
+            for t in &d.targets {
+                match t {
+                    SdcTarget::Port(s) | SdcTarget::Bare(s) => index_name(&mut ix.io_delays, s, i),
+                    SdcTarget::AllInputs => ix.all_inputs.push(i),
+                    SdcTarget::AllOutputs => ix.all_outputs.push(i),
+                    _ => {}
+                }
+            }
+        }
+        ix.all_inputs.dedup();
+        ix.all_outputs.dedup();
+        for (i, e) in sdc.exceptions.iter().enumerate() {
+            for name in e
+                .from
+                .iter()
+                .chain(&e.through)
+                .chain(&e.to)
+                .filter_map(SdcTarget::name)
+            {
+                index_name(&mut ix.exceptions, name, i);
+            }
+        }
+        ix
+    }
+
+    /// [`SdcConstraints::clocks_for_port`] of the constraints this was built from.
+    pub fn clocks_for_port<'s>(&self, sdc: &'s SdcConstraints, port: &str) -> Vec<&'s ClockDef> {
+        pick(&sdc.clocks, named(&self.clocks, port))
+    }
+
+    /// [`SdcConstraints::io_delays_for_port`] of the constraints this was built from.
+    pub fn io_delays_for_port<'s>(
+        &self,
+        sdc: &'s SdcConstraints,
+        port: &str,
+        dir: PortDir,
+    ) -> Vec<&'s IoDelay> {
+        let ins = matches!(dir, PortDir::Input | PortDir::InOut).then_some(&self.all_inputs);
+        let outs = matches!(dir, PortDir::Output | PortDir::InOut).then_some(&self.all_outputs);
+        let mut at: Vec<usize> = (named(&self.io_delays, port).iter())
+            .chain(ins.into_iter().flatten())
+            .chain(outs.into_iter().flatten())
+            .copied()
+            .collect();
+        at.sort_unstable();
+        at.dedup();
+        pick(&sdc.io_delays, &at)
+    }
+
+    /// [`SdcConstraints::exceptions_for`] of the constraints this was built from.
+    pub fn exceptions_for<'s>(
+        &self,
+        sdc: &'s SdcConstraints,
+        name: &str,
+    ) -> Vec<&'s TimingException> {
+        pick(&sdc.exceptions, named(&self.exceptions, name))
+    }
+}
+
+/// Files item `i` under every name target `target` matches (see `target_name_matches`).
+fn index_name(names: &mut Names, target: &str, i: usize) {
+    let base = target.split_once('[').map(|(b, _)| b);
+    let inst = target.rsplit_once('/').map(|(p, _)| p);
+    for key in [Some(target), base, inst].into_iter().flatten() {
+        let at = names.entry(key.into()).or_default();
+        if at.last() != Some(&i) {
+            at.push(i);
+        }
+    }
+}
+
+fn named<'a>(names: &'a Names, name: &str) -> &'a [usize] {
+    names.get(name).map_or(&[], Vec::as_slice)
+}
+
+fn pick<'s, T>(items: &'s [T], at: &[usize]) -> Vec<&'s T> {
+    at.iter().filter_map(|&i| items.get(i)).collect()
 }
 
 /// Parses static SDC constraints (6 supported commands).
@@ -356,12 +465,18 @@ fn targets(word: &str) -> Vec<SdcTarget> {
         c if c.starts_with("get_clock") => SdcTarget::Clock,
         _ => return vec![SdcTarget::Bare(word.into())],
     };
-    names
-        .iter()
-        .filter(|n| !n.starts_with('-'))
-        .flat_map(|n| words(n))
-        .map(|n| make(n.into()))
-        .collect()
+    let (mut out, mut names) = (Vec::new(), names.iter());
+    while let Some(&n) = names.next() {
+        match n {
+            // `-filter {expr}`: one grouped argument, then names again.
+            "-filter" => {
+                names.next();
+            }
+            _ if n.starts_with('-') => {}
+            _ => out.extend(words(n).into_iter().map(|w| make(w.into()))),
+        }
+    }
+    out
 }
 
 /// `clk` or `[get_clocks clk]` -> `clk`.

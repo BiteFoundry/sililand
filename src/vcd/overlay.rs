@@ -69,6 +69,17 @@ pub fn apply_vcd_with_link(
     visible: bool,
 ) -> usize {
     strip_vcd_overlay(scene);
+    apply_vcd_with_link_clean(scene, link, vcd, time, visible)
+}
+
+/// [`apply_vcd_with_link`] on a `scene` already without a waveform layer.
+pub(crate) fn apply_vcd_with_link_clean(
+    scene: &mut Scene,
+    link: &VcdDesignLink,
+    vcd: &VcdData,
+    time: u64,
+    visible: bool,
+) -> usize {
     if link.matched.is_empty() {
         return 0;
     }

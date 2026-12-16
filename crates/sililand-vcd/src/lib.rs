@@ -507,6 +507,17 @@ impl VcdDesignLink {
         link::match_module(vcd, design, root_top, path)
     }
 
+    /// [`Self::match_module`] reusing the `root_scope` of an earlier link to `root_top`.
+    pub fn match_module_with_root(
+        vcd: &VcdData,
+        design: &Design,
+        root_top: ModuleId,
+        path: &HierarchyPath,
+        root_scope: Vec<SmolStr>,
+    ) -> Self {
+        link::match_module_with_root(vcd, design, root_top, path, root_scope)
+    }
+
     pub fn matched_for(&self, r: DesignRef) -> Option<&MatchedSignal> {
         self.by_ref.get(&r).map(|&i| &self.matched[i])
     }
@@ -521,7 +532,8 @@ impl VcdDesignLink {
 
     pub fn rebuild_index(&mut self) {
         self.by_ref.clear();
-        self.by_ref.reserve(self.matched.len() * 2);
+        let nets = self.matched.iter().filter(|m| m.net_ref.is_some()).count();
+        self.by_ref.reserve(self.matched.len() + nets);
         for (i, m) in self.matched.iter().enumerate() {
             self.by_ref.insert(m.design_ref, i);
             if let Some(net) = m.net_ref {

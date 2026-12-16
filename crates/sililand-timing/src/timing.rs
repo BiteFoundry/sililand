@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
-use super::cts::CtsReport;
+use super::cts::{CtsBuilder, CtsReport};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathType {
@@ -140,7 +140,7 @@ pub fn parse_timing(src: &str, name: &str) -> Result<TimingReport> {
 /// `CtsReport::path_skews[i]` belongs to `TimingReport::paths[i]`.
 pub fn parse_timing_with_cts(src: &str, name: &str) -> Result<(TimingReport, CtsReport)> {
     let mut paths = Vec::new();
-    let mut cts = CtsReport::default();
+    let mut cts = CtsBuilder::default();
     let mut keep = |draft: Option<Draft>, paths: &mut Vec<TimingPath>| {
         if let Some((p, capture)) = draft.and_then(|d| d.finish(paths.len())) {
             cts.record(&p, &capture);
@@ -181,7 +181,7 @@ pub fn parse_timing_with_cts(src: &str, name: &str) -> Result<(TimingReport, Cts
         source: name.into(),
         paths,
     };
-    Ok((report, cts))
+    Ok((report, cts.finish()))
 }
 
 /// Labels of the incremental-delay and cumulative-time columns
@@ -382,6 +382,7 @@ impl<'a> Draft<'a> {
             })
             .unwrap_or(0);
         let data_points = self.rows.split_off(at);
+        self.rows.shrink_to_fit();
         let check_kind = self.check.unwrap_or_else(|| match self.path_type {
             PathType::Max => SmolStr::new_static("setup"),
             PathType::Min => SmolStr::new_static("hold"),
