@@ -1,7 +1,7 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::ir::{Design, DesignRef, InstanceId, ModuleId};
+use crate::name::{cuts, strip_bus_bit, unescape_def};
 use crate::phys::{PhysRef, PhysicalLayout};
 
 #[derive(Debug, Clone, Default)]
@@ -215,48 +215,5 @@ impl<'d> Scope<'d> {
             }
             name = strip_bus_bit(name, (open, close))?;
         }
-    }
-}
-
-/// Drops one trailing numeric bus index (`name[0]` -> `name`) using `(open, close)`.
-pub(crate) fn strip_bus_bit(name: &str, (open, close): (char, char)) -> Option<&str> {
-    let (base, bit) = name.strip_suffix(close)?.rsplit_once(open)?;
-    if bit.is_empty() || !bit.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(base)
-}
-
-/// Byte offsets of the dividers in `name` that no backslash escapes.
-pub(crate) fn cuts(name: &str, divider: char) -> impl Iterator<Item = usize> + '_ {
-    let mut escaped = false;
-    name.char_indices().filter_map(move |(i, c)| {
-        let cut = c == divider && !escaped;
-        escaped = c == '\\' && !escaped;
-        cut.then_some(i)
-    })
-}
-
-/// DEF name with each `\c` escape read once as `c`, so `\\` stays one `\`
-/// (`u_dec\/x` is `u_dec/x`, `y\[0\]` is `y[0]`).
-pub(crate) fn unescape_def(s: &str) -> Cow<'_, str> {
-    if !s.contains('\\') {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        out.extend(if c == '\\' { chars.next() } else { Some(c) });
-    }
-    Cow::Owned(out)
-}
-
-/// Name with DEF/Verilog escapes removed (`\\u_alu`, `alu_result\\[0\\]`).
-pub(crate) fn plain(name: &str) -> Cow<'_, str> {
-    let trimmed = name.trim();
-    if trimmed.contains('\\') {
-        Cow::Owned(trimmed.replace('\\', ""))
-    } else {
-        Cow::Borrowed(trimmed)
     }
 }

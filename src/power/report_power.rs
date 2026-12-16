@@ -12,7 +12,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
-use super::{ActivityMap, ActivitySource, PowerSummary, hier_name};
+use super::{ActivityMap, ActivitySource, PowerSummary};
+use crate::name::hier_name;
 
 const UNITS: [(&str, f64); 5] = [
     ("pW", 1e-12),

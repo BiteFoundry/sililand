@@ -7,13 +7,14 @@ use std::collections::HashMap;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{BitRange, Design, DesignRef, ModuleId};
-use crate::phys::cross_probe::strip_bus_bit;
-use crate::phys::spef::rc_heat_color;
+use crate::name::{hier_name, strip_bus_bit};
 use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout};
-use crate::scene::{Anchor, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
+use crate::scene::{
+    Anchor, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem, rc_heat_color,
+};
 use crate::vcd::VcdDesignLink;
 
-use super::{ActivityMap, ActivitySource, hier_name};
+use super::{ActivityMap, ActivitySource};
 
 /// Schematic overlay z-order (`Layer::activity_power`).
 const SCHEMATIC_Z: i32 = 860;

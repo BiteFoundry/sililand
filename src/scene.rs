@@ -3,7 +3,7 @@ use std::sync::Arc;
 use smol_str::SmolStr;
 
 use crate::ir::{DesignRef, GateKind, ModuleId};
-use crate::phys::DieMap;
+use crate::scene_die_map::DieMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
@@ -114,6 +114,20 @@ impl Rgba {
 
     pub fn to_hex(self) -> String {
         format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+/// Maps a percentile RC rank (`0.0..=100.0`) to a 4-tier heatmap colour
+/// (cool blue -> teal -> amber -> hot red).
+pub fn rc_heat_color(rank_pct: f32) -> Rgba {
+    if rank_pct >= 85.0 {
+        Rgba::rgb(255, 72, 66)
+    } else if rank_pct >= 60.0 {
+        Rgba::rgb(255, 178, 56)
+    } else if rank_pct >= 30.0 {
+        Rgba::rgb(72, 212, 168)
+    } else {
+        Rgba::rgb(82, 156, 255)
     }
 }
 
@@ -600,7 +614,8 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub(crate) fn empty() -> Self {
+    #[doc(hidden)]
+    pub fn empty() -> Self {
         Self {
             module_id: ModuleId(0),
             title: SmolStr::new_static(""),

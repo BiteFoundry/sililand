@@ -11,8 +11,9 @@ use anyhow::{Context, Result, anyhow};
 use smol_str::SmolStr;
 
 use crate::io::open_buf_tracked;
-use crate::ir::{CellLibrary, CellMeta, CellPinMeta, GateKind, PortDir, SeqKind};
-use crate::sim::{ClearPresetAction, SeqMeta};
+use crate::ir::{
+    CellLibrary, CellMeta, CellPinMeta, ClearPresetAction, GateKind, PortDir, SeqKind, SeqMeta,
+};
 
 /// Sequential (`ff`/`latch`) metadata by cell name, kept beside a [`CellLibrary`].
 pub type SeqCells = HashMap<SmolStr, SeqMeta>;
@@ -658,8 +659,9 @@ fn truth_table(src: &str, vars: &[&str]) -> Option<u64> {
 
 /// A parsed Liberty boolean expression, shared by the `GateKind` classifier
 /// and the 4-state simulator so both read the same precedence.
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LibExpr {
+pub enum LibExpr {
     Const(bool),
     Var(SmolStr),
     Not(Box<LibExpr>),
@@ -669,7 +671,8 @@ pub(crate) enum LibExpr {
 }
 
 /// Parses a Liberty boolean `function`; `None` on unsupported syntax.
-pub(crate) fn parse_lib_expr(src: &str) -> Option<LibExpr> {
+#[doc(hidden)]
+pub fn parse_lib_expr(src: &str) -> Option<LibExpr> {
     let mut e = Expr {
         s: src.as_bytes(),
         i: 0,

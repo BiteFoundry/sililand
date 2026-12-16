@@ -16,9 +16,8 @@ use crate::io::{effective_extension, is_gz, read_to_string_maybe_gz, strip_gz};
 use crate::ir::{
     AssignEdge, BitRange, CellLibrary, Design, Diagnostic, GateKind, Instance, InstanceId, Module,
     ModuleId, ModuleKind, Net, NetId, NetKind, Parameter, Port, PortConn, PortDir, PortId,
-    SourceSpan,
+    SimMetadata, SourceSpan,
 };
-use crate::sim::SimMetadata;
 
 mod fast;
 
@@ -272,7 +271,7 @@ fn note_sv_parser_run() {
 }
 
 /// `paths` with each directory replaced by the `.v`/`.sv`/`.vg` files under it, sorted.
-pub(crate) fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+pub fn collect_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(collect_sources(paths, false)?.0)
 }
 

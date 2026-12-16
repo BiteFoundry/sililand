@@ -32,7 +32,8 @@ const FILL_ALPHA: u8 = 96;
 /// Most shapes and boxes the minimap overview keeps (about 1 MiB of items).
 const OVERVIEW_ITEM_BUDGET: usize = 16_384;
 /// Most unselectable shapes a viewer query keeps (about 4 MiB of items).
-pub(crate) const VIEWPORT_ITEM_BUDGET: usize = 65_536;
+#[doc(hidden)]
+pub const VIEWPORT_ITEM_BUDGET: usize = 65_536;
 
 impl PhysicalLayout {
     /// Shapes under `view_world` at `zoom` screen cells per μm, with
@@ -67,7 +68,8 @@ impl PhysicalLayout {
     /// placing component): up to that many it emits exactly what the
     /// unbudgeted query does. Selectable shapes, labels and collapsed
     /// instances always stay.
-    pub(crate) fn query_viewport_budgeted_into(
+    #[doc(hidden)]
+    pub fn query_viewport_budgeted_into(
         &self,
         view_world: Aabb,
         zoom: f64,
@@ -753,8 +755,6 @@ fn axis_aligned(x: Affine2d) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lab::{LessonPayload, load_lesson};
-    use crate::phys::spef::apply_layout_rc_overlay;
     use crate::scene::Anchor;
 
     const MET1: LayerId = LayerId::PHYS_BASE;
@@ -989,58 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn budgeted_query_never_drops_selectable_refs_or_rc_targets() {
-        let loaded = load_lesson(4).unwrap();
-        let LessonPayload::Layout { phys, rtl } = loaded.payload else {
-            panic!("lesson 4 is a layout");
-        };
-        let (mut chip, xprobe) = (*phys, rtl.map(|(_, x)| x));
-        let spef = loaded.options.spef.unwrap();
-        // 300 x 240 unselectable squares over the whole die, more than the budget.
-        let die = chip.cells[chip.top_cell].local_bbox;
-        let (dx, dy) = (die.width() / 300.0, die.height() / 240.0);
-        let side = dx.min(dy) / 2.0;
-        let layer = chip.layers.iter().find(|l| l.visible).unwrap().id;
-        let top = &mut chip.cells[chip.top_cell];
-        for i in 0..300 * 240 {
-            let x = die.min_x + f64::from(i % 300) * dx;
-            let y = die.min_y + f64::from(i / 300) * dy;
-            top.shapes
-                .push(rect(layer, Aabb::new(x, y, x + side, y + side)));
-        }
-        top.build_index();
-        let zoom = 1.0 / side;
-        let xprobe = xprobe.as_ref();
-        let (all, kept) = (
-            full(&chip, zoom, xprobe),
-            budgeted(&chip, zoom, xprobe, VIEWPORT_ITEM_BUDGET),
-        );
-        fn selectable(i: &SceneItem) -> bool {
-            i.design_ref.is_some()
-        }
-        assert!(kept_by(&kept, dropped).len() <= VIEWPORT_ITEM_BUDGET);
-        assert!(kept_by(&all, dropped).len() > VIEWPORT_ITEM_BUDGET);
-        let targets = kept_by(&all, selectable);
-        assert!(targets.len() > 100, "{} selectable", targets.len());
-        assert_eq!(kept_by(&kept, selectable), targets);
-        assert_eq!(kept_by(&kept, label), kept_by(&all, label));
-        assert!(ordered_subset(&kept, &all));
-        // Clicks, and so `n` / `N` over the same hits, pick the same item.
-        let step = targets.len() / 64 + 1;
-        for t in targets.iter().step_by(step) {
-            let at = t.bounds().center();
-            assert_eq!(kept.hit_test(at, 0.5), all.hit_test(at, 0.5));
-        }
-        // The RC heatmap colours the same wires.
-        let rc = |mut s: Scene| -> Vec<SceneItem> {
-            apply_layout_rc_overlay(&mut s, &chip, xprobe, &spef);
-            s.items.retain(|i| i.layer == LayerId::PARASITIC_RC);
-            s.items
-        };
-        let heat = rc(all);
-        assert!(!heat.is_empty());
-        assert_eq!(rc(kept), heat);
-
+    fn budgeted_query_never_drops_component_shapes() {
         // Shapes a component places are its own: none are dropped.
         let mut cells = vec![PhysCellDef::new(
             "macro",

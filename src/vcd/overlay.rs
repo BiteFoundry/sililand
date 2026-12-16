@@ -175,3 +175,17 @@ fn badge_spot(priority: u8, bounds: Aabb, (x0, x1): (f64, f64), y: f64, len: f64
         (priority, Point::new(mid, y), Anchor::Center)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_layer_predicates() {
+        assert_eq!(LayerId::WAVEFORM, LayerId(20));
+        assert!(LayerId::WAVEFORM.is_overlay());
+        assert!(!LayerId::WAVEFORM.is_pnr());
+        assert!(!LayerId::WAVEFORM.is_physical());
+        assert!(!LayerId::WAVEFORM.is_layout());
+    }
+}

@@ -8,20 +8,19 @@
 //! not track overflow: the layout carries no track capacities, GDS/OAS metal
 //! has no net names, and DEF pins and via covers count as metal too.
 //!
-//! Like [`DieMap`](crate::phys::DieMap), cells are summed once bottom-up;
+//! Like [`build_die_map`](crate::phys::build_die_map), cells are summed once bottom-up;
 //! instances (or whole arrays) no larger than a GCell spread that summary
 //! over the GCells they cover instead of being expanded.
 
 use std::collections::HashSet;
 
-use crate::phys::cross_probe::unescape_def;
+use crate::name::unescape_def;
 use crate::phys::hier::{array_range, invert};
-use crate::phys::spef::rc_heat_color;
 use crate::phys::{
     Affine2d, CellRef, PhysGeom, PhysRef, PhysShape, PhysicalLayout, StackRole, chip_aabb_to_world,
     chip_to_world, classify_stack, world_aabb_to_chip,
 };
-use crate::scene::{Aabb, Layer, LayerId, Point, Primitive, Scene, SceneItem};
+use crate::scene::{Aabb, Layer, LayerId, Point, Primitive, Scene, SceneItem, rc_heat_color};
 
 /// GCells along the longer die axis (`128 * 128 * 8 B = 128 KiB` of cells).
 pub const CONGESTION_MAX_DIM: u16 = 128;

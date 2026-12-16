@@ -12,7 +12,7 @@ use smol_str::SmolStr;
 use crate::ir::{
     Design, DesignRef, HierarchyPath, Instance, InstanceId, ModuleId, NetId, PortConn,
 };
-use crate::phys::cross_probe::{cuts, plain, strip_bus_bit};
+use crate::name::{cuts, plain, strip_bus_bit};
 use crate::phys::{
     CrossProbeMap, PhysGeom, PhysNetMeta, PhysRef, PhysicalLayout, chip_aabb_to_world,
     chip_to_world,

@@ -22,9 +22,8 @@ use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
     AssignEdge, BitRange, Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind,
-    Net, NetId, NetKind, Port, PortConn, PortDir, PortId, SourceSpan,
+    Net, NetId, NetKind, Port, PortConn, PortDir, PortId, SimMetadata, SourceSpan,
 };
-use crate::sim::SimMetadata;
 use crate::verilog::ParseOptions;
 
 #[derive(Deserialize)]

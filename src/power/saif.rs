@@ -6,7 +6,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use smol_str::{SmolStr, format_smolstr};
 
-use super::{ActivityMap, ActivitySource, hier_name};
+use super::{ActivityMap, ActivitySource};
+use crate::name::hier_name;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok<'a> {

@@ -2356,7 +2356,6 @@ dependencies = [
  "serde_json",
  "smol_str",
  "sv-parser",
- "thiserror 2.0.21",
  "tiny-skia",
  "toml 1.2.3+spec-1.1.0",
 ]

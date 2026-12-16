@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ir::{Design, DesignRef, GateKind, Instance, InstanceId, ModuleId, ModuleKind};
-use crate::phys::cross_probe::{cuts, plain, strip_bus_bit};
+use crate::name::{cuts, plain, strip_bus_bit};
 use crate::scene::{Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
 
 /// Gold of the 1 -> N compare frames, as `box_tui::HIGHLIGHT_RGBA`.

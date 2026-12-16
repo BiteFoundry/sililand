@@ -83,7 +83,7 @@ pub fn read_to_string_maybe_gz(path: &Path) -> io::Result<String> {
         return Ok(text);
     }
     let mut file = open_tracked(path)?;
-    if let TrackedFile::Plain(f) = &file
+    if let TrackedInner::Plain(f) = &file.0
         && let Ok(m) = f.file.metadata()
         && m.is_file()
     {
@@ -157,7 +157,8 @@ thread_local! {
 }
 
 /// Puts the counter it replaced back when dropped.
-pub(crate) struct ReadCounterGuard {
+#[doc(hidden)]
+pub struct ReadCounterGuard {
     prev: Option<Arc<AtomicU64>>,
 }
 
@@ -169,13 +170,15 @@ impl Drop for ReadCounterGuard {
 
 /// Until the guard drops, files this thread opens through this module add
 /// the bytes they read from disk (compressed ones as stored) to `counter`.
-pub(crate) fn install_read_counter(counter: Arc<AtomicU64>) -> ReadCounterGuard {
+#[doc(hidden)]
+pub fn install_read_counter(counter: Arc<AtomicU64>) -> ReadCounterGuard {
     let prev = READ_BYTES.with(|cell| cell.replace(Some(counter)));
     ReadCounterGuard { prev }
 }
 
 /// This thread's counter, if one is installed.
-pub(crate) fn read_counter() -> Option<Arc<AtomicU64>> {
+#[doc(hidden)]
+pub fn read_counter() -> Option<Arc<AtomicU64>> {
     READ_BYTES.with(|cell| cell.borrow().clone())
 }
 
@@ -197,35 +200,40 @@ impl Read for CountingFile {
 }
 
 /// [`MaybeGzFile`] counting its bytes on disk, under the decompressor.
-pub(crate) enum TrackedFile {
+#[doc(hidden)]
+pub struct TrackedFile(TrackedInner);
+
+enum TrackedInner {
     Plain(CountingFile),
     Gz(Box<MultiGzDecoder<CountingFile>>),
 }
 
 impl Read for TrackedFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(file) => file.read(buf),
-            Self::Gz(gz) => gz.read(buf),
+        match &mut self.0 {
+            TrackedInner::Plain(file) => file.read(buf),
+            TrackedInner::Gz(gz) => gz.read(buf),
         }
     }
 }
 
 /// [`open_maybe_gz`], counted by this thread's [`install_read_counter`].
-pub(crate) fn open_tracked(path: &Path) -> io::Result<TrackedFile> {
+#[doc(hidden)]
+pub fn open_tracked(path: &Path) -> io::Result<TrackedFile> {
     let file = CountingFile {
         file: File::open(path)?,
         counter: read_counter(),
     };
-    Ok(if is_gz(path) {
-        TrackedFile::Gz(Box::new(MultiGzDecoder::new(file)))
+    Ok(TrackedFile(if is_gz(path) {
+        TrackedInner::Gz(Box::new(MultiGzDecoder::new(file)))
     } else {
-        TrackedFile::Plain(file)
-    })
+        TrackedInner::Plain(file)
+    }))
 }
 
 /// [`open_tracked`] behind a 64 KiB buffer.
-pub(crate) fn open_buf_tracked(path: &Path) -> io::Result<BufReader<TrackedFile>> {
+#[doc(hidden)]
+pub fn open_buf_tracked(path: &Path) -> io::Result<BufReader<TrackedFile>> {
     Ok(BufReader::with_capacity(64 << 10, open_tracked(path)?))
 }
 

@@ -3,6 +3,7 @@
 //! delays, and dual-domain schematic / physical layout overlays.
 
 pub mod cts;
+mod cts_overlay;
 pub mod overlay;
 pub mod sdc;
 pub mod sdf;

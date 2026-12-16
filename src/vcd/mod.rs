@@ -541,17 +541,11 @@ mod tests {
     use std::mem::size_of;
 
     use super::*;
-    use crate::scene::LayerId;
 
     #[test]
-    fn logic_val_size_and_layer_predicates() {
+    fn logic_val_size() {
         assert_eq!(size_of::<LogicVal>(), 24);
         assert_eq!(size_of::<(u64, LogicVal)>(), 32);
-        assert_eq!(LayerId::WAVEFORM, LayerId(20));
-        assert!(LayerId::WAVEFORM.is_overlay());
-        assert!(!LayerId::WAVEFORM.is_pnr());
-        assert!(!LayerId::WAVEFORM.is_physical());
-        assert!(!LayerId::WAVEFORM.is_layout());
     }
 
     #[test]

@@ -10,9 +10,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use sililand::phys::{
     Affine2d, ArrayGrid, CellRef, DIE_MAP_MAX_DIM, DieMap, DieTile, PdkPreset, PdkStack,
-    PhysCellDef, PhysGeom, PhysShape, PhysicalLayout, chip_aabb_to_world, die_blend, load_def,
-    load_def_unindexed, load_gds, load_gds_unindexed, load_lef, load_oasis_unindexed_with_stack,
-    load_oasis_with_stack,
+    PhysCellDef, PhysGeom, PhysShape, PhysicalLayout, build_die_map, chip_aabb_to_world, die_blend,
+    load_def, load_def_unindexed, load_gds, load_gds_unindexed, load_lef,
+    load_oasis_unindexed_with_stack, load_oasis_with_stack,
 };
 use sililand::render::{FrameContext, HalfBlockSurface, RenderSurface};
 use sililand::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point, Rgba};
@@ -212,7 +212,7 @@ fn indexed_gds_def_and_oasis_loads_build_bounded_maps() {
     ];
     for layout in &indexed {
         let map = assert_bounded(layout);
-        assert_eq!(DieMap::build(layout).as_ref(), Some(map));
+        assert_eq!(build_die_map(layout).as_ref(), Some(map));
         assert!(layout.export_scene(None).unwrap().die_map.is_none());
     }
     // The DEF die outline and rows are guides: bare silicon shows between cells.
@@ -232,16 +232,16 @@ fn indexed_gds_def_and_oasis_loads_build_bounded_maps() {
 #[test]
 fn empty_degenerate_label_guide_and_cyclic_layouts() {
     let mut empty = layout(vec![PhysCellDef::new("top", vec![], vec![])]);
-    assert!(DieMap::build(&empty).is_none());
+    assert!(build_die_map(&empty).is_none());
     empty.cells.clear();
-    assert!(DieMap::build(&empty).is_none());
+    assert!(build_die_map(&empty).is_none());
     let label = PhysShape {
         layer: MET1,
         ref_id: None,
         geom: PhysGeom::label(Point::new(5.0, 5.0), "A", Anchor::Left),
     };
     for shapes in [vec![label.clone()], vec![rect(MET1, 0.0, 0.0, 10.0, 0.0)]] {
-        assert!(DieMap::build(&layout(vec![PhysCellDef::new("top", shapes, vec![])])).is_none());
+        assert!(build_die_map(&layout(vec![PhysCellDef::new("top", shapes, vec![])])).is_none());
     }
 
     // Label-only and guide-only cells (any case) beside a metal square deposit nothing.
@@ -265,7 +265,7 @@ fn empty_degenerate_label_guide_and_cyclic_layouts() {
         rect(BOUNDARY, 0.0, 0.0, 100.0, 100.0),
     ];
     cells.push(PhysCellDef::new("top", top, refs));
-    let map = DieMap::build(&layout(cells)).unwrap();
+    let map = build_die_map(&layout(cells)).unwrap();
     assert!(tile_at(&map, 5.0, 5.0).density > 0);
     let lit = map.tiles.iter().filter(|t| t.density > 0).count();
     // The 10 x 10 square covers 26 x 26 of the 256 x 256 tiles; nothing else.
@@ -281,7 +281,7 @@ fn empty_degenerate_label_guide_and_cyclic_layouts() {
     let to_a = sref(&cyclic, 0, (2.0, 0.0), 0.0, false);
     cyclic[0].refs.push(to_b);
     cyclic[1].refs.push(to_a);
-    assert!(DieMap::build(&layout(cyclic)).is_none());
+    assert!(build_die_map(&layout(cyclic)).is_none());
 }
 
 fn square(side: f64) -> PhysicalLayout {
@@ -338,7 +338,7 @@ fn aref_20x20_keeps_its_channels_like_the_flat_file() {
         let path = temp_gds(&format!("channels_{name}"), write);
         let chip = load_gds_unindexed(&path, None, PdkPreset::Sky130).unwrap();
         std::fs::remove_file(&path).unwrap();
-        DieMap::build(&chip).unwrap()
+        build_die_map(&chip).unwrap()
     });
     assert_eq!((array.width, array.height), (256, 256));
     let worst = array
@@ -430,7 +430,7 @@ fn reflection_keeps_and_quarter_turns_flip_anisotropy() {
             refs,
         ));
         let chip = layout(cells);
-        let map = DieMap::build(&chip).unwrap();
+        let map = build_die_map(&chip).unwrap();
         for (i, &(_, angle, reflect, sign)) in placements.iter().enumerate() {
             let at = chip.cells[chip.top_cell].refs[i].parent_bbox.expand(1.0);
             let aniso = mean_aniso(&lit_in(&map, at));
@@ -451,7 +451,7 @@ fn horizontal_and_vertical_runs_lean_apart_and_higher_metal_stacks_higher() {
         shapes.push(rect(MET1, 100.0 + y, 10.0, 100.2 + y, 50.0));
         shapes.push(rect(MET3, 10.0, 100.0 + y, 50.0, 100.2 + y));
     }
-    let map = DieMap::build(&layout(vec![PhysCellDef::new("top", shapes, vec![])])).unwrap();
+    let map = build_die_map(&layout(vec![PhysCellDef::new("top", shapes, vec![])])).unwrap();
     let region = |x: f64, y: f64| lit_in(&map, Aabb::new(x + 2.0, y + 2.0, x + 38.0, y + 38.0));
     let (h1, v1, h3) = (region(10.0, 10.0), region(100.0, 10.0), region(10.0, 100.0));
     assert!(mean_aniso(&h1) > 100.0 && mean_aniso(&h3) > 100.0);
@@ -541,9 +541,9 @@ fn arrays_splat_per_instance_when_sparse_and_per_tile_when_dense() {
     // 1000 x 1000 instances at a 1 um pitch, 3.9 um tiles: spread by lattice fill.
     let chip = dense_array(1000, 1000, Point::new(1.0, 0.0), Point::new(0.0, 1.0));
     let start = Instant::now();
-    let map = DieMap::build(&chip).unwrap();
+    let map = build_die_map(&chip).unwrap();
     let ms = start.elapsed().as_secs_f64() * 1e3;
-    println!("1000x1000 AREF DieMap::build: {ms:.3} ms");
+    println!("1000x1000 AREF build_die_map: {ms:.3} ms");
     assert_eq!((map.width, map.height), (256, 256));
     assert!(size_of_val(map.tiles.as_slice()) <= 262_144);
     // met1 is the lowest optical layer (weight 0.45); each lattice cell is 16% metal.
@@ -562,7 +562,7 @@ fn arrays_splat_per_instance_when_sparse_and_per_tile_when_dense() {
     assert!(ms < 5.0, "1M-instance AREF took {ms:.3} ms");
 
     // A skewed lattice leaves the empty corners of its bounding box dark.
-    let skewed = DieMap::build(&dense_array(
+    let skewed = build_die_map(&dense_array(
         300,
         300,
         Point::new(1.0, 0.0),
@@ -574,7 +574,7 @@ fn arrays_splat_per_instance_when_sparse_and_per_tile_when_dense() {
     assert_eq!(tile_at(&skewed, 580.0, 20.0).density, 0);
 
     // 20 x 20 sub-tile cells 13 tiles apart light only their own tiles.
-    let sparse = DieMap::build(&dense_array(
+    let sparse = build_die_map(&dense_array(
         20,
         20,
         Point::new(12.0, 0.0),
@@ -591,7 +591,7 @@ fn arrays_splat_per_instance_when_sparse_and_per_tile_when_dense() {
 fn bent_polygons_deposit_their_real_area() {
     let die = rect(BOUNDARY, 0.0, 0.0, 2560.0, 2560.0);
     let one = |shape: PhysShape| {
-        let map = DieMap::build(&layout(vec![PhysCellDef::new(
+        let map = build_die_map(&layout(vec![PhysCellDef::new(
             "top",
             vec![die.clone(), shape],
             vec![],
@@ -626,7 +626,7 @@ fn bent_polygons_deposit_their_real_area() {
             (0.0, 2000.0),
         ],
     );
-    let map = DieMap::build(&layout(vec![PhysCellDef::new(
+    let map = build_die_map(&layout(vec![PhysCellDef::new(
         "top",
         vec![die, ribbon],
         vec![],
@@ -687,7 +687,7 @@ fn gds_104k_die_map_builds_and_renders_with_the_die_view() {
         let build_ms = (0..3)
             .map(|_| {
                 let start = Instant::now();
-                std::hint::black_box(DieMap::build(&unindexed).unwrap());
+                std::hint::black_box(build_die_map(&unindexed).unwrap());
                 start.elapsed().as_secs_f64() * 1e3
             })
             .fold(f64::INFINITY, f64::min);
@@ -716,7 +716,7 @@ fn gds_104k_die_map_builds_and_renders_with_the_die_view() {
         }
         let frame_ms = frames.iter().map(|f| f.2).fold(0.0, f64::max);
         println!(
-            "{name}: DieMap::build {build_ms:.2} ms (unindexed), indexed load {load_ms:.1} ms, {}x{} tiles, frames {}",
+            "{name}: build_die_map {build_ms:.2} ms (unindexed), indexed load {load_ms:.1} ms, {}x{} tiles, frames {}",
             die.width,
             die.height,
             frames
@@ -741,7 +741,7 @@ fn gds_104k_die_map_builds_and_renders_with_the_die_view() {
     );
     #[cfg(not(debug_assertions))]
     {
-        assert!(worst.0 < 33.0, "DieMap::build {:.2} ms", worst.0);
+        assert!(worst.0 < 33.0, "build_die_map {:.2} ms", worst.0);
         assert!(worst.1 < 33.0, "die-view frame {:.2} ms", worst.1);
     }
 }

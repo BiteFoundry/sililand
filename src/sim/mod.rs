@@ -14,49 +14,15 @@ use std::fmt;
 
 use smol_str::SmolStr;
 
-use crate::ir::{Design, ModuleId, SeqKind};
+use crate::ir::{Design, ModuleId};
 use crate::vcd::{LogicVal, SignalSeries, VcdData, VcdSignal};
 use circuit::Circuit;
 
+pub use crate::ir::{ClearPresetAction, SeqMeta, SimMetadata};
 use Bit4::{One, X, Z, Zero};
 pub use circuit::MAX_DELTA_CYCLES;
 pub use expr::{BitSrc, conn_bits};
 pub use liberty_eval::Bit4;
-
-/// Liberty `clear_preset_var1`/`clear_preset_var2`: the state (`L`, `H`,
-/// `N`, `T`, `X`) when `clear` and `preset` are active together.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ClearPresetAction {
-    pub var1: Option<SmolStr>,
-    pub var2: Option<SmolStr>,
-}
-
-/// A Liberty `ff (IQ, IQN)` / `latch (IQ, IQN)` group.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeqMeta {
-    pub kind: SeqKind,
-    pub state_var: SmolStr,
-    pub state_inv_var: Option<SmolStr>,
-    pub clocked_on: Option<SmolStr>,
-    pub next_state: Option<SmolStr>,
-    pub enable: Option<SmolStr>,
-    pub data_in: Option<SmolStr>,
-    pub clear: Option<SmolStr>,
-    pub preset: Option<SmolStr>,
-    pub clear_preset: ClearPresetAction,
-}
-
-/// Simulation facts the loaders see but the IR does not keep.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SimMetadata {
-    /// Liberty sequential cells by cell name.
-    pub seq_cells: HashMap<SmolStr, SeqMeta>,
-    /// Modules containing `always`/`initial` code.
-    pub behavioral_modules: HashSet<SmolStr>,
-    /// Yosys parameters by `(module, cell)`; port `offset`/`upto` by
-    /// `(module, port)` as `PORT_OFFSET`/`PORT_UPTO`.
-    pub yosys_cell_params: HashMap<(SmolStr, SmolStr), HashMap<SmolStr, SmolStr>>,
-}
 
 /// Timestamps (`t = 0` included) a sandbox VCD keeps before dropping its
 /// oldest [`TRIM_STEPS`].

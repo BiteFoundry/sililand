@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use smol_str::SmolStr;
 
 use crate::io::{open_buf_tracked, read_to_string_maybe_gz, strip_gz};
-use crate::phys::cross_probe::unescape_def;
+use crate::name::unescape_def;
 use crate::phys::pdk::UsedLayers;
 use crate::phys::{
     Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta,

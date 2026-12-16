@@ -13,13 +13,15 @@ pub mod hier;
 pub mod oasis;
 pub mod pdk;
 pub mod spef;
+mod spef_overlay;
 pub mod techmap;
 
 use std::sync::Arc;
 
+use ratatui::layout::Rect;
 use smol_str::SmolStr;
 
-use crate::scene::{Aabb, Anchor, Layer, LayerId, Point};
+use crate::scene::{Aabb, Anchor, Camera, Layer, LayerId, Point};
 
 pub use congestion::{CONGESTION_MAX_DIM, CongestionMap, GCell, apply_congestion_overlay};
 pub use cross_probe::CrossProbeMap;
@@ -30,7 +32,7 @@ pub use def_lef::{
     LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
     load_lef, parse_def_with_stack, parse_lef_str,
 };
-pub use die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, die_blend};
+pub use die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, build_die_map};
 pub use drc::{DrcGeom, DrcReport, DrcRule, DrcViolation, load_drc, parse_drc};
 pub use flow::{
     FlowConfig, FlowEvent, FlowHandle, FlowLog, FlowRun, FlowSnapshot, FlowStage, FlowTool,
@@ -43,6 +45,22 @@ pub use oasis::{
 };
 pub use pdk::{PdkPreset, PdkStack};
 pub use spef::{NetParasitics, SpefSummary, load_spef, parse_spef};
+
+/// Optical blend factor in `[0.0, 1.0]` for a die covering `bounds` on `area`.
+///
+/// Returns `1.0` when the projected die is at most `1.4x` the canvas extent,
+/// smoothly fades across `1.4..=4.5`, and returns `0.0` once `ratio >= 4.5`
+/// or `area` is empty.
+pub fn die_blend(bounds: Aabb, camera: &Camera, area: Rect) -> f32 {
+    if area.is_empty() {
+        return 0.0;
+    }
+    let cw = f64::from(area.width).max(1.0);
+    let ch = f64::from(area.height).max(1.0);
+    let ratio = (bounds.width() * camera.zoom / cw).max(bounds.height() * camera.zoom / ch);
+    let t = ((ratio - 1.4) / (4.5 - 1.4)).clamp(0.0, 1.0) as f32;
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
 
 /// Reference from a physical shape back to a DEF/GDS component or net.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -539,7 +557,7 @@ pub struct PhysicalLayout {
 impl PhysicalLayout {
     /// Builds and caches `die_map` from this layout's hierarchy and layers.
     pub fn build_die_map(&mut self) {
-        self.die_map = DieMap::build(self).map(Arc::new);
+        self.die_map = die_map::build_die_map(self).map(Arc::new);
     }
 
     /// Component `id`: its index when ids are dense, a search when they are not.
@@ -655,6 +673,9 @@ impl Affine2d {
             })
     }
 }
+
+#[cfg(test)]
+mod budgeted_lesson_tests;
 
 #[cfg(test)]
 mod tests {
