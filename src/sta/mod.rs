@@ -30,5 +30,5 @@ pub use sdc::{
 pub use sdf::{DelayTriplet, SdfCell, SdfData, SdfInterconnect, SdfIoPath, load_sdf, parse_sdf};
 pub use timing::{
     EdgeDir, PathType, SlackStatus, TimingPath, TimingPoint, TimingReport, load_timing,
-    parse_timing, parse_timing_with_cts,
+    load_timing_with_cts, parse_timing, parse_timing_with_cts,
 };

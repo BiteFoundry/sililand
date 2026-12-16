@@ -1,12 +1,14 @@
 //! Static SDC (Synopsys Design Constraints) 6-command parser.
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use foldhash::fast::RandomState;
 use smol_str::SmolStr;
 
+use sililand_core::io::open_buf_tracked;
 use sililand_core::ir::PortDir;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -288,20 +290,114 @@ fn pick<'s, T>(items: &'s [T], at: &[usize]) -> Vec<&'s T> {
 /// `ignored_commands`. `-min`/`-max` given alone narrow an I/O delay, neither
 /// means both; a multicycle path without `-hold` is a setup multiplier.
 pub fn parse_sdc(src: &str, name: &str) -> Result<SdcConstraints> {
-    let src = src.replace("\\\r\n", " ").replace("\\\n", " ");
+    read_sdc(src.as_bytes(), name)
+}
+
+/// [`parse_sdc`] a line at a time: only the text of a supported command is
+/// kept, from its first character to its end.
+fn read_sdc(mut r: impl BufRead, name: &str) -> Result<SdcConstraints> {
     let mut sdc = SdcConstraints {
         source: name.into(),
         ..SdcConstraints::default()
     };
-    for cmd in split_top(&src, |c| c == ';' || c == '\n', true) {
-        if command(&mut sdc, &words(cmd)).is_none() {
-            sdc.ignored_commands += 1;
+    let (mut cmds, mut line) = (Commands::default(), String::new());
+    loop {
+        line.clear();
+        if (r.read_line(&mut line)).with_context(|| format!("cannot read SDC file {name}"))? == 0 {
+            break;
+        }
+        // A `\` before the line end is folded into a blank before any escape is read.
+        let folded = (line.strip_suffix("\\\r\n")).or_else(|| line.strip_suffix("\\\n"));
+        for c in folded.unwrap_or(&line).chars() {
+            cmds.push(c, &mut sdc);
+        }
+        if folded.is_some() {
+            cmds.push(' ', &mut sdc);
         }
     }
+    cmds.end(&mut sdc);
     if sdc.is_empty() && sdc.ignored_commands > 0 {
         bail!("{name}: no supported SDC constraints found");
     }
     Ok(sdc)
+}
+
+/// The commands `command` reads; any other is only counted.
+const SUPPORTED: [&str; 6] = [
+    "create_clock",
+    "create_generated_clock",
+    "set_input_delay",
+    "set_output_delay",
+    "set_false_path",
+    "set_multicycle_path",
+];
+
+/// Commands split from the text a character at a time at `;` and newlines
+/// outside quotes, braces and brackets; a `#` at a command start comments
+/// out the rest of its line.
+#[derive(Default)]
+struct Commands {
+    /// The command so far from its first non-blank character; once its first
+    /// word names no supported command, nothing more.
+    text: String,
+    /// A non-blank character was seen in this command.
+    seen: bool,
+    /// The first word has ended.
+    named: bool,
+    /// The first word names no supported command.
+    skip: bool,
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    comment: bool,
+}
+
+impl Commands {
+    fn push(&mut self, c: char, sdc: &mut SdcConstraints) {
+        if self.comment {
+            self.comment = c != '\n';
+            return;
+        }
+        let top = !self.escaped && !self.quoted && self.depth == 0;
+        match c {
+            _ if self.escaped => self.escaped = false,
+            '\\' => self.escaped = true,
+            '"' if self.depth == 0 => self.quoted = !self.quoted,
+            _ if self.quoted => {}
+            '{' | '[' => self.depth += 1,
+            '}' | ']' => self.depth = self.depth.saturating_sub(1),
+            '#' if self.depth == 0 && !self.seen => {
+                self.comment = true;
+                return;
+            }
+            ';' | '\n' if self.depth == 0 => return self.end(sdc),
+            _ => {}
+        }
+        if !self.seen {
+            if c.is_whitespace() {
+                return;
+            }
+            self.seen = true;
+        } else if !self.named && top && c.is_whitespace() {
+            self.named = true;
+            self.skip = !SUPPORTED.contains(&unwrap_word(self.text.trim_end()));
+            if self.skip {
+                self.text.clear();
+            }
+        }
+        if !self.skip {
+            self.text.push(c);
+        }
+    }
+
+    /// Ends the current command, counting it when it is not read.
+    fn end(&mut self, sdc: &mut SdcConstraints) {
+        if self.seen && (self.skip || command(sdc, &words(&self.text)).is_none()) {
+            sdc.ignored_commands += 1;
+        }
+        self.text.clear();
+        (self.seen, self.named, self.skip) = (false, false, false);
+    }
 }
 
 /// Options whose value is the next word; any other `-word` is a flag.
@@ -489,49 +585,39 @@ fn clock_name(word: &str) -> SmolStr {
 
 /// Top-level words of a command, each with one `{...}` or `"..."` layer removed.
 fn words(s: &str) -> Vec<&str> {
-    split_top(s, char::is_whitespace, false)
-        .into_iter()
-        .map(|w| {
-            w.strip_prefix('{')
-                .and_then(|w| w.strip_suffix('}'))
-                .or_else(|| w.strip_prefix('"').and_then(|w| w.strip_suffix('"')))
-                .unwrap_or(w)
-        })
-        .collect()
+    split_top(s).into_iter().map(unwrap_word).collect()
 }
 
-/// Splits `s` at top-level `sep` characters, tracking `"..."`, `{...}`,
-/// `[...]` and `\` escapes. With `comments`, a `#` at command start runs to
-/// the end of its line.
-fn split_top(s: &str, sep: fn(char) -> bool, comments: bool) -> Vec<&str> {
+/// `w` without one `{...}` or `"..."` layer.
+fn unwrap_word(w: &str) -> &str {
+    w.strip_prefix('{')
+        .and_then(|w| w.strip_suffix('}'))
+        .or_else(|| w.strip_prefix('"').and_then(|w| w.strip_suffix('"')))
+        .unwrap_or(w)
+}
+
+/// Splits `s` at top-level blanks, tracking `"..."`, `{...}`, `[...]` and `\`
+/// escapes.
+fn split_top(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut start, mut depth) = (0, 0usize);
-    let (mut quoted, mut escaped, mut comment) = (false, false, false);
+    let (mut quoted, mut escaped) = (false, false);
     for (i, c) in s.char_indices() {
         match c {
-            _ if comment => {
-                if c == '\n' {
-                    comment = false;
-                    start = i + 1;
-                }
-            }
             _ if escaped => escaped = false,
             '\\' => escaped = true,
             '"' if depth == 0 => quoted = !quoted,
             _ if quoted => {}
             '{' | '[' => depth += 1,
             '}' | ']' => depth = depth.saturating_sub(1),
-            '#' if comments && depth == 0 && s[start..i].trim().is_empty() => comment = true,
-            _ if depth == 0 && sep(c) => {
+            _ if depth == 0 && c.is_whitespace() => {
                 out.push(&s[start..i]);
                 start = i + c.len_utf8();
             }
             _ => {}
         }
     }
-    if !comment {
-        out.push(&s[start..]);
-    }
+    out.push(&s[start..]);
     out.into_iter()
         .map(str::trim)
         .filter(|w| !w.is_empty())
@@ -540,7 +626,121 @@ fn split_top(s: &str, sep: fn(char) -> bool, comments: bool) -> Vec<&str> {
 
 /// Reads and parses an SDC file from disk.
 pub fn load_sdc(path: &Path) -> Result<SdcConstraints> {
-    let src = sililand_core::io::read_to_string_maybe_gz(path)
-        .with_context(|| format!("cannot read SDC file {}", path.display()))?;
-    parse_sdc(&src, &path.display().to_string())
+    let name = path.display().to_string();
+    let file = open_buf_tracked(path).with_context(|| format!("cannot read SDC file {name}"))?;
+    read_sdc(file, &name)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufReader;
+
+    use super::*;
+
+    /// `parse_sdc` before streaming: continuations folded over the whole
+    /// text, then commands split at top-level `;` and newlines.
+    fn reference(src: &str) -> Result<SdcConstraints, String> {
+        let s = src.replace("\\\r\n", " ").replace("\\\n", " ");
+        let mut sdc = SdcConstraints {
+            source: "t".into(),
+            ..SdcConstraints::default()
+        };
+        let mut cmds = Vec::new();
+        let (mut start, mut depth) = (0, 0usize);
+        let (mut quoted, mut escaped, mut comment) = (false, false, false);
+        for (i, c) in s.char_indices() {
+            match c {
+                _ if comment => {
+                    if c == '\n' {
+                        comment = false;
+                        start = i + 1;
+                    }
+                }
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' if depth == 0 => quoted = !quoted,
+                _ if quoted => {}
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth = depth.saturating_sub(1),
+                '#' if depth == 0 && s[start..i].trim().is_empty() => comment = true,
+                ';' | '\n' if depth == 0 => {
+                    cmds.push(&s[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if !comment {
+            cmds.push(&s[start..]);
+        }
+        for cmd in cmds.into_iter().map(str::trim).filter(|c| !c.is_empty()) {
+            if command(&mut sdc, &words(cmd)).is_none() {
+                sdc.ignored_commands += 1;
+            }
+        }
+        if sdc.is_empty() && sdc.ignored_commands > 0 {
+            return Err("t: no supported SDC constraints found".into());
+        }
+        Ok(sdc)
+    }
+
+    #[test]
+    fn the_streamed_commands_match_the_whole_text_split() {
+        let pieces = [
+            "create_clock",
+            "set_false_path",
+            "{create_clock}",
+            "if",
+            "set",
+            " ",
+            "\t",
+            "\n",
+            "\r\n",
+            ";",
+            "#",
+            "{",
+            "}",
+            "[",
+            "]",
+            "\"",
+            "\\",
+            "\\\n",
+            "\\\r\n",
+            " -period 2",
+            " -name c",
+            " [get_ports a]",
+            " -to b",
+            " $x",
+            "é",
+        ];
+        let mut x = 11u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as usize % n
+        };
+        for case in 0..4000 {
+            let len = next(20);
+            let src: String = (0..len).map(|_| pieces[next(pieces.len())]).collect();
+            let chunk = 1 + case % 5;
+            let got = read_sdc(BufReader::with_capacity(chunk, src.as_bytes()), "t");
+            assert_eq!(got.map_err(|e| e.to_string()), reference(&src), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_command_keeps_only_its_first_word() {
+        let (mut cmds, mut sdc) = (Commands::default(), SdcConstraints::default());
+        let body = "proc mk {} {\n  create_clock -name ghost -period 1 [get_ports x];\n  set y [list a b]\n}";
+        for c in body.chars() {
+            cmds.push(c, &mut sdc);
+            assert!(cmds.text.len() <= "proc".len(), "{:?}", cmds.text);
+        }
+        for c in "\ncreate_clock -name real -period 2 [get_ports y]\n".chars() {
+            cmds.push(c, &mut sdc);
+        }
+        cmds.end(&mut sdc);
+        assert_eq!(sdc.ignored_commands, 1);
+        assert_eq!(sdc.clocks.len(), 1);
+        assert_eq!(sdc.clocks[0].name, "real");
+    }
 }

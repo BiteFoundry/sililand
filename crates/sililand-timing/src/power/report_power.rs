@@ -7,12 +7,14 @@
 //! power, else watts (PrimeTime PX prints bare watts).
 
 use std::collections::HashMap;
+use std::io::BufRead;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
 
 use super::{ActivityMap, ActivitySource, PowerSummary};
+use sililand_core::io::open_buf_tracked;
 use sililand_core::name::hier_name;
 
 const UNITS: [(&str, f64); 5] = [
@@ -55,29 +57,50 @@ impl Kind {
 
 /// Reads the `report_power` output at `path`.
 pub fn load_report_power(path: &Path) -> Result<ActivityMap> {
-    let src = sililand_core::io::read_to_string_maybe_gz(path)
-        .with_context(|| format!("{}: cannot read power report", path.display()))?;
-    parse_report_power(&src, &path.display().to_string())
+    let name = path.display().to_string();
+    let file =
+        open_buf_tracked(path).with_context(|| format!("{name}: cannot read power report"))?;
+    read_report_power(file, &name)
 }
 
 /// Parses `report_power` text; `name` labels errors. Power Group tables,
 /// `Totals` rows and the design's own hierarchy row are never stored, and no
 /// row is added to another: a hierarchy row keeps its own reported total.
 pub fn parse_report_power(src: &str, name: &str) -> Result<ActivityMap> {
-    let lines: Vec<&str> = src.lines().collect();
+    read_report_power(src.as_bytes(), name)
+}
+
+/// [`parse_report_power`] a line at a time, keeping only the two lines
+/// before the current one: a rule under them opens a table when they are its
+/// header, and the line that ends a table is read once more as any other.
+fn read_report_power(mut r: impl BufRead, name: &str) -> Result<ActivityMap> {
     let mut units: Units = [None; 2];
     // internal, switching, leakage, total, total dynamic
     let mut sum = [None; 5];
     let mut cells = HashMap::new();
     let mut found = 0;
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if is_rule(line) {
-            if let Some(cols) = header(&lines[..i]) {
-                i = table(&lines, i + 1, &cols, units, &mut cells, &mut found);
+    let mut table: Option<Table> = None;
+    // The two lines above the current one, the nearer last.
+    let (mut above, mut buf) = ([String::new(), String::new()], String::new());
+    loop {
+        buf.clear();
+        let n =
+            (r.read_line(&mut buf)).with_context(|| format!("{name}: cannot read power report"))?;
+        if n == 0 {
+            break;
+        }
+        let line = line_text(&buf);
+        if let Some(t) = &mut table {
+            if !line.trim().is_empty() && !is_rule(line) {
+                t.row(line, units, &mut cells, &mut found);
+                above.rotate_left(1);
+                std::mem::swap(&mut above[1], &mut buf);
                 continue;
             }
+            table = None;
+        }
+        if is_rule(line) {
+            table = header(&above).map(Table::new);
         } else if let Some((label, rest)) = line.split_once('=') {
             let label = label
                 .split_whitespace()
@@ -110,7 +133,8 @@ pub fn parse_report_power(src: &str, name: &str) -> Result<ActivityMap> {
                 found += 1;
             }
         }
-        i += 1;
+        above.rotate_left(1);
+        std::mem::swap(&mut above[1], &mut buf);
     }
     if found == 0 {
         bail!("{name}: no power values found (not a report_power output?)");
@@ -133,6 +157,13 @@ pub fn parse_report_power(src: &str, name: &str) -> Result<ActivityMap> {
     })
 }
 
+/// A line read by `read_line` as `str::lines` gives it: without its `\n`
+/// or `\r\n`.
+fn line_text(buf: &str) -> &str {
+    buf.strip_suffix('\n')
+        .map_or(buf, |l| l.strip_suffix('\r').unwrap_or(l))
+}
+
 fn is_rule(line: &str) -> bool {
     let t = line.trim();
     t.len() >= 8 && t.bytes().all(|b| b == b'-')
@@ -148,11 +179,10 @@ struct Col {
 /// Columns of the table whose header (one or two lines) ends at `above`'s
 /// end; `None` when that is no power table or a Power Group one. The first
 /// column holds hierarchy (indented, relative) names when it is `Hierarchy`.
-fn header(above: &[&str]) -> Option<(Vec<Col>, bool)> {
+fn header(above: &[String; 2]) -> Option<(Vec<Col>, bool)> {
     let lines: Vec<&str> = (above.iter().rev())
-        .take(2)
+        .map(|l| line_text(l))
         .take_while(|l| !l.trim().is_empty() && !is_rule(l))
-        .copied()
         .collect();
     if lines.is_empty() || lines.iter().any(|l| l.contains('=')) {
         return None;
@@ -207,82 +237,113 @@ fn header(above: &[&str]) -> Option<(Vec<Col>, bool)> {
         .then_some((cols, hierarchy))
 }
 
-/// Reads table rows from `lines[start..]` up to a blank line or rule into
-/// `cells`, keyed by `/`-joined hierarchical name; returns where it stopped.
-fn table(
-    lines: &[&str],
-    start: usize,
-    (cols, hierarchy): &(Vec<Col>, bool),
-    units: Units,
-    cells: &mut HashMap<SmolStr, f64>,
-    found: &mut usize,
-) -> usize {
-    // Open hierarchy rows (indent, name), the design itself first.
-    let mut stack: Vec<(usize, &str)> = Vec::new();
-    let mut wrapped: Option<(usize, &str)> = None;
-    let mut i = start;
-    while let Some(line) = lines.get(i).filter(|l| !l.trim().is_empty() && !is_rule(l)) {
-        i += 1;
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        let first = toks
-            .iter()
-            .position(|t| *t == "N/A" || quantity(t).is_some());
+/// A table being read, a row at a time, into `cells` keyed by `/`-joined
+/// hierarchical name.
+struct Table {
+    cols: Vec<Col>,
+    hierarchy: bool,
+    /// Open hierarchy rows as (indent, length of `path` before its name), the
+    /// design itself first.
+    stack: Vec<(usize, usize)>,
+    /// The names of `stack` past the design, joined with `/`.
+    path: String,
+    /// A long name alone on its line, with its indent, waiting for its values.
+    wrapped: Option<(usize, String)>,
+}
+
+impl Table {
+    fn new((cols, hierarchy): (Vec<Col>, bool)) -> Self {
+        Self {
+            cols,
+            hierarchy,
+            stack: Vec::new(),
+            path: String::new(),
+            wrapped: None,
+        }
+    }
+
+    /// One row: neither blank nor a rule.
+    fn row(
+        &mut self,
+        line: &str,
+        units: Units,
+        cells: &mut HashMap<SmolStr, f64>,
+        found: &mut usize,
+    ) {
+        let first = (line.split_whitespace()).position(|t| t == "N/A" || quantity(t).is_some());
+        let lead = line.split_whitespace().next().unwrap_or_default();
         let indent = line.len() - line.trim_start().len();
+        let wrapped;
         let (indent, name, rest) = match first {
             // A long name sits alone on its line, its values on the next.
             None => {
-                wrapped = Some((indent, toks[0]));
-                continue;
+                self.wrapped = Some((indent, lead.to_owned()));
+                return;
             }
-            Some(0) => match wrapped.take() {
-                Some((indent, name)) => (indent, name, &toks[..]),
-                None => continue,
+            Some(0) => match self.wrapped.take() {
+                Some(w) => {
+                    wrapped = w;
+                    (wrapped.0, wrapped.1.as_str(), 0)
+                }
+                None => return,
             },
             // Anything between the name and the values is its reference cell.
-            Some(k) => (indent, toks[0], &toks[k..]),
+            Some(k) => (indent, lead, k),
         };
         if name.eq_ignore_ascii_case("totals") || name.eq_ignore_ascii_case("total") {
-            continue;
+            return;
         }
-        let mut toks = rest.iter().copied().peekable();
-        let mut vals = Vec::new();
-        for c in cols {
-            if toks.next_if_eq(&"N/A").is_some() {
-                vals.push((c.kind, None));
-                continue;
-            }
-            let Some((v, k)) = value(&mut toks) else {
-                break;
+        let mut toks = line.split_whitespace().skip(rest).peekable();
+        // The first Total column, N/A or not, and the sum of the parts given.
+        let (mut own, mut parts) = (None, None);
+        for c in &self.cols {
+            let v = if toks.next_if_eq(&"N/A").is_some() {
+                None
+            } else {
+                let Some((v, k)) = value(&mut toks) else {
+                    break;
+                };
+                Some(v * k.or(c.unit).or(c.kind.header(units)).unwrap_or(1.0))
             };
-            let k = k.or(c.unit).or(c.kind.header(units)).unwrap_or(1.0);
-            vals.push((c.kind, Some(v * k)));
+            match c.kind {
+                Kind::Total => own = own.or(Some(v)),
+                Kind::Internal | Kind::Switching | Kind::Leakage => {
+                    if let Some(v) = v {
+                        parts = Some(parts.map_or(v, |p: f64| p + v));
+                    }
+                }
+                Kind::Other => {}
+            }
         }
-        let own = |want: Kind| vals.iter().find(|v| v.0 == want).and_then(|v| v.1);
-        let parts = (vals.iter())
-            .filter(|v| matches!(v.0, Kind::Internal | Kind::Switching | Kind::Leakage))
-            .filter_map(|v| v.1)
-            .reduce(|a, b| a + b);
-        let Some(total) = own(Kind::Total).or(parts) else {
-            continue;
+        let Some(total) = own.flatten().or(parts) else {
+            return;
         };
         *found += 1;
-        let key = if *hierarchy {
-            while stack.last().is_some_and(|s| s.0 >= indent) {
-                stack.pop();
+        let key = if self.hierarchy {
+            while let Some(&(at, len)) = self.stack.last()
+                && at >= indent
+            {
+                self.stack.pop();
+                self.path.truncate(len);
             }
-            stack.push((indent, name));
-            if stack.len() == 1 {
+            let len = self.path.len();
+            match self.stack.len() {
                 // The design's own row: the total of everything below it.
-                continue;
+                0 => {
+                    self.stack.push((indent, len));
+                    return;
+                }
+                1 => {}
+                _ => self.path.push('/'),
             }
-            let path: Vec<&str> = stack[1..].iter().map(|s| s.1).collect();
-            hier_name(&path.join("/"), '/')
+            self.path.push_str(name);
+            self.stack.push((indent, len));
+            hier_name(&self.path, '/')
         } else {
             hier_name(name, '/')
         };
         cells.insert(key.into(), total);
     }
-    i
 }
 
 /// A number with its own unit suffix's scale, if any (`2.5uW` -> `(2.5, 1e-6)`).
@@ -313,4 +374,159 @@ fn value<'a>(
         toks.next();
     }
     Some((v, unit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table cells as the whole-text reader found them before streaming:
+    /// the header from the two lines above each rule, a table read to its
+    /// blank or rule line, which is then read again.
+    fn reference(src: &str) -> HashMap<SmolStr, f64> {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut units: Units = [None; 2];
+        let mut cells = HashMap::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let above = [2, 1].map(|k| i.checked_sub(k).map_or("", |k| lines[k]).to_owned());
+            if is_rule(lines[i]) {
+                if let Some(cols) = header(&above) {
+                    i = table(&lines, i + 1, &cols, units, &mut cells);
+                    continue;
+                }
+            } else if let Some((label, rest)) = lines[i].split_once('=') {
+                let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                let label = label.to_ascii_lowercase();
+                if label.ends_with("power units") {
+                    let unit = value(&mut rest.split_whitespace().peekable());
+                    let unit = unit.and_then(|(v, k)| Some(v * k?));
+                    let on = [!label.contains("leakage"), !label.contains("dynamic")];
+                    for (slot, on) in units.iter_mut().zip(on) {
+                        if on && unit.is_some() {
+                            *slot = unit;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        cells
+    }
+
+    fn table(
+        lines: &[&str],
+        start: usize,
+        (cols, hierarchy): &(Vec<Col>, bool),
+        units: Units,
+        cells: &mut HashMap<SmolStr, f64>,
+    ) -> usize {
+        let mut stack: Vec<(usize, &str)> = Vec::new();
+        let mut wrapped: Option<(usize, &str)> = None;
+        let mut i = start;
+        while let Some(line) = lines.get(i).filter(|l| !l.trim().is_empty() && !is_rule(l)) {
+            i += 1;
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            let first = (toks.iter()).position(|t| *t == "N/A" || quantity(t).is_some());
+            let indent = line.len() - line.trim_start().len();
+            let (indent, name, rest) = match first {
+                None => {
+                    wrapped = Some((indent, toks[0]));
+                    continue;
+                }
+                Some(0) => match wrapped.take() {
+                    Some((indent, name)) => (indent, name, &toks[..]),
+                    None => continue,
+                },
+                Some(k) => (indent, toks[0], &toks[k..]),
+            };
+            if name.eq_ignore_ascii_case("totals") || name.eq_ignore_ascii_case("total") {
+                continue;
+            }
+            let mut toks = rest.iter().copied().peekable();
+            let mut vals = Vec::new();
+            for c in cols {
+                if toks.next_if_eq(&"N/A").is_some() {
+                    vals.push((c.kind, None));
+                    continue;
+                }
+                let Some((v, k)) = value(&mut toks) else {
+                    break;
+                };
+                let k = k.or(c.unit).or(c.kind.header(units)).unwrap_or(1.0);
+                vals.push((c.kind, Some(v * k)));
+            }
+            let own = |want: Kind| vals.iter().find(|v| v.0 == want).and_then(|v| v.1);
+            let parts = (vals.iter())
+                .filter(|v| matches!(v.0, Kind::Internal | Kind::Switching | Kind::Leakage))
+                .filter_map(|v| v.1)
+                .reduce(|a, b| a + b);
+            let Some(total) = own(Kind::Total).or(parts) else {
+                continue;
+            };
+            let key = if *hierarchy {
+                while stack.last().is_some_and(|s| s.0 >= indent) {
+                    stack.pop();
+                }
+                stack.push((indent, name));
+                if stack.len() == 1 {
+                    continue;
+                }
+                let path: Vec<&str> = stack[1..].iter().map(|s| s.1).collect();
+                hier_name(&path.join("/"), '/')
+            } else {
+                hier_name(name, '/')
+            };
+            cells.insert(key.into(), total);
+        }
+        i
+    }
+
+    #[test]
+    fn streamed_tables_match_the_whole_text_reader() {
+        let pieces = [
+            "                Internal  Switching  Total",
+            "Cell            Power     Power      Power",
+            "                Leakage   Total",
+            "                Int       Switch     Leak      Total",
+            "Hierarchy       Power     Power      Power     Power (uW)",
+            "Power Group     Internal  Total",
+            "--------------------------------",
+            "  ---------",
+            "",
+            "   ",
+            "top             3.0       1.0        4.0      8.0",
+            "u1              1.0       2.0        3.0",
+            "  u2            0.5       N/A        1.5      2.0",
+            "    u3          N/A       N/A        N/A",
+            "  u4 (REF)      2.5uW     1.0 mW     7",
+            "u_a_rather_long_wrapped_name (AND2_X1)",
+            "                0.25      0.75       1.00 mW",
+            "Totals          1         2          3",
+            "Total Power = 1.0",
+            "  Dynamic Power Units = 1mW",
+            "Leakage Power Units = 1nW",
+            "Power Units = 1uW",
+        ];
+        let mut x = 5u32;
+        let mut next = |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 8) as usize % n
+        };
+        let mut tables = 0;
+        for case in 0..4000 {
+            let len = next(16);
+            let lines: Vec<&str> = (0..len).map(|_| pieces[next(pieces.len())]).collect();
+            let eol = ["\n", "\r\n"][case % 2];
+            let mut src = lines.join(eol);
+            if case % 3 == 0 {
+                src.push_str(eol);
+            }
+            let want = reference(&src);
+            tables += usize::from(!want.is_empty());
+            let got = parse_report_power(&src, "t").map(|m| m.cell_power_w);
+            assert_eq!(got.unwrap_or_default(), want, "{src:?}");
+        }
+        assert!(tables > 100, "{tables}");
+    }
 }
