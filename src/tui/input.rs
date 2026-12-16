@@ -1,6 +1,7 @@
 //! Keys and mouse events: what each does to the panes, panels and modals.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -354,9 +355,7 @@ impl App {
     }
 
     fn open_search(&mut self) {
-        let mut search = Search::new(self.layout.overview_gen);
-        self.fill_search(&mut search);
-        self.modal = Some(Modal::Search(search));
+        self.start_search(Search::new(self.layout.overview_gen), Duration::ZERO);
         self.mark_mission(MissionGoal::OpenSearch);
     }
 

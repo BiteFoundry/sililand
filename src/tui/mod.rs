@@ -663,6 +663,7 @@ fn run_app_on(
     handoff: Option<loading::ScreenGuard>,
 ) -> Result<()> {
     app.set_smooth_camera(true);
+    app.search_sliced = true;
     let setup = (|| -> Result<_> {
         if handoff.is_none() {
             enter_raw_mode()?;
@@ -804,6 +805,7 @@ fn event_loop<W: Write>(
             vcd_wait,
             reload_wait,
             sidecar_wait(app),
+            app.search_wait(Instant::now()),
         ]
         .into_iter()
         .flatten()
@@ -849,6 +851,8 @@ fn event_loop<W: Write>(
         }
         // After the reload, so each file binds to the design now shown.
         redraw |= app.take_sidecars(fresh);
+        // A slice of an open Search, once typing paused.
+        redraw |= app.tick_search(Instant::now());
         // A replay or resume shows its first frame for a whole interval; due
         // ticks otherwise run during a stream of input too, such as a drag.
         let restarted_pnr = restarted(before_pnr, playback(app));

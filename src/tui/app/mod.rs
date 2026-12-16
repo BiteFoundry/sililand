@@ -26,6 +26,7 @@ use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
 use super::sandbox::SandboxState;
+use super::search::SearchCursor;
 use super::sidecar::Sidecars;
 use super::sta_state::StaState;
 use super::waveform::VcdState;
@@ -330,6 +331,13 @@ pub struct App {
     /// Set by a lesson switch on a graphics surface: the next draw starts
     /// from a cleared terminal.
     needs_terminal_clear: bool,
+    /// Where the open Search's walk of the list stands, and the generation
+    /// of the last one started.
+    pub(super) search_cursor: Option<SearchCursor>,
+    pub(super) search_gen: u64,
+    /// Whether Search waits for a pause in typing and walks in slices
+    /// between frames, as the terminal viewer does; headless, it walks at once.
+    pub(super) search_sliced: bool,
 }
 
 impl App {
@@ -544,6 +552,9 @@ impl App {
             lab_missions_done: 0,
             lab_surface_arg: SurfaceArg::Auto,
             needs_terminal_clear: false,
+            search_cursor: None,
+            search_gen: 0,
+            search_sliced: false,
         }
     }
 
@@ -648,8 +659,8 @@ impl App {
     }
 
     /// Replaces the whole viewer with `loaded`, keeping only the frame
-    /// area, camera gliding and export folder. A lesson that cannot open
-    /// leaves the one shown as it is.
+    /// area, camera gliding, sliced Search and export folder. A lesson
+    /// that cannot open leaves the one shown as it is.
     pub(super) fn apply_loaded_lesson(&mut self, loaded: LoadedLesson) {
         let mut next = match Self::from_lab_lesson(loaded, self.caps.clone(), self.lab_surface_arg)
         {
@@ -670,6 +681,7 @@ impl App {
         self.right.surface.clear_graphics();
         next.area = self.area;
         next.smooth_camera = self.smooth_camera;
+        next.search_sliced = self.search_sliced;
         next.export_dir = self.export_dir.clone();
         next.needs_terminal_clear = needs_clear;
         *self = next;
@@ -897,6 +909,7 @@ impl App {
         self.selected = None;
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.modal = None;
+            self.search_cursor = None;
         }
         self.path = HierarchyPath(found.clone().unwrap_or_default());
         // The layout's items carry RTL ids of the old design: match the new

@@ -1,6 +1,8 @@
 //! The Help, Search, command palette and lab lesson picker modals drawn
 //! over the panes.
 
+use std::time::Instant;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
@@ -98,7 +100,11 @@ impl App {
         frame.render_widget(block, area);
         let [input, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-        frame.render_widget(Paragraph::new(format!("/{}", search.query)), input);
+        let mut prompt = vec![Span::raw(format!("/{}", search.query))];
+        if self.search_wait(Instant::now()).is_some() {
+            prompt.push(Span::styled("  searching…", Style::new().fg(MUTED)));
+        }
+        frame.render_widget(Paragraph::new(Line::from(prompt)), input);
         // Only the rows on screen, scrolled so the cursor's row is the last.
         let height = usize::from(list.height);
         let offset = (search.cursor + 1).saturating_sub(height);
