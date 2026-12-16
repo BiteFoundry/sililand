@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::BuildHasher;
+#[cfg(feature = "sv-parser")]
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use hashbrown::HashTable;
 use smol_str::{SmolStr, SmolStrBuilder, format_smolstr};
 #[cfg(feature = "sv-parser")]
 use sv_parser::{
@@ -69,7 +73,8 @@ fn parse_files(opts: &ParseOptions, lib: Option<Arc<CellLibrary>>, fast: bool) -
 }
 
 /// [`parse_verilog_with_lib`], trying the [`fast`] path on each file first
-/// when `fast` and no macro is defined. The fast path never accepts
+/// when `fast`. The fast path takes no macro, so the files it leaves to
+/// sv-parser get the macros of every file before them. It never accepts
 /// `always`/`initial`, so only sv-parser runs add to `behavioral`.
 fn parse_files_meta(
     opts: &ParseOptions,
@@ -112,8 +117,6 @@ fn parse_files_meta(
         });
     }
     for path in files {
-        #[cfg(feature = "sv-parser")]
-        let fast = fast && defines.is_empty();
         if fast {
             let start = design.modules.len();
             match fast::try_parse_file(&path, &mut design.modules) {
@@ -133,13 +136,12 @@ fn parse_files_meta(
             note_sv_parser_run();
             // A compressed file's text is indexed under its own path first, so
             // spans never reopen it from disk.
-            let parsed = if is_gz(&path) {
-                let src = read_to_string_maybe_gz(&path)
-                    .with_context(|| format!("cannot read {}", path.display()))?;
-                sources.insert_str(&path, &src);
-                parse_sv_str(&src, &path, &defines, &opts.include_dirs, false, false)
-            } else {
-                parse_sv(&path, &defines, &opts.include_dirs, false, false)
+            let parsed = match sv_parser_text(&path, SV_PARSER_LIMIT)? {
+                Some(src) => {
+                    sources.insert_str(&path, &src);
+                    parse_sv_str(&src, &path, &defines, &opts.include_dirs, false, false)
+                }
+                None => parse_sv(&path, &defines, &opts.include_dirs, false, false),
             };
             match parsed {
                 Ok((tree, file_defines)) => {
@@ -170,6 +172,7 @@ fn parse_files_meta(
         }
         bail!(msg);
     }
+    check_ids(&design.modules)?;
     #[cfg(feature = "sv-parser")]
     link_instances(&mut design, &wildcards, lib.as_deref());
     #[cfg(not(feature = "sv-parser"))]
@@ -222,7 +225,7 @@ fn parse_str(src: &str, name: &str, lib: Option<Arc<CellLibrary>>, fast: bool) -
 }
 
 /// [`parse_verilog_strs`], trying the [`fast`] path on each source first
-/// when `fast` and no macro is defined yet.
+/// when `fast`, as [`parse_files_meta`] does.
 fn parse_strs_meta(
     files: &[(&str, &str)],
     lib: Option<Arc<CellLibrary>>,
@@ -240,8 +243,6 @@ fn parse_strs_meta(
     let mut used_sv_parser = false;
     for &(name, src) in files {
         let path = Path::new(name);
-        #[cfg(feature = "sv-parser")]
-        let fast = fast && defines.is_empty();
         if fast {
             let start = design.modules.len();
             match fast::try_parse_str(src, path, &mut design.modules) {
@@ -285,6 +286,7 @@ fn parse_strs_meta(
             names.join(", ")
         );
     }
+    check_ids(&design.modules)?;
     #[cfg(feature = "sv-parser")]
     link_instances(&mut design, &wildcards, lib.as_deref());
     #[cfg(not(feature = "sv-parser"))]
@@ -317,6 +319,87 @@ thread_local!(static SV_PARSER_RUNS: std::cell::Cell<usize> = const { std::cell:
 fn note_sv_parser_run() {
     #[cfg(test)]
     SV_PARSER_RUNS.with(|runs| runs.set(runs.get() + 1));
+}
+
+/// Bytes of text sv-parser reads at most from one file: it holds all of it
+/// and a syntax tree many times its size.
+#[cfg(feature = "sv-parser")]
+const SV_PARSER_LIMIT: u64 = 100 << 20;
+
+/// The text of compressed `path`, decompressed once for sv-parser to index
+/// and parse, or `None` for a plain file it reads itself. A file of more
+/// than `limit` bytes of text, on disk or decompressed, is an error.
+#[cfg(feature = "sv-parser")]
+fn sv_parser_text(path: &Path, limit: u64) -> Result<Option<String>> {
+    let too_large = || {
+        anyhow::anyhow!(
+            "{}: more than {limit} bytes of text for sv-parser; split the file or write it as a structural netlist",
+            path.display()
+        )
+    };
+    if !is_gz(path) {
+        // A file that cannot be read is sv-parser's diagnostic.
+        if fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+            return Err(too_large());
+        }
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    sililand_core::io::open_tracked(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("cannot read {}: not UTF-8", path.display()))?;
+    Ok(Some(text))
+}
+
+/// Errs when an ID would not fit in its `u32`: a module with more nets,
+/// ports, instances or connections than that, or more modules and instances
+/// in all, each of which may get a leaf with a port per connection. Checked
+/// before anything relies on the IDs the parsers numbered the items with.
+fn check_ids(modules: &[Module]) -> Result<()> {
+    let fits = |n: usize| u32::try_from(n).is_ok();
+    let mut leaves = modules.len();
+    for m in modules {
+        let connections = m.instances.iter().map(|i| i.connections.len()).sum();
+        leaves = leaves.saturating_add(m.instances.len());
+        if ![m.nets.len(), m.ports.len(), m.instances.len(), connections]
+            .into_iter()
+            .all(fits)
+        {
+            bail!(
+                "module `{}` has more than {} nets, ports, instances or connections",
+                m.name,
+                u32::MAX
+            );
+        }
+    }
+    if !fits(leaves) {
+        bail!(
+            "the design has more than {} modules and instances",
+            u32::MAX
+        );
+    }
+    Ok(())
+}
+
+/// Pushes `id` unless `ids` has it already, which `seen` tells once `ids`
+/// holds more than 32.
+pub(crate) fn push_new(ids: &mut Vec<NetId>, seen: &mut foldhash::HashSet<NetId>, id: NetId) {
+    let new = if ids.len() <= 32 {
+        !ids.contains(&id)
+    } else {
+        if seen.is_empty() {
+            seen.extend(ids.iter().copied());
+        }
+        seen.insert(id)
+    };
+    if new {
+        ids.push(id);
+    }
 }
 
 /// `paths` with each directory replaced by the `.v`/`.sv`/`.vg` files under it, sorted.
@@ -657,7 +740,7 @@ fn extract_modules(
             builder.order_ports(list);
         }
         builder.connections(later, sources, wildcards);
-        modules.push(builder.module);
+        modules.push(builder.finish());
     }
 }
 
@@ -701,9 +784,33 @@ fn module_scope<'a>(module: RefNode<'a>) -> impl Iterator<Item = RefNode<'a>> {
 struct ModuleBuilder<T> {
     tree: T,
     module: Module,
-    net_ids: HashMap<SmolStr, NetId>,
+    net_ids: NetIndex,
     /// Parameter, localparam, genvar and enum names, which never become nets.
     consts: HashSet<SmolStr>,
+    /// Each port's position by name, kept once there are more than 32.
+    port_at: foldhash::HashMap<SmolStr, usize>,
+}
+
+/// Net IDs by name. It holds IDs only and hashes the names in
+/// `module.nets`, so each name is stored once.
+#[derive(Default)]
+struct NetIndex {
+    table: HashTable<NetId>,
+    hasher: foldhash::fast::RandomState,
+}
+
+impl NetIndex {
+    fn get(&self, nets: &[Net], name: &str) -> Option<NetId> {
+        let hash = self.hasher.hash_one(name);
+        (self.table.find(hash, |id| nets[id.index()].name == name)).copied()
+    }
+
+    /// Indexes the last of `nets`, whose name no other net has.
+    fn push(&mut self, nets: &[Net]) {
+        let hash = |id: &NetId| self.hasher.hash_one(nets[id.index()].name.as_str());
+        let id = nets[nets.len() - 1].id;
+        self.table.insert_unique(hash(&id), id, hash);
+    }
 }
 
 #[cfg(feature = "sv-parser")]
@@ -1014,23 +1121,50 @@ impl<T> ModuleBuilder<T> {
                 assigns: Vec::new(),
                 source_span,
             },
-            net_ids: HashMap::new(),
+            net_ids: NetIndex::default(),
             consts: HashSet::new(),
+            port_at: foldhash::HashMap::default(),
         }
+    }
+
+    /// The module, without the spare capacity its vectors grew.
+    fn finish(self) -> Module {
+        let mut m = self.module;
+        m.params.shrink_to_fit();
+        m.ports.shrink_to_fit();
+        m.instances.shrink_to_fit();
+        m.nets.shrink_to_fit();
+        m.assigns.shrink_to_fit();
+        m
+    }
+
+    fn net_id(&self, name: &str) -> Option<NetId> {
+        self.net_ids.get(&self.module.nets, name)
     }
 
     fn add_port(&mut self, name: SmolStr, dir: PortDir, range: Option<BitRange>, kind: NetKind) {
         let net = self.add_net(name.clone(), range.clone(), true, kind);
         // `reg [3:0] y; output y;`: the width comes from the net declaration.
         let range = range.or_else(|| self.module.nets[net.index()].range.clone());
-        let id = PortId(self.module.ports.len() as u32);
-        self.module.ports.push(Port {
+        let ports = &mut self.module.ports;
+        let id = PortId(ports.len() as u32);
+        ports.push(Port {
             id,
             name,
             dir,
             range,
             net_id: Some(net),
         });
+        if ports.len() > 32 {
+            let new = if ports.len() == 33 {
+                0
+            } else {
+                ports.len() - 1
+            };
+            for (i, port) in ports.iter().enumerate().skip(new) {
+                self.port_at.entry(port.name.clone()).or_insert(i);
+            }
+        }
     }
 
     fn add_net(
@@ -1040,7 +1174,7 @@ impl<T> ModuleBuilder<T> {
         is_port: bool,
         kind: NetKind,
     ) -> NetId {
-        if let Some(&id) = self.net_ids.get(&name) {
+        if let Some(id) = self.net_id(&name) {
             let net = &mut self.module.nets[id.index()];
             net.is_port |= is_port;
             // `inout p; tri p;`: the net takes the kind of either declaration.
@@ -1050,14 +1184,19 @@ impl<T> ModuleBuilder<T> {
             if net.range.is_none() && range.is_some() {
                 net.range = range.clone();
                 // `output y; reg [3:0] y;`: the port takes the width too.
-                if let Some(port) = self.module.ports.iter_mut().find(|p| p.name == name) {
-                    port.range = range;
+                let ports = &mut self.module.ports;
+                let at = if ports.len() > 32 {
+                    self.port_at.get(&name).copied()
+                } else {
+                    ports.iter().position(|p| p.name == name)
+                };
+                if let Some(at) = at {
+                    ports[at].range = range;
                 }
             }
             return id;
         }
         let id = NetId(self.module.nets.len() as u32);
-        self.net_ids.insert(name.clone(), id);
         self.module.nets.push(Net {
             id,
             name,
@@ -1065,15 +1204,29 @@ impl<T> ModuleBuilder<T> {
             is_port,
             kind,
         });
+        self.net_ids.push(&self.module.nets);
         id
     }
 
     /// Non-ANSI modules: port order comes from the header list, not the declarations.
     fn sort_ports(&mut self, order: &[SmolStr]) {
         let ports = &mut self.module.ports;
-        ports.sort_by_key(|p| order.iter().position(|name| *name == p.name));
+        if ports.len() > 32 {
+            let mut at = foldhash::HashMap::default();
+            for (i, name) in order.iter().enumerate() {
+                at.entry(name.as_str()).or_insert(i);
+            }
+            ports.sort_by_key(|p| at.get(p.name.as_str()).copied());
+        } else {
+            ports.sort_by_key(|p| order.iter().position(|name| *name == p.name));
+        }
+        let indexed = ports.len() > 32;
+        self.port_at.clear();
         for (i, port) in ports.iter_mut().enumerate() {
             port.id = PortId(i as u32);
+            if indexed {
+                self.port_at.entry(port.name.clone()).or_insert(i);
+            }
         }
     }
 
@@ -1084,12 +1237,10 @@ impl<T> ModuleBuilder<T> {
         names: impl IntoIterator<Item = SmolStr>,
         implicit: bool,
     ) -> Vec<NetId> {
-        let mut ids = Vec::new();
+        let (mut ids, mut seen) = (Vec::new(), foldhash::HashSet::default());
         for name in names {
-            if let Some(id) = self.net_named(name, implicit)
-                && !ids.contains(&id)
-            {
-                ids.push(id);
+            if let Some(id) = self.net_named(name, implicit) {
+                push_new(&mut ids, &mut seen, id);
             }
         }
         ids
@@ -1100,8 +1251,8 @@ impl<T> ModuleBuilder<T> {
         if self.consts.contains(&name) {
             return None;
         }
-        match self.net_ids.get(&name) {
-            Some(&id) => Some(id),
+        match self.net_id(&name) {
+            Some(id) => Some(id),
             None if implicit => Some(self.add_net(name, None, false, NetKind::Wire)),
             None => None,
         }
@@ -1202,6 +1353,8 @@ fn link_instances(
         .modules
         .extend(leaves.into_iter().map(|(leaf, _)| leaf));
 
+    // The nets of the parent at hand by name, the first of each.
+    let mut nets: (Option<ModuleId>, foldhash::HashMap<SmolStr, NetId>) = Default::default();
     for &(parent, id) in wildcards {
         let module = design.module(parent);
         let inst = module.instance(id);
@@ -1210,16 +1363,18 @@ fn link_instances(
         if target.kind != ModuleKind::UserModule {
             continue;
         }
-        let named = |port: &SmolStr| {
-            inst.connections
-                .iter()
-                .any(|c| c.port_name.as_ref() == Some(port))
-        };
+        if nets.0 != Some(parent) {
+            let by_name = module.nets.iter().rev().map(|n| (n.name.clone(), n.id));
+            nets = (Some(parent), by_name.collect());
+        }
+        let named: foldhash::HashSet<&str> = (inst.connections.iter())
+            .filter_map(|c| c.port_name.as_deref())
+            .collect();
         let implied: Vec<PortConn> = target
             .ports
             .iter()
-            .filter(|p| !named(&p.name))
-            .filter_map(|p| Some((p.name.clone(), module.find_net(&p.name)?)))
+            .filter(|p| !named.contains(p.name.as_str()))
+            .filter_map(|p| Some((p.name.clone(), *nets.1.get(&p.name)?)))
             .enumerate()
             .map(|(k, (name, net))| PortConn {
                 port_name: Some(name.clone()),
@@ -1292,7 +1447,7 @@ fn select_tops(design: &Design, top: Option<&str>) -> Result<Vec<ModuleId>> {
         };
         return Ok(vec![module.id]);
     }
-    let instantiated: HashSet<ModuleId> = design
+    let instantiated: foldhash::HashSet<ModuleId> = design
         .modules
         .iter()
         .flat_map(|m| &m.instances)
@@ -1313,6 +1468,32 @@ fn select_tops(design: &Design, top: Option<&str>) -> Result<Vec<ModuleId>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sv-parser")]
+    #[test]
+    fn sv_parser_reads_text_up_to_its_limit() {
+        let dir = std::env::temp_dir().join(format!("sililand-sv-limit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let text = "module m; endmodule\n";
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, text.as_bytes()).unwrap();
+        let (gz, plain) = (dir.join("m.v.gz"), dir.join("m.v"));
+        fs::write(&gz, enc.finish().unwrap()).unwrap();
+        fs::write(&plain, text).unwrap();
+        let read = |path: &Path, limit| sv_parser_text(path, limit).map_err(|e| e.to_string());
+        let len = text.len() as u64;
+        let (gz_at, gz_over) = (read(&gz, len), read(&gz, len - 1));
+        let (plain_at, plain_over) = (read(&plain, len), read(&plain, len - 1));
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(gz_at.unwrap().as_deref(), Some(text));
+        assert_eq!(plain_at.unwrap(), None);
+        for err in [gz_over.unwrap_err(), plain_over.unwrap_err()] {
+            assert!(
+                err.contains("more than 19 bytes of text for sv-parser"),
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn eval_takes_signs_and_parentheses_over_the_whole_input() {

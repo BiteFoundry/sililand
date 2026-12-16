@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use smol_str::{SmolStr, format_smolstr};
 
-use crate::verilog::ParseOptions;
+use crate::verilog::{ParseOptions, push_new};
 use sililand_core::ir::{
     AssignEdge, BitRange, Design, GateKind, Instance, InstanceId, Module, ModuleId, ModuleKind,
     Net, NetId, NetKind, Port, PortConn, PortDir, PortId, SimMetadata, SourceSpan,
@@ -192,6 +192,15 @@ pub fn parse_yosys_json_with_sim_meta(
     if json.modules.is_empty() {
         bail!("{} contains no modules", path.display());
     }
+    // Module IDs, leaves' among them, stay below this count, so they fit.
+    let cells: usize = json.modules.values().map(|m| m.cells.len()).sum();
+    if u32::try_from(json.modules.len() + cells).is_err() {
+        bail!(
+            "{} has more than {} modules and cells",
+            path.display(),
+            u32::MAX
+        );
+    }
     let ids: HashMap<&str, ModuleId> = json
         .modules
         .keys()
@@ -206,7 +215,7 @@ pub fn parse_yosys_json_with_sim_meta(
     let mut design = Design::default();
     let mut files = HashMap::new();
     for (i, (name, m)) in json.modules.iter().enumerate() {
-        let module = build_module(ModuleId(i as u32), name, m, &ids, &mut leaves, &mut files);
+        let module = build_module(ModuleId(i as u32), name, m, &ids, &mut leaves, &mut files)?;
         design.modules.push(module);
         record_sim_params(name, m, meta);
     }
@@ -236,7 +245,7 @@ fn build_module(
     ids: &HashMap<&str, ModuleId>,
     leaves: &mut Leaves,
     files: &mut HashMap<String, Arc<Path>>,
-) -> Module {
+) -> Result<Module> {
     let mut module = empty_module(id, name, ModuleKind::UserModule);
     module.source_span = source_span(&m.attributes, files);
     // Yosys numbers a module's bits from 2 up, so its IDs stay below the bit
@@ -248,6 +257,14 @@ fn build_module(
             .chain(m.cells.values().flat_map(|c| c.connections.values()))
     };
     let bit_count: usize = vectors().map(Vec::len).sum();
+    // Port, net and instance IDs and bit indices, after sorting too, stay
+    // below this count, so they fit.
+    if u32::try_from(bit_count + m.ports.len() + m.netnames.len() + m.cells.len()).is_err() {
+        bail!(
+            "module `{name}` has more than {} bits, ports, wires and cells",
+            u32::MAX
+        );
+    }
     let dense_len = (vectors().flatten())
         .filter_map(|b| match *b {
             Bit::Id(id) => usize::try_from(id).ok().filter(|&id| id < bit_count + 2),
@@ -334,7 +351,7 @@ fn build_module(
         });
     }
     module.nets = nets.nets;
-    module
+    Ok(module)
 }
 
 /// The start of the first readable range in a Yosys `src` attribute,
@@ -355,9 +372,14 @@ fn source_span(
         if file.is_empty() {
             return None;
         }
-        let file = (files.entry(file.to_owned()))
-            .or_insert_with(|| Arc::from(Path::new(file)))
-            .clone();
+        let file = match files.get(file) {
+            Some(known) => known.clone(),
+            None => {
+                let new: Arc<Path> = Arc::from(Path::new(file));
+                files.insert(file.to_owned(), new.clone());
+                new
+            }
+        };
         Some(SourceSpan { file, line, col })
     })
 }
@@ -431,11 +453,9 @@ impl Nets {
 
     /// Nets touched by `bits`, in order of first appearance.
     fn ids(&self, bits: &[Bit]) -> Vec<NetId> {
-        let mut ids = Vec::new();
+        let (mut ids, mut seen) = (Vec::new(), foldhash::HashSet::default());
         for net in bits.iter().filter_map(|b| self.owner(b)) {
-            if !ids.contains(&net) {
-                ids.push(net);
-            }
+            push_new(&mut ids, &mut seen, net);
         }
         ids
     }

@@ -1,13 +1,15 @@
 //! Fanin / Fanout combinational logic cone traversal and `LayerId::LOGIC_CONE`
 //! schematic overlay.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::{
     Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, NetId, NetKind, PortDir,
     PortId,
 };
 use crate::scene::{Anchor, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
+
+use super::{BitGroups, BitKey, bit_keys, sorted_unique};
 
 const CONE_FANIN: Rgba = Rgba::rgb(77, 208, 255);
 const CONE_FANOUT: Rgba = Rgba::rgb(255, 170, 51);
@@ -103,210 +105,345 @@ impl ConeResult {
     }
 }
 
-/// Signal pins of one instance, classified once per [`compute_cone`] call.
-#[derive(Default)]
-struct Cell {
-    in_nets: Vec<usize>,
-    out_nets: Vec<usize>,
-    clk_nets: Vec<usize>,
-    seq: bool,
+/// What reaches a bit group through one key.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// A signal pin of an instance.
+    Cell,
+    /// A clock pin of an instance; it only reads.
+    Clock,
+    Assign,
+    Port,
 }
 
-/// Connectivity of one module, indexed by net.
-struct Graph<'a> {
-    module: &'a Module,
-    cells: Vec<Cell>,
-    drivers: Vec<Vec<usize>>,
-    signal_loads: Vec<Vec<usize>>,
-    clk_loads: Vec<Vec<usize>>,
-    assign_lhs: Vec<Vec<usize>>,
-    assign_rhs: Vec<Vec<usize>>,
-    driver_ports: Vec<Vec<PortId>>,
-    load_ports: Vec<Vec<PortId>>,
+// Lists of [`Graph::lists`]: by bit group, then by instance or assign.
+const DRIVERS: usize = 0;
+const LOADS: usize = 1;
+const CLOCKS: usize = 2;
+const WRITERS: usize = 3;
+const READERS: usize = 4;
+const SOURCES: usize = 5;
+const SINKS: usize = 6;
+const CELL_OUT: usize = 7;
+const CELL_IN: usize = 8;
+const ASSIGN_OUT: usize = 9;
+const ASSIGN_IN: usize = 10;
+
+/// Lists by index `i`: `items[start[i]..start[i + 1]]`.
+struct Csr {
+    start: Vec<u32>,
+    items: Vec<u32>,
 }
 
-impl<'a> Graph<'a> {
-    fn new(design: &Design, module: &'a Module) -> Self {
-        let n = module.nets.len();
-        let mut g = Self {
-            module,
-            cells: Vec::with_capacity(module.instances.len()),
-            drivers: vec![Vec::new(); n],
-            signal_loads: vec![Vec::new(); n],
-            clk_loads: vec![Vec::new(); n],
-            assign_lhs: vec![Vec::new(); n],
-            assign_rhs: vec![Vec::new(); n],
-            driver_ports: vec![Vec::new(); n],
-            load_ports: vec![Vec::new(); n],
+impl Csr {
+    /// `len` lists from `(index, item)` pairs, each list in pair order.
+    fn new(len: usize, pairs: &[(u32, u32)]) -> Self {
+        let total = u32::try_from(pairs.len()).expect("fewer than 2^32 cone links");
+        let mut start = vec![0u32; len + 1];
+        for &(i, _) in pairs {
+            start[i as usize + 1] += 1;
+        }
+        for i in 0..len {
+            start[i + 1] += start[i];
+        }
+        debug_assert_eq!(start[len], total);
+        let mut fill = start.clone();
+        let mut items = vec![0; pairs.len()];
+        for &(i, x) in pairs {
+            items[fill[i as usize] as usize] = x;
+            fill[i as usize] += 1;
+        }
+        Self { start, items }
+    }
+
+    fn get(&self, i: usize) -> &[u32] {
+        &self.items[self.start[i] as usize..self.start[i + 1] as usize]
+    }
+}
+
+/// Connectivity of one module by bit group, so a cone follows only the bits
+/// a connection carries. It holds no borrow of the module: build it once
+/// and walk it from any seed with the same module; the walk scratch is kept.
+pub(crate) struct Graph {
+    groups: BitGroups,
+    seq: Vec<bool>,
+    lists: [Csr; 11],
+    /// A walk's mark on each group, instance and assign; distances count
+    /// only where the mark is `epoch`.
+    epoch: u32,
+    group_mark: Vec<u32>,
+    dist: Vec<u32>,
+    cell_mark: Vec<u32>,
+    assign_mark: Vec<u32>,
+}
+
+impl Graph {
+    pub(crate) fn new(design: &Design, module: &Module) -> Self {
+        let id = |i: usize| u32::try_from(i).expect("fewer than 2^32 instances and groups");
+        // (role, owner, drives, reads, key) for every signal connection.
+        let mut ends: Vec<(Role, u32, bool, bool, BitKey)> = Vec::new();
+        let mut push = |role, owner: usize, drives, reads, nets: &[NetId], expr: &str| {
+            let nets: Vec<NetId> = nets
+                .iter()
+                .copied()
+                .filter(|&n| is_signal(module, n))
+                .collect();
+            let nets = sorted_unique(&nets);
+            let keys = bit_keys(module, &nets, expr);
+            let whole = if keys.is_empty() { &nets[..] } else { &[] };
+            let keys = whole.iter().map(|&n| BitKey::Whole(n)).chain(keys);
+            ends.extend(keys.map(|k| (role, id(owner), drives, reads, k)));
         };
+        // Ports by name and the Liberty cell of each child, looked up once.
+        let mut children: Vec<Option<HashMap<&str, usize>>> = vec![None; design.modules.len()];
+        let mut seq = Vec::with_capacity(module.instances.len());
         for (i, inst) in module.instances.iter().enumerate() {
             let child = design.module(inst.module_id);
             let meta = design.cell_meta(inst.module_id);
+            let ports = children[inst.module_id.index()].get_or_insert_with(|| {
+                let mut by_name = HashMap::with_capacity(child.ports.len());
+                for (k, p) in child.ports.iter().enumerate() {
+                    by_name.entry(p.name.as_str()).or_insert(k);
+                }
+                by_name
+            });
             let dff = matches!(child.kind, ModuleKind::PrimitiveGate(GateKind::Dff));
-            let mut cell = Cell {
-                seq: dff || meta.is_some_and(|c| c.seq.is_some()),
-                ..Cell::default()
-            };
+            seq.push(dff || meta.is_some_and(|c| c.seq.is_some()));
             for conn in &inst.connections {
                 let port = match &conn.port_name {
-                    Some(name) => child.find_port(name).map(|id| child.port(id)),
+                    Some(name) => ports.get(name.as_str()).map(|&k| &child.ports[k]),
                     None => child.ports.get(conn.port_index),
                 };
                 let name = conn.port_name.as_deref().or(port.map(|p| p.name.as_str()));
+                let pin = name.and_then(|n| meta.and_then(|c| c.find_pin(n)));
                 // Power pins never carry logic, whether or not they are drawn.
-                if name.is_some_and(|n| design.is_pg_pin(inst.module_id, n)) {
+                if pin.is_some_and(|p| p.is_pg) {
                     continue;
                 }
                 let is_clock = name.is_some_and(|n| match meta {
-                    Some(c) => c.find_pin(n).is_some_and(|p| p.is_clock),
+                    Some(_) => pin.is_some_and(|p| p.is_clock),
                     None => dff && ["C", "CK", "CLK"].iter().any(|c| n.eq_ignore_ascii_case(c)),
                 });
-                let nets = conn.net_ids.iter().filter(|&&id| is_signal(module, id));
-                let nets = nets.map(|id| id.index());
+                let (nets, expr) = (&conn.net_ids, &conn.expr);
                 if is_clock {
-                    cell.clk_nets.extend(nets);
+                    push(Role::Clock, i, false, true, nets, expr);
                     continue;
                 }
                 let dir = port.map_or(PortDir::InOut, |p| p.dir);
-                for net in nets {
-                    if dir != PortDir::Output {
-                        cell.in_nets.push(net);
-                    }
-                    if dir != PortDir::Input {
-                        cell.out_nets.push(net);
-                    }
-                }
+                let (drives, reads) = (dir != PortDir::Input, dir != PortDir::Output);
+                push(Role::Cell, i, drives, reads, nets, expr);
             }
-            for &net in &cell.in_nets {
-                g.signal_loads[net].push(i);
-            }
-            for &net in &cell.clk_nets {
-                g.clk_loads[net].push(i);
-            }
-            for &net in &cell.out_nets {
-                g.drivers[net].push(i);
-            }
-            g.cells.push(cell);
         }
         for (k, a) in module.assigns.iter().enumerate() {
-            for net in a.lhs_nets.iter().filter(|&&id| is_signal(module, id)) {
-                g.assign_lhs[net.index()].push(k);
-            }
-            for net in a.rhs_nets.iter().filter(|&&id| is_signal(module, id)) {
-                g.assign_rhs[net.index()].push(k);
-            }
+            push(Role::Assign, k, true, false, &a.lhs_nets, &a.lhs_expr);
+            push(Role::Assign, k, false, true, &a.rhs_nets, &a.rhs_expr);
         }
         for port in &module.ports {
-            let Some(net) = g.port_net(port.id) else {
-                continue;
-            };
-            if port.dir != PortDir::Output {
-                g.driver_ports[net].push(port.id);
-            }
-            if port.dir != PortDir::Input {
-                g.load_ports[net].push(port.id);
+            if let Some(net) = port_net(module, port.id) {
+                let (drives, reads) = (port.dir != PortDir::Output, port.dir != PortDir::Input);
+                push(
+                    Role::Port,
+                    port.id.index(),
+                    drives,
+                    reads,
+                    &[net],
+                    &port.name,
+                );
             }
         }
-        g
+        let groups = BitGroups::new(module.nets.len(), ends.iter().map(|e| e.4));
+        let mut pairs: [Vec<(u32, u32)>; 11] = Default::default();
+        for &(role, owner, drives, reads, key) in &ends {
+            for (on, drive) in [(drives, true), (reads, false)] {
+                if !on {
+                    continue;
+                }
+                let (by_group, by_owner) = match (role, drive) {
+                    (Role::Cell, true) => (DRIVERS, Some(CELL_OUT)),
+                    (Role::Cell, false) => (LOADS, Some(CELL_IN)),
+                    (Role::Clock, _) => (CLOCKS, None),
+                    (Role::Assign, true) => (WRITERS, Some(ASSIGN_OUT)),
+                    (Role::Assign, false) => (READERS, Some(ASSIGN_IN)),
+                    (Role::Port, true) => (SOURCES, None),
+                    (Role::Port, false) => (SINKS, None),
+                };
+                groups.each(key, drive, |g| {
+                    pairs[by_group].push((id(g), owner));
+                    if let Some(list) = by_owner {
+                        pairs[list].push((owner, id(g)));
+                    }
+                });
+            }
+        }
+        drop(ends);
+        let lens = |list: usize| match list {
+            CELL_OUT | CELL_IN => module.instances.len(),
+            ASSIGN_OUT | ASSIGN_IN => module.assigns.len(),
+            _ => groups.len(),
+        };
+        let mut list = 0;
+        let lists = pairs.map(|pairs| {
+            list += 1;
+            Csr::new(lens(list - 1), &pairs)
+        });
+        Self {
+            group_mark: vec![0; groups.len()],
+            dist: vec![0; groups.len()],
+            cell_mark: vec![0; module.instances.len()],
+            assign_mark: vec![0; module.assigns.len()],
+            epoch: 0,
+            groups,
+            seq,
+            lists,
+        }
     }
 
-    fn port_net(&self, id: PortId) -> Option<usize> {
-        let port = self.module.port(id);
-        let net = port.net_id.or_else(|| self.module.find_net(&port.name))?;
-        Some(net.index())
+    /// The cone of `seed`, an instance, port or net of `module` (the module
+    /// the graph was built from), in `dir`.
+    pub(crate) fn cone(
+        &mut self,
+        module: &Module,
+        module_id: ModuleId,
+        seed: DesignRef,
+        dir: ConeDir,
+    ) -> ConeResult {
+        let mut res = ConeResult::empty(module_id, seed, dir);
+        if dir.has_fanin() {
+            let starts = self.seed_groups(module, seed, false);
+            let w = self.walk(starts, false);
+            res.fanin_instances = w.instances;
+            res.fanin_ports = w.ports;
+            res.fanin_nets = w.nets;
+            res.fanin_seq_stops = w.seq_stops;
+            res.fanin_depth = w.depth;
+        }
+        if dir.has_fanout() {
+            let starts = self.seed_groups(module, seed, true);
+            let w = self.walk(starts, true);
+            res.fanout_instances = w.instances;
+            res.fanout_ports = w.ports;
+            res.fanout_nets = w.nets;
+            res.fanout_seq_stops = w.seq_stops;
+            res.fanout_depth = w.depth;
+        }
+        res
     }
 
-    /// Nets a cone in direction `fanout` starts from, at depth 0.
-    fn seed_nets(&self, seed: DesignRef, fanout: bool) -> Vec<usize> {
+    /// Groups a cone in direction `fanout` starts from, at depth 0.
+    fn seed_groups(&self, module: &Module, seed: DesignRef, fanout: bool) -> Vec<u32> {
+        let mut out = Vec::new();
         match seed {
             DesignRef::Instance(_, id) => {
-                let cell = &self.cells[id.index()];
-                if fanout {
-                    cell.out_nets.clone()
-                } else {
-                    cell.in_nets.clone()
-                }
+                let list = if fanout { CELL_OUT } else { CELL_IN };
+                out.extend_from_slice(self.lists[list].get(id.index()));
             }
             DesignRef::Port(_, id) => {
-                let dir = self.module.port(id).dir;
+                let dir = module.port(id).dir;
                 let starts = dir == PortDir::InOut || (dir == PortDir::Input) == fanout;
-                self.port_net(id).filter(|_| starts).into_iter().collect()
+                if let Some(net) = port_net(module, id).filter(|_| starts) {
+                    self.groups
+                        .each(BitKey::Whole(net), fanout, |g| out.push(g as u32));
+                }
             }
-            DesignRef::Net(_, id) => is_signal(self.module, id)
-                .then_some(id.index())
-                .into_iter()
-                .collect(),
-            _ => Vec::new(),
+            DesignRef::Net(_, id) if is_signal(module, id) => {
+                out.extend(self.groups.of_net(id).map(|g| g as u32));
+            }
+            _ => {}
         }
+        out
     }
 
     /// 0-1 BFS from `starts`: assigns cost 0, combinational cells 1, and
     /// sequential cells stop the cone without adding depth.
-    fn walk(&self, starts: Vec<usize>, fanout: bool) -> Walk {
-        let mut dist = vec![usize::MAX; self.module.nets.len()];
-        let mut cell_done = vec![false; self.cells.len()];
-        let mut assign_done = vec![false; self.module.assigns.len()];
+    fn walk(&mut self, starts: Vec<u32>, fanout: bool) -> Walk {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for marks in [
+                &mut self.group_mark,
+                &mut self.cell_mark,
+                &mut self.assign_mark,
+            ] {
+                marks.fill(0);
+            }
+            self.epoch = 1;
+        }
+        let Self {
+            groups,
+            seq,
+            lists,
+            epoch,
+            group_mark,
+            dist,
+            cell_mark,
+            assign_mark,
+        } = self;
+        let epoch = *epoch;
+        // Sets group `g` to depth `d` when that is nearer than before.
+        let mut nearer = |g: usize, d: u32, dist: &mut [u32]| {
+            let near = group_mark[g] != epoch || d < dist[g];
+            if near {
+                group_mark[g] = epoch;
+                dist[g] = d;
+            }
+            near
+        };
         let mut queue = VecDeque::new();
         let mut w = Walk::default();
-        for net in starts {
-            if dist[net] != 0 {
-                dist[net] = 0;
-                queue.push_back((net, 0));
+        for g in starts {
+            if nearer(g as usize, 0, dist) {
+                queue.push_back((g as usize, 0));
             }
         }
-        while let Some((net, d)) = queue.pop_front() {
-            if d != dist[net] {
+        let (ports, assigns, cells, assign_next, cell_next) = if fanout {
+            (SINKS, READERS, LOADS, ASSIGN_OUT, CELL_OUT)
+        } else {
+            (SOURCES, WRITERS, DRIVERS, ASSIGN_IN, CELL_IN)
+        };
+        while let Some((g, d)) = queue.pop_front() {
+            if d != dist[g] {
                 continue;
             }
-            w.nets.insert(NetId(net as u32));
-            let (ports, assigns, cells) = if fanout {
-                (&self.load_ports, &self.assign_rhs, &self.signal_loads)
-            } else {
-                (&self.driver_ports, &self.assign_lhs, &self.drivers)
-            };
-            w.ports.extend(&ports[net]);
-            for &k in &assigns[net] {
-                if std::mem::replace(&mut assign_done[k], true) {
+            w.nets.insert(groups.net(g));
+            w.ports
+                .extend(lists[ports].get(g).iter().map(|&p| PortId(p)));
+            for &k in lists[assigns].get(g) {
+                if std::mem::replace(&mut assign_mark[k as usize], epoch) == epoch {
                     continue;
                 }
-                let a = &self.module.assigns[k];
-                let next = if fanout { &a.lhs_nets } else { &a.rhs_nets };
-                for &m in next.iter().filter(|&&id| is_signal(self.module, id)) {
-                    if d < dist[m.index()] {
-                        dist[m.index()] = d;
-                        queue.push_front((m.index(), d));
+                for &m in lists[assign_next].get(k as usize) {
+                    if nearer(m as usize, d, dist) {
+                        queue.push_front((m as usize, d));
                     }
                 }
             }
             // A clock pin ends the cone at its cell, sequential or not.
             if fanout {
-                for &u in &self.clk_loads[net] {
-                    w.reach(u, self.cells[u].seq);
+                for &u in lists[CLOCKS].get(g) {
+                    w.reach(u, seq[u as usize]);
                 }
             }
-            for &u in &cells[net] {
-                let cell = &self.cells[u];
-                w.reach(u, cell.seq);
-                if cell.seq || std::mem::replace(&mut cell_done[u], true) {
+            for &u in lists[cells].get(g) {
+                w.reach(u, seq[u as usize]);
+                if seq[u as usize] || std::mem::replace(&mut cell_mark[u as usize], epoch) == epoch
+                {
                     continue;
                 }
                 let nd = d + 1;
-                w.depth = w.depth.max(nd);
-                let next = if fanout {
-                    &cell.out_nets
-                } else {
-                    &cell.in_nets
-                };
-                for &m in next {
-                    if nd < dist[m] {
-                        dist[m] = nd;
-                        queue.push_back((m, nd));
+                w.depth = w.depth.max(nd as usize);
+                for &m in lists[cell_next].get(u as usize) {
+                    if nearer(m as usize, nd, dist) {
+                        queue.push_back((m as usize, nd));
                     }
                 }
             }
         }
         w
     }
+}
+
+fn port_net(module: &Module, id: PortId) -> Option<NetId> {
+    let port = module.port(id);
+    port.net_id.or_else(|| module.find_net(&port.name))
 }
 
 /// False for an internal `supply0` / `supply1` net (a tie-off, not logic).
@@ -326,8 +463,8 @@ struct Walk {
 }
 
 impl Walk {
-    fn reach(&mut self, u: usize, seq: bool) {
-        let id = InstanceId(u as u32);
+    fn reach(&mut self, u: u32, seq: bool) {
+        let id = InstanceId(u);
         self.instances.insert(id);
         if seq {
             self.seq_stops.insert(id);
@@ -336,7 +473,8 @@ impl Walk {
 }
 
 /// Computes the combinational fanin and/or fanout cone of `seed` inside
-/// `module_id`. Power pins and internal supply nets never join a cone.
+/// `module_id`. Power pins and internal supply nets never join a cone, and
+/// a connection carrying some bits of a bus reaches only those bits.
 pub fn compute_cone(
     design: &Design,
     module_id: ModuleId,
@@ -344,32 +482,15 @@ pub fn compute_cone(
     dir: ConeDir,
     _show_pg: bool,
 ) -> ConeResult {
-    let mut res = ConeResult::empty(module_id, seed, dir);
     let in_module = match seed {
         DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) => m == module_id,
         _ => false,
     };
     if !dir.is_active() || !in_module {
-        return res;
+        return ConeResult::empty(module_id, seed, dir);
     }
-    let g = Graph::new(design, design.module(module_id));
-    if dir.has_fanin() {
-        let w = g.walk(g.seed_nets(seed, false), false);
-        res.fanin_instances = w.instances;
-        res.fanin_ports = w.ports;
-        res.fanin_nets = w.nets;
-        res.fanin_seq_stops = w.seq_stops;
-        res.fanin_depth = w.depth;
-    }
-    if dir.has_fanout() {
-        let w = g.walk(g.seed_nets(seed, true), true);
-        res.fanout_instances = w.instances;
-        res.fanout_ports = w.ports;
-        res.fanout_nets = w.nets;
-        res.fanout_seq_stops = w.seq_stops;
-        res.fanout_depth = w.depth;
-    }
-    res
+    let module = design.module(module_id);
+    Graph::new(design, module).cone(module, module_id, seed, dir)
 }
 
 /// Removes any `LayerId::LOGIC_CONE` overlay layer and its items from `scene`.
@@ -399,11 +520,8 @@ pub fn apply_cone_overlay(scene: &mut Scene, cone: &ConeResult) {
         (false, false) => None,
     };
     let mut prims = Vec::new();
-    for it in scene
-        .items
-        .iter()
-        .filter(|it| scene.layer_visible(it.layer))
-    {
+    let layers = scene.layer_lookup();
+    for it in scene.items.iter().filter(|it| layers.visible(it.layer)) {
         match (it.layer, it.design_ref, &it.primitive) {
             (
                 LayerId::WIRES | LayerId::BUSES,

@@ -45,9 +45,25 @@ struct Span {
 struct NetPlan<'a> {
     net: NetId,
     ends: &'a [End],
-    /// One per channel the net touches, in channel order.
-    spans: Vec<Span>,
+    /// `spans[start..end]` of all nets: one per channel the net touches, in
+    /// channel order.
+    spans: (u32, u32),
     row_y: Option<i64>,
+}
+
+impl NetPlan<'_> {
+    fn spans(&self) -> std::ops::Range<usize> {
+        self.spans.0 as usize..self.spans.1 as usize
+    }
+}
+
+/// Buffers [`emit_net`] reuses from net to net.
+#[derive(Default)]
+struct Scratch {
+    corners: Vec<[Option<usize>; 2]>,
+    junctions: Vec<(i64, i64)>,
+    lines: Vec<Option<Vec<Point>>>,
+    tail: Vec<Point>,
 }
 
 /// Places the columns horizontally (setting `Node::x`) and pushes the wires.
@@ -75,50 +91,57 @@ pub(super) fn route(
             }
         }
     }
-    ends.sort_by_key(|e| e.net);
+    // (node, side, row) rises with the push order, so each net keeps its
+    // ends in that order.
+    ends.sort_unstable_by_key(|e| (e.net, e.node, e.right, e.y));
+    let span_index = |i: usize| u32::try_from(i).expect("fewer than 2^32 wire spans");
     let mut pin_rows: Vec<(usize, i64)> = Vec::new();
-    let mut plans: Vec<NetPlan> = ends
+    let mut spans: Vec<Span> = Vec::new();
+    let mut plans: Vec<NetPlan> = Vec::new();
+    for ends in ends
         .chunk_by(|a, b| a.net == b.net)
         .filter(|ends| ends.len() >= 2)
-        .map(|ends| {
-            pin_rows.clear();
-            pin_rows.extend(ends.iter().map(|e| (e.channel, e.y)));
-            pin_rows.sort_unstable();
-            let spans = pin_rows
-                .chunk_by(|a, b| a.0 == b.0)
-                .map(|run| Span {
-                    channel: run[0].0,
-                    lo: run[0].1,
-                    hi: run[run.len() - 1].1,
-                    track: 0,
-                })
-                .collect();
-            NetPlan {
-                net: ends[0].net,
-                ends,
-                spans,
-                row_y: None,
-            }
-        })
-        .collect();
+    {
+        pin_rows.clear();
+        pin_rows.extend(ends.iter().map(|e| (e.channel, e.y)));
+        pin_rows.sort_unstable();
+        let first = spans.len();
+        spans.extend(pin_rows.chunk_by(|a, b| a.0 == b.0).map(|run| Span {
+            channel: run[0].0,
+            lo: run[0].1,
+            hi: run[run.len() - 1].1,
+            track: 0,
+        }));
+        plans.push(NetPlan {
+            net: ends[0].net,
+            ends,
+            spans: (span_index(first), span_index(spans.len())),
+            row_y: None,
+        });
+    }
 
     // Rows above or below the boxes, whichever is nearer to the net's pins.
     let top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
     let bottom = nodes.iter().map(|n| n.y + n.h).max().unwrap_or(0);
     let middle = (top + bottom) as f64 / 2.0;
+    // Nets on several channels, and whether their pins sit above the middle.
+    let rowed: Vec<(usize, bool)> = (plans.iter().enumerate())
+        .filter(|(_, p)| p.spans().len() > 1)
+        .map(|(i, p)| {
+            let mean = p.ends.iter().map(|e| e.y as f64).sum::<f64>() / p.ends.len() as f64;
+            (i, mean < middle)
+        })
+        .collect();
     for upper in [true, false] {
-        let users: Vec<usize> = (0..plans.len())
-            .filter(|&i| {
-                let p = &plans[i];
-                let mean = p.ends.iter().map(|e| e.y as f64).sum::<f64>() / p.ends.len() as f64;
-                p.spans.len() > 1 && (mean < middle) == upper
-            })
+        let users: Vec<usize> = (rowed.iter())
+            .filter(|r| r.1 == upper)
+            .map(|r| r.0)
             .collect();
         let ranges: Vec<(usize, i64, i64)> = users
             .iter()
             .map(|&i| {
-                let spans = &plans[i].spans;
-                let (first, last) = (&spans[0], &spans[spans.len() - 1]);
+                let own = &spans[plans[i].spans()];
+                let (first, last) = (&own[0], &own[own.len() - 1]);
                 (0, first.channel as i64, last.channel as i64)
             })
             .collect();
@@ -127,7 +150,7 @@ pub(super) fn route(
             let offset = 2 * (row as i64 + 1);
             let y = if upper { top - offset } else { bottom + offset };
             plans[i].row_y = Some(y);
-            for s in &mut plans[i].spans {
+            for s in &mut spans[plans[i].spans()] {
                 s.lo = s.lo.min(y);
                 s.hi = s.hi.max(y);
             }
@@ -136,13 +159,9 @@ pub(super) fn route(
 
     // Vertical tracks per channel; nets sharing a track stay two rows apart.
     let channels = columns.len() - 1;
-    let ranges: Vec<(usize, i64, i64)> = plans
-        .iter()
-        .flat_map(|p| &p.spans)
-        .map(|s| (s.channel, s.lo, s.hi))
-        .collect();
+    let ranges: Vec<(usize, i64, i64)> = spans.iter().map(|s| (s.channel, s.lo, s.hi)).collect();
     let (tracks, track_count) = pack(&ranges, channels, 2);
-    for (s, t) in plans.iter_mut().flat_map(|p| &mut p.spans).zip(tracks) {
+    for (s, t) in spans.iter_mut().zip(tracks) {
         s.track = t;
     }
 
@@ -176,19 +195,39 @@ pub(super) fn route(
         }
     }
 
+    let mut scratch = Scratch::default();
     for p in &plans {
-        emit_net(module_id, module, p, nodes, &track_x0, scene);
+        let own = &spans[p.spans()];
+        emit_net(
+            module_id,
+            module,
+            p,
+            own,
+            nodes,
+            &track_x0,
+            scene,
+            &mut scratch,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_net(
     module_id: ModuleId,
     module: &Module,
     p: &NetPlan,
+    spans: &[Span],
     nodes: &[Node],
     track_x0: &[i64],
     scene: &mut Scene,
+    scratch: &mut Scratch,
 ) {
+    let Scratch {
+        corners,
+        junctions,
+        lines,
+        tail,
+    } = scratch;
     let net = module.net(p.net);
     let is_bus = net.is_bus();
     let (layer, color) = if is_bus {
@@ -197,7 +236,7 @@ fn emit_net(
         (LayerId::WIRES, WIRE_COLOR)
     };
     let x_of = |s: &Span| track_x0[s.channel] + TRACK_PITCH * s.track as i64;
-    let span_of = |e: &End| p.spans.partition_point(|s| s.channel < e.channel);
+    let span_of = |e: &End| spans.partition_point(|s| s.channel < e.channel);
     let pin_at = |e: &End| {
         let node = &nodes[e.node];
         (if e.right { node.x + node.w } else { node.x }, e.y)
@@ -207,11 +246,12 @@ fn emit_net(
     // A track runs between its outermost rows: the pins it turns into at
     // either end, or the row. The pins between them meet it at T-junctions,
     // and so do the tracks between the first and the last on the row.
-    let mut corners: Vec<[Option<usize>; 2]> = vec![[None, None]; p.spans.len()];
-    let mut junctions = Vec::new();
+    corners.clear();
+    corners.resize(spans.len(), [None, None]);
+    junctions.clear();
     for (i, e) in p.ends.iter().enumerate() {
         let k = span_of(e);
-        let s = &p.spans[k];
+        let s = &spans[k];
         if e.y == s.lo {
             corners[k][0] = Some(i);
         } else if e.y == s.hi {
@@ -221,32 +261,37 @@ fn emit_net(
         }
     }
     // A track from its low end to its high end, through its corner pins.
-    let track = |k: usize| {
-        let (s, [lo, hi]) = (&p.spans[k], corners[k]);
+    let track_into = |k: usize, line: &mut Vec<Point>| {
+        let (s, [lo, hi]) = (&spans[k], corners[k]);
         let pin = |end: Option<usize>| end.map(|i| point(pin_at(&p.ends[i])));
-        let mut line = Vec::with_capacity(4);
         line.extend(pin(lo));
         line.extend([pt(x_of(s), s.lo), pt(x_of(s), s.hi)]);
         line.extend(pin(hi));
+    };
+    let track = |k: usize| {
+        let mut line = Vec::with_capacity(4);
+        track_into(k, &mut line);
         line
     };
     // The line of each track; on a row, the first track's line runs on
     // through the row and the last track.
-    let last = p.spans.len() - 1;
-    let mut lines: Vec<Option<Vec<Point>>> = Vec::with_capacity(p.spans.len());
+    let last = spans.len() - 1;
+    lines.clear();
     match p.row_y {
         None => lines.extend((0..=last).map(|k| Some(track(k)))),
         Some(y) => {
-            junctions.extend(p.spans[1..last].iter().map(|s| (x_of(s), y)));
+            junctions.extend(spans[1..last].iter().map(|s| (x_of(s), y)));
             let y = y as f64;
-            let (mut line, mut tail) = (track(0), track(last));
+            let mut line = track(0);
+            tail.clear();
+            track_into(last, tail);
             if line[0].y == y {
                 line.reverse();
             }
             if tail[tail.len() - 1].y == y {
                 tail.reverse();
             }
-            line.extend(tail);
+            line.extend_from_slice(tail);
             lines.push(Some(line));
             lines.extend((1..last).map(|k| Some(track(k))));
             lines.push(None);
@@ -272,7 +317,7 @@ fn emit_net(
         let k = span_of(e);
         let start = point(pin_at(e));
         if !corners[k].contains(&Some(i)) {
-            draw(vec![start, pt(x_of(&p.spans[k]), e.y)]);
+            draw(vec![start, pt(x_of(&spans[k]), e.y)]);
         } else if let Some(mut line) = lines[line_of(k)].take() {
             if line[0] != start {
                 line.reverse();
@@ -289,7 +334,7 @@ fn emit_net(
             color,
         },
     };
-    for (x, y) in junctions {
+    for (x, y) in junctions.drain(..) {
         scene.push(marker(x, y, MarkerKind::Junction));
     }
     for e in p.ends {

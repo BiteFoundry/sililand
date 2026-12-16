@@ -5,7 +5,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::ir::{Design, DesignRef, GateKind, Instance, InstanceId, ModuleId, ModuleKind};
+use crate::ir::{
+    CellMeta, Design, DesignRef, GateKind, Instance, InstanceId, ModuleId, ModuleKind,
+};
 use crate::name::{cuts, plain, strip_bus_bit};
 use crate::scene::{Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem};
 
@@ -99,7 +101,20 @@ impl CompareMap {
             .iter()
             .map(|i| (plain(&i.name), i.id))
             .collect();
-        let mut by_suffix: HashMap<InstanceId, Vec<InstanceId>> = HashMap::new();
+        /// The leftover gates naming one RTL instance by their last segment.
+        enum Slot {
+            One(InstanceId),
+            Many,
+        }
+        let mut by_suffix: HashMap<InstanceId, Slot> = HashMap::new();
+        // Instances linked so far on each side.
+        let (mut rtl_linked, mut gate_linked) = (0, 0);
+        let mut link = |map: &mut Self, r: InstanceId, g: InstanceId| {
+            let rtl_ref = DesignRef::Instance(rtl_module, r);
+            rtl_linked += usize::from(!map.rtl_to_gate.contains_key(&rtl_ref));
+            gate_linked += 1;
+            map.link(rtl_ref, DesignRef::Instance(gate_module, g));
+        };
         for g in &gm.instances {
             let name = g.name.as_str();
             let first = cuts(name, '/')
@@ -114,23 +129,23 @@ impl CompareMap {
                     .copied()
             });
             if let Some(r) = owner {
-                map.link(
-                    DesignRef::Instance(rtl_module, r),
-                    DesignRef::Instance(gate_module, g.id),
-                );
+                link(&mut map, r, g.id);
                 continue;
             }
             let last = cuts(name, '/').chain(cuts(name, '.')).max();
             if let Some(&r) = last.and_then(|cut| rtl_insts.get(plain(&name[cut + 1..]).as_ref())) {
-                by_suffix.entry(r).or_default().push(g.id);
+                (by_suffix.entry(r))
+                    .and_modify(|slot| *slot = Slot::Many)
+                    .or_insert(Slot::One(g.id));
             }
         }
-        for (r, gates) in by_suffix {
-            let rtl_ref = DesignRef::Instance(rtl_module, r);
-            if let [g] = gates[..]
-                && !map.rtl_to_gate.contains_key(&rtl_ref)
+        for (r, slot) in by_suffix {
+            if let Slot::One(g) = slot
+                && !map
+                    .rtl_to_gate
+                    .contains_key(&DesignRef::Instance(rtl_module, r))
             {
-                map.link(rtl_ref, DesignRef::Instance(gate_module, g));
+                link(&mut map, r, g);
             }
         }
 
@@ -155,18 +170,8 @@ impl CompareMap {
             }
         }
 
-        map.unmatched_rtl = (rm.instances.iter())
-            .filter(|i| {
-                !map.rtl_to_gate
-                    .contains_key(&DesignRef::Instance(rtl_module, i.id))
-            })
-            .count();
-        map.unmatched_gate = (gm.instances.iter())
-            .filter(|i| {
-                !map.gate_to_rtl
-                    .contains_key(&DesignRef::Instance(gate_module, i.id))
-            })
-            .count();
+        map.unmatched_rtl = rm.instances.len() - rtl_linked;
+        map.unmatched_gate = gm.instances.len() - gate_linked;
         map
     }
 
@@ -214,12 +219,17 @@ fn by_bus<T: Copy>(ids: &HashMap<Cow<'_, str>, T>, name: &str) -> Option<T> {
 fn summarize<'d>(gate: &'d Design, insts: impl Iterator<Item = &'d Instance>) -> CompareSummary {
     let mut s = CompareSummary::default();
     let mut area = 0.0;
+    // The Liberty cell and primitive kind of each module, looked up once.
+    let mut kinds: Vec<Option<(Option<&CellMeta>, Option<GateKind>)>> =
+        vec![None; gate.modules.len()];
     for inst in insts {
-        let cell = gate.cell_meta(inst.module_id);
-        let prim = match gate.module(inst.module_id).kind {
-            ModuleKind::PrimitiveGate(k) => Some(k),
-            _ => None,
-        };
+        let (cell, prim) = *kinds[inst.module_id.index()].get_or_insert_with(|| {
+            let prim = match gate.module(inst.module_id).kind {
+                ModuleKind::PrimitiveGate(k) => Some(k),
+                _ => None,
+            };
+            (gate.cell_meta(inst.module_id), prim)
+        });
         if cell.is_some_and(|c| c.seq.is_some()) || prim == Some(GateKind::Dff) {
             s.seq_count += 1;
         } else {
@@ -255,10 +265,21 @@ pub fn append_compare_highlights(scene: &mut Scene, targets: &[DesignRef]) {
     if targets.is_empty() {
         return;
     }
+    let set: foldhash::HashSet<DesignRef> = if targets.len() > 16 {
+        targets.iter().copied().collect()
+    } else {
+        foldhash::HashSet::default()
+    };
+    let is_target = |r: &DesignRef| {
+        if set.is_empty() {
+            targets.contains(r)
+        } else {
+            set.contains(r)
+        }
+    };
+    let layers = scene.layer_lookup();
     let frames: Vec<SceneItem> = (scene.items.iter())
-        .filter(|it| {
-            scene.layer_visible(it.layer) && it.design_ref.is_some_and(|r| targets.contains(&r))
-        })
+        .filter(|it| layers.visible(it.layer) && it.design_ref.as_ref().is_some_and(is_target))
         .filter_map(|it| {
             let primitive = match (it.layer, &it.primitive) {
                 (LayerId::BLOCKS | LayerId::PORTS, _) => {

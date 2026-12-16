@@ -52,6 +52,8 @@ pub(super) fn try_parse_reader(
         lex: Lexer::new(src),
         tok: Token::default(),
         file: Arc::from(path),
+        scratch: Expr::default(),
+        cell_names: foldhash::HashSet::default(),
     };
     parser.bump();
     match parser.source_text(modules) {
@@ -164,11 +166,18 @@ impl<R: BufRead> Lexer<R> {
         b
     }
 
-    /// Consumes ASCII bytes into `word` while `keep` holds.
+    /// Consumes ASCII bytes into `word` while `keep` holds, a run of the
+    /// chunk at a time. No `keep` takes a newline, so each byte is a column.
     fn take_while(&mut self, keep: impl Fn(u8) -> bool) {
-        while let Some(b) = self.peek().filter(|&b| keep(b)) {
-            self.bump();
-            self.word.push(char::from(b));
+        while self.peek().is_some() {
+            let rest = &self.buf[self.pos..self.valid];
+            let run = rest.iter().position(|&b| !keep(b)).unwrap_or(rest.len());
+            self.word.extend(rest[..run].iter().map(|&b| char::from(b)));
+            self.pos += run;
+            self.col += run;
+            if self.pos < self.valid {
+                break;
+            }
         }
     }
 
@@ -239,7 +248,7 @@ impl<R: BufRead> Lexer<R> {
         match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 self.take_while(ident);
-                if KEYWORD_LIST.binary_search(&self.word.as_str()).is_ok() {
+                if is_keyword(&self.word) {
                     Kind::Keyword
                 } else {
                     Kind::Ident
@@ -413,6 +422,28 @@ const KEYWORDS: &str = "accept_on alias always always_comb always_ff always_latc
     unique unique0 unsigned until until_with untyped use uwire var vectored virtual void \
     wait wait_order wand weak weak0 weak1 while wildcard wire with within wor xnor xor";
 static KEYWORD_LIST: LazyLock<Vec<&str>> = LazyLock::new(|| KEYWORDS.split(' ').collect());
+/// The longest keyword, `pulsestyle_ondetect`.
+const KEYWORD_MAX: usize = 19;
+/// [`KEYWORD_LIST`] by first letter and length, at [`keyword_slot`].
+static KEYWORD_TABLE: LazyLock<Vec<Vec<&str>>> = LazyLock::new(|| {
+    let mut table = vec![Vec::new(); 26 * (KEYWORD_MAX + 1)];
+    for word in KEYWORD_LIST.iter() {
+        table[keyword_slot(word).expect("keywords start with a-z")].push(*word);
+    }
+    table
+});
+
+fn keyword_slot(word: &str) -> Option<usize> {
+    let letter = word.bytes().next()?.wrapping_sub(b'a');
+    (letter < 26 && word.len() <= KEYWORD_MAX)
+        .then(|| usize::from(letter) * (KEYWORD_MAX + 1) + word.len())
+}
+
+/// Whether `word` is in [`KEYWORD_LIST`], comparing only the keywords of
+/// its first letter and length.
+fn is_keyword(word: &str) -> bool {
+    keyword_slot(word).is_some_and(|slot| KEYWORD_TABLE[slot].contains(&word))
+}
 
 /// The kind of a net type keyword: `supply0`, `supply1`, `tri*` or a plain wire.
 fn net_type(word: &str) -> Option<NetKind> {
@@ -438,6 +469,10 @@ struct Parser<R> {
     lex: Lexer<R>,
     tok: Token,
     file: Arc<Path>,
+    /// The expression at hand, kept between connections for its capacity.
+    scratch: Expr,
+    /// Each module name instances use, once, for all of them to share.
+    cell_names: foldhash::HashSet<SmolStr>,
 }
 
 /// A module's resolutions so far, which a net declared after them must not
@@ -509,6 +544,13 @@ impl<R: BufRead> Parser<R> {
             match self.tok.kind {
                 Kind::Eof => return (modules.len() > start).then_some(()),
                 Kind::Directive if self.tok.text == "timescale" => self.timescale()?,
+                Kind::Directive if self.tok.text == "default_nettype" => self.default_nettype()?,
+                // A module may follow on the same line.
+                Kind::Directive
+                    if matches!(&*self.tok.text, "celldefine" | "endcelldefine" | "resetall") =>
+                {
+                    self.bump();
+                }
                 Kind::AttrOpen => {
                     self.attributes()?;
                     if !self.is(Kind::Keyword, "module") {
@@ -530,6 +572,17 @@ impl<R: BufRead> Parser<R> {
         }
         self.expect("/")?;
         self.time_literal()
+    }
+
+    /// `` `default_nettype none ``: its one argument, on its line.
+    fn default_nettype(&mut self) -> Option<()> {
+        let (line, arg) = (self.bump().line, self.bump());
+        let kind = net_type(&arg.text);
+        (arg.line == line
+            && !arg.comment
+            && matches!(arg.kind, Kind::Keyword | Kind::Ident)
+            && (matches!(kind, Some(NetKind::Wire | NetKind::Tri)) || arg.text == "none"))
+            .then_some(())
     }
 
     fn time_literal(&mut self) -> Option<()> {
@@ -609,11 +662,11 @@ impl<R: BufRead> Parser<R> {
                     }
                 }
             }
-            let word = self.tok.text.clone();
+            let word = &*self.tok.text;
             match self.tok.kind {
                 Kind::Keyword if word == "endmodule" && !attributes => break,
                 Kind::Keyword
-                    if port || net_type(&word).is_some() || DECLARATIONS.contains(&&*word) =>
+                    if port || net_type(word).is_some() || DECLARATIONS.contains(&word) =>
                 {
                     // Names resolve as after sv-parser's declaration pass: a
                     // net declared after a connection must not come before an
@@ -627,7 +680,7 @@ impl<R: BufRead> Parser<R> {
                     seen_connection = true;
                     self.assign(&mut m)?;
                 }
-                Kind::Keyword if GATES.contains(&&*word) => {
+                Kind::Keyword if GATES.contains(&word) => {
                     seen_connection = true;
                     self.gates(&mut m)?;
                 }
@@ -642,7 +695,7 @@ impl<R: BufRead> Parser<R> {
         if let Some(order) = order {
             m.sort_ports(&order);
         }
-        modules.push(m.module);
+        modules.push(m.finish());
         Some(())
     }
 
@@ -740,7 +793,7 @@ impl<R: BufRead> Parser<R> {
         };
         loop {
             let name = self.name()?;
-            let known = |n| m.net_ids.contains_key(n) || m.tree.unresolved_refs.contains(n);
+            let known = |n| m.net_id(n).is_some() || m.tree.unresolved_refs.contains(n);
             if late && (self.sym("=") || known(&name)) {
                 return None;
             }
@@ -751,9 +804,10 @@ impl<R: BufRead> Parser<R> {
                 // `wire w = a & b;`, last in its declaration so that every
                 // name on its right is declared already.
                 if net.is_some() && self.eat("=") {
-                    let rhs = self.expr_only()?;
+                    let mut rhs = self.expr_only()?;
                     let lhs_nets = m.nets_named([name.clone()], true);
-                    assign(m, name, lhs_nets, rhs);
+                    assign(m, name, lhs_nets, &mut rhs);
+                    self.scratch = rhs;
                     return self.expect(";").map(|()| true);
                 }
             }
@@ -772,9 +826,10 @@ impl<R: BufRead> Parser<R> {
                 return None;
             }
             self.expect("=")?;
-            let rhs = self.expr_only()?;
-            let lhs_nets = nets(m, lhs.names, true);
-            assign(m, unescape(lhs.text.into()), lhs_nets, rhs);
+            let mut rhs = self.expr_only()?;
+            let lhs_nets = nets(m, &mut lhs.names, true);
+            assign(m, unescape(lhs.text.into()), lhs_nets, &mut rhs);
+            self.scratch = rhs;
             if !self.eat(",") {
                 return self.expect(";");
             }
@@ -812,8 +867,8 @@ impl<R: BufRead> Parser<R> {
                 return None;
             }
             let mut connections = Vec::new();
-            for (port_index, (e, _)) in terminals.into_iter().enumerate() {
-                connections.push(port_conn(m, None, port_index, e));
+            for (port_index, (mut e, _)) in terminals.into_iter().enumerate() {
+                connections.push(port_conn(m, None, port_index, &mut e));
             }
             m.module.instances.push(Instance {
                 id,
@@ -832,6 +887,13 @@ impl<R: BufRead> Parser<R> {
     /// `X u1 (.A(a), .B), u2 (a, , b);`
     fn instances(&mut self, m: &mut Builder) -> Option<()> {
         let module_name = self.name()?;
+        let module_name = match self.cell_names.get(&module_name) {
+            Some(known) => known.clone(),
+            None => {
+                self.cell_names.insert(module_name.clone());
+                module_name
+            }
+        };
         loop {
             let id = InstanceId(m.module.instances.len() as u32);
             let span = self.span();
@@ -845,27 +907,32 @@ impl<R: BufRead> Parser<R> {
                     self.expect(".")?;
                     let port = self.name()?;
                     if self.eat("(") {
-                        let e = if self.sym(")") {
-                            Expr::default()
-                        } else {
-                            self.expr_only()?
-                        };
+                        let mut e = self.scratch();
+                        if !self.sym(")") {
+                            self.expr(&mut e)?;
+                        }
                         self.expect(")")?;
-                        port_conn(m, Some(port), port_index, e)
+                        let conn = port_conn(m, Some(port), port_index, &mut e);
+                        self.scratch = e;
+                        conn
                     } else {
                         // `.clk` is `.clk(clk)` without an implicit net.
                         PortConn {
-                            net_ids: nets(m, vec![port.clone()], false),
+                            net_ids: nets(m, &mut vec![port.clone()], false),
                             expr: port.clone(),
                             port_name: Some(port),
                             port_index,
                         }
                     }
-                } else if self.sym(",") || self.sym(")") {
-                    // An empty slot keeps its place; `u()` has one.
-                    port_conn(m, None, port_index, Expr::default())
                 } else {
-                    port_conn(m, None, port_index, self.expr_only()?)
+                    // An empty slot keeps its place; `u()` has one.
+                    let mut e = self.scratch();
+                    if !self.sym(",") && !self.sym(")") {
+                        self.expr(&mut e)?;
+                    }
+                    let conn = port_conn(m, None, port_index, &mut e);
+                    self.scratch = e;
+                    conn
                 };
                 connections.push(conn);
                 if !self.eat(",") {
@@ -893,9 +960,17 @@ impl<R: BufRead> Parser<R> {
     }
 
     fn expr_only(&mut self) -> Option<Expr> {
-        let mut e = Expr::default();
+        let mut e = self.scratch();
         self.expr(&mut e)?;
         Some(e)
+    }
+
+    /// The reused expression, empty; whoever takes it may put it back.
+    fn scratch(&mut self) -> Expr {
+        let mut e = std::mem::take(&mut self.scratch);
+        e.text.clear();
+        e.names.clear();
+        e
     }
 
     /// Moves the current token into `e`'s text.
@@ -1021,35 +1096,50 @@ impl<R: BufRead> Parser<R> {
     }
 }
 
-/// [`ModuleBuilder::nets_named`], noting in [`Refs`] what it found.
-fn nets(m: &mut Builder, names: Vec<SmolStr>, implicit: bool) -> Vec<NetId> {
+/// [`ModuleBuilder::nets_named`] of `names`, which it empties, noting in
+/// [`Refs`] what it found.
+fn nets(m: &mut Builder, names: &mut Vec<SmolStr>, implicit: bool) -> Vec<NetId> {
     let count = m.module.nets.len();
     if !implicit {
-        let unresolved =
-            (names.iter()).filter(|n| !m.net_ids.contains_key(*n) && !m.consts.contains(*n));
-        m.tree.unresolved_refs.extend(unresolved.cloned());
+        for name in names.iter() {
+            if m.net_id(name).is_none() && !m.consts.contains(name) {
+                m.tree.unresolved_refs.insert(name.clone());
+            }
+        }
     }
-    let ids = m.nets_named(names, implicit);
+    let ids = m.nets_named(names.drain(..), implicit);
     m.tree.created_implicit |= m.module.nets.len() > count;
     ids
 }
 
-fn assign(m: &mut Builder, lhs_expr: SmolStr, lhs_nets: Vec<NetId>, rhs: Expr) {
-    let rhs_nets = nets(m, rhs.names, false);
+fn assign(m: &mut Builder, lhs_expr: SmolStr, lhs_nets: Vec<NetId>, rhs: &mut Expr) {
+    let rhs_nets = nets(m, &mut rhs.names, false);
     m.module.assigns.push(AssignEdge {
         lhs_nets,
         rhs_nets,
         lhs_expr,
-        rhs_expr: unescape(rhs.text.into()),
+        rhs_expr: unescape(rhs.text.as_str().into()),
     });
 }
 
-fn port_conn(m: &mut Builder, port_name: Option<SmolStr>, port_index: usize, e: Expr) -> PortConn {
+fn port_conn(
+    m: &mut Builder,
+    port_name: Option<SmolStr>,
+    port_index: usize,
+    e: &mut Expr,
+) -> PortConn {
+    let net_ids = nets(m, &mut e.names, true);
+    // A lone net, not a select or a constant with it, shares its name.
+    let text = e.text.strip_prefix('\\').unwrap_or(&e.text);
+    let expr = match net_ids[..] {
+        [id] if m.module.nets[id.index()].name == text => m.module.nets[id.index()].name.clone(),
+        _ => unescape(e.text.as_str().into()),
+    };
     PortConn {
         port_name,
         port_index,
-        net_ids: nets(m, e.names, true),
-        expr: unescape(e.text.into()),
+        net_ids,
+        expr,
     }
 }
 
@@ -1601,6 +1691,148 @@ mod tests {
     fn keywords_are_sorted() {
         assert!(KEYWORD_LIST.is_sorted());
         assert!(KEYWORD_LIST.binary_search(&"endmodule").is_ok());
+    }
+
+    #[test]
+    fn keyword_table_agrees_with_the_list() {
+        let listed = |w: &str| KEYWORD_LIST.binary_search(&w).is_ok();
+        let mut words: Vec<String> = Vec::new();
+        for k in KEYWORD_LIST.iter() {
+            words.extend((1..=k.len()).map(|n| k[..n].to_string()));
+            words.extend([
+                format!("{k}x"),
+                format!("{k}_"),
+                format!("{k}0"),
+                k.to_uppercase(),
+            ]);
+            words.push(format!("{}{}", &k[..k.len() - 1], "z"));
+        }
+        let alphabet = "abcdefghijklmnopqrstuvwxyzA_0$";
+        for a in alphabet.chars() {
+            words.push(a.to_string());
+            for b in alphabet.chars() {
+                words.push(format!("{a}{b}"));
+                words.extend(alphabet.chars().map(|c| format!("{a}{b}{c}")));
+            }
+        }
+        words.push("pulsestyle_ondetectx".into());
+        for word in &words {
+            assert_eq!(is_keyword(word), listed(word), "{word}");
+        }
+        assert!(KEYWORD_LIST.iter().all(|k| is_keyword(k)));
+    }
+
+    #[test]
+    fn netlist_directives_take_their_arguments_only() {
+        for src in [
+            "\x60default_nettype none
+\x60celldefine module m(input a); X u(.A(a)); endmodule
+\x60endcelldefine
+",
+            "\x60resetall module m; endmodule \x60default_nettype wire
+",
+            "\x60timescale 1ns/1ps \x60celldefine
+module m; endmodule
+\x60endcelldefine \x60resetall",
+            "\x60default_nettype tri1 module m(input a); assign y = a; endmodule",
+        ] {
+            parsed_alike(src);
+        }
+        for src in [
+            "\x60default_nettype
+none module m; endmodule",
+            "\x60default_nettype supply0 module m; endmodule",
+            "\x60default_nettype /* c */ wire module m; endmodule",
+            "\x60default_nettype module m; endmodule",
+            "module m; \x60celldefine endmodule",
+            "\x60unconnected_drive pull1 module m; endmodule",
+        ] {
+            falls_back(src);
+        }
+    }
+
+    #[test]
+    fn many_ports_keep_header_order_widths_and_first_seen_nets() {
+        let names: Vec<String> = (0..40).map(|i| format!("p{i}")).collect();
+        let mut src = format!("module m({});\n", names.join(", "));
+        for name in names.iter().rev() {
+            let _ = writeln!(src, "  output {name};");
+        }
+        for name in &names {
+            let _ = writeln!(src, "  reg [3:0] {name};");
+        }
+        let _ = writeln!(
+            src,
+            "  assign q = {{{}, p3, p0}};\nendmodule",
+            names.join(", ")
+        );
+        let design = parsed_alike(&src);
+        let m = &design.modules[0];
+        let ports: Vec<_> = m.ports.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(ports, names);
+        for (i, port) in m.ports.iter().enumerate() {
+            assert_eq!(port.id.0 as usize, i);
+            assert_eq!(port.range.as_ref().and_then(BitRange::width), Some(4));
+        }
+        let rhs: Vec<_> = m.assigns[0]
+            .rhs_nets
+            .iter()
+            .map(|n| m.net(*n).name.as_str())
+            .collect();
+        assert_eq!(rhs, names);
+    }
+
+    #[test]
+    fn a_lone_net_connection_shares_the_net_name() {
+        let long = "a_net_name_longer_than_23_bytes";
+        let src = format!(
+            "module m; wire {long}; X u(.A({long}), .B({long}[0]), .C(\\{long} )); endmodule"
+        );
+        let design = parsed_alike(&src);
+        let (m, conns) = (
+            &design.modules[0],
+            &design.modules[0].instances[0].connections,
+        );
+        let shared = |c: &PortConn| c.expr.as_ptr() == m.nets[0].name.as_ptr();
+        assert_eq!(
+            conns.iter().map(shared).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+    }
+
+    /// Files the fast path takes leave the macros of the files before them
+    /// to the files after them, `undef` too.
+    #[test]
+    fn macros_carry_past_fast_files() {
+        let paths = temp_files(
+            "macros",
+            &[
+                (
+                    "a.v",
+                    b"\x60define W 3\nmodule a(input [\x60W:0] x); endmodule\n",
+                ),
+                ("b.v", b"module b(input x); endmodule\n"),
+                (
+                    "c.v",
+                    b"module c(input [\x60W:0] y); endmodule\n\x60undef W\n",
+                ),
+                ("d.v", b"module d; endmodule\n"),
+                (
+                    "e.v",
+                    b"\x60ifdef W\nmodule bad; endmodule\n\x60endif\nmodule e; endmodule\n",
+                ),
+            ],
+        );
+        let (design, runs) = files_alike(&paths, None);
+        remove(&paths);
+        // a, c and e, then the cache clear: b and d took the fast path.
+        assert_eq!(runs, 4);
+        let names: Vec<_> = design.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            design.modules[2].ports[0].range.as_ref().unwrap().msb,
+            Some(3)
+        );
     }
 }
 

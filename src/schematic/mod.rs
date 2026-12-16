@@ -15,14 +15,15 @@ mod route;
 pub use compare::{CompareMap, CompareSummary, append_compare_highlights};
 pub use cone::{ConeDir, ConeResult, apply_cone_overlay, compute_cone, strip_cone_overlay};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::iter;
+use std::ops::Range;
 
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
-    Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, NetId, NetKind, Port,
-    PortDir, PortId,
+    Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, NetKind,
+    Port, PortDir, PortId,
 };
 use crate::scene::{
     Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
@@ -47,6 +48,8 @@ const LABEL_COLOR: Rgba = Rgba::rgb(230, 235, 245);
 struct Pin {
     label: SmolStr,
     nets: Vec<NetId>,
+    /// The bits of `nets` it carries, by net; empty when it carries them whole.
+    keys: Vec<BitKey>,
     y: i64,
 }
 
@@ -58,6 +61,15 @@ impl Pin {
 
     fn row_ys(&self) -> impl Iterator<Item = i64> + '_ {
         (0..self.rows()).map(|k| self.y + 2 * k)
+    }
+
+    fn bit_keys(&self) -> impl Iterator<Item = BitKey> + '_ {
+        let whole: &[NetId] = if self.keys.is_empty() {
+            &self.nets
+        } else {
+            &[]
+        };
+        (whole.iter().map(|&n| BitKey::Whole(n))).chain(self.keys.iter().copied())
     }
 }
 
@@ -136,7 +148,12 @@ fn shorten(text: SmolStr) -> SmolStr {
 }
 
 fn pin(label: SmolStr, nets: Vec<NetId>) -> Pin {
-    Pin { label, nets, y: 0 }
+    Pin {
+        label,
+        nets,
+        keys: Vec::new(),
+        y: 0,
+    }
 }
 
 pub fn layout_module(design: &Design, module_id: ModuleId) -> Scene {
@@ -147,9 +164,11 @@ pub fn layout_module(design: &Design, module_id: ModuleId) -> Scene {
 /// connections are hidden for readability.
 pub fn layout_module_with_pg(design: &Design, module_id: ModuleId, show_pg: bool) -> Scene {
     let module = design.module(module_id);
-    let mut nodes = build_nodes(design, module, show_pg);
-    let edges = signal_edges(&nodes);
-    let columns = order_columns(&mut nodes, &edges);
+    let (mut nodes, groups) = build_nodes(design, module, show_pg);
+    let (mut edges, hubs) = signal_edges(&nodes, &groups);
+    drop(groups);
+    let columns = order_columns(&mut nodes, &mut edges, hubs);
+    drop(edges);
     place_rows(&mut nodes, &columns);
     order_pins(&mut nodes);
 
@@ -159,21 +178,26 @@ pub fn layout_module_with_pg(design: &Design, module_id: ModuleId, show_pg: bool
     // and pin labels.
     let wires: usize = nodes.iter().map(|n| pin_nets(n).count()).sum();
     let boxes: usize = nodes.iter().map(|n| 2 + n.left.len() + n.right.len()).sum();
-    scene.items.reserve(4 * wires + boxes);
+    if let Some(items) = wires.checked_mul(4).and_then(|w| w.checked_add(boxes)) {
+        scene.items.reserve(items);
+    }
     route::route(module_id, module, &mut nodes, &columns, &mut scene);
+    drop(columns);
     emit_nodes(module_id, &nodes, &mut scene);
     scene.items.shrink_to_fit();
     scene
 }
 
-fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> Vec<Node> {
+/// The boxes of `module` and the bit groups their pins connect through.
+fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> (Vec<Node>, BitGroups) {
     let port_net = |port: &Port| port.net_id.or_else(|| module.find_net(&port.name));
     let is_supply = |n: &NetId| {
         let net = module.net(*n);
         !net.is_port && matches!(net.kind, NetKind::Supply0 | NetKind::Supply1)
     };
-    // Ports of each child by name; the first of a repeated name wins.
-    let mut child_ports: Vec<Option<HashMap<&str, &Port>>> = iter::repeat_with(|| None)
+    // Direction and Liberty power-pin flag of each child port by name; the
+    // first of a repeated name wins.
+    let mut child_ports: Vec<Option<HashMap<&str, (PortDir, bool)>>> = iter::repeat_with(|| None)
         .take(design.modules.len())
         .collect();
     // Every instance's shown pins in connection order, instance `i` owning
@@ -185,23 +209,29 @@ fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> Vec<Node> {
     starts.push(0);
     for inst in &module.instances {
         let child = design.module(inst.module_id);
+        let ports = child_ports[inst.module_id.index()].get_or_insert_with(|| {
+            let meta = design.cell_meta(inst.module_id);
+            let mut by_name = HashMap::with_capacity(child.ports.len());
+            for p in &child.ports {
+                by_name.entry(p.name.as_str()).or_insert_with(|| {
+                    let pin = meta.and_then(|cell| cell.find_pin(&p.name));
+                    (p.dir, pin.is_some_and(|pin| pin.is_pg))
+                });
+            }
+            by_name
+        });
         for conn in &inst.connections {
-            let port = match &conn.port_name {
-                Some(name) => child_ports[inst.module_id.index()]
-                    .get_or_insert_with(|| {
-                        let mut by_name = HashMap::with_capacity(child.ports.len());
-                        for p in &child.ports {
-                            by_name.entry(p.name.as_str()).or_insert(p);
-                        }
-                        by_name
-                    })
-                    .get(name.as_str())
-                    .copied(),
-                None => child.ports.get(conn.port_index),
+            let (name, dir, is_pg) = match &conn.port_name {
+                Some(name) => match ports.get(name.as_str()) {
+                    Some(&(dir, is_pg)) => (Some(name), Some(dir), is_pg),
+                    None => (Some(name), None, design.is_pg_pin(inst.module_id, name)),
+                },
+                None => match child.ports.get(conn.port_index) {
+                    Some(p) => (Some(&p.name), Some(p.dir), ports[p.name.as_str()].1),
+                    None => (None, None, false),
+                },
             };
-            let name = conn.port_name.as_ref().or(port.map(|p| &p.name));
             // Liberty power pins show only when asked for, then wired like signals.
-            let is_pg = name.is_some_and(|n| design.is_pg_pin(inst.module_id, n));
             if is_pg && !show_pg {
                 continue;
             }
@@ -220,49 +250,87 @@ fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> Vec<Node> {
             } else {
                 label
             };
-            let dir = port.map(|p| p.dir).filter(|d| *d != PortDir::InOut);
+            let dir = dir.filter(|d| *d != PortDir::InOut);
             loads.push(if tied {
                 Some(true)
             } else {
                 dir.map(|d| d == PortDir::Input)
             });
-            pins.push(pin(label, nets));
+            let keys = bit_keys(module, &nets, &conn.expr);
+            pins.push(Pin {
+                label,
+                nets,
+                keys,
+                y: 0,
+            });
         }
         starts.push(pins.len());
     }
+    // Each assign reads the nets of its right side and drives those of its
+    // left, one pin per net.
+    let assign_pins = |nets: &[NetId], expr: &str| -> Vec<Pin> {
+        let nets = sorted_unique(nets);
+        let keys = bit_keys(module, &nets, expr);
+        let mut rest = &keys[..];
+        (nets.into_iter())
+            .map(|n| {
+                let (own, tail) = rest.split_at(rest.partition_point(|k| k.net() == n));
+                rest = tail;
+                let whole = own.iter().all(|k| matches!(k, BitKey::Whole(_)));
+                Pin {
+                    label: module.net(n).name.clone(),
+                    nets: vec![n],
+                    keys: if whole { Vec::new() } else { own.to_vec() },
+                    y: 0,
+                }
+            })
+            .collect()
+    };
+    let assigns: Vec<(Vec<Pin>, Vec<Pin>)> = (module.assigns.iter())
+        .map(|a| {
+            let rhs = assign_pins(&a.rhs_nets, &a.rhs_expr);
+            (rhs, assign_pins(&a.lhs_nets, &a.lhs_expr))
+        })
+        .collect();
+    let split = (pins.iter())
+        .chain(assigns.iter().flat_map(|(rhs, lhs)| rhs.iter().chain(lhs)))
+        .flat_map(|p| &p.keys);
+    let groups = BitGroups::new(module.nets.len(), split.copied());
 
-    // Nets with a known driver or load.
-    let (mut driven, mut loaded) = (
-        vec![false; module.nets.len()],
-        vec![false; module.nets.len()],
-    );
+    // Bit groups with a known driver or load.
+    let (mut driven, mut loaded) = (vec![false; groups.len()], vec![false; groups.len()]);
+    let mark = |known: &mut [bool], p: &Pin, drive: bool| {
+        for key in p.bit_keys() {
+            groups.each(key, drive, |g| known[g] = true);
+        }
+    };
     let inputs = module.ports.iter().filter(|p| p.dir == PortDir::Input);
-    let assigned = module.assigns.iter().flat_map(|a| &a.lhs_nets).copied();
-    for net in inputs.filter_map(port_net).chain(assigned) {
-        driven[net.index()] = true;
+    for net in inputs.filter_map(port_net) {
+        groups.each(BitKey::Whole(net), true, |g| driven[g] = true);
     }
-    for net in module.assigns.iter().flat_map(|a| &a.rhs_nets) {
-        loaded[net.index()] = true;
+    for (rhs, lhs) in &assigns {
+        lhs.iter().for_each(|p| mark(&mut driven, p, true));
+        rhs.iter().for_each(|p| mark(&mut loaded, p, false));
     }
     // A pin of unknown direction may read its nets.
     for (load, p) in loads.iter().zip(&pins) {
-        let known = if *load == Some(false) {
-            &mut driven
+        if *load == Some(false) {
+            mark(&mut driven, p, true);
         } else {
-            &mut loaded
-        };
-        for n in &p.nets {
-            known[n.index()] = true;
+            mark(&mut loaded, p, false);
         }
     }
-    // An inout port drives a net that may have loads and has no other driver.
+    // An inout port drives a net that may have loads and has no other driver
+    // (the first group of a net takes a driver of any bit).
     let mut nodes = Vec::new();
     for port in &module.ports {
         let net = port_net(port);
         let drives = match (port.dir, net) {
             (PortDir::Input, _) => true,
-            (PortDir::InOut, Some(n)) if loaded[n.index()] && !driven[n.index()] => {
-                driven[n.index()] = true;
+            (PortDir::InOut, Some(n))
+                if groups.of_net(n).any(|g| loaded[g]) && !driven[groups.of_net(n).start] =>
+            {
+                groups.each(BitKey::Whole(n), true, |g| driven[g] = true);
                 true
             }
             _ => false,
@@ -276,7 +344,7 @@ fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> Vec<Node> {
         let kind = NodeKind::Port(port.id, port.dir);
         nodes.push(Node::new(kind, port.name.clone(), left, right));
     }
-    side_unknown_pins(module, &pins, &starts, &mut loads, &mut driven);
+    side_unknown_pins(&groups, &pins, &starts, &mut loads, &mut driven);
 
     let mut pins = pins.into_iter().zip(loads);
     for (i, inst) in module.instances.iter().enumerate() {
@@ -302,57 +370,59 @@ fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> Vec<Node> {
         ));
     }
 
-    for a in &module.assigns {
-        let pins = |nets: &[NetId]| -> Vec<Pin> {
-            sorted_unique(nets)
-                .into_iter()
-                .map(|n| pin(module.net(n).name.clone(), vec![n]))
-                .collect()
-        };
+    for (a, (rhs, lhs)) in module.assigns.iter().zip(assigns) {
         // The full expression stays on the AssignEdge.
         let title = shorten([&a.lhs_expr, " = ", &a.rhs_expr].into_iter().collect());
-        nodes.push(Node::new(
-            NodeKind::Assign,
-            title,
-            pins(&a.rhs_nets),
-            pins(&a.lhs_nets),
-        ));
+        nodes.push(Node::new(NodeKind::Assign, title, rhs, lhs));
     }
-    nodes
+    (nodes, groups)
 }
 
 /// Sides the instance pins of unknown direction (black boxes, positional
-/// pins past the port list, inouts) from the known drivers: a pin whose nets
-/// all have a driver is a load, and an instance with a load drives the nets
-/// of its other such pins, which may give the next instance of a chain its
-/// driver. Pins still unknown once nothing changes are drivers. Instance `i`
-/// owns `pins[starts[i]..starts[i + 1]]`.
+/// pins past the port list, inouts) from the known drivers: a pin each of
+/// whose bit keys reads a driven group is a load, and an instance with a
+/// load drives the groups of its other such pins, which may give the next
+/// instance of a chain its driver. Pins still unknown once nothing changes
+/// are drivers. Instance `i` owns `pins[starts[i]..starts[i + 1]]`.
 fn side_unknown_pins(
-    module: &Module,
+    groups: &BitGroups,
     pins: &[Pin],
     starts: &[usize],
     loads: &mut [Option<bool>],
     driven: &mut [bool],
 ) {
+    if !loads.contains(&None) {
+        return;
+    }
     let owner = |k: usize| starts.partition_point(|&s| s <= k) - 1;
-    // Undriven nets per unknown pin, and the unknown pins on each net.
-    let mut waiting = vec![0; pins.len()];
-    let mut on_net = vec![Vec::new(); driven.len()];
+    // Per unknown pin, its keys reading no driven group yet; per such key
+    // (an entry), its pin and a (group, entry) pair for each group it reads.
+    let mut waiting = vec![0u32; pins.len()];
+    let (mut entry_pin, mut waits) = (Vec::new(), Vec::new());
     for (k, p) in pins.iter().enumerate().filter(|(k, _)| loads[*k].is_none()) {
-        for n in p.nets.iter().filter(|n| !driven[n.index()]) {
-            waiting[k] += 1;
-            on_net[n.index()].push(k);
+        for key in p.bit_keys() {
+            let mut ready = false;
+            groups.each(key, false, |g| ready |= driven[g]);
+            if !ready {
+                groups.each(key, false, |g| waits.push((g, entry_pin.len())));
+                entry_pin.push(k);
+                waiting[k] += 1;
+            }
         }
     }
+    waits.sort_unstable();
+    let mut done = vec![false; entry_pin.len()];
     let mut newly = Vec::new();
     let mut drive = |i: usize, loads: &mut [Option<bool>], newly: &mut Vec<usize>| {
         for k in starts[i]..starts[i + 1] {
             if loads[k].is_none() {
                 loads[k] = Some(false);
-                for n in &pins[k].nets {
-                    if !std::mem::replace(&mut driven[n.index()], true) {
-                        newly.push(n.index());
-                    }
+                for key in pins[k].bit_keys() {
+                    groups.each(key, true, |g| {
+                        if !std::mem::replace(&mut driven[g], true) {
+                            newly.push(g);
+                        }
+                    });
                 }
             }
         }
@@ -362,13 +432,18 @@ fn side_unknown_pins(
             loads[k] = Some(true);
         }
     }
-    for i in 0..module.instances.len() {
+    for i in 0..starts.len() - 1 {
         if loads[starts[i]..starts[i + 1]].contains(&Some(true)) {
             drive(i, loads, &mut newly);
         }
     }
-    while let Some(n) = newly.pop() {
-        for &k in &on_net[n] {
+    while let Some(g) = newly.pop() {
+        let first = waits.partition_point(|w| w.0 < g);
+        for &(_, e) in waits[first..].iter().take_while(|w| w.0 == g) {
+            if std::mem::replace(&mut done[e], true) {
+                continue;
+            }
+            let k = entry_pin[e];
             waiting[k] -= 1;
             if waiting[k] == 0 && loads[k].is_none() {
                 loads[k] = Some(true);
@@ -388,104 +463,201 @@ fn sorted_unique(nets: &[NetId]) -> Vec<NetId> {
     nets
 }
 
+/// A bit group with at least two drivers and two loads and more driver-load
+/// pairs than this links them through a hub node.
+const HUB_PAIRS: usize = 64;
+
 /// Directed driver -> load node pairs in ascending order, one per pair
-/// regardless of net count.
-fn signal_edges(nodes: &[Node]) -> Vec<(usize, usize)> {
-    // (net, is load, node), so each net lists its drivers before its loads.
-    let mut pins: Vec<(NetId, bool, usize)> = Vec::new();
+/// regardless of net count, and the number of hub nodes (numbered from
+/// `nodes.len()`) that stand in for the pairs of crowded bit groups.
+fn signal_edges(nodes: &[Node], groups: &BitGroups) -> (Vec<(u32, u32)>, usize) {
+    let id = |i: usize| {
+        (u32::try_from(i).ok())
+            .filter(|&i| i < u32::MAX)
+            .expect("fewer than u32::MAX schematic nodes and bit groups")
+    };
+    // (group, is load, node), so each group lists its drivers before its loads.
+    let mut pins: Vec<(u32, bool, u32)> = Vec::new();
     for (i, node) in nodes.iter().enumerate() {
         for (side, load) in [(&node.right, false), (&node.left, true)] {
-            pins.extend(side.iter().flat_map(|p| &p.nets).map(|&n| (n, load, i)));
+            for key in side.iter().flat_map(Pin::bit_keys) {
+                groups.each(key, !load, |g| pins.push((id(g), load, id(i))));
+            }
         }
     }
     pins.sort_unstable();
-    let mut edges = Vec::new();
-    for net in pins.chunk_by(|a, b| a.0 == b.0) {
-        let (drivers, loads) = net.split_at(net.partition_point(|p| !p.1));
-        for &(_, _, d) in drivers {
-            edges.extend(loads.iter().filter(|l| l.2 != d).map(|l| (d, l.2)));
+    pins.dedup();
+    // Counted first, then filled.
+    let (mut edges, mut hubs) = (Vec::new(), 0);
+    let (mut drivers, mut loads) = (Vec::new(), Vec::new());
+    for fill in [false, true] {
+        let (mut count, mut used) = (0usize, 0usize);
+        for group in pins.chunk_by(|a, b| a.0 == b.0) {
+            let (d, l) = group.split_at(group.partition_point(|p| !p.1));
+            drivers.clear();
+            drivers.extend(d.iter().map(|p| p.2));
+            loads.clear();
+            loads.extend(l.iter().map(|p| p.2));
+            let (dn, ln) = (drivers.len(), loads.len());
+            let hub = (dn >= 2 && ln >= 2 && dn.checked_mul(ln).is_none_or(|p| p > HUB_PAIRS))
+                .then(|| {
+                    used += 1;
+                    id(nodes
+                        .len()
+                        .checked_add(used - 1)
+                        .expect("hub count fits usize"))
+                });
+            group_edges(&drivers, &loads, hub, |a, b| {
+                if fill {
+                    edges.push((a, b));
+                } else {
+                    count += 1;
+                }
+            });
+        }
+        if fill {
+            hubs = used;
+        } else {
+            edges.reserve_exact(count);
         }
     }
+    drop(pins);
     edges.sort_unstable();
     edges.dedup();
-    edges
+    edges.shrink_to_fit();
+    (edges, hubs)
+}
+
+/// Pushes the edges between the (ascending) drivers and loads of one bit
+/// group: every pair but a node with itself, or through `hub`. A node alone
+/// in both lists keeps its direct edges, so the hub adds no loop through it.
+fn group_edges(drivers: &[u32], loads: &[u32], hub: Option<u32>, mut push: impl FnMut(u32, u32)) {
+    let is_load = |d: &u32| loads.binary_search(d).is_ok();
+    let lone = hub.is_none() || drivers.iter().filter(|d| is_load(d)).count() == 1;
+    for &d in drivers {
+        match hub {
+            Some(h) if !(lone && is_load(&d)) => push(d, h),
+            _ => loads.iter().filter(|&&l| l != d).for_each(|&l| push(d, l)),
+        }
+    }
+    if let Some(h) = hub {
+        loads.iter().for_each(|&l| push(h, l));
+    }
 }
 
 /// Assigns `Node::col` and returns the node order inside each column.
-fn order_columns(nodes: &mut [Node], edges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+/// `edges` (sorted, distinct) may run through `hubs` hub nodes numbered from
+/// `nodes.len()`: a hub takes no column, and an edge into one adds none.
+fn order_columns(nodes: &mut [Node], edges: &mut Vec<(u32, u32)>, hubs: usize) -> Vec<Vec<usize>> {
+    let real = nodes.len();
+    let total = real.checked_add(hubs).expect("node count fits usize");
+    let csr_len = total.checked_add(1).expect("node count fits usize");
     // `edges` is sorted, so each node's targets are one ascending run of it.
-    let mut out_start = vec![0; nodes.len() + 1];
-    for &(a, _) in edges {
-        out_start[a + 1] += 1;
-    }
-    for i in 0..nodes.len() {
-        out_start[i + 1] += out_start[i];
-    }
+    let out_starts = |edges: &[(u32, u32)]| {
+        let mut out_start = vec![0; csr_len];
+        for &(a, _) in edges {
+            out_start[a as usize + 1] += 1;
+        }
+        for i in 0..total {
+            out_start[i + 1] += out_start[i];
+        }
+        out_start
+    };
+    let mut out_start = out_starts(edges);
     // A register's outputs inside a loop are its feedback: they leave the
     // column order, so the loop reads from its inputs through the register.
     let component = components(&out_start, edges);
     let is_dff = |u: usize| {
-        matches!(
-            nodes[u].kind,
-            NodeKind::Instance(_, ModuleKind::PrimitiveGate(GateKind::Dff))
-        )
+        u < real
+            && matches!(
+                nodes[u].kind,
+                NodeKind::Instance(_, ModuleKind::PrimitiveGate(GateKind::Dff))
+            )
     };
-    let cut: Vec<bool> = edges
-        .iter()
-        .map(|&(u, v)| component[u] == component[v] && is_dff(u))
-        .collect();
-    let ordered = |u: usize| {
-        let (lo, hi) = (out_start[u], out_start[u + 1]);
-        (lo..hi).filter(|&e| !cut[e]).map(|e| edges[e].1)
-    };
+    let feedback =
+        |u: u32, v: u32| is_dff(u as usize) && component[u as usize] == component[v as usize];
+    // Cutting a register's edge into a hub of its loop would cut its loads
+    // outside the loop too, so those get direct edges.
+    let mut outside = Vec::new();
+    for &(u, h) in edges.iter() {
+        if h as usize >= real && feedback(u, h) {
+            let targets = &edges[out_start[h as usize]..out_start[h as usize + 1]];
+            outside.extend(
+                (targets.iter())
+                    .filter(|&&(_, l)| component[l as usize] != component[u as usize])
+                    .map(|&(_, l)| (u, l)),
+            );
+        }
+    }
+    if !outside.is_empty() {
+        edges.extend(outside);
+        edges.sort_unstable();
+        edges.dedup();
+        out_start = out_starts(edges);
+    }
+    let mut cut: Vec<bool> = edges.iter().map(|&(u, v)| feedback(u, v)).collect();
+    drop(component);
 
     // DFS from ports first (declaration order), then instances: edges back to
-    // a node still on the stack close a feedback loop the registers left.
-    // Each node's targets are visited from the highest index down.
-    let mut back = BTreeSet::new();
-    let mut finished = Vec::new();
-    let mut state = vec![0u8; nodes.len()]; // 0 new, 1 on the stack, 2 finished
-    let mut stack = Vec::new();
-    for start in 0..nodes.len() {
+    // a node still on the stack close a feedback loop the registers left, and
+    // are cut too. Each node's targets are visited from the highest index down.
+    let mut finished: Vec<u32> = Vec::with_capacity(total);
+    let mut state = vec![0u8; total]; // 0 new, 1 on the stack, 2 finished
+    // (node, end of its targets not yet visited)
+    let mut stack: Vec<(u32, usize)> = Vec::new();
+    for start in 0..total {
         if state[start] != 0 {
             continue;
         }
         state[start] = 1;
-        stack.push((start, ordered(start).rev()));
-        while let Some((u, next)) = stack.last_mut() {
-            let u = *u;
-            match next.next().map(|v| (v, state[v])) {
-                Some((v, 0)) => {
-                    state[v] = 1;
-                    stack.push((v, ordered(v).rev()));
+        stack.push((start as u32, out_start[start + 1]));
+        while let Some(top) = stack.last_mut() {
+            let u = top.0 as usize;
+            if top.1 == out_start[u] {
+                state[u] = 2;
+                finished.push(top.0);
+                stack.pop();
+                continue;
+            }
+            top.1 -= 1;
+            let e = top.1;
+            if cut[e] {
+                continue;
+            }
+            let v = edges[e].1;
+            match state[v as usize] {
+                0 => {
+                    state[v as usize] = 1;
+                    stack.push((v, out_start[v as usize + 1]));
                 }
-                Some((v, 1)) => {
-                    back.insert((u, v));
-                }
-                Some(_) => {}
-                None => {
-                    state[u] = 2;
-                    finished.push(u);
-                    stack.pop();
-                }
+                1 => cut[e] = true,
+                _ => {}
             }
         }
     }
+    drop(state);
 
-    // Longest path over reverse postorder with back edges left out. Reversing
+    // Longest path over reverse postorder with cut edges left out. Reversing
     // a back edge (u, v) would only require col(v) < col(u), which the DFS
     // tree path v -> .. -> u already enforces.
-    for node in nodes.iter_mut() {
-        node.col = usize::from(!node.is_input_port());
-    }
+    let mut col: Vec<usize> = (0..total)
+        .map(|u| usize::from(u < real && !nodes[u].is_input_port()))
+        .collect();
     for &u in finished.iter().rev() {
-        let next = nodes[u].col + 1;
-        for v in ordered(u) {
-            if !back.contains(&(u, v)) {
-                nodes[v].col = nodes[v].col.max(next);
+        let u = u as usize;
+        for e in out_start[u]..out_start[u + 1] {
+            if !cut[e] {
+                let v = edges[e].1 as usize;
+                col[v] = col[v].max(col[u] + usize::from(v < real));
             }
         }
     }
+    drop(cut);
+    drop(finished);
+    for (node, &c) in nodes.iter_mut().zip(&col) {
+        node.col = c;
+    }
+    drop(col);
     let inner = nodes
         .iter()
         .filter(|n| !matches!(n.kind, NodeKind::Port(..)))
@@ -503,25 +675,29 @@ fn order_columns(nodes: &mut [Node], edges: &[(usize, usize)]) -> Vec<Vec<usize>
     }
 
     // Barycenter sweeps, alternating left-to-right and right-to-left. Each
-    // node's neighbours are listed in edge order.
-    let mut adj_start = vec![0; nodes.len() + 1];
-    for &(a, b) in edges {
-        adj_start[a + 1] += 1;
-        adj_start[b + 1] += 1;
+    // node's neighbours are listed in edge order; a hub stands for its own.
+    let mut adj_start = vec![0; csr_len];
+    for &(a, b) in edges.iter() {
+        adj_start[a as usize + 1] += 1;
+        adj_start[b as usize + 1] += 1;
     }
-    for i in 0..nodes.len() {
+    for i in 0..total {
         adj_start[i + 1] += adj_start[i];
     }
-    let mut adj = vec![0; 2 * edges.len()];
+    let mut adj = vec![0u32; edges.len().checked_mul(2).expect("edge count fits usize")];
     let mut fill = adj_start.clone();
-    for &(a, b) in edges {
+    for &(a, b) in edges.iter() {
         for (from, to) in [(a, b), (b, a)] {
-            adj[fill[from]] = to;
-            fill[from] += 1;
+            adj[fill[from as usize]] = to;
+            fill[from as usize] += 1;
         }
     }
+    drop(fill);
     let adj = |n: usize| &adj[adj_start[n]..adj_start[n + 1]];
-    let mut pos = fractional_positions(&columns, nodes.len());
+    let mut pos = fractional_positions(&columns, real);
+    // Per hub: (position sum, count) of its neighbours on the swept side, and
+    // the sweep step it was taken at.
+    let mut hub_sums = vec![(0.0, 0usize, usize::MAX); hubs];
     let mut keyed: Vec<(f64, usize)> = Vec::new();
     for sweep in 0..SWEEPS {
         let forward = sweep % 2 == 0;
@@ -535,18 +711,36 @@ fn order_columns(nodes: &mut [Node], edges: &[(usize, usize)]) -> Vec<Vec<usize>
             if columns[c].len() <= 1 {
                 continue;
             }
+            let step = sweep * columns.len() + c;
+            let side = |m: usize| {
+                if forward {
+                    nodes[m].col < c
+                } else {
+                    nodes[m].col > c
+                }
+            };
             keyed.clear();
             keyed.extend(columns[c].iter().map(|&n| {
-                let (sum, count) = adj(n)
-                    .iter()
-                    .filter(|&&m| {
-                        if forward {
-                            nodes[m].col < c
-                        } else {
-                            nodes[m].col > c
+                let (mut sum, mut count) = (0.0, 0);
+                for &m in adj(n) {
+                    let m = m as usize;
+                    if m < real {
+                        if side(m) {
+                            sum += pos[m];
+                            count += 1;
                         }
-                    })
-                    .fold((0.0, 0), |(sum, count), &m| (sum + pos[m], count + 1));
+                        continue;
+                    }
+                    let hub = &mut hub_sums[m - real];
+                    if hub.2 != step {
+                        let (s, k) = (adj(m).iter().map(|&x| x as usize))
+                            .filter(|&x| side(x))
+                            .fold((0.0, 0), |(s, k), x| (s + pos[x], k + 1));
+                        *hub = (s, k, step);
+                    }
+                    sum += hub.0;
+                    count += hub.1;
+                }
                 let key = if count > 0 {
                     sum / count as f64
                 } else {
@@ -569,7 +763,7 @@ fn order_columns(nodes: &mut [Node], edges: &[(usize, usize)]) -> Vec<Vec<usize>
 /// The strongly connected component of each node (iterative Tarjan) over
 /// `edges`, sorted by source, whose targets of node `u` are
 /// `edges[out_start[u]..out_start[u + 1]]`.
-fn components(out_start: &[usize], edges: &[(usize, usize)]) -> Vec<usize> {
+fn components(out_start: &[usize], edges: &[(u32, u32)]) -> Vec<usize> {
     const NONE: usize = usize::MAX;
     let n = out_start.len() - 1;
     let (mut index, mut low, mut component) = (vec![NONE; n], vec![0; n], vec![NONE; n]);
@@ -588,7 +782,7 @@ fn components(out_start: &[usize], edges: &[(usize, usize)]) -> Vec<usize> {
         while let Some((u, e)) = path.last_mut() {
             let u = *u;
             if *e < out_start[u + 1] {
-                let v = edges[*e].1;
+                let v = edges[*e].1 as usize;
                 *e += 1;
                 if index[v] == NONE {
                     index[v] = next;
@@ -649,10 +843,10 @@ fn place_rows(nodes: &mut [Node], columns: &[Vec<usize>]) {
 /// Orders pins on each side by the mean centre of the boxes they connect to,
 /// then fixes their rows.
 fn order_pins(nodes: &mut [Node]) {
-    let centers: Vec<f64> = nodes.iter().map(|n| (n.y + n.h / 2) as f64).collect();
+    let centers: Vec<i128> = nodes.iter().map(|n| i128::from(n.y + n.h / 2)).collect();
     // Per net: (sum of centres, count) over every pin occurrence on it.
     let net_count = nodes.iter().flat_map(pin_nets).max().map_or(0, |n| n + 1);
-    let mut per_net = vec![(0.0, 0usize); net_count];
+    let mut per_net = vec![(0i128, 0i128); net_count];
     for (node, &center) in nodes.iter().zip(&centers) {
         for n in pin_nets(node) {
             per_net[n].0 += center;
@@ -661,8 +855,8 @@ fn order_pins(nodes: &mut [Node]) {
     }
     let mut keyed: Vec<(f64, Pin)> = Vec::new();
     for (i, node) in nodes.iter_mut().enumerate() {
-        // Node i is left out of its own keys. Centres are integers, so the
-        // sums stay exact and equal the mean over the peers.
+        // Node i is left out of its own keys. The sums stay exact integers
+        // and equal the mean over the peers.
         for n in pin_nets(node) {
             per_net[n].0 -= centers[i];
             per_net[n].1 -= 1;
@@ -673,12 +867,12 @@ fn order_pins(nodes: &mut [Node]) {
         ] {
             if pins.len() > 1 {
                 keyed.extend(pins.drain(..).enumerate().map(|(k, p)| {
-                    let (sum, count) = p.nets.iter().fold((0.0, 0), |(sum, count), n| {
+                    let (sum, count) = p.nets.iter().fold((0i128, 0i128), |(sum, count), n| {
                         let (s, c) = per_net[n.index()];
                         (sum + s, count + c)
                     });
                     let key = if count > 0 {
-                        sum / count as f64
+                        sum as f64 / count as f64
                     } else {
                         (node.y + first_row) as f64 + k as f64
                     };
@@ -824,5 +1018,478 @@ fn rect(x0: i64, y0: i64, x1: i64, y1: i64, stroke: Rgba, double_border: bool) -
         fill: None,
         stroke,
         double_border,
+    }
+}
+
+/// The bits of one net a connection carries: all of them, or the declared
+/// indices `lo..=hi` (`lo <= hi` whichever way the net is declared).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BitKey {
+    Whole(NetId),
+    Bits(NetId, i32, i32),
+}
+
+impl BitKey {
+    fn net(self) -> NetId {
+        match self {
+            Self::Whole(n) | Self::Bits(n, ..) => n,
+        }
+    }
+
+    /// By net, a whole key first, then by range.
+    fn order(self) -> (NetId, bool, i32, i32) {
+        match self {
+            Self::Whole(n) => (n, false, 0, 0),
+            Self::Bits(n, lo, hi) => (n, true, lo, hi),
+        }
+    }
+}
+
+/// The bits of `nets` (ascending, distinct) that `expr`, the unescaped text
+/// of their connection, carries: sorted by net with each net at least once,
+/// or empty when every net is carried whole. Names, constants, constant
+/// `[i]`, `[m:l]`, `[b+:w]` and `[b-:w]` selects, concatenations and
+/// replications are split; any other expression carries its nets whole.
+fn bit_keys(module: &Module, nets: &[NetId], expr: &str) -> Vec<BitKey> {
+    if !nets.iter().any(|&n| module.net(n).is_bus()) {
+        return Vec::new();
+    }
+    let by_name: HashMap<&str, NetId> = if nets.len() > 16 {
+        (nets.iter())
+            .map(|&n| (module.net(n).name.as_str(), n))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let find = |name: &str| {
+        if by_name.is_empty() {
+            nets.iter().copied().find(|&n| module.net(n).name == name)
+        } else {
+            by_name.get(name).copied()
+        }
+    };
+    // A whole name first: an escaped name may hold any character.
+    if find(expr.trim()).is_some() {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    let mut term = |t: &str| {
+        let t = t.trim();
+        if let Some(n) = find(t) {
+            keys.push(BitKey::Whole(n));
+            return true;
+        }
+        // Empty, a constant or a replication count.
+        if t.is_empty() || t.starts_with(|c: char| c.is_ascii_digit() || c == '\'') {
+            return true;
+        }
+        let Some((base, sel)) = t.strip_suffix(']').and_then(|t| t.rsplit_once('[')) else {
+            return false;
+        };
+        let key = find(base.trim_end()).and_then(|n| select(module.net(n), n, sel));
+        keys.extend(key);
+        key.is_some()
+    };
+    let (mut depth, mut start) = (0usize, 0);
+    for (i, c) in expr.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '{' | '}' | ',' if depth == 0 => {
+                if !term(&expr[start..i]) {
+                    return Vec::new();
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if !term(&expr[start..]) {
+        return Vec::new();
+    }
+    // Per net: a whole key absorbs the rest, and touching ranges join.
+    keys.sort_unstable_by_key(|k| k.order());
+    let mut merged: Vec<BitKey> = Vec::with_capacity(keys.len());
+    for k in keys {
+        match (merged.last_mut(), k) {
+            (Some(last @ BitKey::Whole(_)), _) if last.net() == k.net() => {}
+            (Some(BitKey::Bits(n, _, hi)), BitKey::Bits(m, lo, top))
+                if *n == m && i64::from(lo) <= i64::from(*hi) + 1 =>
+            {
+                *hi = (*hi).max(top);
+            }
+            _ => merged.push(k),
+        }
+    }
+    for k in &mut merged {
+        if let BitKey::Bits(n, lo, hi) = *k
+            && declared(module.net(n)) == Some((lo, hi))
+        {
+            *k = BitKey::Whole(n);
+        }
+    }
+    let covers = (merged.chunk_by(|a, b| a.net() == b.net()))
+        .map(|run| run[0].net())
+        .eq(nets.iter().copied());
+    if !covers || merged.iter().all(|k| matches!(k, BitKey::Whole(_))) {
+        return Vec::new();
+    }
+    merged
+}
+
+/// The key of the constant select `sel` of net `n`, clipped to its declared
+/// bits; `None` when `sel` is not a constant select.
+fn select(net: &Net, n: NetId, sel: &str) -> Option<BitKey> {
+    let int = |s: &str| s.trim().parse::<i32>().ok();
+    let width = |s: &str| int(s).filter(|&w| w > 0).map(|w| w - 1);
+    let (a, b) = if let Some((base, w)) = sel.split_once("+:") {
+        let base = int(base)?;
+        (base, base.checked_add(width(w)?)?)
+    } else if let Some((base, w)) = sel.split_once("-:") {
+        let base = int(base)?;
+        (base, base.checked_sub(width(w)?)?)
+    } else if let Some((m, l)) = sel.split_once(':') {
+        (int(m)?, int(l)?)
+    } else {
+        let i = int(sel)?;
+        (i, i)
+    };
+    let Some((first, last)) = declared(net) else {
+        return Some(BitKey::Whole(n));
+    };
+    let (lo, hi) = (a.min(b).max(first), a.max(b).min(last));
+    Some(if lo > hi || (lo, hi) == (first, last) {
+        BitKey::Whole(n)
+    } else {
+        BitKey::Bits(n, lo, hi)
+    })
+}
+
+/// The lowest and highest declared index of a net with a numeric range.
+fn declared(net: &Net) -> Option<(i32, i32)> {
+    let range = net.range.as_ref()?;
+    let (msb, lsb) = (range.msb?, range.lsb?);
+    Some((msb.min(lsb), msb.max(lsb)))
+}
+
+/// Bit groups of a module's nets, numbered so that a driver key and a load
+/// key share a group exactly when their bits overlap. A net no `Bits` key
+/// splits is one group. A split net has a group for drivers of any of its
+/// bits and whole loads, one for whole drivers and split loads, then one per
+/// segment between consecutive key boundaries.
+struct BitGroups {
+    /// Net `n` owns groups `start[n]..start[n + 1]`.
+    start: Vec<usize>,
+    /// Net `n` owns boundaries `bounds[bound_start[n]..bound_start[n + 1]]`.
+    bound_start: Vec<usize>,
+    bounds: Vec<i64>,
+}
+
+impl BitGroups {
+    /// Groups for `nets` nets split by every `Bits` key of `keys`.
+    fn new(nets: usize, keys: impl Iterator<Item = BitKey>) -> Self {
+        let mut cuts: Vec<(NetId, i64)> = Vec::new();
+        for key in keys {
+            if let BitKey::Bits(n, lo, hi) = key {
+                cuts.extend([(n, i64::from(lo)), (n, i64::from(hi) + 1)]);
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut start = Vec::with_capacity(nets + 1);
+        let mut bound_start = Vec::with_capacity(nets + 1);
+        let (mut groups, mut c) = (0, 0);
+        for n in 0..nets {
+            start.push(groups);
+            bound_start.push(c);
+            let first = c;
+            while cuts.get(c).is_some_and(|cut| cut.0.index() == n) {
+                c += 1;
+            }
+            // b boundaries make b - 1 segments after the two whole groups.
+            groups += if c == first { 1 } else { 1 + c - first };
+        }
+        start.push(groups);
+        bound_start.push(c);
+        let bounds = cuts.into_iter().map(|cut| cut.1).collect();
+        Self {
+            start,
+            bound_start,
+            bounds,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.start[self.start.len() - 1]
+    }
+
+    /// The groups of net `n`; the first takes a driver of any of its bits.
+    fn of_net(&self, n: NetId) -> Range<usize> {
+        self.start[n.index()]..self.start[n.index() + 1]
+    }
+
+    /// The net of group `g`.
+    fn net(&self, g: usize) -> NetId {
+        NetId((self.start.partition_point(|&s| s <= g) - 1) as u32)
+    }
+
+    /// Calls `f` with each group a driver (`drive`) or a load of `key` uses.
+    fn each(&self, key: BitKey, drive: bool, mut f: impl FnMut(usize)) {
+        let n = key.net().index();
+        let base = self.start[n];
+        if self.start[n + 1] - base == 1 {
+            return f(base);
+        }
+        match key {
+            BitKey::Whole(_) => {
+                f(base);
+                if drive {
+                    f(base + 1);
+                }
+            }
+            BitKey::Bits(_, lo, hi) => {
+                f(if drive { base } else { base + 1 });
+                let bounds = &self.bounds[self.bound_start[n]..self.bound_start[n + 1]];
+                let first = bounds.partition_point(|&b| b < i64::from(lo));
+                let last = bounds.partition_point(|&b| b <= i64::from(hi));
+                (first..last).for_each(|s| f(base + 2 + s));
+            }
+        }
+    }
+}
+
+/// Instances, assigns and ports past which a module shows [`summary_scene`]
+/// instead of its schematic.
+#[cfg_attr(not(test), expect(dead_code))] // wired in F5A
+pub(crate) const MAX_SCHEMATIC_NODES: usize = 50_000;
+
+/// A card summing up `module_id` without laying it out: its instance,
+/// assign, port and pin counts, its most used child modules, and the keys
+/// that reach its parts.
+#[cfg_attr(not(test), expect(dead_code))] // wired in F5A
+pub(crate) fn summary_scene(design: &Design, module_id: ModuleId) -> Scene {
+    const CHILD_ROWS: usize = 24;
+    let module = design.module(module_id);
+    // One pass: instances of each child module and the pin total.
+    let mut per_child = vec![0u64; design.modules.len()];
+    let mut pins = 0u64;
+    for inst in &module.instances {
+        per_child[inst.module_id.index()] += 1;
+        pins += inst.connections.len() as u64;
+    }
+    let (instances, assigns, ports) = (
+        module.instances.len() as u64,
+        module.assigns.len() as u64,
+        module.ports.len() as u64,
+    );
+    let mut children: Vec<(u64, usize)> = (per_child.iter().enumerate())
+        .filter(|&(_, &n)| n > 0)
+        .map(|(m, &n)| (n, m))
+        .collect();
+    children.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut lines = vec![
+        format_smolstr!(
+            "{}: {} boxes and {pins} pins, summarised",
+            module.name,
+            instances + assigns + ports
+        ),
+        format_smolstr!("{instances} instances, {assigns} assigns, {ports} ports"),
+    ];
+    lines.extend(
+        (children.iter().take(CHILD_ROWS))
+            .map(|&(n, m)| format_smolstr!("{n:>9} x {}", design.modules[m].name)),
+    );
+    if children.len() > CHILD_ROWS {
+        let more = children.len() - CHILD_ROWS;
+        lines.push(format_smolstr!("... and {more} more child modules"));
+    }
+    lines.push(SmolStr::new_static(
+        "Tab: module tree   /: search   Enter: open the selection",
+    ));
+    let mut scene = Scene::new(module_id, module.name.clone());
+    let w = lines.iter().map(|l| text_len(l)).max().unwrap_or(0) + 4;
+    let h = 2 * lines.len() as i64 + 2;
+    scene.push(SceneItem {
+        layer: LayerId::BLOCKS,
+        design_ref: None,
+        primitive: rect(0, 0, w, h, BLOCK_COLOR, false),
+    });
+    for (k, text) in lines.into_iter().enumerate() {
+        scene.push(SceneItem {
+            layer: LayerId::LABELS,
+            design_ref: None,
+            primitive: Primitive::Label {
+                pos: pt(2, 2 + 2 * k as i64),
+                text,
+                anchor: Anchor::Left,
+                color: LABEL_COLOR,
+            },
+        });
+    }
+    scene
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BitRange, Instance, PortConn};
+
+    fn module(id: u32, name: &str) -> Module {
+        Module {
+            id: ModuleId(id),
+            name: name.into(),
+            kind: ModuleKind::UserModule,
+            params: vec![],
+            ports: vec![],
+            instances: vec![],
+            nets: vec![],
+            assigns: vec![],
+            source_span: None,
+        }
+    }
+
+    fn net(m: &mut Module, name: &str, range: Option<(i32, i32)>) -> NetId {
+        let id = NetId(m.nets.len() as u32);
+        m.nets.push(Net {
+            id,
+            name: name.into(),
+            range: range.map(|(msb, lsb)| BitRange::numeric(msb, lsb)),
+            is_port: false,
+            kind: NetKind::Wire,
+        });
+        id
+    }
+
+    #[test]
+    fn bit_keys_keep_declared_bits() {
+        let mut m = module(0, "m");
+        let b = net(&mut m, "b", Some((7, 0)));
+        let y = net(&mut m, "y", Some((0, 3)));
+        let s = net(&mut m, "s", None);
+        let r = net(&mut m, "r[1]", Some((3, 0)));
+        let bits = |n, lo, hi| BitKey::Bits(n, lo, hi);
+        for (nets, expr, keys) in [
+            (vec![b], "b[3]", vec![bits(b, 3, 3)]),
+            (vec![b], "b[3:3]", vec![bits(b, 3, 3)]),
+            (vec![b], "{b[3], b[0]}", vec![bits(b, 0, 0), bits(b, 3, 3)]),
+            (vec![b], "{b[7:4], b[3:0]}", vec![]),
+            (vec![b], "b[7:0]", vec![]),
+            (vec![b], "b", vec![]),
+            (vec![b], "b[2+:3]", vec![bits(b, 2, 4)]),
+            (vec![b], "b[6-:2]", vec![bits(b, 5, 6)]),
+            (vec![b], "{4{b[7]}}", vec![bits(b, 7, 7)]),
+            (vec![y], "y[1:2]", vec![bits(y, 1, 2)]),
+            (vec![y], "y[0:1]", vec![bits(y, 0, 1)]),
+            (
+                vec![b, s],
+                "{s, b[1], 2'b00}",
+                vec![bits(b, 1, 1), BitKey::Whole(s)],
+            ),
+            (vec![b, s], "b[1] & s", vec![]),
+            (vec![b, s], "b[1]", vec![]),
+            (vec![r], "r[1]", vec![]),
+            (vec![r], "r[1][2]", vec![bits(r, 2, 2)]),
+        ] {
+            assert_eq!(bit_keys(&m, &nets, expr), keys, "{expr}");
+        }
+    }
+
+    #[test]
+    fn bit_groups_meet_where_bits_overlap() {
+        let mut m = module(0, "m");
+        let b = net(&mut m, "b", Some((7, 0)));
+        let keys = [
+            BitKey::Whole(b),
+            BitKey::Bits(b, 0, 0),
+            BitKey::Bits(b, 1, 1),
+            BitKey::Bits(b, 0, 3),
+        ];
+        let groups = BitGroups::new(1, keys.into_iter());
+        let of = |key, drive| {
+            let mut out = Vec::new();
+            groups.each(key, drive, |g| out.push(g));
+            out
+        };
+        let bit = |lo, hi| match (lo, hi) {
+            (0, 7) => vec![0, 1, 2, 3, 4, 5, 6, 7],
+            (lo, hi) => (lo..=hi).collect(),
+        };
+        for d in keys {
+            for l in keys {
+                let range = |k| match k {
+                    BitKey::Whole(_) => bit(0, 7),
+                    BitKey::Bits(_, lo, hi) => bit(lo, hi),
+                };
+                let overlap = range(d).iter().any(|i| range(l).contains(i));
+                let meet = of(d, true).iter().any(|g| of(l, false).contains(g));
+                assert_eq!(meet, overlap, "{d:?} -> {l:?}");
+            }
+        }
+    }
+
+    /// `drivers` instances driving net `w` and `loads` reading it.
+    fn fan(drivers: usize, loads: usize) -> Design {
+        let mut child = module(1, "c");
+        for (name, dir) in [("a", PortDir::Input), ("y", PortDir::Output)] {
+            child.ports.push(Port {
+                id: PortId(child.ports.len() as u32),
+                name: name.into(),
+                dir,
+                range: None,
+                net_id: None,
+            });
+        }
+        let mut top = module(0, "top");
+        let w = net(&mut top, "w", None);
+        for k in 0..drivers + loads {
+            let port = if k < drivers { "y" } else { "a" };
+            top.instances.push(Instance {
+                id: InstanceId(k as u32),
+                name: format_smolstr!("u{k}"),
+                module_name: "c".into(),
+                module_id: ModuleId(1),
+                connections: vec![PortConn {
+                    port_name: Some(port.into()),
+                    port_index: 0,
+                    expr: "w".into(),
+                    net_ids: vec![w],
+                }],
+                source_span: None,
+            });
+        }
+        Design {
+            top_modules: vec![ModuleId(0)],
+            modules: vec![top, child],
+            diagnostics: vec![],
+            cell_lib: None,
+        }
+    }
+
+    #[test]
+    fn crowded_groups_go_through_a_hub() {
+        for (d, l, hubs) in [(8, 8, 0), (5, 13, 1), (1, 100, 0), (100, 1, 0)] {
+            let design = fan(d, l);
+            let (nodes, groups) = build_nodes(&design, design.module(ModuleId(0)), false);
+            let (edges, h) = signal_edges(&nodes, &groups);
+            assert_eq!(h, hubs, "{d} x {l}");
+            assert_eq!(edges.len(), if h == 0 { d * l } else { d + l }, "{d} x {l}");
+        }
+    }
+
+    #[test]
+    fn summary_scene_sums_up_a_module_past_the_limit() {
+        let design = fan(MAX_SCHEMATIC_NODES + 1, 0);
+        let scene = summary_scene(&design, ModuleId(0));
+        assert!(scene.items.len() <= 30);
+        assert!(scene.items.iter().all(|it| it.design_ref.is_none()));
+        let text: Vec<&str> = (scene.items.iter())
+            .filter_map(|it| match &it.primitive {
+                Primitive::Label { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text[0], "top: 50001 boxes and 50001 pins, summarised");
+        assert!(text.contains(&"    50001 x c"), "{text:?}");
+        assert!(text[text.len() - 1].starts_with("Tab: module tree"));
     }
 }
