@@ -2347,8 +2347,10 @@ dependencies = [
  "criterion",
  "crossterm",
  "flate2",
+ "foldhash",
  "gds21",
  "image",
+ "itoa",
  "notify",
  "ratatui",
  "ratatui-image",
@@ -2364,6 +2366,7 @@ dependencies = [
  "sililand-vcd",
  "smol_str",
  "tiny-skia",
+ "unicode-width",
 ]
 
 [[package]]
@@ -2389,6 +2392,9 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "foldhash",
+ "hashbrown 0.17.2",
+ "memchr",
  "serde",
  "serde_json",
  "sililand-core",
@@ -2403,6 +2409,7 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "foldhash",
  "serde",
  "sililand-core",
  "sililand-scene",
@@ -2423,6 +2430,9 @@ name = "sililand-spef"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "foldhash",
+ "hashbrown 0.17.2",
+ "memchr",
  "sililand-core",
  "smol_str",
 ]
@@ -2432,6 +2442,7 @@ name = "sililand-timing"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "foldhash",
  "sililand-core",
  "sililand-vcd",
  "smol_str",
@@ -2442,6 +2453,7 @@ name = "sililand-vcd"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "foldhash",
  "sililand-core",
  "smol_str",
 ]

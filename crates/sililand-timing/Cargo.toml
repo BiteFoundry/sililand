@@ -10,6 +10,7 @@ repository.workspace = true
 sililand-core.workspace = true
 sililand-vcd = { workspace = true, optional = true }
 anyhow.workspace = true
+foldhash.workspace = true
 smol_str.workspace = true
 
 [features]

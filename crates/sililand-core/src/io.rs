@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
+use flate2::bufread::MultiGzDecoder as BufMultiGzDecoder;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 
@@ -74,21 +75,27 @@ pub fn open_buf_maybe_gz(path: &Path) -> io::Result<BufReader<MaybeGzFile>> {
 /// The whole UTF-8 text of `path`, decompressed when [`is_gz`]. Under a
 /// read counter its bytes on disk count as they are read.
 pub fn read_to_string_maybe_gz(path: &Path) -> io::Result<String> {
-    let mut text = String::new();
-    if read_counter().is_none() {
-        if !is_gz(path) {
-            return fs::read_to_string(path);
-        }
-        open_maybe_gz(path)?.read_to_string(&mut text)?;
-        return Ok(text);
+    if read_counter().is_none() && !is_gz(path) {
+        return fs::read_to_string(path);
     }
     let mut file = open_tracked(path)?;
-    if let TrackedInner::Plain(f) = &file.0
-        && let Ok(m) = f.file.metadata()
+    let mut text = String::new();
+    let (disk, gz) = match &file.0 {
+        TrackedInner::Plain(f) => (&f.file, false),
+        TrackedInner::Gz(d) => (&d.get_ref().get_ref().file, true),
+    };
+    if let Ok(m) = disk.metadata()
         && m.is_file()
     {
-        // One allocation, as `fs::read_to_string` makes; too large is an error.
-        text.try_reserve_exact(usize::try_from(m.len()).unwrap_or(usize::MAX))?;
+        if gz {
+            // A first guess of 4x the compressed size, at most 256 MiB: only a
+            // hint, so the read goes on past it and a failed guess is no error.
+            let guess = m.len().saturating_mul(4).min(256 << 20);
+            let _ = text.try_reserve(usize::try_from(guess).unwrap_or(usize::MAX));
+        } else {
+            // One allocation, as `fs::read_to_string` makes; too large is an error.
+            text.try_reserve_exact(usize::try_from(m.len()).unwrap_or(usize::MAX))?;
+        }
     }
     file.read_to_string(&mut text)?;
     Ok(text)
@@ -205,7 +212,7 @@ pub struct TrackedFile(TrackedInner);
 
 enum TrackedInner {
     Plain(CountingFile),
-    Gz(Box<MultiGzDecoder<CountingFile>>),
+    Gz(Box<BufMultiGzDecoder<BufReader<CountingFile>>>),
 }
 
 impl Read for TrackedFile {
@@ -217,7 +224,8 @@ impl Read for TrackedFile {
     }
 }
 
-/// [`open_maybe_gz`], counted by this thread's [`install_read_counter`].
+/// [`open_maybe_gz`], counted by this thread's [`install_read_counter`]; a
+/// compressed file is read from disk 256 KiB at a time.
 #[doc(hidden)]
 pub fn open_tracked(path: &Path) -> io::Result<TrackedFile> {
     let file = CountingFile {
@@ -225,16 +233,19 @@ pub fn open_tracked(path: &Path) -> io::Result<TrackedFile> {
         counter: read_counter(),
     };
     Ok(TrackedFile(if is_gz(path) {
-        TrackedInner::Gz(Box::new(MultiGzDecoder::new(file)))
+        TrackedInner::Gz(Box::new(BufMultiGzDecoder::new(BufReader::with_capacity(
+            256 << 10,
+            file,
+        ))))
     } else {
         TrackedInner::Plain(file)
     }))
 }
 
-/// [`open_tracked`] behind a 64 KiB buffer.
+/// [`open_tracked`] behind a 256 KiB buffer.
 #[doc(hidden)]
 pub fn open_buf_tracked(path: &Path) -> io::Result<BufReader<TrackedFile>> {
-    Ok(BufReader::with_capacity(64 << 10, open_tracked(path)?))
+    Ok(BufReader::with_capacity(256 << 10, open_tracked(path)?))
 }
 
 #[cfg(test)]
@@ -314,6 +325,43 @@ mod tests {
         }));
         assert!(panicked.is_err() && read_counter().is_none());
         assert_eq!((got(&a), got(&b)), (3 * disk, disk));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn members_past_the_256_kib_buffer_read_whole_and_count_once() {
+        // Random letters barely compress, so two members span several reads.
+        let mut x = 1u32;
+        let text: String = (0..600_000)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                char::from(b'a' + (x >> 24) as u8 % 26)
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("sililand_io_{}_members", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.txt.gz");
+        let mut packed = Vec::new();
+        for part in [&text[..300_001], &text[300_001..]] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(part.as_bytes()).unwrap();
+            packed.extend(enc.finish().unwrap());
+        }
+        assert!(packed.len() > 256 << 10);
+        fs::write(&path, &packed).unwrap();
+        assert_eq!(read_to_string_maybe_gz(&path).unwrap(), text);
+
+        let counter = Arc::new(AtomicU64::new(0));
+        let _counted = install_read_counter(counter.clone());
+        assert_eq!(read_to_string_maybe_gz(&path).unwrap(), text);
+        let mut streamed = String::new();
+        open_buf_tracked(&path)
+            .unwrap()
+            .read_to_string(&mut streamed)
+            .unwrap();
+        assert_eq!(streamed, text);
+        assert_eq!(counter.load(Ordering::Relaxed), 2 * packed.len() as u64);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
