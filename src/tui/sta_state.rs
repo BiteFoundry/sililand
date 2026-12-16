@@ -7,7 +7,9 @@ use crate::lab::MissionGoal;
 use crate::scene::LayerId;
 use crate::sta::sdc::SdcIndex;
 use crate::sta::sdf::SdfIndex;
-use crate::sta::{OverlaySummary, SdcConstraints, SdfData, StaBundle, TimingPath};
+use crate::sta::{
+    CtsReport, OverlaySummary, SdcConstraints, SdfData, StaBundle, TimingPath, TimingReport,
+};
 
 #[derive(Debug, Clone)]
 pub struct StaState {
@@ -81,6 +83,52 @@ impl StaState {
 }
 
 impl App {
+    /// Attaches a timing report read after the viewer showed, with the clock
+    /// latencies read with it, keeping the SDC and SDF here: the paths and
+    /// their skew are drawn in one generation. The paths show unless `t`
+    /// hid the SDF delays here.
+    pub fn merge_timing_with_cts(&mut self, timing: TimingReport, cts: CtsReport) {
+        let sta = self.sta_entry();
+        if !sta.has_timing() {
+            sta.show_timing = true;
+        }
+        sta.bundle.timing = Some(timing);
+        self.cts = Some(cts);
+        self.bump_overlay();
+        self.redraw_slot(LayerId::TIMING_PATH);
+        self.redraw_slot(LayerId::CLOCK_SKEW);
+        self.requery();
+    }
+
+    /// Attaches SDC constraints read after the viewer showed, keeping the
+    /// timing and SDF here; their clocks show when they have any.
+    pub fn merge_sdc(&mut self, sdc: SdcConstraints) {
+        let sta = self.sta_entry();
+        if sta.bundle.sdc.is_none() {
+            sta.show_clocks = sdc.has_clock_overlay();
+        }
+        sta.sdc_index = Some(SdcIndex::new(&sdc));
+        sta.bundle.sdc = Some(sdc);
+        self.refresh_slot(LayerId::CLOCK_TREE);
+    }
+
+    /// Attaches SDF delays read after the viewer showed, keeping the timing
+    /// and SDC here. They show unless `t` hid the timing paths here.
+    pub fn merge_sdf(&mut self, sdf: SdfData) {
+        let sta = self.sta_entry();
+        if !sta.has_timing() {
+            sta.show_timing = true;
+        }
+        sta.sdf_index = Some(SdfIndex::new(&sdf));
+        sta.bundle.sdf = Some(sdf);
+        self.refresh_slot(LayerId::TIMING_PATH);
+    }
+
+    /// The STA state, empty until its first file comes in.
+    fn sta_entry(&mut self) -> &mut StaState {
+        (self.sta).get_or_insert_with(|| StaState::from_bundle(StaBundle::default()))
+    }
+
     /// `t` and the TimingPath layer key: shows or hides the timing overlay.
     pub(super) fn toggle_timing_overlay(&mut self) {
         if let Some(sta) = &mut self.sta {

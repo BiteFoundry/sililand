@@ -64,7 +64,7 @@ impl App {
     pub fn set_spef(&mut self, spef: SpefSummary) {
         self.spef = Some(spef);
         self.show_rc_heatmap = true;
-        self.refresh_overlays();
+        self.refresh_slot(LayerId::PARASITIC_RC);
     }
 
     /// `w` and the ParasiticRC layer key: shows or hides the RC heatmap.

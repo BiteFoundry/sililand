@@ -404,14 +404,24 @@ fn ellipsize(s: &str, max: usize) -> String {
 
 impl App {
     /// Attaches a VCD (`--vcd`): its values over the schematics on screen and
-    /// in the waveform panel, from the first frame.
+    /// in the waveform panel, a cross-section dock in front kept there. While
+    /// the sandbox runs, it waits for the sandbox to stop.
     pub fn set_vcd(&mut self, data: VcdData) {
+        if let Some(sb) = &mut self.sandbox {
+            sb.stashed_vcd = Some(VcdState::new(data));
+            return;
+        }
         self.vcd = Some(VcdState::new(data));
         self.bump_vcd_gen();
         self.inspector_cache = None;
         self.relink_vcd();
         self.sync_vcd_side();
-        self.reapply_schematic_overlays();
+        self.redraw_slot(LayerId::WAVEFORM);
+        // `A` on VCD activity: counted over the new dump before it is drawn.
+        if self.vcd_activity_stale() {
+            self.ensure_vcd_activity();
+            self.refresh_slot(LayerId::ACTIVITY_POWER);
+        }
         self.layout_canvases();
     }
 

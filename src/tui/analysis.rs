@@ -59,20 +59,33 @@ pub(super) type VcdActivityKey = (u64, u64, u64, u64, usize, usize);
 
 impl App {
     /// Attaches SAIF or `report_power` activity, replacing only the slot of
-    /// its source; `A` draws it.
+    /// its source; `A` draws it, at once while it shows that source.
     pub fn set_activity(&mut self, map: ActivityMap) {
-        match map.source {
-            Some(ActivitySource::ReportPower) => self.activity_power = Some(map),
-            Some(ActivitySource::Saif) => self.activity_saif = Some(map),
+        let mode = match map.source {
+            Some(ActivitySource::ReportPower) => {
+                self.activity_power = Some(map);
+                ActivityMode::Power
+            }
+            Some(ActivitySource::Saif) => {
+                self.activity_saif = Some(map);
+                ActivityMode::Saif
+            }
             Some(ActivitySource::Vcd) | None => return,
+        };
+        if self.activity_mode == mode {
+            self.refresh_slot(LayerId::ACTIVITY_POWER);
         }
-        self.refresh_overlays();
     }
 
     /// Attaches the clock latencies of a timing report; `Y` draws their skew.
+    /// Hidden, only the skew layer is listed again.
     pub fn set_cts_report(&mut self, cts: CtsReport) {
         self.cts = Some(cts);
-        self.refresh_overlays();
+        if self.show_cts_skew {
+            self.refresh_slot(LayerId::CLOCK_SKEW);
+        } else {
+            self.redraw_slot(LayerId::CLOCK_SKEW);
+        }
     }
 
     /// Attaches each part of `analysis` given.
@@ -608,5 +621,28 @@ mod tests {
         app.relink_vcd();
         assert_ne!(app.vcd_activity_key(), key);
         assert!(app.vcd_activity_stale());
+    }
+
+    #[test]
+    fn analysis_read_while_hidden_draws_nothing_shown() {
+        let mut app = App::new(counter());
+        let shown = app.overlay_gen;
+        let saif = ActivityMap {
+            source: Some(ActivitySource::Saif),
+            ..ActivityMap::default()
+        };
+        app.set_activity(saif.clone());
+        app.set_cts_report(CtsReport::default());
+        assert_eq!(app.overlay_gen, shown, "A is off and the skew hidden");
+        assert!(app.activity_saif.is_some() && app.cts.is_some());
+
+        // Showing them, the same files draw again.
+        app.activity_mode = ActivityMode::Saif;
+        app.set_activity(saif);
+        assert_ne!(app.overlay_gen, shown);
+        let shown = app.overlay_gen;
+        app.show_cts_skew = true;
+        app.set_cts_report(CtsReport::default());
+        assert_ne!(app.overlay_gen, shown);
     }
 }

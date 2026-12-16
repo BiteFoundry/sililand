@@ -497,6 +497,17 @@ impl App {
                 Span::styled(badge, Style::new().fg(Color::Yellow).bold()),
             );
         }
+        // First after the mode tag: the analysis files failed and still read.
+        if let Some(sc) = &self.sidecars {
+            if sc.pending() {
+                let badge = format!("[Loading {}/{}] ", sc.done, sc.total);
+                spans.insert(2, Span::styled(badge, Style::new().fg(ACCENT).bold()));
+            }
+            if !sc.failures.is_empty() {
+                let badge = format!("[{} failed] ", sc.failures.len());
+                spans.insert(2, Span::styled(badge, Style::new().fg(Color::Red).bold()));
+            }
+        }
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
                 (true, _) => ("Running", Color::Yellow),

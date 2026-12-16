@@ -26,6 +26,7 @@ use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
 use super::sandbox::SandboxState;
+use super::sidecar::Sidecars;
 use super::sta_state::StaState;
 use super::waveform::VcdState;
 use crate::export::svg::{SvgTheme, write_svg};
@@ -318,6 +319,8 @@ pub struct App {
     pub(super) compare_sim_meta: SimMetadata,
     /// The live logic sandbox (`S`), while it runs.
     pub(super) sandbox: Option<Box<SandboxState>>,
+    /// The analysis files read after the viewer showed, and their failures.
+    pub(super) sidecars: Option<Sidecars>,
     /// The built-in lab lesson shown (`sililand lab`); `None` outside the lab.
     pub lab_guide: Option<&'static LabGuide>,
     /// The lesson's missions done this session, bit `i` for mission `i`.
@@ -536,6 +539,7 @@ impl App {
             sim_meta: SimMetadata::default(),
             compare_sim_meta: SimMetadata::default(),
             sandbox: None,
+            sidecars: None,
             lab_guide: None,
             lab_missions_done: 0,
             lab_surface_arg: SurfaceArg::Auto,

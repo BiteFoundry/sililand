@@ -14,6 +14,7 @@ mod pnr_session;
 mod ruler;
 mod sandbox;
 mod search;
+mod sidecar;
 mod sta_state;
 mod view;
 mod waveform;
@@ -50,6 +51,7 @@ pub use modals::Modal;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
 pub use ruler::Ruler;
 pub use search::{Search, SearchHit};
+pub use sidecar::SidecarPlan;
 pub use sta_state::StaState;
 pub use waveform::{VCD_PLAY_MS, VcdState, col_to_time, time_to_col};
 
@@ -285,13 +287,49 @@ pub fn run_with_analysis(
     sim_meta: (SimMetadata, SimMetadata),
     analysis: ViewerAnalysis,
 ) -> Result<()> {
+    let plan = SidecarPlan::default();
+    run_schematic(
+        design, config, screen, watch, opts, sim_meta, analysis, plan,
+    )
+}
+
+/// [`run_with_analysis`] that reads the files of `sidecars` on one worker
+/// once the schematic shows, drawing each as it comes in.
+pub fn run_with_sidecars(
+    design: Design,
+    config: &LoadConfig,
+    screen: Screen,
+    watch: bool,
+    opts: ViewerOptions,
+    sim_meta: (SimMetadata, SimMetadata),
+    sidecars: SidecarPlan,
+) -> Result<()> {
+    let analysis = ViewerAnalysis::default();
+    run_schematic(
+        design, config, screen, watch, opts, sim_meta, analysis, sidecars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_schematic(
+    design: Design,
+    config: &LoadConfig,
+    screen: Screen,
+    watch: bool,
+    opts: ViewerOptions,
+    sim_meta: (SimMetadata, SimMetadata),
+    analysis: ViewerAnalysis,
+    sidecars: SidecarPlan,
+) -> Result<()> {
     let mut screen = screen;
     let handoff = screen.take_building();
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
+    let sidecars = sidecar::Sidecars::spawn(sidecars);
     let mut app = App::with_surface_unbuilt(design, screen.caps, screen.surface);
     app.set_sim_metadata(sim_meta.0);
     app.set_compare_sim_metadata(sim_meta.1);
     app.apply_startup(opts, analysis);
+    app.sidecars = sidecars;
     let reloads = watcher.map(|(watcher, events)| {
         let config = config.clone();
         let load = move || config.load_with_sim_meta().map(|(d, meta)| (d, Some(meta)));
@@ -345,10 +383,35 @@ pub fn run_layout_with_analysis(
     opts: ViewerOptions,
     analysis: ViewerAnalysis,
 ) -> Result<()> {
+    run_layout_viewer(phys, rtl, screen, opts, analysis, SidecarPlan::default())
+}
+
+/// [`run_layout_with_analysis`] that reads the files of `sidecars` on one
+/// worker once the layout shows, drawing each as it comes in.
+pub fn run_layout_with_sidecars(
+    phys: PhysicalLayout,
+    rtl: Option<(Design, CrossProbeMap)>,
+    screen: Screen,
+    opts: ViewerOptions,
+    sidecars: SidecarPlan,
+) -> Result<()> {
+    run_layout_viewer(phys, rtl, screen, opts, ViewerAnalysis::default(), sidecars)
+}
+
+fn run_layout_viewer(
+    phys: PhysicalLayout,
+    rtl: Option<(Design, CrossProbeMap)>,
+    screen: Screen,
+    opts: ViewerOptions,
+    analysis: ViewerAnalysis,
+    sidecars: SidecarPlan,
+) -> Result<()> {
     let mut screen = screen;
     let handoff = screen.take_building();
+    let sidecars = sidecar::Sidecars::spawn(sidecars);
     let mut app = App::layout_with_surface_unbuilt(phys, rtl, screen.caps, screen.surface);
     app.apply_startup(opts, analysis);
+    app.sidecars = sidecars;
     run_app_on(app, None, handoff)
 }
 
@@ -592,7 +655,8 @@ fn run_app(app: App, reloads: Option<&Latest<Reloaded>>) -> Result<()> {
 /// [`run_app`], on the terminal a loading card kept when `handoff` holds
 /// one: raw mode and the alternate screen are on already, so only mouse
 /// capture is added and the card is cleared away before the first frame.
-/// Restores the terminal once, whichever way it ends.
+/// Restores the terminal once, whichever way it ends, then prints each
+/// analysis file that failed.
 fn run_app_on(
     mut app: App,
     reloads: Option<&Latest<Reloaded>>,
@@ -612,19 +676,29 @@ fn run_app_on(
         }
         Ok((terminal, sink))
     })();
-    let (mut terminal, sink) = match setup {
-        Ok(pair) => pair,
-        Err(err) => {
-            restore_terminal();
-            return Err(err);
-        }
-    };
-    let result = event_loop(&mut terminal, &sink, &mut app, reloads);
-    drop(terminal);
-    app.left.surface.clear_graphics();
-    app.right.surface.clear_graphics();
+    let result = setup.and_then(|(mut terminal, sink)| {
+        let result = event_loop(&mut terminal, &sink, &mut app, reloads);
+        drop(terminal);
+        app.left.surface.clear_graphics();
+        app.right.surface.clear_graphics();
+        result
+    });
     restore_terminal();
+    for failure in app.sidecar_failures() {
+        eprintln!("warning: could not read {failure}");
+    }
+    if let Some(panic) = app.take_sidecar_panic() {
+        std::panic::resume_unwind(panic);
+    }
     result
+}
+
+/// How often the event loop looks for analysis files read.
+const SIDECAR_POLL: Duration = Duration::from_millis(50);
+
+/// The wait for the next analysis file, while any is still being read.
+fn sidecar_wait(app: &App) -> Option<Duration> {
+    app.sidecars_pending().then_some(SIDECAR_POLL)
 }
 
 type WatchEvents = Receiver<notify::Result<notify::Event>>;
@@ -724,13 +798,21 @@ fn event_loop<W: Write>(
             .vcd_playing()
             .then(|| vcd_interval.saturating_sub(last_vcd_tick.elapsed()));
         let reload_wait = reloads.map(|_| Duration::from_millis(200));
-        let wait = [anim_wait, pnr_wait, vcd_wait, reload_wait]
-            .into_iter()
-            .flatten()
-            .min();
+        let wait = [
+            anim_wait,
+            pnr_wait,
+            vcd_wait,
+            reload_wait,
+            sidecar_wait(app),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         // Input queued past the wake time waits for the next pass.
         let deadline = wait.map(|w| Instant::now() + w);
         let (before_pnr, before_vcd) = (playback(app), vcd_playback(app));
+        // Input or a reload: the status line is free for a failure not shown.
+        let mut fresh = false;
         if wait.map_or(Ok(true), event::poll)? {
             let outcome = handle_events_detail(
                 app,
@@ -744,7 +826,8 @@ fn event_loop<W: Write>(
                     })
                 }),
             )?;
-            redraw = outcome.redraw_now;
+            redraw |= outcome.redraw_now;
+            fresh = true;
         }
         // A new glide steps at once, a running one once its deadline is due,
         // by the real time since the previous step.
@@ -762,7 +845,10 @@ fn event_loop<W: Write>(
         if let Some(result) = reloads.and_then(Latest::take) {
             app.reload_with_sim_meta(result);
             redraw = true;
+            fresh = true;
         }
+        // After the reload, so each file binds to the design now shown.
+        redraw |= app.take_sidecars(fresh);
         // A replay or resume shows its first frame for a whole interval; due
         // ticks otherwise run during a stream of input too, such as a drag.
         let restarted_pnr = restarted(before_pnr, playback(app));
