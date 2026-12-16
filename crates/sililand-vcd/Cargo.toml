@@ -10,6 +10,7 @@ repository.workspace = true
 sililand-core.workspace = true
 anyhow.workspace = true
 foldhash.workspace = true
+memchr.workspace = true
 smol_str.workspace = true
 
 [lints]

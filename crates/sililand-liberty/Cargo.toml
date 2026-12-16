@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 sililand-core.workspace = true
 anyhow.workspace = true
+memchr.workspace = true
 smol_str.workspace = true
 
 [lints]

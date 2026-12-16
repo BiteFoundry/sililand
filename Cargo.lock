@@ -2382,6 +2382,7 @@ name = "sililand-liberty"
 version = "0.8.1"
 dependencies = [
  "anyhow",
+ "memchr",
  "sililand-core",
  "smol_str",
 ]
@@ -2443,6 +2444,7 @@ version = "0.8.1"
 dependencies = [
  "anyhow",
  "foldhash",
+ "memchr",
  "sililand-core",
  "sililand-vcd",
  "smol_str",
@@ -2454,6 +2456,7 @@ version = "0.8.1"
 dependencies = [
  "anyhow",
  "foldhash",
+ "memchr",
  "sililand-core",
  "smol_str",
 ]
