@@ -27,7 +27,9 @@ pub use sdc::{
     ClockDef, GeneratedClockDef, IoDelay, IoDelayKind, SdcConstraints, SdcTarget, TimingException,
     TimingExceptionKind, load_sdc, parse_sdc,
 };
-pub use sdf::{DelayTriplet, SdfCell, SdfData, SdfInterconnect, SdfIoPath, load_sdf, parse_sdf};
+pub use sdf::{
+    DelayTriplet, SdfCell, SdfData, SdfIndex, SdfInterconnect, SdfIoPath, load_sdf, parse_sdf,
+};
 pub use timing::{
     EdgeDir, PathType, SlackStatus, TimingPath, TimingPoint, TimingReport, load_timing,
     load_timing_with_cts, parse_timing, parse_timing_with_cts,
