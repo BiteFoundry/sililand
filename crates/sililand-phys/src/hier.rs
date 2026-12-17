@@ -14,7 +14,7 @@ use foldhash::{HashSet, HashSetExt};
 use crate::{
     Affine2d, ArrayGrid, CellRef, CrossProbeMap, ORIGIN, PhysCellDef, PhysGeom, PhysRef, PhysShape,
     PhysicalLayout, REF_TREE_MIN, RepeatedGeom, ShapeKind, chip_aabb_to_world, chip_to_world,
-    world_aabb_to_chip,
+    world_aabb_to_chip, world_to_chip,
 };
 use sililand_core::ir::{DesignRef, ModuleId};
 use sililand_scene::{Aabb, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
@@ -65,10 +65,14 @@ impl PhysicalLayout {
     }
 
     /// [`PhysicalLayout::query_viewport_into`] keeping at most `max_items`
-    /// of the Rect, Polygon and Via shapes nothing selects (no `ref_id`, no
-    /// placing component): up to that many it emits exactly what the
-    /// unbudgeted query does. Selectable shapes, labels and collapsed
-    /// instances always stay.
+    /// of the Rect, Polygon and Via shapes and collapsed boxes nothing
+    /// selects (no `ref_id`, no placing component). A cluster of indexed
+    /// placements too small to expand is drawn as one such box when every
+    /// cell holding shapes holds one on a visible layer; otherwise, up to
+    /// `max_items`, it emits exactly what the unbudgeted query does.
+    /// Selectable shapes, labels and the boxes of components always stay;
+    /// [`PhysicalLayout::pick_component_at`] finds the component under a
+    /// cluster's box.
     #[doc(hidden)]
     pub fn query_viewport_budgeted_into(
         &self,
@@ -215,6 +219,19 @@ impl PhysicalLayout {
             })
             .reduce(Aabb::union)
     }
+
+    /// The component a click at `world_pt` selects when every placement
+    /// that draws, down to `max_depth`, is its own box: the last one in
+    /// `refs` order, depth first, that holds the point and has a component.
+    /// A cluster of placements drawn as one box selects nothing itself.
+    pub fn pick_component_at(&self, world_pt: Point, max_depth: Option<usize>) -> Option<u32> {
+        let mut items = Vec::new();
+        let mut walk = Walk::new(self, &self.layers, None, &mut items);
+        walk.max_depth = max_depth;
+        let mut picked = None;
+        walk.pick(self.top_cell, world_to_chip(world_pt), 0, None, &mut picked);
+        picked
+    }
 }
 
 struct Walk<'a> {
@@ -232,6 +249,8 @@ struct Walk<'a> {
     items: &'a mut Vec<SceneItem>,
     /// `cell_draws` of cells without `has_geometry`, sized on first use.
     draws_cache: Vec<Option<bool>>,
+    /// `shapes_show`, once known.
+    shapes_show: Option<bool>,
     /// DEF ports already named: a port on several layers is named once.
     named_ports: HashSet<u32>,
     budget: Option<Budget>,
@@ -254,7 +273,7 @@ type Block = (RangeInclusive<u32>, RangeInclusive<u32>);
 struct Budget {
     max: u128,
     /// Every Rect, Polygon, Via and collapsed box is a candidate (the
-    /// overview), or only the shapes nothing selects (the viewer).
+    /// overview), or only the shapes and boxes nothing selects (the viewer).
     all: bool,
     /// Candidates per `LayerId::index()`; the last slot counts collapsed boxes.
     hits: Vec<u128>,
@@ -427,6 +446,7 @@ impl<'a> Walk<'a> {
             max_depth: None,
             items,
             draws_cache: Vec::new(),
+            shapes_show: None,
             named_ports: HashSet::new(),
             budget: None,
             ref_hits: Vec::new(),
@@ -454,6 +474,26 @@ impl<'a> Walk<'a> {
             .any(|r| self.cell_draws(r.cell_idx));
         self.draws_cache[idx] = Some(draws);
         draws
+    }
+
+    /// Whether every cell holding shapes holds one on a visible layer, so
+    /// that a box over a cluster of placements outlines only what is drawn.
+    /// Once per walk, from the shapes alone.
+    fn shapes_show(&mut self) -> bool {
+        if let Some(show) = self.shapes_show {
+            return show;
+        }
+        let visible = |l: LayerId| self.colors.get(l.index()).copied().flatten().is_some();
+        let show = self.layout.cells.iter().all(|c| {
+            c.shapes.is_empty()
+                || if c.shape_tree.size() == c.shapes.len() {
+                    c.shape_tree.roots.iter().any(|&(l, ..)| visible(l))
+                } else {
+                    c.shapes.iter().any(|s| visible(s.layer))
+                }
+        });
+        self.shapes_show = Some(show);
+        show
     }
 
     /// Items and polygon points a whole walk of cell `idx` emits at most,
@@ -542,10 +582,31 @@ impl<'a> Walk<'a> {
             Some(v) if cell.refs.len() > REF_TREE_MIN && !cell.ref_tree.is_empty() => {
                 // Visited in `refs` order, as a scan would. The hits of the
                 // cells placed below go after these and are gone on return.
-                let start = self.ref_hits.len();
-                cell.ref_tree
-                    .query(0, v, &|_| true, &mut |i| self.ref_hits.push(i));
-                self.ref_hits[start..].sort_unstable();
+                let mut hits = std::mem::take(&mut self.ref_hits);
+                let start = hits.len();
+                // A budgeted view draws a cluster too small to expand as one box.
+                let lod = self
+                    .zoom
+                    .filter(|_| self.budget.is_some() && self.shapes_show());
+                if let Some(z) = lod {
+                    // No placed width or height exceeds the local one times the larger row sum.
+                    let scale = (xform.a.abs() + xform.b.abs()).max(xform.c.abs() + xform.d.abs());
+                    let s = scale * z;
+                    cell.ref_tree.query_lod(
+                        0,
+                        v,
+                        SHAPE_LOD_CELLS / s,
+                        CELL_LOD_CELLS / s,
+                        &mut |b| {
+                            self.summary_box(if identity { b } else { xform.apply_aabb(b) }, None)
+                        },
+                        &mut |i| hits.push(i),
+                    );
+                } else {
+                    cell.ref_tree.query(0, v, &|_| true, &mut |i| hits.push(i));
+                }
+                hits[start..].sort_unstable();
+                self.ref_hits = hits;
                 for k in start..self.ref_hits.len() {
                     let r = &cell.refs[self.ref_hits[k] as usize];
                     self.cell_ref(r, xform, identity, local_view, depth, comp);
@@ -830,7 +891,11 @@ impl<'a> Walk<'a> {
         if !r.is_array() {
             // One placement: no lattice to search.
             let inst = if identity { base } else { base.then(xform) };
-            let bbox = inst.apply_aabb(child.local_bbox);
+            let bbox = if identity {
+                r.parent_bbox
+            } else {
+                inst.apply_aabb(child.local_bbox)
+            };
             if self.view.is_none_or(|v| bbox.intersects(v)) {
                 if tiny(bbox) || deep {
                     self.summary_box(bbox, comp);
@@ -894,11 +959,66 @@ impl<'a> Walk<'a> {
         }
     }
 
+    /// Sets `picked` to the component of each placement in cell `idx` that
+    /// holds `p` (cell-local), in `refs` order, each before those it places.
+    fn pick(
+        &mut self,
+        idx: usize,
+        p: Point,
+        depth: usize,
+        comp: Option<u32>,
+        picked: &mut Option<u32>,
+    ) {
+        let layout = self.layout;
+        let cell = &layout.cells[idx];
+        let at = Aabb::from_point(p);
+        let refs: Vec<&CellRef> = if cell.refs.len() > REF_TREE_MIN && !cell.ref_tree.is_empty() {
+            let mut hits = Vec::new();
+            cell.ref_tree.query(0, at, &|_| true, &mut |i| hits.push(i));
+            hits.sort_unstable();
+            hits.iter().map(|&i| &cell.refs[i as usize]).collect()
+        } else {
+            cell.refs.iter().collect()
+        };
+        let deep = self.max_depth.is_some_and(|m| depth >= m);
+        for r in refs {
+            if !r.parent_bbox.contains(p) || !self.cell_draws(r.cell_idx) {
+                continue;
+            }
+            let child = &layout.cells[r.cell_idx];
+            let comp = r.comp_id.or(comp);
+            let base = Affine2d::from_gds(r.origin, r.angle_deg, r.reflect_x, r.mag);
+            let Some((cols, rows)) = array_range(r, base.apply_aabb(child.local_bbox), at) else {
+                continue;
+            };
+            let (cs, rs) = (r.col_step(), r.row_step());
+            for row in rows {
+                for c in cols.clone() {
+                    let (c, row) = (f64::from(c), f64::from(row));
+                    let inst = Affine2d {
+                        tx: base.tx + c * cs.x + row * rs.x,
+                        ty: base.ty + c * cs.y + row * rs.y,
+                        ..base
+                    };
+                    if !inst.apply_aabb(child.local_bbox).contains(p) {
+                        continue;
+                    }
+                    if comp.is_some() {
+                        *picked = comp;
+                    }
+                    if !deep && let Some(inv) = invert(inst) {
+                        self.pick(r.cell_idx, inv.apply(p), depth + 1, comp, picked);
+                    }
+                }
+            }
+        }
+    }
+
     fn summary_box(&mut self, chip_bbox: Aabb, comp: Option<u32>) {
         let Some((layer, color)) = self.summary else {
             return;
         };
-        if let Some(budget) = self.budget.as_mut().filter(|b| b.all)
+        if let Some(budget) = self.budget.as_mut().filter(|b| b.all || comp.is_none())
             && !budget.admit(budget.hits.len() - 1)
         {
             return;

@@ -19,7 +19,10 @@ use foldhash::{HashMap, HashMapExt};
 use sililand_scene::{Aabb, Anchor, Layer, LayerId, Point};
 use smol_str::SmolStr;
 
-pub use congestion::{CONGESTION_MAX_DIM, CongestionMap, GCell, apply_congestion_overlay};
+pub use congestion::{
+    CONGESTION_MAX_DIM, CongestionMap, GCell, apply_congestion_overlay,
+    apply_congestion_overlay_clean,
+};
 pub use cross_probe::CrossProbeMap;
 pub use cross_section::{
     CrossSection, CrossSpan, StackLayer, StackRole, VIA_HALF_UM, classify_stack,
@@ -296,18 +299,23 @@ impl PhysCellDef {
     /// Builds `shape_tree` from `shapes`, and `ref_tree` for a cell with many references.
     /// A list too long for `u32` positions is left unindexed and scanned.
     pub fn build_index(&mut self) {
-        self.build_index_on(sililand_core::worker_budget());
+        self.build_index_on(sililand_core::worker_budget(), &[]);
     }
 
-    /// `build_index` on up to `budget` threads.
-    fn build_index_on(&mut self, budget: usize) {
+    /// `build_index` on up to `budget` threads. A reference to a cell
+    /// `empty` marks stays out of `ref_tree`: it draws nothing, so no box
+    /// over a cluster of placements may reach out to it.
+    fn build_index_on(&mut self, budget: usize, empty: &[bool]) {
         self.shape_tree = ShapeIndex::build(&self.shapes, budget);
         self.ref_tree = FlatBvh::default();
+        let placed = |&i: &u32| empty.get(self.refs[i as usize].cell_idx) != Some(&true);
         if let Ok(n) = u32::try_from(self.refs.len())
             && self.refs.len() > REF_TREE_MIN
+            && (0..n).any(|i| placed(&i))
         {
             let boxes: Vec<Aabb> = self.refs.iter().map(|r| r.parent_bbox).collect();
-            self.ref_tree.add_tree_on(0..n, &boxes, budget);
+            self.ref_tree
+                .add_tree_on((0..n).filter(placed), &boxes, budget);
         }
     }
 }
@@ -316,15 +324,19 @@ impl PhysCellDef {
 /// or references at a time with all of them, then the others whole, one cell
 /// per thread at a time, once they hold `PAR_CELLS` items together.
 pub(crate) fn build_indexes(cells: &mut [PhysCellDef], budget: usize) {
+    let empty: Vec<bool> = cells
+        .iter()
+        .map(|c| c.has_geometry == Some(false))
+        .collect();
     let (big, small): (Vec<_>, Vec<_>) = cells
         .iter_mut()
         .partition(|c| c.shapes.len().max(c.refs.len()) >= PAR_ITEMS);
     for c in big {
-        c.build_index_on(budget);
+        c.build_index_on(budget, &empty);
     }
     let items: usize = small.iter().map(|c| c.shapes.len() + c.refs.len()).sum();
     let budget = if items >= PAR_CELLS { budget } else { 1 };
-    run_on(small, budget, |c| c.build_index_on(1));
+    run_on(small, budget, |c| c.build_index_on(1, &empty));
 }
 
 /// Runs `work` on each task, on the caller and `budget - 1` scoped threads,
@@ -707,6 +719,45 @@ impl FlatBvh {
         }
     }
 
+    /// Like `query` with no size test, except that a node under `view`
+    /// whose items are all narrower than `min_item_extent` and whose box is
+    /// narrower than `collapse_box` both ways goes to `on_collapse` whole.
+    pub(crate) fn query_lod(
+        &self,
+        root: u32,
+        view: Aabb,
+        min_item_extent: f64,
+        collapse_box: f64,
+        on_collapse: &mut impl FnMut(Aabb),
+        on_hit: &mut impl FnMut(u32),
+    ) {
+        let n = self.nodes[root as usize];
+        let b = n.bbox;
+        let bbox = Aabb::new(
+            f64::from(b.min_x),
+            f64::from(b.min_y),
+            f64::from(b.max_x),
+            f64::from(b.max_y),
+        );
+        if !bbox.intersects(view) {
+            return;
+        }
+        if f64::from(n.max_extent) < min_item_extent
+            && bbox.max_x - bbox.min_x < collapse_box
+            && bbox.max_y - bbox.min_y < collapse_box
+        {
+            on_collapse(bbox);
+        } else if n.count == 0 {
+            let (min, cap) = (min_item_extent, collapse_box);
+            self.query_lod(root + 1, view, min, cap, on_collapse, on_hit);
+            self.query_lod(n.start, view, min, cap, on_collapse, on_hit);
+        } else {
+            for &i in &self.indices[n.start as usize..][..n.count as usize] {
+                on_hit(i);
+            }
+        }
+    }
+
     fn query_node(
         &self,
         root: u32,
@@ -845,8 +896,14 @@ impl Affine2d {
     /// GDSII transform order: reflect across X axis (`y -> -y`), scale by `mag`,
     /// rotate CCW by `angle_deg`, then translate by `origin`.
     pub fn from_gds(origin: Point, angle_deg: f64, reflect_x: bool, mag: f64) -> Self {
-        let rad = angle_deg.to_radians();
-        let (sin, cos) = rad.sin_cos();
+        // Right angles exactly, as DEF orientations have them.
+        let (sin, cos) = match angle_deg {
+            0.0 => (0.0, 1.0),
+            90.0 => (1.0, 0.0),
+            180.0 => (0.0, -1.0),
+            270.0 => (-1.0, 0.0),
+            a => a.to_radians().sin_cos(),
+        };
         let sy = if reflect_x { -mag } else { mag };
         Self {
             a: cos * mag,

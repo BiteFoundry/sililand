@@ -191,9 +191,15 @@ pub fn apply_congestion_overlay(scene: &mut Scene, map: Option<&CongestionMap>) 
         .items
         .retain(|it| it.layer != LayerId::PHYS_CONGESTION);
     scene.layers.retain(|l| l.id != LayerId::PHYS_CONGESTION);
-    let Some(map) = map else {
-        return;
-    };
+    if let Some(map) = map {
+        apply_congestion_overlay_clean(scene, map);
+    }
+}
+
+/// [`apply_congestion_overlay`] of `map` on a scene that holds no
+/// congestion overlay yet, such as a fresh viewport query: nothing to strip,
+/// so its items are not scanned.
+pub fn apply_congestion_overlay_clean(scene: &mut Scene, map: &CongestionMap) {
     let z_order = scene.max_base_z().saturating_add(5);
     scene.layers.push(Layer {
         z_order,
