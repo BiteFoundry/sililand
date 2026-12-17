@@ -10,7 +10,7 @@ use flate2::bufread::DeflateDecoder;
 use foldhash::{HashMap, HashMapExt};
 use smol_str::SmolStr;
 
-use crate::gds::{RawCell, RawRef, build_physical_layout, ribbon_polygon};
+use crate::gds::{RawCell, RawRef, RefNames, build_physical_layout, ribbon_polygon};
 use crate::{ArrayGrid, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout, RepeatedGeom};
 use sililand_core::io::{finish_gz, is_gz, open_buf_tracked};
 use sililand_scene::{Aabb, Anchor, LayerId, Point};
@@ -18,7 +18,7 @@ use sililand_scene::{Aabb, Anchor, LayerId, Point};
 const MAGIC: &[u8; 13] = b"%SEMI-OASIS\r\n";
 
 pub fn load_oasis(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    read_oasis(path, top, PdkStack::from_preset(pdk), true)
+    read_oasis(path, top, PdkStack::from_preset(pdk), true, true)
 }
 
 /// `load_oasis` without the per-cell indexes, for whole-layout export.
@@ -27,7 +27,7 @@ pub fn load_oasis_unindexed(
     top: Option<&str>,
     pdk: PdkPreset,
 ) -> Result<PhysicalLayout> {
-    read_oasis(path, top, PdkStack::from_preset(pdk), false)
+    read_oasis(path, top, PdkStack::from_preset(pdk), false, true)
 }
 
 /// `load_oasis` on a copy of `stack`, such as a `--layer-map`, so the file's
@@ -37,7 +37,7 @@ pub fn load_oasis_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_oasis(path, top, stack.clone(), true)
+    read_oasis(path, top, stack.clone(), true, true)
 }
 
 /// `load_oasis_unindexed` on a copy of `stack`.
@@ -46,7 +46,18 @@ pub fn load_oasis_unindexed_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_oasis(path, top, stack.clone(), false)
+    read_oasis(path, top, stack.clone(), false, true)
+}
+
+/// `load_oasis_unindexed_with_stack` that leaves `components` empty, for a
+/// cross-section, which reads no component names; each top-level reference
+/// keeps its `comp_id`.
+pub fn load_oasis_without_components_with_stack(
+    path: &Path,
+    top: Option<&str>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    read_oasis(path, top, stack.clone(), false, false)
 }
 
 /// `load_oasis_with_stack` on in-memory OASIS bytes, with `name` standing in
@@ -59,7 +70,7 @@ pub fn parse_oasis_with_stack(
 ) -> Result<PhysicalLayout> {
     let mut stack = stack.clone();
     let raw = Reader::new(bytes, &mut stack).read()?;
-    build_physical_layout(raw, Path::new(name), top, stack, true, "OASIS")
+    build_physical_layout(raw, Path::new(name), top, stack, (true, true), "OASIS")
 }
 
 fn read_oasis(
@@ -67,6 +78,7 @@ fn read_oasis(
     top: Option<&str>,
     mut stack: PdkStack,
     index: bool,
+    components: bool,
 ) -> Result<PhysicalLayout> {
     let raw = open_buf_tracked(path)
         .map_err(anyhow::Error::from)
@@ -76,7 +88,7 @@ fn read_oasis(
             Ok(cells)
         })
         .map_err(|e| anyhow!("failed to read OASIS file {}: {e:#}", path.display()))?;
-    build_physical_layout(raw, path, top, stack, index, "OASIS")
+    build_physical_layout(raw, path, top, stack, (index, components), "OASIS")
 }
 
 /// A cell or text name: inline, or a reference number into the `CELLNAME` /
@@ -118,7 +130,8 @@ struct Modals {
     placement_xy: (i64, i64),
     text_xy: (i64, i64),
     geom_xy: (i64, i64),
-    cell: Option<NameRef>,
+    /// The placement cell, as its position in `Reader::ref_names`.
+    cell: Option<u32>,
     text: Option<NameRef>,
     layer: Option<u64>,
     datatype: Option<u64>,
@@ -145,8 +158,6 @@ fn modal<T: Clone>(v: &Option<T>, name: &str) -> Result<T> {
 struct Cell {
     name: NameRef,
     raw: RawCell,
-    /// The child cell of each of `raw.refs`.
-    ref_names: Vec<NameRef>,
     /// Labels in `raw.shapes` and their text.
     texts: Vec<(usize, NameRef)>,
 }
@@ -519,6 +530,10 @@ struct Reader<'a, R> {
     textstrings: HashMap<u64, SmolStr>,
     /// The next implicit `CELLNAME` and `TEXTSTRING` reference numbers.
     next_names: (u64, u64),
+    /// The names placements use; a reference number's name is set at `END`.
+    ref_names: RefNames,
+    /// The position in `ref_names` of each placement reference number.
+    ref_ids: HashMap<u64, u32>,
 }
 
 impl<'a, R: BufRead> Reader<'a, R> {
@@ -538,11 +553,14 @@ impl<'a, R: BufRead> Reader<'a, R> {
             cellnames: HashMap::new(),
             textstrings: HashMap::new(),
             next_names: (0, 0),
+            ref_names: RefNames::default(),
+            ref_ids: HashMap::new(),
         }
     }
 
-    /// Reads the magic, `START` and every record up to `END`.
-    fn read(mut self) -> Result<Vec<RawCell>> {
+    /// Reads the magic, `START` and every record up to `END`, and the
+    /// names the placements use.
+    fn read(mut self) -> Result<(Vec<RawCell>, Vec<SmolStr>)> {
         if &self.src.array::<13>()? != MAGIC {
             bail!("not an OASIS file: it does not start with %SEMI-OASIS");
         }
@@ -635,7 +653,6 @@ impl<'a, R: BufRead> Reader<'a, R> {
                 self.cells.push(Cell {
                     name,
                     raw: RawCell::default(),
-                    ref_names: Vec::new(),
                     texts: Vec::new(),
                 });
                 self.m = Modals::default();
@@ -737,12 +754,15 @@ impl<'a, R: BufRead> Reader<'a, R> {
         let info = self.src.byte()?;
         if info & 0x80 != 0 {
             self.m.cell = Some(if info & 0x40 != 0 {
-                NameRef::RefNum(self.src.uint()?)
+                let n = self.src.uint()?;
+                *(self.ref_ids)
+                    .entry(n)
+                    .or_insert_with(|| self.ref_names.later())
             } else {
-                NameRef::Inline(self.src.string()?)
+                self.ref_names.intern(&self.src.string()?)
             });
         }
-        let name = modal(&self.m.cell, "placement-cell")?;
+        let name_id = modal(&self.m.cell, "placement-cell")?;
         let (mag, angle) = if id == 17 {
             (1.0, f64::from((info >> 1) & 3) * 90.0)
         } else {
@@ -768,7 +788,7 @@ impl<'a, R: BufRead> Reader<'a, R> {
         let strans = (angle, info & 1 != 0, mag);
         let refs: Vec<RawRef> = match self.grid(rep.as_ref()) {
             Some(grid) => vec![RawRef {
-                name: SmolStr::default(),
+                name_id,
                 origin: self.um((x, y)),
                 strans,
                 array: Some(Box::new(grid)),
@@ -776,7 +796,7 @@ impl<'a, R: BufRead> Reader<'a, R> {
             None => offsets(rep.as_ref())
                 .iter()
                 .map(|&(dx, dy)| RawRef {
-                    name: SmolStr::default(),
+                    name_id,
                     origin: self.um((x + dx, y + dy)),
                     strans,
                     array: None,
@@ -785,7 +805,6 @@ impl<'a, R: BufRead> Reader<'a, R> {
         };
         let cell = self.cell()?;
         cell.raw.elems += 1;
-        cell.ref_names.extend(refs.iter().map(|_| name.clone()));
         cell.raw.refs.extend(refs);
         Ok(())
     }
@@ -1053,7 +1072,7 @@ impl<'a, R: BufRead> Reader<'a, R> {
     }
 
     /// Names every cell, reference and label from the tables read up to `END`.
-    fn resolve(self) -> Result<Vec<RawCell>> {
+    fn resolve(self) -> Result<(Vec<RawCell>, Vec<SmolStr>)> {
         let name = |n: &NameRef, table: &HashMap<u64, SmolStr>, kind: &str| match n {
             NameRef::Inline(s) => Ok(s.clone()),
             NameRef::RefNum(i) => table
@@ -1061,14 +1080,19 @@ impl<'a, R: BufRead> Reader<'a, R> {
                 .cloned()
                 .with_context(|| format!("no {kind} record has reference-number {i}")),
         };
-        self.cells
+        let mut ref_names = self.ref_names.names;
+        // In the order the placements first used them, so the first missing one is named.
+        let mut ref_ids: Vec<(u64, u32)> = self.ref_ids.into_iter().collect();
+        ref_ids.sort_unstable_by_key(|&(_, id)| id);
+        for (n, id) in ref_ids {
+            ref_names[id as usize] = name(&NameRef::RefNum(n), &self.cellnames, "CELLNAME")?;
+        }
+        let cells = self
+            .cells
             .into_iter()
             .map(|c| {
                 let mut raw = c.raw;
                 raw.name = name(&c.name, &self.cellnames, "CELLNAME")?;
-                for (r, n) in raw.refs.iter_mut().zip(&c.ref_names) {
-                    r.name = name(n, &self.cellnames, "CELLNAME")?;
-                }
                 for (i, n) in &c.texts {
                     // A repeated label names all its copies at once.
                     let geom = match &mut raw.shapes[*i].geom {
@@ -1081,7 +1105,8 @@ impl<'a, R: BufRead> Reader<'a, R> {
                 }
                 Ok(raw)
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((cells, ref_names))
     }
 }
 

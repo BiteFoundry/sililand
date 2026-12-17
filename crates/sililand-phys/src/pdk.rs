@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
+use foldhash::HashMap as FastMap;
 use serde::Deserialize;
 use smol_str::SmolStr;
 
@@ -78,9 +79,9 @@ pub struct PdkStack {
     pub preset: PdkPreset,
     pub layers: Vec<Layer>,
     gds_map: HashMap<(i16, i16), LayerId>,
-    def_map: HashMap<String, LayerId>,
+    def_map: FastMap<String, LayerId>,
     /// DEF/LEF names as written, so repeated names skip the lowercase lookup.
-    def_exact: HashMap<String, LayerId>,
+    def_exact: FastMap<String, LayerId>,
     next_id: u32,
     next_z: i32,
 }
@@ -105,8 +106,8 @@ impl PdkStack {
             preset,
             layers: Vec::with_capacity(specs.len()),
             gds_map: HashMap::new(),
-            def_map: HashMap::new(),
-            def_exact: HashMap::new(),
+            def_map: FastMap::default(),
+            def_exact: FastMap::default(),
             next_id: LayerId::PHYS_BASE.0,
             next_z: 0,
         };

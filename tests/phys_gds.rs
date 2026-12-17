@@ -521,10 +521,11 @@ fn path_end_types_default_width_and_box() {
     )]);
     let layout = load_temp("paths", &lib, None).unwrap();
     let shapes = &layout.cells[0].shapes;
-    // PATHTYPE 2 extends both ends by half the width.
+    // PATHTYPE 2 extends both ends by half the width; a Manhattan segment is a Rect.
+    assert!(matches!(shapes[0].geom, PhysGeom::Rect(_)), "{shapes:?}");
     assert_close(shapes[0].bbox(), Aabb::new(-0.1, -0.1, 1.1, 0.1));
     // Width-less path gets 0.1 μm; duplicate vertices are ignored.
-    assert!(matches!(&shapes[1].geom, PhysGeom::Polygon(p) if p.len() == 4));
+    assert!(matches!(shapes[1].geom, PhysGeom::Rect(_)), "{shapes:?}");
     assert_close(shapes[1].bbox(), Aabb::new(-0.05, 5.0, 0.05, 6.0));
     assert_eq!(
         shapes[2].geom,

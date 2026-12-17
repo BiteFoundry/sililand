@@ -1,12 +1,16 @@
 //! Pure-Rust LEF/DEF readers producing a flat [`PhysicalLayout`] in chip
 //! coordinates (`+Y` up, μm).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use foldhash::{HashMap as FastMap, HashMapExt};
+use foldhash::fast::RandomState;
+use foldhash::{HashMap as FastMap, HashMapExt, HashSet as FastSet};
+use hashbrown::HashTable;
 use smol_str::SmolStr;
 
 use crate::pdk::UsedLayers;
@@ -23,6 +27,8 @@ const DEFAULT_WIRE_WIDTH_UM: f64 = 0.2;
 /// Layer of the die area, component outlines, placement markers and instance names.
 const BOUNDARY_LAYER: &str = "prBoundary";
 const ORIGIN: Point = Point::new(0.0, 0.0);
+/// Longest name a `SmolStr` keeps inline; a longer one is worth sharing.
+const INLINE_LEN: usize = 23;
 /// Guide layers drawn under the cells, registered by their first shape.
 const ROWS: (&str, i32, Rgba) = ("rows", 2, Rgba::rgb(112, 128, 144));
 const PLACEMENT_BLOCKAGE: (&str, i32, Rgba) = ("placementBlockage", 4, Rgba::rgb(255, 127, 80));
@@ -310,6 +316,7 @@ fn parse_def(
     let mut b = DefBuilder {
         lef,
         dbu: 1000.0,
+        boundary_layer: None,
         pdk,
         used: UsedLayers::default(),
         shapes: Vec::new(),
@@ -317,8 +324,12 @@ fn parse_def(
         macro_cells: FastMap::new(),
         refs: Vec::new(),
         components: Vec::new(),
+        long_insts: HashTable::new(),
+        bare_macros: FastSet::default(),
         nets: Vec::new(),
-        net_ids: FastMap::new(),
+        net_ids: HashTable::new(),
+        net_pins: Vec::new(),
+        hasher: RandomState::default(),
         via_ids: FastMap::new(),
         via_defs: Vec::new(),
         rows: Vec::new(),
@@ -379,6 +390,8 @@ fn parse_def(
     // What follows `END DESIGN` is no DEF, but still has to read as text.
     while s.token()?.is_some() {}
     b.draw_rows();
+    b.shapes.shrink_to_fit();
+    b.refs.shrink_to_fit();
     let mut cells = b.cells;
     let top = PhysCellDef::assemble(title.clone(), b.shapes, b.refs, |r| {
         cells[r.cell_idx].has_geometry == Some(true)
@@ -568,6 +581,8 @@ struct DefBuilder<'l> {
     lef: Option<&'l LefLibrary>,
     /// DEF database units per micron.
     dbu: f64,
+    /// `BOUNDARY_LAYER` in `pdk`, once something is drawn on it.
+    boundary_layer: Option<LayerId>,
     pdk: PdkStack,
     used: UsedLayers,
     /// Shapes of the top cell.
@@ -578,8 +593,17 @@ struct DefBuilder<'l> {
     /// The top cell's placements of `cells`, one per component.
     refs: Vec<CellRef>,
     components: Vec<PhysComponentMeta>,
+    /// Components whose names are too long to be inline, by `name_hash`, so
+    /// net pins share those names.
+    long_insts: HashTable<u32>,
+    /// Macro names too long to be inline that no LEF macro gives, shared.
+    bare_macros: FastSet<SmolStr>,
     nets: Vec<PhysNetMeta>,
-    net_ids: FastMap<SmolStr, u32>,
+    /// `nets` joined by name, by `name_hash`.
+    net_ids: HashTable<u32>,
+    /// The pins of the net being read, moved to it at the end of its entry.
+    net_pins: Vec<(SmolStr, SmolStr)>,
+    hasher: RandomState,
     /// `VIAS` definitions by name, as positions in `via_defs`.
     via_ids: FastMap<SmolStr, usize>,
     via_defs: Vec<ViaDef>,
@@ -592,8 +616,15 @@ struct DefBuilder<'l> {
 
 type Row = (Point, (f64, f64), Option<(f64, f64)>, Option<(f64, f64)>);
 
-/// A `VIAS` definition: its shapes about the via origin, by layer name.
-type ViaDef = Vec<(SmolStr, PhysGeom)>;
+/// A `VIAS` definition: its shapes about the via origin, by layer name and
+/// the layer in `pdk` once a via places it, so an unknown layer takes its id
+/// in drawing order.
+type ViaDef = Vec<(SmolStr, Option<LayerId>, PhysGeom)>;
+
+/// The hash of a component or net name, for `long_insts` and `net_ids`.
+fn name_hash(hasher: &RandomState, name: &str) -> u64 {
+    hasher.hash_one(name)
+}
 
 impl<'l> DefBuilder<'l> {
     fn layer(&mut self, name: &str) -> LayerId {
@@ -621,8 +652,23 @@ impl<'l> DefBuilder<'l> {
     /// count that cannot be had up front leaves the lists to grow as they read.
     fn reserve(&mut self, name: &str, n: usize) {
         let _ = match name {
-            "COMPONENTS" => (self.components.try_reserve(n)).and(self.shapes.try_reserve(n)),
-            "NETS" | "SPECIALNETS" => (self.nets.try_reserve(n)).and(self.net_ids.try_reserve(n)),
+            "COMPONENTS" => {
+                // Each component places a cell when the LEF has macros.
+                let refs = if self.lef.is_some_and(|l| !l.macros.is_empty()) {
+                    n
+                } else {
+                    0
+                };
+                (self.components.try_reserve(n))
+                    .and(self.shapes.try_reserve(n))
+                    .and(self.refs.try_reserve(refs))
+            }
+            "NETS" | "SPECIALNETS" => {
+                let (nets, hasher) = (&self.nets, &self.hasher);
+                let _ = (self.net_ids)
+                    .try_reserve(n, |&id| name_hash(hasher, &nets[id as usize].net_name));
+                self.nets.try_reserve(n)
+            }
             "VIAS" => (self.via_defs.try_reserve(n)).and(self.via_ids.try_reserve(n)),
             _ => self.shapes.try_reserve(n),
         };
@@ -658,13 +704,34 @@ impl<'l> DefBuilder<'l> {
 
     /// The net named `name`, shared by every pin and entry that names it.
     fn net_id(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.net_ids.get(name) {
+        let hash = name_hash(&self.hasher, name);
+        let nets = &self.nets;
+        if let Some(&id) = self
+            .net_ids
+            .find(hash, |&id| nets[id as usize].net_name == name)
+        {
             return id;
         }
         let id = self.add_net(name);
-        self.net_ids
-            .insert(self.nets[id as usize].net_name.clone(), id);
+        let (nets, hasher) = (&self.nets, &self.hasher);
+        (self.net_ids).insert_unique(hash, id, |&id| {
+            name_hash(hasher, &nets[id as usize].net_name)
+        });
         id
+    }
+
+    /// Component name `c` as a net pin keeps it: a long one shares the
+    /// component's own copy.
+    fn pin_inst(&self, c: &str) -> SmolStr {
+        if c.len() > INLINE_LEN {
+            let comps = &self.components;
+            let hash = name_hash(&self.hasher, c);
+            if let Some(&id) = (self.long_insts).find(hash, |&id| comps[id as usize].inst_name == c)
+            {
+                return comps[id as usize].inst_name.clone();
+            }
+        }
+        c.into()
     }
 
     /// Draws a guide shape that selects nothing on layer `(name, z, color)`,
@@ -741,8 +808,14 @@ impl<'l> DefBuilder<'l> {
 
     fn die_area(&mut self, mut s: Stmt) -> Result<()> {
         let geom = outline(self.points(&mut s)?)?;
-        self.push(BOUNDARY_LAYER, None, geom);
+        let boundary = self.boundary();
+        self.push_id(boundary, None, geom);
         Ok(())
+    }
+
+    /// `BOUNDARY_LAYER`, taken from `pdk` at its first use like any other layer.
+    fn boundary(&mut self) -> LayerId {
+        *(self.boundary_layer).get_or_insert_with(|| self.pdk.resolve_def(BOUNDARY_LAYER))
     }
 
     fn component(&mut self, mut s: Stmt) -> Result<()> {
@@ -756,6 +829,7 @@ impl<'l> DefBuilder<'l> {
         let (rot, angle_deg, reflect_x) = orientation(orient)?;
         let id = self.components.len() as u32;
         let r = Some(PhysRef::Component(id));
+        let inst_name = SmolStr::new(inst);
         let lef_macro = self.lef.and_then(|l| l.macros.get(macro_name));
         let (bbox, macro_name) = match lef_macro {
             Some(m) => {
@@ -779,28 +853,43 @@ impl<'l> DefBuilder<'l> {
                     parent_bbox: xf.apply_aabb(self.cells[cell_idx].local_bbox),
                 });
                 let outline = xf.apply_aabb(size);
-                self.push(
-                    BOUNDARY_LAYER,
-                    r,
-                    label(inst, outline.center(), Anchor::Center),
-                );
+                let name = PhysGeom::label(outline.center(), shown(&inst_name), Anchor::Center);
+                let boundary = self.boundary();
+                self.push_id(boundary, r, name);
                 (outline, m.name.clone())
             }
             None => {
-                self.push(BOUNDARY_LAYER, r, PhysGeom::Via(origin));
-                self.push(BOUNDARY_LAYER, r, label(inst, origin, Anchor::Left));
-                (Aabb::from_point(origin), macro_name.into())
+                let boundary = self.boundary();
+                self.push_id(boundary, r, PhysGeom::Via(origin));
+                let name = PhysGeom::label(origin, shown(&inst_name), Anchor::Left);
+                self.push_id(boundary, r, name);
+                let macro_name = if macro_name.len() <= INLINE_LEN {
+                    macro_name.into()
+                } else if let Some(shared) = self.bare_macros.get(macro_name) {
+                    shared.clone()
+                } else {
+                    let shared = SmolStr::new(macro_name);
+                    self.bare_macros.insert(shared.clone());
+                    shared
+                };
+                (Aabb::from_point(origin), macro_name)
             }
         };
         self.components.push(PhysComponentMeta {
             id,
-            inst_name: inst.into(),
+            inst_name,
             macro_name,
             bbox: chip_aabb_to_world(bbox),
             origin_um: origin,
             orient: orient.into(),
             has_lef_size: lef_macro.is_some(),
         });
+        if inst.len() > INLINE_LEN {
+            let (comps, hasher) = (&self.components, &self.hasher);
+            (self.long_insts).insert_unique(name_hash(hasher, inst), id, |&id| {
+                name_hash(hasher, &comps[id as usize].inst_name)
+            });
+        }
         Ok(())
     }
 
@@ -961,7 +1050,7 @@ impl<'l> DefBuilder<'l> {
                         let comp = s.next().filter(|&t| t != ")");
                         let pin = comp.and_then(|_| s.next().filter(|&t| t != ")"));
                         if let (Some(c), Some(p)) = (comp, pin) {
-                            self.nets[id as usize].pins.push((c.into(), p.into()));
+                            self.net_pins.push((self.pin_inst(c), p.into()));
                             s.any(|w| w == ")");
                         } else if comp.is_some() {
                             s.any(|w| w == ")");
@@ -972,6 +1061,10 @@ impl<'l> DefBuilder<'l> {
                 _ => {}
             }
         }
+        // Exactly the room of its pins, also when `NETS` adds to a `SPECIALNETS` entry.
+        let pins = &mut self.nets[id as usize].pins;
+        pins.reserve_exact(self.net_pins.len());
+        pins.append(&mut self.net_pins);
         Ok(())
     }
 
@@ -1024,9 +1117,10 @@ impl<'l> DefBuilder<'l> {
                         ..rot
                     };
                     // The definition is read while the output fields grow.
-                    for (layer, geom) in &self.via_defs[i] {
+                    for (layer_name, layer, geom) in &mut self.via_defs[i] {
+                        let layer = *layer.get_or_insert_with(|| self.pdk.resolve_def(layer_name));
                         let shape = PhysShape {
-                            layer: self.pdk.resolve_def(layer),
+                            layer,
                             ref_id: r,
                             geom: placed(geom.clone(), xf),
                         };
@@ -1093,7 +1187,7 @@ impl<'l> DefBuilder<'l> {
         };
         let shapes = shapes
             .into_iter()
-            .map(|(l, g)| (l, placed(g, shift)))
+            .map(|(l, g)| (l, None, placed(g, shift)))
             .collect();
         match self.via_ids.get(&name) {
             Some(&i) => self.via_defs[i] = shapes,
@@ -1259,9 +1353,13 @@ fn offsets((nx, ny): (u32, u32), (sx, sy): (f64, f64)) -> impl Iterator<Item = (
     (0..nx).flat_map(move |i| (0..ny).map(move |j| (f64::from(i) * sx, f64::from(j) * sy)))
 }
 
-/// A name label, shown with its DEF escapes read (`u_dec\/x` as `u_dec/x`).
-fn label(text: &str, pos: Point, anchor: Anchor) -> PhysGeom {
-    PhysGeom::label(pos, &*unescape_def(text), anchor)
+/// A name as its label shows it, its DEF escapes read (`u_dec\/x` as
+/// `u_dec/x`); a name without escapes is shared.
+fn shown(name: &SmolStr) -> SmolStr {
+    match unescape_def(name) {
+        Cow::Borrowed(_) => name.clone(),
+        Cow::Owned(text) => text.into(),
+    }
 }
 
 /// A number as written, in the file's own units. Most are integers, read
@@ -1334,9 +1432,8 @@ impl Scan {
         if self.comment || self.quoted || self.escaped {
             return 0;
         }
-        (bytes.iter())
-            .position(|c| matches!(c, b'"' | b'\\' | b'#' | b';'))
-            .unwrap_or(bytes.len())
+        let hit = memchr::memchr3(b'"', b'\\', b'#', bytes).unwrap_or(bytes.len());
+        memchr::memchr(b';', &bytes[..hit]).unwrap_or(hit)
     }
 }
 

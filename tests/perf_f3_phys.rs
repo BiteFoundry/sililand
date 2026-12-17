@@ -261,7 +261,7 @@ fn load_lib(name: &str, structs: Vec<GdsStruct>) -> PhysicalLayout {
 }
 
 #[test]
-fn gds_two_point_paths_are_four_corner_polygons() {
+fn gds_two_point_paths_are_rects_unless_diagonal() {
     let top = GdsStruct {
         name: "top".into(),
         elems: vec![
@@ -277,11 +277,14 @@ fn gds_two_point_paths_are_four_corner_polygons() {
     let layout = load_lib("paths.gds", vec![top]);
     let shapes = &layout.cells[layout.top_cell].shapes;
     assert_eq!(shapes.len(), 5);
-    for s in shapes {
-        let PhysGeom::Polygon(pts) = &s.geom else {
-            panic!("{:?} is not a polygon", s.geom);
-        };
-        assert_eq!(pts.len(), 4, "{pts:?}");
+    // Horizontal and vertical segments are their bounding boxes; the diagonal
+    // one keeps its four corners.
+    for (i, s) in shapes.iter().enumerate() {
+        match &s.geom {
+            PhysGeom::Rect(_) => assert_ne!(i, 3),
+            PhysGeom::Polygon(pts) => assert_eq!((i, pts.len()), (3, 4), "{pts:?}"),
+            g => panic!("{g:?} is no path"),
+        }
     }
     assert_aabb(shapes[0].geom.bbox(), [0.0, -0.1, 1.0, 0.1]);
     assert_aabb(shapes[1].geom.bbox(), [-0.1, -0.1, 1.1, 0.1]);

@@ -2,11 +2,14 @@
 //! `PhysicalLayout` in authentic chip coordinates (`+Y` up, μm).
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::hash::BuildHasher;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
-use foldhash::{HashMap as FastMap, HashMapExt};
+use foldhash::fast::RandomState;
+use hashbrown::HashTable;
 use smol_str::SmolStr;
 
 use crate::pdk::UsedLayers;
@@ -53,7 +56,7 @@ const BGNEXTN: u8 = 0x30;
 const ENDEXTN: u8 = 0x31;
 
 pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    read_gds(path, top, PdkStack::from_preset(pdk), true)
+    read_gds(path, top, PdkStack::from_preset(pdk), true, true)
 }
 
 /// `load_gds` without the per-cell indexes, for whole-layout export.
@@ -62,7 +65,7 @@ pub fn load_gds_unindexed(
     top: Option<&str>,
     pdk: PdkPreset,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, PdkStack::from_preset(pdk), false)
+    read_gds(path, top, PdkStack::from_preset(pdk), false, true)
 }
 
 /// `load_gds` on a copy of `stack`, such as a `--layer-map`, so the file's
@@ -72,7 +75,7 @@ pub fn load_gds_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, stack.clone(), true)
+    read_gds(path, top, stack.clone(), true, true)
 }
 
 /// `load_gds_unindexed` on a copy of `stack`.
@@ -81,7 +84,18 @@ pub fn load_gds_unindexed_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, stack.clone(), false)
+    read_gds(path, top, stack.clone(), false, true)
+}
+
+/// `load_gds_unindexed_with_stack` that leaves `components` empty, for a
+/// cross-section, which reads no component names; each top-level reference
+/// keeps its `comp_id`.
+pub fn load_gds_without_components_with_stack(
+    path: &Path,
+    top: Option<&str>,
+    stack: &PdkStack,
+) -> Result<PhysicalLayout> {
+    read_gds(path, top, stack.clone(), false, false)
 }
 
 /// A structure as read: its drawn shapes, its references by name, and how
@@ -96,10 +110,43 @@ pub(crate) struct RawCell {
 
 /// An `SREF` / `AREF` / OASIS `PLACEMENT` before its child cell is built, in μm.
 pub(crate) struct RawRef {
-    pub(crate) name: SmolStr,
+    /// Position of the child's name in the file's [`RefNames`].
+    pub(crate) name_id: u32,
     pub(crate) origin: Point,
     pub(crate) strans: (f64, bool, f64),
     pub(crate) array: Option<Box<ArrayGrid>>,
+}
+
+/// The cell names references point at, each stored once.
+#[derive(Default)]
+pub(crate) struct RefNames {
+    pub(crate) names: Vec<SmolStr>,
+    /// Positions in `names` by the hash of the name.
+    ids: HashTable<u32>,
+    hasher: RandomState,
+}
+
+impl RefNames {
+    /// The position of `name`, added at its first use.
+    pub(crate) fn intern(&mut self, name: &str) -> u32 {
+        let hash = self.hasher.hash_one(name);
+        let names = &self.names;
+        if let Some(&id) = self.ids.find(hash, |&id| names[id as usize] == name) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(SmolStr::new(name));
+        let (names, hasher) = (&self.names, &self.hasher);
+        self.ids
+            .insert_unique(hash, id, |&id| hasher.hash_one(names[id as usize].as_str()));
+        id
+    }
+
+    /// A position for a name the file gives later, set in `names` then.
+    pub(crate) fn later(&mut self) -> u32 {
+        self.names.push(SmolStr::default());
+        (self.names.len() - 1) as u32
+    }
 }
 
 /// The records of the element being read, cleared at its `ENDEL`.
@@ -113,7 +160,8 @@ struct Elem {
     path_type: i16,
     ext: (i32, i32),
     xy: Vec<(i32, i32)>,
-    name: SmolStr,
+    /// The `SNAME` of a reference, as its position in [`RefNames`].
+    name_id: Option<u32>,
     text: SmolStr,
     colrow: (i16, i16),
     reflect: bool,
@@ -139,6 +187,7 @@ fn read_gds(
     top: Option<&str>,
     mut stack: PdkStack,
     index: bool,
+    components: bool,
 ) -> Result<PhysicalLayout> {
     let raw = open_buf_tracked(path)
         .map_err(anyhow::Error::from)
@@ -148,17 +197,19 @@ fn read_gds(
             Ok(cells)
         })
         .map_err(|e| anyhow!("failed to read GDSII file {}: {e:#}", path.display()))?;
-    build_physical_layout(raw, path, top, stack, index, "GDSII")
+    build_physical_layout(raw, path, top, stack, (index, components), "GDSII")
 }
 
-/// Assembles raw hierarchical cells (GDSII or OASIS) bottom-up into a
-/// [`PhysicalLayout`], building per-cell spatial indexes once when `index` is true.
+/// Assembles raw hierarchical cells (GDSII or OASIS) and the names their
+/// references use bottom-up into a [`PhysicalLayout`], building per-cell
+/// spatial indexes once when `index` is true and a component per top-level
+/// reference when `components` is.
 pub(crate) fn build_physical_layout(
-    mut raw: Vec<RawCell>,
+    (mut raw, ref_names): (Vec<RawCell>, Vec<SmolStr>),
     path: &Path,
     top: Option<&str>,
     stack: PdkStack,
-    index: bool,
+    (index, with_components): (bool, bool),
     format: &str,
 ) -> Result<PhysicalLayout> {
     let by_name: HashMap<SmolStr, usize> = raw
@@ -166,16 +217,9 @@ pub(crate) fn build_physical_layout(
         .enumerate()
         .map(|(i, c)| (c.name.clone(), i))
         .collect();
-    // Known children only: a missing name matters once it is reachable from the top.
-    let children: Vec<Vec<usize>> = raw
-        .iter()
-        .map(|c| {
-            c.refs
-                .iter()
-                .filter_map(|r| by_name.get(&r.name).copied())
-                .collect()
-        })
-        .collect();
+    // The struct each reference name stands for, `None` for an undefined one.
+    let target: Vec<Option<usize>> = ref_names.iter().map(|n| by_name.get(n).copied()).collect();
+    let children = child_lists(&raw, &target);
     let top_idx = select_top(&raw, &by_name, &children, top, path, format)?;
     let order = post_order(&raw, &children, top_idx, format)?;
     drop(children);
@@ -190,8 +234,9 @@ pub(crate) fn build_physical_layout(
         } = std::mem::take(&mut raw[s]);
         let mut placed = Vec::with_capacity(refs.len());
         for r in refs {
-            let Some(&child) = by_name.get(&r.name) else {
-                bail!("cell `{name}` references undefined cell `{}`", r.name);
+            let Some(child) = target[r.name_id as usize] else {
+                let missing = &ref_names[r.name_id as usize];
+                bail!("cell `{name}` references undefined cell `{missing}`");
             };
             let cell_idx = cell_of[child];
             placed.push(cell_ref(&cells[cell_idx], cell_idx, r));
@@ -212,19 +257,25 @@ pub(crate) fn build_physical_layout(
 
     let top_cell = cells.len() - 1;
     let mut top_refs = std::mem::take(&mut cells[top_cell].refs);
-    let mut components = Vec::with_capacity(top_refs.len());
+    let mut components = Vec::with_capacity(if with_components { top_refs.len() } else { 0 });
+    // `{macro_name}_{id}` of each component, written over one buffer.
+    let mut inst = String::new();
     for (id, r) in top_refs.iter_mut().enumerate() {
         let id = id as u32;
         r.comp_id = Some(id);
+        if !with_components {
+            continue;
+        }
         let macro_name = cells[r.cell_idx].name.clone();
-        let reflect = if r.reflect_x { "MX " } else { "" };
+        inst.clear();
+        write!(inst, "{macro_name}_{id}").expect("writing to a String");
         components.push(PhysComponentMeta {
             id,
-            inst_name: SmolStr::new(format!("{macro_name}_{id}")),
+            inst_name: SmolStr::new(&inst),
             macro_name,
             bbox: chip_aabb_to_world(r.parent_bbox),
             origin_um: r.origin,
-            orient: SmolStr::new(format!("{reflect}R{}", r.angle_deg)),
+            orient: orient_name(r.reflect_x, r.angle_deg),
             has_lef_size: true,
         });
     }
@@ -250,16 +301,39 @@ pub(crate) fn build_physical_layout(
     Ok(layout)
 }
 
+/// The structs each struct references, through `target` of each reference's
+/// name, each once in first-seen order. Known children only: a missing name
+/// matters once it is reachable from the top.
+fn child_lists(raw: &[RawCell], target: &[Option<usize>]) -> Vec<Vec<usize>> {
+    // The parent that last listed each struct.
+    let mut seen = vec![usize::MAX; raw.len()];
+    (raw.iter().enumerate())
+        .map(|(i, c)| {
+            let mut kids = Vec::new();
+            for r in &c.refs {
+                if let Some(k) = target[r.name_id as usize]
+                    && seen[k] != i
+                {
+                    seen[k] = i;
+                    kids.push(k);
+                }
+            }
+            kids
+        })
+        .collect()
+}
+
 /// Reads records up to `ENDLIB`, turning each element into a shape or a
-/// named reference as soon as its `ENDEL` arrives.
-fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<Vec<RawCell>> {
+/// named reference as soon as its `ENDEL` arrives; also returns the names
+/// the references use.
+fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<(Vec<RawCell>, Vec<SmolStr>)> {
     let mut cells = Vec::new();
     let mut cell: Option<RawCell> = None;
     let mut el = Elem::default();
     let mut dbu = None;
     let mut p = Vec::new();
-    // `SNAME`s read so far, so each reference to a cell shares its name.
-    let mut names: FastMap<Box<[u8]>, SmolStr> = FastMap::new();
+    // `SNAME`s read so far, so each reference to a cell keeps one number.
+    let mut names = RefNames::default();
     loop {
         let mut head = [0u8; 4];
         r.read_exact(&mut head).map_err(truncated)?;
@@ -286,7 +360,7 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<Vec<RawCell>> {
                 if let Some(c) = cell {
                     bail!("cell `{}` has no ENDSTR", c.name);
                 }
-                return Ok(cells);
+                return Ok((cells, names.names));
             }
             BGNSTR => {
                 if let Some(c) = &cell {
@@ -323,19 +397,11 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<Vec<RawCell>> {
             ENDEL => {
                 let c = cell.as_mut().context("ENDEL outside a cell")?;
                 let dbu = dbu.context("no UNITS record before the first cell")?;
-                finish(&mut el, c, dbu, stack)?;
+                finish(&mut el, c, dbu, stack, &mut names)?;
                 el.start(0);
             }
             SNAME => {
-                let name = &p[..unpadded(&p)];
-                el.name = match names.get(name) {
-                    Some(s) => s.clone(),
-                    None => {
-                        let s = string(name);
-                        names.insert(name.into(), s.clone());
-                        s
-                    }
-                };
+                el.name_id = Some(names.intern(&String::from_utf8_lossy(&p[..unpadded(&p)])));
             }
             COLROW => el.colrow = (int2(0)?, int2(2)?),
             STRING => el.text = string(&p),
@@ -385,7 +451,13 @@ fn unpadded(p: &[u8]) -> usize {
 }
 
 /// Files element `el` in `cell`: references by name, everything drawn as a shape.
-fn finish(el: &mut Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> Result<()> {
+fn finish(
+    el: &mut Elem,
+    cell: &mut RawCell,
+    dbu: f64,
+    stack: &mut PdkStack,
+    names: &mut RefNames,
+) -> Result<()> {
     let geom = match el.kind {
         BOUNDARY | BOX if !el.xy.is_empty() => boundary_geom(&el.xy, dbu),
         PATH => match path_geom(el, dbu) {
@@ -399,7 +471,7 @@ fn finish(el: &mut Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> 
             PhysGeom::label(um(p, dbu), std::mem::take(&mut el.text), Anchor::Left)
         }
         SREF | AREF => {
-            let r = raw_ref(el, dbu).with_context(|| format!("in cell `{}`", cell.name))?;
+            let r = raw_ref(el, dbu, names).with_context(|| format!("in cell `{}`", cell.name))?;
             cell.refs.push(r);
             return Ok(());
         }
@@ -415,20 +487,25 @@ fn finish(el: &mut Elem, cell: &mut RawCell, dbu: f64, stack: &mut PdkStack) -> 
     Ok(())
 }
 
-fn raw_ref(el: &mut Elem, dbu: f64) -> Result<RawRef> {
+fn raw_ref(el: &mut Elem, dbu: f64, names: &mut RefNames) -> Result<RawRef> {
+    // A reference without an `SNAME` names the empty cell name.
+    let name_id = match el.name_id {
+        Some(id) => id,
+        None => names.intern(""),
+    };
+    let name = &names.names[name_id as usize];
     let array = el.kind == AREF;
     let need = if array { 3 } else { 1 };
     if el.xy.len() < need {
         bail!(
-            "the reference to `{}` has {} of its {need} XY points",
-            el.name,
+            "the reference to `{name}` has {} of its {need} XY points",
             el.xy.len()
         );
     }
     // An 8-byte real is always finite; a scale must also be positive.
     let mag = el.mag.unwrap_or(1.0);
     if mag <= 0.0 {
-        bail!("the reference to `{}` has MAG {mag}", el.name);
+        bail!("the reference to `{name}` has MAG {mag}");
     }
     let p0 = um(el.xy[0], dbu);
     let grid = array.then(|| {
@@ -447,7 +524,7 @@ fn raw_ref(el: &mut Elem, dbu: f64) -> Result<RawRef> {
         })
     });
     Ok(RawRef {
-        name: std::mem::take(&mut el.name),
+        name_id,
         origin: p0,
         strans: (el.angle.unwrap_or(0.0), el.reflect, mag),
         array: grid,
@@ -581,6 +658,25 @@ fn cell_ref(child: &PhysCellDef, cell_idx: usize, r: RawRef) -> CellRef {
     }
 }
 
+/// A reference's orientation as `[MX ]R<angle>`; the eight orthogonal ones
+/// are shared, not written out.
+fn orient_name(reflect_x: bool, angle_deg: f64) -> SmolStr {
+    const ORIENTS: [[&str; 4]; 2] = [
+        ["R0", "R90", "R180", "R270"],
+        ["MX R0", "MX R90", "MX R180", "MX R270"],
+    ];
+    let quarter = [0.0_f64, 90.0, 180.0, 270.0]
+        .iter()
+        .position(|a| a.to_bits() == angle_deg.to_bits());
+    match quarter {
+        Some(q) => SmolStr::new_static(ORIENTS[usize::from(reflect_x)][q]),
+        None => {
+            let reflect = if reflect_x { "MX " } else { "" };
+            SmolStr::new(format!("{reflect}R{angle_deg}"))
+        }
+    }
+}
+
 fn um((x, y): (i32, i32), dbu: f64) -> Point {
     Point::new(f64::from(x) * dbu, f64::from(y) * dbu)
 }
@@ -640,15 +736,25 @@ pub(crate) fn ribbon_polygon(
     begin_ext_um: f64,
     end_ext_um: f64,
 ) -> Option<PhysGeom> {
-    let hw = if hw_um > 0.0 && hw_um.is_finite() {
+    let given = hw_um > 0.0 && hw_um.is_finite();
+    let hw = if given {
         hw_um
     } else {
         DEFAULT_PATH_WIDTH_UM / 2.0
     };
-    if let Some(ends) = segment(pts) {
-        return Some(PhysGeom::polygon(
-            ribbon_segment(ends, hw, (begin_ext_um, end_ext_um)).to_vec(),
-        ));
+    if let Some((a, b)) = segment(pts) {
+        let ring = ribbon_segment((a, b), hw, (begin_ext_um, end_ext_um));
+        // A horizontal or vertical segment of its own width is its bounding box,
+        // unless a negative extension turns it around: that one keeps its ring.
+        let along = (ring[1].x - ring[0].x) * (b.x - a.x) + (ring[1].y - ring[0].y) * (b.y - a.y);
+        if given && (a.x == b.x || a.y == b.y) && along.is_finite() && along >= 0.0 {
+            let first = Aabb::from_point(ring[0]);
+            return Some(PhysGeom::Rect(
+                ring.iter()
+                    .fold(first, |r, &p| r.union(Aabb::from_point(p))),
+            ));
+        }
+        return Some(PhysGeom::polygon(ring.to_vec()));
     }
     // Centerline with consecutive repeated points dropped.
     let mut c: Vec<Point> = Vec::with_capacity(pts.len());
@@ -726,4 +832,102 @@ fn ribbon_segment((a, b): (Point, Point), hw: f64, (begin, end): (f64, f64)) -> 
     let v = Point::new(n.x + n.x, n.y + n.y);
     let at = |c: Point, k: f64| Point::new(c.x + v.x * k, c.y + v.y * k);
     [at(a, k), at(b, k), at(b, -k), at(a, -k)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A struct named `name` placing the reference names `refs`, each one at
+    /// x = its position.
+    fn raw_cell(name: &str, refs: &[u32]) -> RawCell {
+        RawCell {
+            name: name.into(),
+            shapes: Vec::new(),
+            refs: (refs.iter().enumerate())
+                .map(|(i, &name_id)| RawRef {
+                    name_id,
+                    origin: Point::new(i as f64, 0.0),
+                    strans: (0.0, false, 1.0),
+                    array: None,
+                })
+                .collect(),
+            elems: refs.len(),
+        }
+    }
+
+    #[test]
+    fn raw_refs_keep_a_name_number() {
+        assert_eq!(std::mem::size_of::<RawRef>(), 56);
+        let mut names = RefNames::default();
+        let (b, a) = (names.intern("b"), names.intern("a"));
+        let later = names.later();
+        assert_eq!((b, a, later), (0, 1, 2));
+        // Past a few regrowths of the table every name still finds its number.
+        for i in 0..1000 {
+            assert_eq!(names.intern(&format!("cell_{i}")), i + 3);
+        }
+        assert_eq!((names.intern("a"), names.intern("b")), (1, 0));
+        assert_eq!(names.intern("cell_999"), 1002);
+        assert_eq!(names.names.len(), 1003);
+        assert_eq!(names.names[..3], ["b", "a", ""]);
+    }
+
+    #[test]
+    fn references_resolve_by_name_and_list_each_child_once() {
+        // Name numbers follow first use (b, a, ghost), unlike the struct order
+        // (a, b, top, orphan), so a name number is no struct or cell index.
+        let names = ["b", "a", "ghost"].map(SmolStr::new).to_vec();
+        let raw = || {
+            vec![
+                raw_cell("a", &[]),
+                raw_cell("b", &[]),
+                raw_cell("top", &[0, 1, 0, 1, 0]),
+                raw_cell("orphan", &[2]),
+            ]
+        };
+        let target = [Some(1), Some(0), None];
+        assert_eq!(
+            child_lists(&raw(), &target),
+            [vec![], vec![], vec![1, 0], vec![]]
+        );
+
+        let stack = || PdkStack::from_preset(PdkPreset::Generic);
+        let path = Path::new("t.gds");
+        let layout = build_physical_layout(
+            (raw(), names.clone()),
+            path,
+            Some("top"),
+            stack(),
+            (false, true),
+            "GDSII",
+        )
+        .unwrap();
+        // Bottom-up in first-seen order, b before a.
+        let cells: Vec<&str> = layout.cells.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cells, ["b", "a", "top"]);
+        let top = &layout.cells[layout.top_cell];
+        let placed: Vec<(&str, f64)> = (top.refs.iter())
+            .map(|r| (layout.cells[r.cell_idx].name.as_str(), r.origin.x))
+            .collect();
+        assert_eq!(
+            placed,
+            [("b", 0.0), ("a", 1.0), ("b", 2.0), ("a", 3.0), ("b", 4.0)]
+        );
+
+        // An undefined name is an error once the top reaches it.
+        let err = build_physical_layout(
+            (raw(), names),
+            path,
+            Some("orphan"),
+            stack(),
+            (false, true),
+            "GDSII",
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "cell `orphan` references undefined cell `ghost`"
+        );
+    }
 }

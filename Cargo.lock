@@ -2430,6 +2430,8 @@ dependencies = [
  "anyhow",
  "flate2",
  "foldhash",
+ "hashbrown 0.17.2",
+ "memchr",
  "serde",
  "sililand-core",
  "sililand-scene",

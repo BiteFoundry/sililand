@@ -266,11 +266,17 @@ fn path_extension_schemes_and_modals() {
         0x16, 0x90, 0x02, 0x78,
     ]);
     let layout = load("path_ext", &file(&body)).unwrap();
-    let boxes: Vec<(usize, Aabb)> = top_geoms(&layout).iter().map(ribbon).collect();
+    // Each is one horizontal segment, so a Rect.
+    let boxes: Vec<Aabb> = top_geoms(&layout)
+        .iter()
+        .map(|g| match g {
+            PhysGeom::Rect(b) => *b,
+            g => panic!("{g:?} is not a Rect"),
+        })
+        .collect();
     let want = [(-2.0, 14.0), (18.0, 34.0), (40.0, 50.0), (60.0, 72.0)];
     assert_eq!(boxes.len(), want.len());
-    for ((n, bbox), (x0, x1)) in boxes.into_iter().zip(want) {
-        assert_eq!(n, 4);
+    for (bbox, (x0, x1)) in boxes.into_iter().zip(want) {
         assert_close(bbox, Aabb::new(x0, -2.0, x1, 2.0));
     }
 }
@@ -1408,9 +1414,10 @@ fn alu_top_fixture_matches_its_generator_and_the_def_floorplan() {
     }
     // met1 (68:20 wires, 68:5 labels): 11 wires, the clk wire 0.14 um wide at y 10.
     let met1 = on("met1");
+    // Each wire is one horizontal segment, so a Rect.
     let wires: Vec<Aabb> = met1
         .iter()
-        .filter(|g| matches!(g, PhysGeom::Polygon(_)))
+        .filter(|g| matches!(g, PhysGeom::Rect(_)))
         .map(|g| g.bbox())
         .collect();
     assert_eq!(wires.len(), 11);

@@ -215,11 +215,12 @@ fn lab_oasis_tapeout_geometry_and_drc_coordinates() {
         .collect();
     assert_eq!(prb, [&PhysGeom::Rect(die)]);
 
-    // Representative met1 (68:20) wiring + labels (68:5).
+    // Representative met1 (68:20) wiring + labels (68:5); each wire is one
+    // horizontal segment, so a Rect.
     let met1_wires = top
         .shapes
         .iter()
-        .filter(|s| layer_name(s.layer) == "met1" && matches!(s.geom, PhysGeom::Polygon(_)))
+        .filter(|s| layer_name(s.layer) == "met1" && matches!(s.geom, PhysGeom::Rect(_)))
         .count();
     assert_eq!(met1_wires, 11);
     let met1_labels: Vec<&str> = top
