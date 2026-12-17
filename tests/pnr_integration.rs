@@ -15,10 +15,10 @@ use sililand::ir::{Design, DesignRef, ModuleId};
 use sililand::pnr::{self, Floorplan, PnrConfig, PnrFrame, PnrNetlist, PnrStage, RoutingResult};
 use sililand::render::{
     BoxSurface, FrameContext, HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind,
-    TerminalCaps, resolve_surface,
+    TerminalCaps, TerminalEnv, resolve_surface,
 };
 use sililand::scene::{Camera, LayerId, Primitive, Scene};
-use sililand::tui::{App, ViewMode, resolve_pnr_surface};
+use sililand::tui::{App, ViewMode, resolve_pnr_surface, resolve_pnr_surface_with_env};
 use sililand::verilog::{ParseOptions, parse_verilog};
 use sililand::yosys::parse_yosys_json;
 
@@ -539,6 +539,29 @@ fn pnr_auto_surface_falls_back_to_halfblock() {
         .err()
         .unwrap();
     assert!(err.to_string().contains("--surface box"));
+}
+
+#[test]
+fn pnr_auto_surface_stays_box_without_truecolor() {
+    let kind = |arg, env: &TerminalEnv| {
+        let caps = TerminalCaps::default_for_env(env);
+        resolve_pnr_surface_with_env(arg, &caps, env)
+            .unwrap()
+            .kind()
+    };
+    let unix = |vars: &[(&str, &str)]| {
+        TerminalEnv::from_env_with(false, |k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        })
+    };
+    let xterm = unix(&[("TERM", "xterm")]);
+    assert!(!xterm.truecolor);
+    assert_eq!(kind(SurfaceArg::Auto, &xterm), SurfaceKind::Box);
+    assert_eq!(kind(SurfaceArg::HalfBlock, &xterm), SurfaceKind::HalfBlock);
+    let vte = unix(&[("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]);
+    assert_eq!(kind(SurfaceArg::Auto, &vte), SurfaceKind::HalfBlock);
 }
 
 // ---- CLI ------------------------------------------------------------------

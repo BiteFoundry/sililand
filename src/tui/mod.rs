@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::cursor::Show;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, MouseEventKind};
+use crossterm::event::{self, Event, MouseEventKind};
 use crossterm::terminal::{
     BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen,
     disable_raw_mode, enable_raw_mode,
@@ -61,7 +61,8 @@ use crate::ir::{Design, Diagnostic, ModuleId};
 use crate::lab::LoadedLesson;
 use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
 use crate::render::{
-    HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, resolve_surface,
+    HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, TerminalEnv,
+    resolve_surface,
 };
 use crate::sim::SimMetadata;
 use crate::sta::StaBundle;
@@ -225,6 +226,7 @@ pub fn run_with_sim_meta(
 /// once on the main thread, before a load behind [`run_with_spinner`].
 pub struct Screen {
     caps: TerminalCaps,
+    env: TerminalEnv,
     surface: Box<dyn RenderSurface>,
     /// The loading card's terminal (raw mode, alternate screen), kept for
     /// the viewer after a slow load; restored once when dropped.
@@ -235,10 +237,12 @@ impl Screen {
     /// Probes for `arg`: a physical `layout` takes [`resolve_pnr_surface`]'s
     /// colour fallback, a schematic [`resolve_surface`]'s.
     pub fn probe(arg: SurfaceArg, layout: bool) -> Result<Self> {
-        let caps = TerminalCaps::for_surface(arg);
-        let surface = resolve_lab_surface(arg, layout, &caps)?;
+        let env = TerminalEnv::from_env();
+        let caps = TerminalCaps::for_surface_with_env(arg, &env);
+        let surface = resolve_lab_surface(arg, layout, &caps, &env)?;
         Ok(Self {
             caps,
+            env,
             surface,
             handoff: None,
         })
@@ -328,6 +332,7 @@ fn run_schematic(
     let watcher = watch.then(|| watch_inputs(config)).transpose()?;
     let sidecars = sidecar::Sidecars::spawn(sidecars);
     let mut app = App::with_surface_unbuilt(design, screen.caps, screen.surface);
+    app.terminal_env = screen.env;
     app.set_sim_metadata(sim_meta.0);
     app.set_compare_sim_metadata(sim_meta.1);
     app.apply_startup(opts, analysis);
@@ -348,9 +353,11 @@ pub fn run_pnr(design: Design, surface: SurfaceArg, seed: u64, animate: bool) ->
     if let Some(why) = top.and_then(|top| pnr_session::pnr_refusal(&design, top)) {
         anyhow::bail!(why);
     }
-    let caps = TerminalCaps::for_surface(surface);
-    let surface = resolve_pnr_surface(surface, &caps)?;
+    let env = TerminalEnv::from_env();
+    let caps = TerminalCaps::for_surface_with_env(surface, &env);
+    let surface = resolve_pnr_surface_with_env(surface, &caps, &env)?;
     let mut app = App::with_surface(design, caps, surface);
+    app.terminal_env = env;
     app.open_pnr(seed, animate);
     run_app(app, None)
 }
@@ -412,6 +419,7 @@ fn run_layout_viewer(
     let handoff = screen.take_building();
     let sidecars = sidecar::Sidecars::spawn(sidecars);
     let mut app = App::layout_with_surface_unbuilt(phys, rtl, screen.caps, screen.surface);
+    app.terminal_env = screen.env;
     app.apply_startup(opts, analysis);
     app.sidecars = sidecars;
     run_app_on(app, None, handoff)
@@ -432,9 +440,11 @@ pub fn run_flow_with_options(
     opts: ViewerOptions,
 ) -> Result<()> {
     let run = FlowRun::start(config)?;
-    let caps = TerminalCaps::for_surface(surface);
-    let surface = resolve_pnr_surface(surface, &caps)?;
+    let env = TerminalEnv::from_env();
+    let caps = TerminalCaps::for_surface_with_env(surface, &env);
+    let surface = resolve_pnr_surface_with_env(surface, &caps, &env)?;
     let mut app = App::flow_with_surface(run, rtl, caps, surface);
+    app.terminal_env = env;
     app.apply_options(opts);
     run_app(app, None)
 }
@@ -443,9 +453,20 @@ pub fn run_flow_with_options(
 /// `Auto` falls back to HalfBlock instead of Box so cells and metal layers
 /// show in colour.
 pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<dyn RenderSurface>> {
+    resolve_pnr_surface_with_env(arg, caps, &TerminalEnv::default())
+}
+
+/// [`resolve_pnr_surface`] on the terminal `env` describes: `Auto` takes
+/// HalfBlock only where truecolor is known to work, and stays Box elsewhere.
+pub fn resolve_pnr_surface_with_env(
+    arg: SurfaceArg,
+    caps: &TerminalCaps,
+    env: &TerminalEnv,
+) -> Result<Box<dyn RenderSurface>> {
     let surface = resolve_surface(arg, caps)?;
+    let colour = env.truecolor && !env.basic_term;
     Ok(
-        if arg == SurfaceArg::Auto && surface.kind() == SurfaceKind::Box {
+        if arg == SurfaceArg::Auto && surface.kind() == SurfaceKind::Box && colour {
             Box::<HalfBlockSurface>::default()
         } else {
             surface
@@ -453,15 +474,17 @@ pub fn resolve_pnr_surface(arg: SurfaceArg, caps: &TerminalCaps) -> Result<Box<d
     )
 }
 
-/// The surface of a lab lesson: physical layouts take [`resolve_pnr_surface`]'s
-/// colour fallback, schematics [`resolve_surface`]'s.
+/// The surface of a lab lesson: physical layouts take
+/// [`resolve_pnr_surface_with_env`]'s colour fallback, schematics
+/// [`resolve_surface`]'s.
 pub fn resolve_lab_surface(
     arg: SurfaceArg,
     prefers_color: bool,
     caps: &TerminalCaps,
+    env: &TerminalEnv,
 ) -> Result<Box<dyn RenderSurface>> {
     if prefers_color {
-        resolve_pnr_surface(arg, caps)
+        resolve_pnr_surface_with_env(arg, caps, env)
     } else {
         resolve_surface(arg, caps)
     }
@@ -469,8 +492,9 @@ pub fn resolve_lab_surface(
 
 /// Opens a built-in lab lesson, with the lesson picker over it when `open_picker`.
 pub fn run_lab(loaded: LoadedLesson, surface: SurfaceArg, open_picker: bool) -> Result<()> {
-    let caps = TerminalCaps::for_surface(surface);
-    let mut app = App::from_lab_lesson(loaded, caps, surface)?;
+    let env = TerminalEnv::from_env();
+    let caps = TerminalCaps::for_surface_with_env(surface, &env);
+    let mut app = App::from_lab_lesson_with_env(loaded, caps, env, surface)?;
     if open_picker {
         app.open_lab_picker();
     }
@@ -501,12 +525,14 @@ pub fn run_playground(mut app: PlaygroundApp) -> Result<()> {
     result
 }
 
-/// Buffers a frame's output inside a `DECSET 2026` synchronized update so
-/// clears, resizes, cell diffs, and graphics arrive in one write.
+/// Buffers a frame's output, inside a `DECSET 2026` synchronized update
+/// where the terminal applies one, so clears, resizes, cell diffs, and
+/// graphics arrive in one write.
 struct FrameBuffer<W> {
     inner: W,
     buf: Vec<u8>,
     batching: bool,
+    sync_update: bool,
     cursor_hidden: bool,
     empty_draw: Vec<u8>,
 }
@@ -535,23 +561,28 @@ fn empty_draw_bytes() -> Vec<u8> {
 }
 
 impl<W: Write> FrameSink<W> {
-    fn new(inner: W) -> Self {
+    /// Brackets each frame in `DECSET 2026` only when `sync_update`.
+    fn new(inner: W, sync_update: bool) -> Self {
         Self(Rc::new(RefCell::new(FrameBuffer {
             inner,
             buf: Vec::with_capacity(64 * 1024),
             batching: false,
+            sync_update,
             cursor_hidden: false,
             empty_draw: empty_draw_bytes(),
         })))
     }
 
-    /// Starts buffering a frame and writes `BeginSynchronizedUpdate`; returns
-    /// the byte length of that header so `finish_frame` can inspect the body.
+    /// Starts buffering a frame, with `BeginSynchronizedUpdate` when synced;
+    /// returns the byte length of that header so `finish_frame` can inspect
+    /// the body.
     fn begin_frame(&self) -> usize {
         let mut b = self.0.borrow_mut();
         b.buf.clear();
         b.batching = true;
-        let _ = queue!(&mut b.buf, BeginSynchronizedUpdate);
+        if b.sync_update {
+            let _ = queue!(&mut b.buf, BeginSynchronizedUpdate);
+        }
         b.buf.len()
     }
 
@@ -571,7 +602,9 @@ impl<W: Write> FrameSink<W> {
             b.buf.clear();
             return Ok(());
         }
-        queue!(&mut b.buf, EndSynchronizedUpdate)?;
+        if b.sync_update {
+            queue!(&mut b.buf, EndSynchronizedUpdate)?;
+        }
         let res = b.flush_batch();
         if res.is_ok() {
             b.cursor_hidden = true;
@@ -621,20 +654,97 @@ fn draw_frame<W: Write>(
     app: &mut App,
 ) -> io::Result<()> {
     let begin_len = sink.begin_frame();
+    let env = app.terminal_env;
     let draw_res = (|| {
         if app.take_terminal_clear() {
             terminal.clear()?;
         }
-        terminal.draw(|frame| app.render(frame))?;
+        terminal.draw(|frame| {
+            app.render(frame);
+            if !env.truecolor {
+                downgrade_buffer_colors(frame.buffer_mut(), env.is_dumb);
+            }
+        })?;
         Ok(())
     })();
     let end_res = sink.finish_frame(begin_len, draw_res.is_ok());
     draw_res.and(end_res)
 }
 
+/// The xterm 256-colour index nearest `(r, g, b)`: the closer, by squared
+/// distance, of the 6×6×6 cube (16-231) and the 24-step gray ramp (232-255).
+pub fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
+    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let rgb = [r, g, b].map(i32::from);
+    let dist = |v: [i32; 3]| (0..3).map(|k| (rgb[k] - v[k]).pow(2)).sum::<i32>();
+    let level = |c: i32| (0..6).min_by_key(|&i| (LEVELS[i] - c).abs()).unwrap_or(0);
+    let [ri, gi, bi] = rgb.map(level);
+    let cube = dist([LEVELS[ri], LEVELS[gi], LEVELS[bi]]);
+    let step = ((rgb.iter().sum::<i32>() / 3 - 3) / 10).clamp(0, 23);
+    let gray = dist([8 + 10 * step; 3]);
+    let index = if gray < cube {
+        232 + step as usize
+    } else {
+        16 + 36 * ri + 6 * gi + bi
+    };
+    index as u8
+}
+
+/// Rewrites a frame's 24-bit colours for a terminal without them: the
+/// nearest 256-colour index, or the default colour on `dumb`. The
+/// foreground of a Kitty placeholder cell (`U+10EEEE`, maybe after a
+/// delete escape) carries its image id and stays.
+pub fn downgrade_buffer_colors(buf: &mut ratatui::buffer::Buffer, is_dumb: bool) {
+    use ratatui::style::Color;
+    let map = |color: Color| match color {
+        Color::Rgb(..) if is_dumb => Color::Reset,
+        Color::Rgb(r, g, b) => Color::Indexed(rgb_to_ansi256(r, g, b)),
+        other => other,
+    };
+    for cell in &mut buf.content {
+        if !cell.symbol().contains('\u{10EEEE}') {
+            cell.fg = map(cell.fg);
+        }
+        cell.bg = map(cell.bg);
+    }
+}
+
 /// Whether raw mode is on, so [`restore_terminal`] never writes escapes to
 /// a terminal nobody set up, or to a pipe.
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Whether the viewer brackets frames in `DECSET 2026`, which
+/// [`restore_terminal`] then closes.
+static SYNC_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Whether the viewer turned mouse reporting on, which
+/// [`restore_terminal`] then turns off.
+static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Unix mouse reporting: presses, drags and SGR coordinates, without
+/// all-motion (`?1003h`), which the viewer ignores, or urxvt's `?1015h`.
+#[cfg_attr(not(unix), allow(dead_code))]
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+/// [`MOUSE_ON`] undone in reverse order.
+#[cfg_attr(not(unix), allow(dead_code))]
+const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+
+/// Turns mouse reporting on or off: [`MOUSE_ON`] / [`MOUSE_OFF`] on Unix,
+/// the console API pair on Windows.
+fn set_mouse(out: &mut impl Write, on: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        out.write_all(if on { MOUSE_ON } else { MOUSE_OFF }.as_bytes())?;
+        out.flush()
+    }
+    #[cfg(not(unix))]
+    {
+        use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+        if on {
+            execute!(out, EnableMouseCapture)
+        } else {
+            execute!(out, DisableMouseCapture)
+        }
+    }
+}
 
 /// Turns raw mode on for the viewer or the loading card, the process's one
 /// panic hook installed first (once, not stacked per run): it restores the
@@ -659,16 +769,21 @@ fn terminal_active() -> bool {
     TERMINAL_ACTIVE.load(Ordering::SeqCst)
 }
 
-/// Closes synchronized update, mouse capture, the hidden cursor, the
-/// alternate screen and raw mode, each on its own so one failing never skips
-/// the rest; nothing once restored or before [`enter_raw_mode`].
+/// Closes synchronized update and mouse capture where the viewer turned them
+/// on, then the hidden cursor, the alternate screen and raw mode, each on
+/// its own so one failing never skips the rest; nothing once restored or
+/// before [`enter_raw_mode`].
 fn restore_terminal() {
     if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
     let mut out = io::stdout();
-    let _ = execute!(out, EndSynchronizedUpdate);
-    let _ = execute!(out, DisableMouseCapture);
+    if SYNC_ENABLED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, EndSynchronizedUpdate);
+    }
+    if MOUSE_ENABLED.swap(false, Ordering::SeqCst) {
+        let _ = set_mouse(&mut out, false);
+    }
     let _ = execute!(out, Show);
     let _ = execute!(out, LeaveAlternateScreen);
     let _ = disable_raw_mode();
@@ -690,13 +805,19 @@ fn run_app_on(
 ) -> Result<()> {
     app.set_smooth_camera(true);
     app.search_sliced = true;
+    let env = app.terminal_env;
     let setup = (|| -> Result<_> {
         if handoff.is_none() {
             enter_raw_mode()?;
             execute!(io::stdout(), EnterAlternateScreen)?;
         }
-        execute!(io::stdout(), EnableMouseCapture)?;
-        let sink = FrameSink::new(io::stdout());
+        // `dumb` and the VT types get no mouse escapes at all.
+        if !env.basic_term {
+            MOUSE_ENABLED.store(true, Ordering::SeqCst);
+            set_mouse(&mut io::stdout(), true)?;
+        }
+        SYNC_ENABLED.store(env.sync_update, Ordering::SeqCst);
+        let sink = FrameSink::new(io::stdout(), env.sync_update);
         let mut terminal = Terminal::new(CrosstermBackend::new(sink.clone()))?;
         if handoff.is_some() {
             terminal.clear()?;
@@ -1531,7 +1652,7 @@ mod tests {
     fn frame_sink_batches_begin_draw_end_into_one_write_and_skips_idle_frame() {
         use ratatui::{TerminalOptions, Viewport};
         let spy = SpyWriter::default();
-        let sink = FrameSink::new(spy.clone());
+        let sink = FrameSink::new(spy.clone(), true);
         let mut terminal = Terminal::with_options(
             CrosstermBackend::new(sink.clone()),
             TerminalOptions {
@@ -1567,7 +1688,7 @@ mod tests {
     #[test]
     fn frame_sink_shrinks_after_large_burst_and_keeps_idle_zero_write() {
         let spy = SpyWriter::default();
-        let mut sink = FrameSink::new(spy.clone());
+        let mut sink = FrameSink::new(spy.clone(), true);
         let capacity = |sink: &FrameSink<SpyWriter>| sink.0.borrow().buf.capacity();
         let frame = |sink: &mut FrameSink<SpyWriter>, body: &[u8]| {
             let begin_len = sink.begin_frame();
@@ -1610,7 +1731,7 @@ mod tests {
     #[test]
     fn frame_sink_discards_failed_batch_and_restores_passthrough() {
         let spy = SpyWriter::default();
-        let mut sink = FrameSink::new(spy.clone());
+        let mut sink = FrameSink::new(spy.clone(), true);
         let begin_len = sink.begin_frame();
         sink.write_all(b"partial-frame").unwrap();
         sink.flush().unwrap();
@@ -1624,6 +1745,84 @@ mod tests {
         assert_eq!(spy.writes().len(), 1);
         assert_eq!(spy.flushes(), 1);
         assert!(spy.writes()[0].ends_with(b"\x1b[?25h"));
+    }
+
+    /// Without synchronized updates a frame carries neither `?2026h` nor
+    /// `?2026l`, idle frames still write nothing, and a non-truecolor
+    /// terminal gets no 24-bit colour.
+    #[test]
+    fn frame_sink_without_sync_brackets_nothing_and_downgrades_colour() {
+        use ratatui::{TerminalOptions, Viewport};
+        let spy = SpyWriter::default();
+        let sink = FrameSink::new(spy.clone(), false);
+        let mut terminal = Terminal::with_options(
+            CrosstermBackend::new(sink.clone()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap();
+        let mut app = counter();
+        app.terminal_env = TerminalEnv {
+            truecolor: false,
+            sync_update: false,
+            ..TerminalEnv::default()
+        };
+        draw_frame(&mut terminal, &sink, &mut app).unwrap();
+        draw_frame(&mut terminal, &sink, &mut app).unwrap();
+        let writes = spy.writes();
+        assert_eq!(writes.len(), 1, "idle frame wrote to terminal");
+        let text = String::from_utf8_lossy(&writes[0]);
+        assert!(!text.contains("\x1b[?2026h") && !text.contains("\x1b[?2026l"));
+        assert!(
+            !text.contains("38;2;") && !text.contains("48;2;"),
+            "24-bit colour sent"
+        );
+        assert!(text.contains("38;5;"), "no 256-colour foreground");
+
+        // A failed draw leaves no unpaired end either.
+        let begin_len = sink.begin_frame();
+        sink.finish_frame(begin_len, false).unwrap();
+        assert_eq!(spy.writes().len(), 1);
+    }
+
+    #[test]
+    fn unix_mouse_off_undoes_exactly_the_codes_mouse_on_sets() {
+        let codes = |s: &str| -> Vec<String> {
+            s.split('\x1b')
+                .filter(|c| !c.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let on = codes(MOUSE_ON);
+        assert_eq!(on, ["[?1000h", "[?1002h", "[?1006h"]);
+        let undo: Vec<String> = on.iter().rev().map(|c| c.replace('h', "l")).collect();
+        assert_eq!(codes(MOUSE_OFF), undo);
+    }
+
+    /// A lesson switch keeps the injected environment, so a layout lesson
+    /// on a terminal without truecolor stays Box.
+    #[test]
+    fn lab_lesson_switch_keeps_the_terminal_env() {
+        let lesson = |id| crate::lab::load_lesson(id).unwrap();
+        let plain = TerminalEnv {
+            truecolor: false,
+            allow_auto_gfx: false,
+            sync_update: false,
+            ..TerminalEnv::default()
+        };
+        let caps = TerminalCaps::default();
+        let mut app =
+            App::from_lab_lesson_with_env(lesson(1), caps.clone(), plain, SurfaceArg::Auto)
+                .unwrap();
+        assert!(lesson(4).lesson.prefers_color_surface);
+        app.apply_loaded_lesson(lesson(4));
+        assert_eq!(app.terminal_env, plain);
+        assert_eq!(app.left.surface.kind(), SurfaceKind::Box);
+
+        let mut colour = App::from_lab_lesson(lesson(1), caps, SurfaceArg::Auto).unwrap();
+        colour.apply_loaded_lesson(lesson(4));
+        assert_eq!(colour.left.surface.kind(), SurfaceKind::HalfBlock);
     }
 
     #[test]

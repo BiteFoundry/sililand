@@ -7,8 +7,9 @@ use ratatui_image::picker::Picker;
 use sililand::ir::{DesignRef, GateKind, InstanceId, ModuleId, NetId};
 use sililand::render::{
     BoxSurface, BrailleSurface, FrameContext, GfxSurface, HalfBlockSurface, LabelMode,
-    MinimapCache, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, available_surfaces,
-    create_surface, rasterize_scene, rasterize_scene_with_context, render_minimap, resolve_surface,
+    MinimapCache, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, TerminalEnv,
+    available_surfaces, create_surface, rasterize_scene, rasterize_scene_with_context,
+    render_minimap, resolve_surface,
 };
 use sililand::scene::{
     Anchor, Camera, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
@@ -1466,7 +1467,7 @@ fn text_surface_args_skip_the_terminal_query() {
             !caps.kitty && !caps.sixel && caps.picker.is_none(),
             "{arg:?}"
         );
-        assert_eq!(caps.in_tmux, std::env::var_os("TMUX").is_some());
+        assert_eq!(caps.in_tmux, TerminalEnv::from_env().in_mux);
     }
 }
 

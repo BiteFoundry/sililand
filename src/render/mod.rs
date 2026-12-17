@@ -136,6 +136,229 @@ impl RenderSurface for BoxSurface {
     }
 }
 
+/// What the environment says about the terminal, read once at a live entry
+/// point and passed down, so tests never read the host's. An empty variable
+/// counts as unset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalEnv {
+    /// Inside tmux or GNU screen: `TMUX`, `STY`, a `tmux*`/`screen*` `TERM`.
+    pub in_mux: bool,
+    /// Over SSH: `SSH_CONNECTION`, `SSH_TTY` or `SSH_CLIENT`.
+    pub remote: bool,
+    /// `VTE_VERSION`, such as 5204 for VTE 0.52.4.
+    pub vte_version: Option<u32>,
+    /// `TERM=dumb`.
+    pub is_dumb: bool,
+    /// A terminal with no colour or graphics to count on: `dumb`, the VT and
+    /// console types, rxvt, PuTTY, or no `TERM` outside Windows.
+    pub basic_term: bool,
+    /// 24-bit colour is known to work.
+    pub truecolor: bool,
+    /// `--surface auto` may query this terminal for Kitty or Sixel graphics.
+    pub allow_auto_gfx: bool,
+    /// The terminal answers the Kitty query without drawing Kitty images.
+    pub reject_kitty: bool,
+    /// The terminal applies `DECSET 2026` synchronized updates.
+    pub sync_update: bool,
+}
+
+impl Default for TerminalEnv {
+    /// A local truecolor terminal with graphics and synchronized updates,
+    /// as the viewer assumed before it read the environment.
+    fn default() -> Self {
+        Self {
+            in_mux: false,
+            remote: false,
+            vte_version: None,
+            is_dumb: false,
+            basic_term: false,
+            truecolor: true,
+            allow_auto_gfx: true,
+            reject_kitty: false,
+            sync_update: true,
+        }
+    }
+}
+
+impl TerminalEnv {
+    /// This process's environment.
+    pub fn from_env() -> Self {
+        Self::from_env_with(cfg!(windows), |key| std::env::var(key).ok())
+    }
+
+    /// The environment `get` reads, on Windows when `is_windows`.
+    pub fn from_env_with(is_windows: bool, get: impl Fn(&str) -> Option<String>) -> Self {
+        let var = |key: &str| get(key).filter(|v| !v.is_empty());
+        let set = |key: &str| var(key).is_some();
+        let lower = |key: &str| var(key).map(|v| v.to_ascii_lowercase());
+        let term_var = lower("TERM");
+        let term = term_var.as_deref().unwrap_or("");
+        let program = lower("TERM_PROGRAM").unwrap_or_default();
+        let program_in = |names: &[&str]| names.contains(&program.as_str());
+        let colorterm = lower("COLORTERM").unwrap_or_default();
+        let vte_version = var("VTE_VERSION").and_then(|v| v.trim().parse().ok());
+        let vte_at_least = |v: u32| vte_version.is_some_and(|have| have >= v);
+
+        let in_mux = set("TMUX")
+            || set("STY")
+            || term.starts_with("tmux")
+            || term.starts_with("screen")
+            || program == "tmux";
+        let remote = Self::is_remote(&get);
+        let is_dumb = term == "dumb";
+        let basic_term = (!is_windows && term_var.is_none())
+            || is_dumb
+            || ["vt100", "vt102", "vt220", "linux", "ansi", "cons25"].contains(&term)
+            || ["rxvt", "putty", "dtterm"]
+                .iter()
+                .any(|p| term.starts_with(p));
+        let wezterm_or_konsole = program.contains("wezterm") || program.contains("konsole");
+        // Local terminals known to draw graphics and apply synchronized updates.
+        let local_gfx = is_windows
+            || set("WT_SESSION")
+            || set("KITTY_WINDOW_ID")
+            || term == "xterm-kitty"
+            || set("GHOSTTY_RESOURCES_DIR")
+            || term == "xterm-ghostty";
+        let truecolor = !basic_term
+            && (is_windows
+                || set("WT_SESSION")
+                || colorterm.contains("truecolor")
+                || colorterm.contains("24bit")
+                || [
+                    "direct",
+                    "truecolor",
+                    "24bit",
+                    "kitty",
+                    "ghostty",
+                    "wezterm",
+                    "alacritty",
+                    "foot",
+                ]
+                .iter()
+                .any(|t| term.contains(t))
+                || [
+                    "KITTY_WINDOW_ID",
+                    "GHOSTTY_RESOURCES_DIR",
+                    "KONSOLE_VERSION",
+                    "WEZTERM_EXECUTABLE",
+                    "ITERM_SESSION_ID",
+                    "ALACRITTY_SOCKET",
+                ]
+                .into_iter()
+                .any(set)
+                || program_in(&[
+                    "wezterm",
+                    "iterm.app",
+                    "ghostty",
+                    "alacritty",
+                    "vscode",
+                    "tabby",
+                    "hyper",
+                    "warpterminal",
+                    "rio",
+                    "mintty",
+                    "contour",
+                ])
+                || vte_at_least(3600));
+        // Exclusions first: an SSH session forwarding `TERM=xterm-kitty` is
+        // still remote.
+        let allow_auto_gfx =
+            !(in_mux || remote || basic_term || vte_version.is_some() || wezterm_or_konsole)
+                && (local_gfx
+                    || program_in(&[
+                        "ghostty", "kitty", "contour", "rio", "foot", "mlterm", "mintty",
+                    ])
+                    || term.starts_with("foot"));
+        let reject_kitty =
+            wezterm_or_konsole || set("WEZTERM_EXECUTABLE") || set("KONSOLE_VERSION");
+        let sync_update = !basic_term
+            && !remote
+            && (local_gfx
+                || program_in(&[
+                    "wezterm",
+                    "iterm.app",
+                    "ghostty",
+                    "alacritty",
+                    "kitty",
+                    "contour",
+                    "rio",
+                    "foot",
+                    "mintty",
+                ])
+                || vte_at_least(7800));
+        Self {
+            in_mux,
+            remote,
+            vte_version,
+            is_dumb,
+            basic_term,
+            truecolor,
+            allow_auto_gfx,
+            reject_kitty,
+            sync_update,
+        }
+    }
+
+    /// Whether `get` names an SSH session: `SSH_CONNECTION`, `SSH_TTY` or
+    /// `SSH_CLIENT` set and not empty.
+    pub fn is_remote(get: impl Fn(&str) -> Option<String>) -> bool {
+        ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+            .into_iter()
+            .any(|key| get(key).is_some_and(|v| !v.is_empty()))
+    }
+}
+
+/// `--surface` when given, `auto` included; else `SILILAND_SURFACE`
+/// (`env_val`) when it names a surface; else `Auto`. An unknown
+/// `SILILAND_SURFACE` goes to `warn` once and falls back to `Auto`.
+pub fn resolve_surface_arg(
+    cli: Option<SurfaceArg>,
+    env_val: Option<&str>,
+    warn: impl FnOnce(&str),
+) -> SurfaceArg {
+    if let Some(arg) = cli {
+        return arg;
+    }
+    let Some(value) = env_val.map(str::trim).filter(|v| !v.is_empty()) else {
+        return SurfaceArg::Auto;
+    };
+    <SurfaceArg as clap::ValueEnum>::from_str(value, true).unwrap_or_else(|_| {
+        warn(&format!(
+            "ignoring SILILAND_SURFACE={value:?}: expected auto, box, braille, halfblock, kitty or sixel"
+        ));
+        SurfaceArg::Auto
+    })
+}
+
+/// Raw mode for the probe's replies. Dropping it switches raw mode off
+/// only when this guard switched it on, so a probe that gives up early
+/// leaves the terminal as it found it.
+struct ProbeRawGuard {
+    owned: bool,
+}
+
+impl ProbeRawGuard {
+    /// `None` when raw mode could not be switched on.
+    fn new() -> Option<Self> {
+        use crossterm::terminal;
+        if terminal::is_raw_mode_enabled().unwrap_or(false) {
+            return Some(Self { owned: false });
+        }
+        terminal::enable_raw_mode()
+            .ok()
+            .map(|()| Self { owned: true })
+    }
+}
+
+impl Drop for ProbeRawGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
 /// What the terminal can show, queried once at startup and shared by
 /// `--surface auto` and surface cycling.
 #[derive(Debug, Clone, Default)]
@@ -149,57 +372,84 @@ pub struct TerminalCaps {
 }
 
 impl TerminalCaps {
-    /// Queries the terminal over stdio. Call before reading input events:
-    /// the replies arrive on stdin.
-    pub fn probe() -> Self {
+    /// Queries the terminal over stdio, in raw mode for the replies. Call
+    /// before reading input events: the replies arrive on stdin.
+    pub fn probe(env: &TerminalEnv) -> Self {
+        let Some(raw) = ProbeRawGuard::new() else {
+            return Self::default_for_env(env);
+        };
         let options = QueryStdioOptions {
             kitty_compression: true,
+            // A shared memory object here is no use to a terminal elsewhere.
             #[cfg(not(windows))]
-            kitty_shared_memory_object: QueryStdioOptions::probe_kitty_smo(),
+            kitty_shared_memory_object: if env.remote {
+                None
+            } else {
+                QueryStdioOptions::probe_kitty_smo()
+            },
             ..QueryStdioOptions::default()
         };
-        match Picker::from_query_stdio_with_options(options) {
+        let picker = Picker::from_query_stdio_with_options(options);
+        drop(raw);
+        match picker {
             Ok(picker) => Self {
-                in_tmux: picker.tmux_detected() || Self::from_env().in_tmux,
+                in_tmux: picker.tmux_detected() || env.in_mux,
                 kitty: picker.capabilities().contains(&Capability::Kitty),
                 sixel: picker.capabilities().contains(&Capability::Sixel),
                 picker: Some(picker),
             },
-            Err(_) => Self::from_env(),
+            Err(_) => Self::default_for_env(env),
         }
     }
 
     /// Text-only capabilities from the environment, without touching the TTY.
     pub fn from_env() -> Self {
+        Self::default_for_env(&TerminalEnv::from_env())
+    }
+
+    /// Text-only capabilities for `env`.
+    pub fn default_for_env(env: &TerminalEnv) -> Self {
         Self {
-            in_tmux: std::env::var_os("TMUX").is_some(),
+            in_tmux: env.in_mux,
             ..Self::default()
         }
     }
 
-    /// Queries the terminal only when `arg` can open a graphics surface
-    /// there: text surfaces, `Auto` in tmux and anything off a terminal
-    /// (stdin or stdout redirected) read the environment alone, so Kitty or
-    /// Sixel off a terminal fails to open.
+    /// [`Self::for_surface_with_env`] on this process's environment.
     pub fn for_surface(arg: SurfaceArg) -> Self {
-        use std::io::IsTerminal;
-        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-        Self::for_surface_when(arg, Self::from_env(), tty, Self::probe)
+        Self::for_surface_with_env(arg, &TerminalEnv::from_env())
     }
 
-    /// [`Self::for_surface`] with the environment's caps, whether stdin and
-    /// stdout are both a terminal, and the probe passed in.
-    fn for_surface_when(
+    /// Queries the terminal only when `arg` can open a graphics surface
+    /// there; anything off a terminal (stdin or stdout redirected) reads the
+    /// environment alone, so Kitty or Sixel off a terminal fails to open.
+    pub fn for_surface_with_env(arg: SurfaceArg, env: &TerminalEnv) -> Self {
+        use std::io::IsTerminal;
+        let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        Self::for_surface_when_env(arg, tty, env, || Self::probe(env))
+    }
+
+    /// [`Self::for_surface_with_env`] with whether stdin and stdout are both
+    /// a terminal and the probe passed in: `Auto` probes only where
+    /// `env.allow_auto_gfx`, Kitty and Sixel anywhere but a basic terminal,
+    /// text surfaces never.
+    pub fn for_surface_when_env(
         arg: SurfaceArg,
-        env: Self,
         tty: bool,
+        env: &TerminalEnv,
         probe: impl FnOnce() -> Self,
     ) -> Self {
-        match arg {
-            SurfaceArg::Box | SurfaceArg::Braille | SurfaceArg::HalfBlock => env,
-            _ if !tty || (arg == SurfaceArg::Auto && env.in_tmux) => env,
-            SurfaceArg::Auto | SurfaceArg::Kitty | SurfaceArg::Sixel => probe(),
+        let probes = match arg {
+            SurfaceArg::Box | SurfaceArg::Braille | SurfaceArg::HalfBlock => false,
+            SurfaceArg::Auto => env.allow_auto_gfx,
+            SurfaceArg::Kitty | SurfaceArg::Sixel => !env.basic_term,
+        };
+        if !(tty && probes) {
+            return Self::default_for_env(env);
         }
+        let mut caps = probe();
+        caps.kitty &= !env.reject_kitty;
+        caps
     }
 
     /// Whether `kind` opens here: Kitty and Sixel need the reported protocol
@@ -270,12 +520,13 @@ mod tests {
         use SurfaceArg::{Auto, Braille, HalfBlock, Kitty, Sixel};
         for arg in [Auto, SurfaceArg::Box, Braille, HalfBlock, Kitty, Sixel] {
             for (in_tmux, tty) in [(false, false), (false, true), (true, false), (true, true)] {
-                let env = TerminalCaps {
-                    in_tmux,
-                    ..TerminalCaps::default()
+                let env = TerminalEnv {
+                    in_mux: in_tmux,
+                    allow_auto_gfx: !in_tmux,
+                    ..TerminalEnv::default()
                 };
                 let mut probed = false;
-                let caps = TerminalCaps::for_surface_when(arg, env, tty, || {
+                let caps = TerminalCaps::for_surface_when_env(arg, tty, &env, || {
                     probed = true;
                     TerminalCaps {
                         in_tmux,

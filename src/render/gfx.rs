@@ -17,7 +17,7 @@ use smol_str::SmolStr;
 
 use super::raster::{RasterScratch, into_image, rasterize_to_pixmap};
 use super::sixel::SixelScratch;
-use super::{FrameContext, LabelMode, RenderSurface, SurfaceKind};
+use super::{FrameContext, LabelMode, RenderSurface, SurfaceKind, TerminalEnv};
 use crate::ir::DesignRef;
 use crate::scene::{Camera, Scene};
 
@@ -136,8 +136,7 @@ impl GfxSurface {
             in_tmux,
             compress: caps.contains(&Capability::KittyCompression),
             shm: caps.contains(&Capability::KittySharedMemory),
-            remote: std::env::var_os("SSH_CONNECTION").is_some()
-                || std::env::var_os("SSH_TTY").is_some(),
+            remote: TerminalEnv::is_remote(|key| std::env::var(key).ok()),
             was_obscured: false,
             origin_mark: false,
             sixel_area: None,

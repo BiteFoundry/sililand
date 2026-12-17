@@ -43,7 +43,7 @@ use crate::pnr::PnrConfig;
 use crate::power::{ActivityMap, ActivitySource};
 use crate::render::{
     BoxSurface, HalfBlockSurface, LabelMode, MinimapCache, RenderSurface, SurfaceArg, SurfaceKind,
-    TerminalCaps, available_surfaces, create_surface,
+    TerminalCaps, TerminalEnv, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, LayerId, Point, Scene};
 use crate::schematic::cone::{Graph, apply_cone_overlay_clean};
@@ -325,6 +325,8 @@ pub struct App {
     pub(super) lab_missions_done: u8,
     /// The `--surface` of `sililand lab`, resolved again for each lesson.
     lab_surface_arg: SurfaceArg,
+    /// The terminal's environment, read at startup and kept across lessons.
+    pub(in crate::tui) terminal_env: TerminalEnv,
     /// Set by a lesson switch on a graphics surface: the next draw starts
     /// from a cleared terminal.
     needs_terminal_clear: bool,
@@ -548,6 +550,7 @@ impl App {
             lab_guide: None,
             lab_missions_done: 0,
             lab_surface_arg: SurfaceArg::Auto,
+            terminal_env: TerminalEnv::default(),
             needs_terminal_clear: false,
             search_cursor: None,
             search_gen: 0,
@@ -562,8 +565,18 @@ impl App {
         caps: TerminalCaps,
         surface_arg: SurfaceArg,
     ) -> Result<Self> {
-        let surface =
-            super::resolve_lab_surface(surface_arg, loaded.lesson.prefers_color_surface, &caps)?;
+        Self::from_lab_lesson_with_env(loaded, caps, TerminalEnv::default(), surface_arg)
+    }
+
+    /// [`Self::from_lab_lesson`] on the terminal `env` describes.
+    pub fn from_lab_lesson_with_env(
+        loaded: LoadedLesson,
+        caps: TerminalCaps,
+        env: TerminalEnv,
+        surface_arg: SurfaceArg,
+    ) -> Result<Self> {
+        let prefers_color = loaded.lesson.prefers_color_surface;
+        let surface = super::resolve_lab_surface(surface_arg, prefers_color, &caps, &env)?;
         let mut app = match loaded.payload {
             LessonPayload::Schematic(design) => Self::with_surface(design, caps, surface),
             LessonPayload::Layout { phys, rtl } => {
@@ -572,6 +585,7 @@ impl App {
         };
         app.lab_guide = Some(&loaded.lesson.guide);
         app.lab_surface_arg = surface_arg;
+        app.terminal_env = env;
         app.apply_options(loaded.options);
         let meta = crate::lab::lesson_sim_metadata(loaded.lesson.guide.id);
         app.set_compare_sim_metadata(meta.clone());
@@ -659,8 +673,8 @@ impl App {
     /// area, camera gliding, sliced Search and export folder. A lesson
     /// that cannot open leaves the one shown as it is.
     pub(super) fn apply_loaded_lesson(&mut self, loaded: LoadedLesson) {
-        let mut next = match Self::from_lab_lesson(loaded, self.caps.clone(), self.lab_surface_arg)
-        {
+        let (caps, env, arg) = (self.caps.clone(), self.terminal_env, self.lab_surface_arg);
+        let mut next = match Self::from_lab_lesson_with_env(loaded, caps, env, arg) {
             Ok(next) => next,
             Err(e) => {
                 self.status = format!("Lab load failed: {e}");

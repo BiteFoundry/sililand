@@ -28,7 +28,7 @@ use sililand::power::{
     ActivityMap, apply_schematic_activity_overlay, load_report_power, load_saif,
     overlay::apply_layout_activity_overlay_clean,
 };
-use sililand::render::SurfaceArg;
+use sililand::render::{SurfaceArg, resolve_surface_arg};
 use sililand::scene::Point;
 use sililand::schematic;
 use sililand::sim::SimMetadata;
@@ -64,9 +64,9 @@ struct ViewArgs {
     #[command(flatten)]
     load: LoadConfig,
 
-    /// Canvas drawing surface
-    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
-    surface: SurfaceArg,
+    /// Canvas drawing surface [default: $SILILAND_SURFACE, else auto]
+    #[arg(long, value_enum)]
+    surface: Option<SurfaceArg>,
 
     /// Reload the schematic when the input files change
     #[arg(long)]
@@ -167,9 +167,9 @@ struct LabArgs {
     #[arg(long, conflicts_with = "lesson")]
     list: bool,
 
-    /// Canvas drawing surface (`auto` picks Box for schematics and HalfBlock for physical layouts and P&R)
-    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
-    surface: SurfaceArg,
+    /// Canvas drawing surface (`auto` picks Box for schematics and HalfBlock for physical layouts and P&R) [default: $SILILAND_SURFACE, else auto]
+    #[arg(long, value_enum)]
+    surface: Option<SurfaceArg>,
 }
 
 #[derive(Debug, Args)]
@@ -217,9 +217,9 @@ struct LayoutArgs {
     #[command(flatten)]
     activity: ActivityArgs,
 
-    /// Canvas drawing surface; `auto` falls back to halfblock
-    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
-    surface: SurfaceArg,
+    /// Canvas drawing surface; `auto` falls back to halfblock [default: $SILILAND_SURFACE, else auto]
+    #[arg(long, value_enum)]
+    surface: Option<SurfaceArg>,
 }
 
 #[derive(Debug, Args)]
@@ -246,9 +246,9 @@ struct FlowArgs {
     #[command(flatten)]
     pdk: PdkArgs,
 
-    /// Canvas drawing surface; `auto` falls back to halfblock
-    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
-    surface: SurfaceArg,
+    /// Canvas drawing surface; `auto` falls back to halfblock [default: $SILILAND_SURFACE, else auto]
+    #[arg(long, value_enum)]
+    surface: Option<SurfaceArg>,
 
     /// Extra arguments forwarded to LibreLane or Synopsys shells after `--` (e.g. `-- --dockerized --pdk sky130B`)
     #[arg(last = true, value_name = "ARG")]
@@ -469,9 +469,9 @@ struct PnrArgs {
     #[command(flatten)]
     load: LoadConfig,
 
-    /// Canvas drawing surface; `auto` falls back to halfblock
-    #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
-    surface: SurfaceArg,
+    /// Canvas drawing surface; `auto` falls back to halfblock [default: $SILILAND_SURFACE, else auto]
+    #[arg(long, value_enum)]
+    surface: Option<SurfaceArg>,
 
     /// Play placement and routing from the first frame
     #[arg(long)]
@@ -761,7 +761,7 @@ fn main() -> Result<()> {
                 )?;
             }
             let design = load_design(&args.load)?;
-            tui::run_pnr(design, args.surface, args.seed, args.animate)
+            tui::run_pnr(design, surface_arg(args.surface), args.seed, args.animate)
         }
         None => open(cli.view),
     }
@@ -777,7 +777,18 @@ fn open_lab(args: LabArgs) -> Result<()> {
         Some(spec) => (lab::find_lesson(spec)?.guide.id, false),
         None => (1, true),
     };
-    tui::run_lab(lab::load_lesson(id)?, args.surface, open_picker)
+    tui::run_lab(
+        lab::load_lesson(id)?,
+        surface_arg(args.surface),
+        open_picker,
+    )
+}
+
+/// `--surface` when given, else `SILILAND_SURFACE`, else `auto`, for the
+/// commands that open the viewer.
+fn surface_arg(cli: Option<SurfaceArg>) -> SurfaceArg {
+    let env = std::env::var("SILILAND_SURFACE").ok();
+    resolve_surface_arg(cli, env.as_deref(), |w| eprintln!("warning: {w}"))
 }
 
 /// `sililand play`: the scenario list, or one scenario (`merge` by default).
@@ -826,7 +837,7 @@ fn open(mut view: ViewArgs) -> Result<()> {
             ..
         } = view;
         let sidecars = sidecar_plan(sta, spef, None, None, activity);
-        let loaded = load_for_viewer(bytes, bytes, surface, true, move || {
+        let loaded = load_for_viewer(bytes, bytes, surface_arg(surface), true, move || {
             load_layout(&file, &PdkArgs::default(), load.top.as_deref(), true)
         })?;
         let Some((phys, screen)) = loaded else {
@@ -855,7 +866,7 @@ fn open(mut view: ViewArgs) -> Result<()> {
     let early = view.load.yosys.then(|| load_rtl(&view)).transpose()?;
     let bytes = rtl_bytes(&view);
     // `--watch` reloads through the same inputs on the main thread.
-    let (config, surface, watch) = (view.load.clone(), view.surface, view.watch);
+    let (config, surface, watch) = (view.load.clone(), surface_arg(view.surface), view.watch);
     let mut opts = ViewerOptions {
         show_pg: view.show_pg,
         ..ViewerOptions::default()
@@ -1066,7 +1077,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     let def = effective_extension(&file).is_some_and(|e| e.eq_ignore_ascii_case("def"));
     let expected = if def { all } else { bytes };
     let sidecars = sidecar_plan(sta, spef, drc, vcd, activity);
-    let loaded = load_for_viewer(all, expected, surface, true, move || {
+    let loaded = load_for_viewer(all, expected, surface_arg(surface), true, move || {
         let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
         let design = match early {
             Some(design) => Some(design),
@@ -1103,7 +1114,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
 /// Starts the flow on its inputs, beside the RTL named by `--rtl` or given
 /// as the Verilog inputs.
 fn open_flow(args: FlowArgs) -> Result<()> {
-    let surface = args.surface;
+    let surface = surface_arg(args.surface);
     let show_pg = args.rtl.show_pg;
     let (config, design) = flow_setup(args)?;
     tui::run_flow_with_options(
