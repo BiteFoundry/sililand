@@ -438,6 +438,7 @@ fn waveform_sits_between_clock_tree_and_timing_path() {
             period_ns: 10.0,
             waveform: None,
             targets: vec![SdcTarget::Port("clk".into())],
+            line: 0,
         }],
         ..SdcConstraints::default()
     };
@@ -448,6 +449,7 @@ fn waveform_sits_between_clock_tree_and_timing_path() {
         incr_ns: Some(at),
         path_ns: Some(at),
         edge: Some(EdgeDir::Rise),
+        line: 0,
     };
     let rpt = TimingReport {
         source: "hand.rpt".into(),
@@ -464,7 +466,12 @@ fn waveform_sits_between_clock_tree_and_timing_path() {
             data_required_ns: 0.3,
             slack_ns: -0.1,
             status: SlackStatus::Violated,
+            line: 0,
+            arrival_line: 0,
+            required_line: 0,
+            slack_line: 0,
         }],
+        ..TimingReport::default()
     };
     apply_clocks_to_schematic(&mut s, &d, t, &sdc, true);
     apply_vcd_to_schematic(&mut s, &d, t, &root, &alu_vcd(), T, true);

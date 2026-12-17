@@ -39,6 +39,8 @@ pub struct LefMacro {
     pub name: SmolStr,
     pub width: f64,
     pub height: f64,
+    /// A whole `SIZE w BY h` was read; without one the outline is 0 x 0.
+    pub saw_size: bool,
     pub pins: Vec<(SmolStr, SmolStr, Aabb)>,
     pub obs: Vec<(SmolStr, Aabb)>,
 }
@@ -125,6 +127,7 @@ fn parse_macro(t: &mut Lexer) -> Result<LefMacro> {
                 m.width = s.num()?;
                 s.word()?; // BY
                 m.height = s.num()?;
+                m.saw_size = true;
             }
             "ORIGIN" => {
                 let mut s = t.stmt();
@@ -910,7 +913,7 @@ impl<'l> DefBuilder<'l> {
             bbox: chip_aabb_to_world(bbox),
             origin_um: origin,
             orient: orient.into(),
-            has_lef_size: lef_macro.is_some(),
+            has_lef_size: lef_macro.is_some_and(|m| m.saw_size),
         });
         if inst.len() > INLINE_LEN {
             let (comps, hasher) = (&self.components, &self.hasher);

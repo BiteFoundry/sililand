@@ -2,6 +2,20 @@
 //! timing reports with clock tree skew, static SDC constraints, IEEE 1497 SDF
 //! delays, and switching activity and power records.
 
+/// `PartialEq` over every field but the listed source locations, which only
+/// say where a value was read. Naming every field keeps a new one from being
+/// left out of the comparison unnoticed.
+macro_rules! eq_ignoring {
+    ($t:ident { $($f:ident),* $(,)? } ignoring { $($skip:ident),* $(,)? }) => {
+        impl PartialEq for $t {
+            fn eq(&self, other: &Self) -> bool {
+                let $t { $($f,)* $($skip: _,)* } = self;
+                $(*$f == other.$f)&&*
+            }
+        }
+    };
+}
+
 pub mod cts;
 pub mod power;
 pub mod sdc;
@@ -21,8 +35,10 @@ pub use sdf::{
     DelayTriplet, SdfCell, SdfData, SdfIndex, SdfInterconnect, SdfIoPath, load_sdf, parse_sdf,
 };
 pub use timing::{
-    EdgeDir, PathType, SlackStatus, TimingPath, TimingPoint, TimingReport, load_timing,
-    load_timing_with_cts, parse_timing, parse_timing_with_cts,
+    AnomalyKind, DelayMarkers, EdgeDir, ParseAnomaly, PathAudit, PathType, PointAudit, PortTag,
+    SlackStatus, TimingAudit, TimingPath, TimingPoint, TimingReport, load_timing,
+    load_timing_with_audit, load_timing_with_cts, parse_timing, parse_timing_with_audit,
+    parse_timing_with_cts, time_unit_scale_ns,
 };
 
 /// Optional bundle of timing report, static SDC constraints, and SDF delays

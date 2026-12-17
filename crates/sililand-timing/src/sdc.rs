@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use foldhash::fast::RandomState;
@@ -10,6 +11,8 @@ use smol_str::SmolStr;
 
 use sililand_core::io::open_buf_tracked;
 use sililand_core::ir::PortDir;
+
+use super::timing::time_unit_scale_ns;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SdcTarget {
@@ -70,15 +73,19 @@ fn target_name_matches(target: &str, candidate: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ClockDef {
     pub name: SmolStr,
     pub period_ns: f64,
     pub waveform: Option<(f64, f64)>,
     pub targets: Vec<SdcTarget>,
+    /// 1-based line where the command starts; 0 when unknown.
+    pub line: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+eq_ignoring!(ClockDef { name, period_ns, waveform, targets } ignoring { line });
+
+#[derive(Debug, Clone)]
 pub struct GeneratedClockDef {
     pub name: SmolStr,
     pub master_clock: Option<SmolStr>,
@@ -87,7 +94,13 @@ pub struct GeneratedClockDef {
     pub divide_by: Option<f64>,
     pub multiply_by: Option<f64>,
     pub derived_period_ns: Option<f64>,
+    /// 1-based line where the command starts; 0 when unknown.
+    pub line: u32,
 }
+
+eq_ignoring!(GeneratedClockDef {
+    name, master_clock, source, targets, divide_by, multiply_by, derived_period_ns
+} ignoring { line });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IoDelayKind {
@@ -95,7 +108,7 @@ pub enum IoDelayKind {
     Output,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct IoDelay {
     pub kind: IoDelayKind,
     pub clock: SmolStr,
@@ -103,7 +116,14 @@ pub struct IoDelay {
     pub is_min: bool,
     pub is_max: bool,
     pub targets: Vec<SdcTarget>,
+    /// 1-based line where the command starts; 0 when unknown.
+    pub line: u32,
 }
+
+eq_ignoring!(IoDelay { kind, clock, delay_ns, is_min, is_max, targets } ignoring { line });
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<IoDelay>() == 64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimingExceptionKind {
@@ -115,23 +135,35 @@ pub enum TimingExceptionKind {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TimingException {
     pub kind: TimingExceptionKind,
     pub from: Vec<SdcTarget>,
     pub through: Vec<SdcTarget>,
     pub to: Vec<SdcTarget>,
+    /// 1-based line where the command starts; 0 when unknown.
+    pub line: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+eq_ignoring!(TimingException { kind, from, through, to } ignoring { line });
+
+#[derive(Debug, Clone, Default)]
 pub struct SdcConstraints {
     pub source: SmolStr,
+    /// The file `load_sdc` read; `None` for a parsed string.
+    pub source_path: Option<Arc<Path>>,
     pub clocks: Vec<ClockDef>,
     pub generated_clocks: Vec<GeneratedClockDef>,
     pub io_delays: Vec<IoDelay>,
     pub exceptions: Vec<TimingException>,
     pub ignored_commands: usize,
+    /// The last `set_units -time` read; times are in ns either way.
+    pub time_unit: Option<SmolStr>,
 }
+
+eq_ignoring!(SdcConstraints {
+    source, clocks, generated_clocks, io_delays, exceptions, ignored_commands, time_unit
+} ignoring { source_path });
 
 impl SdcConstraints {
     pub fn is_empty(&self) -> bool {
@@ -281,7 +313,7 @@ fn pick<'s, T>(items: &'s [T], at: &[usize]) -> Vec<&'s T> {
     at.iter().filter_map(|&i| items.get(i)).collect()
 }
 
-/// Parses static SDC constraints (6 supported commands).
+/// Parses static SDC constraints (6 supported commands, and `set_units -time`).
 ///
 /// `\` continuations are folded, then top-level commands are split at `;` and
 /// unquoted newlines. Any other command (`if`, `foreach`, `proc`, `set`,
@@ -289,6 +321,7 @@ fn pick<'s, T>(items: &'s [T], at: &[usize]) -> Vec<&'s T> {
 /// that needs Tcl evaluation (`$var`, `[expr ...]`) counts once in
 /// `ignored_commands`. `-min`/`-max` given alone narrow an I/O delay, neither
 /// means both; a multicycle path without `-hold` is a setup multiplier.
+/// Times are scaled to ns by the `set_units -time` before them.
 pub fn parse_sdc(src: &str, name: &str) -> Result<SdcConstraints> {
     read_sdc(src.as_bytes(), name)
 }
@@ -306,6 +339,7 @@ fn read_sdc(mut r: impl BufRead, name: &str) -> Result<SdcConstraints> {
         if (r.read_line(&mut line)).with_context(|| format!("cannot read SDC file {name}"))? == 0 {
             break;
         }
+        cmds.line = cmds.line.saturating_add(1);
         // A `\` before the line end is folded into a blank before any escape is read.
         let folded = (line.strip_suffix("\\\r\n")).or_else(|| line.strip_suffix("\\\n"));
         for c in folded.unwrap_or(&line).chars() {
@@ -316,14 +350,15 @@ fn read_sdc(mut r: impl BufRead, name: &str) -> Result<SdcConstraints> {
         }
     }
     cmds.end(&mut sdc);
-    if sdc.is_empty() && sdc.ignored_commands > 0 {
+    if sdc.is_empty() && (sdc.ignored_commands > 0 || sdc.time_unit.is_some()) {
         bail!("{name}: no supported SDC constraints found");
     }
     Ok(sdc)
 }
 
 /// The commands `command` reads; any other is only counted.
-const SUPPORTED: [&str; 6] = [
+const SUPPORTED: [&str; 7] = [
+    "set_units",
     "create_clock",
     "create_generated_clock",
     "set_input_delay",
@@ -350,6 +385,9 @@ struct Commands {
     quoted: bool,
     escaped: bool,
     comment: bool,
+    /// 1-based line being read, and the one this command starts on.
+    line: u32,
+    start: u32,
 }
 
 impl Commands {
@@ -377,7 +415,7 @@ impl Commands {
             if c.is_whitespace() {
                 return;
             }
-            self.seen = true;
+            (self.seen, self.start) = (true, self.line);
         } else if !self.named && top && c.is_whitespace() {
             self.named = true;
             self.skip = !SUPPORTED.contains(&unwrap_word(self.text.trim_end()));
@@ -392,7 +430,7 @@ impl Commands {
 
     /// Ends the current command, counting it when it is not read.
     fn end(&mut self, sdc: &mut SdcConstraints) {
-        if self.seen && (self.skip || command(sdc, &words(&self.text)).is_none()) {
+        if self.seen && (self.skip || command(sdc, &words(&self.text), self.start).is_none()) {
             sdc.ignored_commands += 1;
         }
         self.text.clear();
@@ -418,10 +456,12 @@ const VALUED: &[&str] = &[
     "duty_cycle",
     "reference_pin",
     "comment",
+    "time",
 ];
 
-/// Adds one supported command to `sdc`; `None` when it is not one.
-fn command(sdc: &mut SdcConstraints, cmd_words: &[&str]) -> Option<()> {
+/// Adds one supported command, starting on `line`, to `sdc`; `None` when
+/// it is not one.
+fn command(sdc: &mut SdcConstraints, cmd_words: &[&str], line: u32) -> Option<()> {
     let (&cmd, rest) = cmd_words.split_first()?;
     if rest.iter().any(|w| w.contains('$')) {
         return None;
@@ -450,6 +490,7 @@ fn command(sdc: &mut SdcConstraints, cmd_words: &[&str]) -> Option<()> {
     }
     let opt = |k: &str| opts.iter().find(|(o, _)| *o == k).map(|&(_, v)| v);
     let num = |k: &str| opt(k).and_then(|v| v.parse::<f64>().ok());
+    let ns = (sdc.time_unit.as_deref()).map_or(1.0, |u| time_unit_scale_ns(u).unwrap_or(1.0));
     let flag = |k: &str| flags.contains(&k);
     let list = |k: &str| -> Vec<SdcTarget> {
         opts.iter()
@@ -464,16 +505,23 @@ fn command(sdc: &mut SdcConstraints, cmd_words: &[&str]) -> Option<()> {
             .or_else(|| targets.iter().find_map(SdcTarget::name).map(SmolStr::from))
     };
     match cmd {
+        // Only a time unit counts; any other is read as not supported.
+        "set_units" => {
+            let unit = opt("time")?;
+            time_unit_scale_ns(unit)?;
+            sdc.time_unit = Some(unit.into());
+        }
         "create_clock" => {
             let targets = objects(&args);
             sdc.clocks.push(ClockDef {
                 name: name_or_first(&targets)?,
-                period_ns: num("period")?,
+                period_ns: num("period")? * ns,
                 waveform: opt("waveform").and_then(|w| {
                     let edges: Vec<f64> = words(w).iter().filter_map(|e| e.parse().ok()).collect();
-                    Some((*edges.first()?, *edges.get(1)?))
+                    Some((*edges.first()? * ns, *edges.get(1)? * ns))
                 }),
                 targets,
+                line,
             });
         }
         "create_generated_clock" => {
@@ -499,6 +547,7 @@ fn command(sdc: &mut SdcConstraints, cmd_words: &[&str]) -> Option<()> {
                 divide_by,
                 multiply_by,
                 derived_period_ns,
+                line,
             });
         }
         "set_input_delay" | "set_output_delay" => {
@@ -510,10 +559,11 @@ fn command(sdc: &mut SdcConstraints, cmd_words: &[&str]) -> Option<()> {
                     IoDelayKind::Output
                 },
                 clock: opt("clock").map(clock_name).unwrap_or_default(),
-                delay_ns: delay.parse().ok()?,
+                delay_ns: delay.parse::<f64>().ok()? * ns,
                 is_min: flag("min") || !flag("max"),
                 is_max: flag("max") || !flag("min"),
                 targets: objects(objs),
+                line,
             });
         }
         "set_false_path" | "set_multicycle_path" => {
@@ -531,6 +581,7 @@ fn command(sdc: &mut SdcConstraints, cmd_words: &[&str]) -> Option<()> {
                 from: list("from"),
                 through: list("through"),
                 to: list("to"),
+                line,
             });
         }
         _ => return None,
@@ -628,7 +679,9 @@ fn split_top(s: &str) -> Vec<&str> {
 pub fn load_sdc(path: &Path) -> Result<SdcConstraints> {
     let name = path.display().to_string();
     let file = open_buf_tracked(path).with_context(|| format!("cannot read SDC file {name}"))?;
-    read_sdc(file, &name)
+    let mut sdc = read_sdc(file, &name)?;
+    sdc.source_path = Some(Arc::from(path));
+    Ok(sdc)
 }
 
 #[cfg(test)]
@@ -674,11 +727,11 @@ mod tests {
             cmds.push(&s[start..]);
         }
         for cmd in cmds.into_iter().map(str::trim).filter(|c| !c.is_empty()) {
-            if command(&mut sdc, &words(cmd)).is_none() {
+            if command(&mut sdc, &words(cmd), 0).is_none() {
                 sdc.ignored_commands += 1;
             }
         }
-        if sdc.is_empty() && sdc.ignored_commands > 0 {
+        if sdc.is_empty() && (sdc.ignored_commands > 0 || sdc.time_unit.is_some()) {
             return Err("t: no supported SDC constraints found".into());
         }
         Ok(sdc)

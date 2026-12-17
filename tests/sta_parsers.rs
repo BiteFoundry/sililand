@@ -547,6 +547,7 @@ fn alu_sdc_fixture_parses_all_six_commands() {
             period_ns: 2.0,
             waveform: Some((0.0, 1.0)),
             targets: vec![port("clk")],
+            line: 0,
         }]
     );
     assert_eq!(
@@ -559,6 +560,7 @@ fn alu_sdc_fixture_parses_all_six_commands() {
             divide_by: Some(2.0),
             multiply_by: None,
             derived_period_ns: Some(4.0),
+            line: 0,
         }]
     );
     let io = |kind, delay_ns, is_min, is_max, target: &str| IoDelay {
@@ -568,6 +570,7 @@ fn alu_sdc_fixture_parses_all_six_commands() {
         is_min,
         is_max,
         targets: vec![port(target)],
+        line: 0,
     };
     assert_eq!(
         sdc.io_delays,
@@ -587,6 +590,7 @@ fn alu_sdc_fixture_parses_all_six_commands() {
         from: vec![port("instr[23]")],
         through: vec![],
         to: vec![port("result_out[0]")],
+        line: 0,
     };
     assert_eq!(
         sdc.exceptions,
@@ -599,12 +603,14 @@ fn alu_sdc_fixture_parses_all_six_commands() {
                     SdcTarget::Cell("u_rf/U_REG_0".into()),
                     SdcTarget::Cell("u_rf/U_REG_1".into()),
                 ],
+                line: 0,
             },
             TimingException {
                 kind: TimingExceptionKind::FalsePath,
                 from: vec![SdcTarget::Clock("clk".into())],
                 through: vec![],
                 to: vec![SdcTarget::Clock("clk_div2".into())],
+                line: 0,
             },
             mcp(2, true, false),
             mcp(1, false, true),
@@ -749,8 +755,9 @@ create_clock -name real -period 4 [get_ports clk]; set_units -time ns
         ["real"]
     );
     assert!(s.exceptions.is_empty());
-    // set, if, foreach, proc, source, create_clock with $PERIOD, set_units.
-    assert_eq!(s.ignored_commands, 7);
+    // set, if, foreach, proc, source, create_clock with $PERIOD; set_units is read.
+    assert_eq!(s.ignored_commands, 6);
+    assert_eq!(s.time_unit.as_deref(), Some("ns"));
 }
 
 #[test]

@@ -6,8 +6,8 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io::{self, BufRead, ErrorKind, Read};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use foldhash::fast::RandomState;
@@ -18,7 +18,7 @@ use smol_str::SmolStr;
 use sililand_core::io::{is_gz, open_buf_tracked, open_tracked};
 use sililand_core::name::{strip_bus_bit, unescape_def};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct NetParasitics {
     pub net_name: SmolStr,
     /// Total lumped capacitance in femtofarads (`fF`).
@@ -29,7 +29,34 @@ pub struct NetParasitics {
     pub elmore_ps: f64,
     /// Percentile rank in `0.0..=100.0` (`100.0` = hottest / worst net).
     pub rank_pct: f32,
+    /// 1-based line of its `*D_NET`; 0 when unknown.
+    pub line: u32,
 }
+
+/// Where a net was read is no part of its value.
+impl PartialEq for NetParasitics {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            net_name,
+            total_cap_ff,
+            total_res_ohm,
+            elmore_ps,
+            rank_pct,
+            line: _,
+        } = self;
+        (net_name, total_cap_ff, total_res_ohm, elmore_ps, rank_pct)
+            == (
+                &other.net_name,
+                &other.total_cap_ff,
+                &other.total_res_ohm,
+                &other.elmore_ps,
+                &other.rank_pct,
+            )
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<NetParasitics>() == 56);
 
 #[derive(Clone)]
 pub struct SpefSummary {
@@ -44,9 +71,15 @@ pub struct SpefSummary {
     /// `(index into nets, prefix length)` per bus prefix of a net name, its
     /// worst bit; built by the first lookup that needs it.
     by_bus: OnceLock<HashTable<(usize, usize)>>,
+    /// One bit per `nets` entry: its `*D_NET` had a `*RES` record.
+    has_res: Vec<u64>,
+    used_triplet_typ: bool,
+    defaulted_units: (bool, bool),
+    source_path: Option<Arc<Path>>,
 }
 
-/// The lookup indices follow from the public fields, so only those compare and print.
+/// The lookup indices follow from the public fields, so only those and the
+/// parse facts compare; only the public fields print.
 impl PartialEq for SpefSummary {
     fn eq(&self, other: &Self) -> bool {
         (&self.design, self.divider, self.bus_delimiters, &self.nets)
@@ -56,6 +89,12 @@ impl PartialEq for SpefSummary {
                 other.bus_delimiters,
                 &other.nets,
             )
+            && (&self.has_res, self.used_triplet_typ, self.defaulted_units)
+                == (
+                    &other.has_res,
+                    other.used_triplet_typ,
+                    other.defaulted_units,
+                )
     }
 }
 
@@ -71,14 +110,32 @@ impl fmt::Debug for SpefSummary {
 }
 
 impl SpefSummary {
-    /// Builds a ranked [`SpefSummary`] from extracted per-net parasitic totals.
+    /// Builds a ranked [`SpefSummary`] from extracted per-net parasitic totals,
+    /// each counted as having its resistance.
     pub fn from_nets(
         design: impl Into<SmolStr>,
         divider: char,
         bus_delimiters: (char, char),
-        mut nets: Vec<NetParasitics>,
+        nets: Vec<NetParasitics>,
     ) -> Self {
-        sort_worst_first(&mut nets);
+        let mut has_res = vec![u64::MAX; nets.len().div_ceil(64)];
+        if let Some(last) = has_res.last_mut()
+            && !nets.len().is_multiple_of(64)
+        {
+            *last >>= 64 - nets.len() % 64;
+        }
+        Self::ranked(design.into(), divider, bus_delimiters, nets, has_res)
+    }
+
+    /// Sorts `nets` and their `has_res` bits worst-first and indexes them.
+    fn ranked(
+        design: SmolStr,
+        divider: char,
+        bus_delimiters: (char, char),
+        mut nets: Vec<NetParasitics>,
+        mut has_res: Vec<u64>,
+    ) -> Self {
+        sort_worst_first(&mut nets, &mut has_res);
         nets.shrink_to_fit();
         let n = nets.len();
         for (i, net) in nets.iter_mut().enumerate() {
@@ -104,50 +161,82 @@ impl SpefSummary {
             }
         }
         Self {
-            design: design.into(),
+            design,
             divider,
             bus_delimiters,
             nets,
             hasher,
             by_name,
             by_bus: OnceLock::new(),
+            has_res,
+            used_triplet_typ: false,
+            defaulted_units: (false, false),
+            source_path: None,
         }
+    }
+
+    /// The file `load_spef` read; `None` for a parsed reader or `from_nets`.
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source_path.as_deref()
+    }
+
+    /// `nets[idx]` had a `*RES` record (an explicit `0` included); always
+    /// true after `from_nets`.
+    pub fn net_has_res(&self, idx: usize) -> bool {
+        (self.has_res.get(idx / 64)).is_some_and(|w| (w >> (idx % 64)) & 1 == 1)
+    }
+
+    /// Some value was the `typ` of a `min:typ:max` triplet.
+    pub fn used_triplet_typ(&self) -> bool {
+        self.used_triplet_typ
+    }
+
+    /// `(capacitance, resistance)`: no `*C_UNIT` / `*R_UNIT` line, so `1 FF` /
+    /// `1 OHM` was assumed.
+    pub fn defaulted_units(&self) -> (bool, bool) {
+        self.defaulted_units
     }
 
     /// 3-step net lookup (exact -> bus worst-bit -> stripped-bit exact `by_name` only),
     /// then the same for a DEF-escaped name read plainly (`alu_result\[0\]`).
     /// A missing bit like `alu_result[99]` never falls back to a sibling bit `alu_result[0]`.
     pub fn lookup(&self, name: &str) -> Option<&NetParasitics> {
+        self.nets.get(self.lookup_index(name)?)
+    }
+
+    /// The position in `nets` of the net [`Self::lookup`] finds.
+    pub fn lookup_index(&self, name: &str) -> Option<usize> {
         self.find(name).or_else(|| match unescape_def(name) {
             Cow::Owned(plain) => self.find(&plain),
             Cow::Borrowed(_) => None,
         })
     }
 
-    fn find(&self, name: &str) -> Option<&NetParasitics> {
+    fn find(&self, name: &str) -> Option<usize> {
         let hash = self.hasher.hash_one(name);
-        if let Some(net) = self.exact(hash, name) {
-            return Some(net);
+        if let Some(i) = self.exact(hash, name) {
+            return Some(i);
         }
         let bus = self
             .bus_index()
             .find(hash, |&(i, len)| self.prefix(i, len) == Some(name));
         if let Some(&(i, _)) = bus {
-            return self.nets.get(i);
+            return Some(i);
         }
         let mut base = name;
         while let Some(next) = strip_bus_bit(base, self.bus_delimiters) {
-            if let Some(net) = self.exact(self.hasher.hash_one(next), next) {
-                return Some(net);
+            if let Some(i) = self.exact(self.hasher.hash_one(next), next) {
+                return Some(i);
             }
             base = next;
         }
         None
     }
 
-    fn exact(&self, hash: u64, name: &str) -> Option<&NetParasitics> {
+    /// Checks the name, so the index is in `nets`.
+    fn exact(&self, hash: u64, name: &str) -> Option<usize> {
         let same = |&i: &usize| self.nets.get(i).is_some_and(|n| n.net_name == name);
-        self.nets.get(*self.by_name.find(hash, same)?)
+        self.by_name.find(hash, same).copied()
     }
 
     /// The first `len` bytes of the name of `nets[i]`, while `nets` still has them.
@@ -186,8 +275,9 @@ impl SpefSummary {
 }
 
 /// Sorts `nets` worst-first (`elmore_ps` desc, `total_cap_ff` desc, `net_name`
-/// asc), equal records in input order.
-fn sort_worst_first(nets: &mut [NetParasitics]) {
+/// asc), equal records in input order, and their `bits` with them.
+fn sort_worst_first(nets: &mut [NetParasitics], bits: &mut [u64]) {
+    let bit = |bits: &[u64], i: usize| (bits[i / 64] >> (i % 64)) & 1;
     let mut order: Vec<usize> = (0..nets.len()).collect();
     order.sort_unstable_by(|&a, &b| {
         let (x, y) = (&nets[a], &nets[b]);
@@ -205,6 +295,10 @@ fn sort_worst_first(nets: &mut [NetParasitics]) {
                 break;
             }
             nets.swap(k, from);
+            if bit(bits, k) != bit(bits, from) {
+                bits[k / 64] ^= 1 << (k % 64);
+                bits[from / 64] ^= 1 << (from % 64);
+            }
             k = from;
         }
     }
@@ -219,9 +313,9 @@ fn sort_worst_first(nets: &mut [NetParasitics]) {
 pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
     let mut lx = Lexer::new(reader);
     let (mut design, mut divider, mut bus) = (SmolStr::default(), '/', ('[', ']'));
-    let (mut c_mult, mut r_mult) = (1.0, 1.0);
+    let (mut c_mult, mut r_mult) = (None, None);
     let mut names = NameMap::default();
-    let mut nets = Vec::new();
+    let (mut nets, mut has_res) = (Vec::new(), Vec::new());
     loop {
         lx.skip_plain_lines()?;
         if !lx.advance()? {
@@ -253,8 +347,8 @@ pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
                     _ => bail!("line {}: unsupported *BUS_DELIMITER `{pair}`", lx.line),
                 };
             }
-            "*C_UNIT" => c_mult = unit(&mut lx, "*C_UNIT", C_UNITS)?,
-            "*R_UNIT" => r_mult = unit(&mut lx, "*R_UNIT", R_UNITS)?,
+            "*C_UNIT" => c_mult = Some(unit(&mut lx, "*C_UNIT", C_UNITS)?),
+            "*R_UNIT" => r_mult = Some(unit(&mut lx, "*R_UNIT", R_UNITS)?),
             // Entries are `*<id> <name>` up to the next keyword; `*7:1`
             // elsewhere is a node, never a name map entry.
             "*NAME_MAP" => loop {
@@ -279,7 +373,16 @@ pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
                 want(&mut lx, "*NAME_MAP")?;
                 names.insert(&id, lx.tok());
             },
-            "*D_NET" => nets.push(d_net(&mut lx, &names, c_mult, r_mult)?),
+            "*D_NET" => {
+                let mults = (c_mult.unwrap_or(1.0), r_mult.unwrap_or(1.0));
+                let (net, has) = d_net(&mut lx, &names, mults)?;
+                let i = nets.len();
+                if i % 64 == 0 {
+                    has_res.push(0);
+                }
+                has_res[i / 64] |= u64::from(has) << (i % 64);
+                nets.push(net);
+            }
             "*R_NET" | "*D_PNET" | "*R_PNET" => loop {
                 lx.skip_plain_lines()?;
                 if !lx.advance()? || lx.tok() == "*END" {
@@ -293,7 +396,10 @@ pub fn parse_spef(reader: impl BufRead) -> Result<SpefSummary> {
         bail!("line {}: no *D_NET entries found", lx.line);
     }
     drop(names);
-    Ok(SpefSummary::from_nets(design, divider, bus, nets))
+    let mut spef = SpefSummary::ranked(design, divider, bus, nets, has_res);
+    spef.used_triplet_typ = lx.triplet;
+    spef.defaulted_units = (c_mult.is_none(), r_mult.is_none());
+    Ok(spef)
 }
 
 /// Plain SPEF files from 1 MiB and compressed ones from 64 KiB are read on
@@ -316,12 +422,15 @@ pub fn load_spef(path: &Path) -> Result<SpefSummary> {
     } else {
         PIPE_PLAIN_MIN
     };
-    if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min) {
+    let mut spef = if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min) {
         let file = open_tracked(path).with_context(opening)?;
-        return parse_spef_pipelined(file).with_context(invalid);
-    }
-    let file = open_buf_tracked(path).with_context(opening)?;
-    parse_spef(file).with_context(invalid)
+        parse_spef_pipelined(file).with_context(invalid)?
+    } else {
+        let file = open_buf_tracked(path).with_context(opening)?;
+        parse_spef(file).with_context(invalid)?
+    };
+    spef.source_path = Some(Arc::from(path));
+    Ok(spef)
 }
 
 /// [`parse_spef`] of `file`, read and inflated on a second thread.
@@ -427,13 +536,13 @@ const C_UNITS: &[(&str, f64)] = &[
 /// `*R_UNIT` names to ohms; uppercase `MOHM` is megaohm (extension).
 const R_UNITS: &[(&str, f64)] = &[("OHM", 1.0), ("KOHM", 1e3), ("MOHM", 1e6)];
 
-/// One `*D_NET` after its keyword, through `*END`.
+/// One `*D_NET` after its keyword, through `*END`, and whether it had a
+/// `*RES` record.
 fn d_net(
     lx: &mut Lexer<impl BufRead>,
     names: &NameMap,
-    c_mult: f64,
-    r_mult: f64,
-) -> Result<NetParasitics> {
+    (c_mult, r_mult): (f64, f64),
+) -> Result<(NetParasitics, bool)> {
     let start = lx.line;
     want(lx, "*D_NET")?;
     let net = lx.tok();
@@ -448,17 +557,21 @@ fn d_net(
         SmolStr::new(net)
     };
     let total_cap_ff = number(lx, "*D_NET")? * c_mult;
-    let (mut res, mut in_res) = (0.0, false);
-    // A whole `<id> <node1> <node2> <value>` line (or a blank one) at a record boundary.
+    let (mut res, mut in_res, mut has_res) = (0.0, false, false);
+    // A whole `<id> <node1> <node2> <value>` line (or a blank one) at a record
+    // boundary, with whether its value is a triplet.
     let res_line = |t: &[&str]| match *t {
-        [] => Some(0.0),
-        [_, _, _, v] => typ_value(v),
+        [] => Some(None),
+        [_, _, _, v] => typ_value(v).map(|r| Some((r, v.contains(':')))),
         _ => None,
     };
     loop {
         if in_res {
             while let Some(r) = lx.fast_line(res_line)? {
-                res += r;
+                if let Some((r, triplet)) = r {
+                    (res, has_res) = (res + r, true);
+                    lx.triplet |= triplet;
+                }
             }
         } else {
             lx.skip_plain_lines()?;
@@ -489,19 +602,21 @@ fn d_net(
             t if in_res && !is_keyword(t) => {
                 want(lx, "*RES")?;
                 want(lx, "*RES")?;
-                res += number(lx, "*RES")?;
+                (res, has_res) = (res + number(lx, "*RES")?, true);
             }
             _ => {}
         }
     }
     let total_res_ohm = res * r_mult;
-    Ok(NetParasitics {
+    let net = NetParasitics {
         net_name,
         total_cap_ff,
         total_res_ohm,
         elmore_ps: 0.5 * total_res_ohm * total_cap_ff * 1e-3,
         rank_pct: 0.0,
-    })
+        line: u32::try_from(start).unwrap_or(0),
+    };
+    Ok((net, has_res))
 }
 
 /// `*NAME`: a section or record keyword.
@@ -537,6 +652,7 @@ fn want(lx: &mut Lexer<impl BufRead>, what: &str) -> Result<()> {
 /// A value of `what`: a number, or the `typ` of `min:typ:max`.
 fn number(lx: &mut Lexer<impl BufRead>, what: &str) -> Result<f64> {
     want(lx, what)?;
+    lx.triplet |= lx.tok().contains(':');
     typ_value(lx.tok())
         .ok_or_else(|| anyhow!("line {}: invalid {what} value `{}`", lx.line, lx.tok()))
 }
@@ -707,6 +823,8 @@ struct Lexer<R> {
     tok: (usize, usize),
     /// `advance` returns the current token again.
     held: bool,
+    /// A `min:typ:max` value was read.
+    triplet: bool,
 }
 
 impl<R: BufRead> Lexer<R> {
@@ -719,6 +837,7 @@ impl<R: BufRead> Lexer<R> {
             in_comment: false,
             tok: (0, 0),
             held: false,
+            triplet: false,
         }
     }
 

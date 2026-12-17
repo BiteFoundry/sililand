@@ -50,6 +50,7 @@ fn net(name: &str, cap_ff: f64, res_ohm: f64) -> NetParasitics {
         total_res_ohm: res_ohm,
         elmore_ps: 0.5 * res_ohm * cap_ff * 1e-3,
         rank_pct: 0.0,
+        line: 0,
     }
 }
 
@@ -81,6 +82,7 @@ fn clocks() -> StaBundle {
                 period_ns: 10.0,
                 waveform: None,
                 targets: vec![SdcTarget::Port("clk".into())],
+                line: 0,
             }],
             ..Default::default()
         }),

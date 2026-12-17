@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use smol_str::SmolStr;
@@ -72,12 +73,16 @@ pub fn load_report_power(path: &Path) -> Result<ActivityMap> {
     let name = path.display().to_string();
     let file =
         open_buf_tracked(path).with_context(|| format!("{name}: cannot read power report"))?;
-    read_report_power(file, &name)
+    let mut map = read_report_power(file, &name)?;
+    map.source_path = Some(Arc::from(path));
+    Ok(map)
 }
 
 /// Parses `report_power` text; `name` labels errors. Power Group tables,
 /// `Totals` rows and the design's own hierarchy row are never stored, and no
-/// row is added to another: a hierarchy row keeps its own reported total.
+/// row is added to another: a hierarchy row keeps its own reported total. A
+/// row whose total is `N/A` gets the sum of its internal, switching and
+/// leakage power only when all three are given.
 pub fn parse_report_power(src: &str, name: &str) -> Result<ActivityMap> {
     read_report_power(src.as_bytes(), name)
 }
@@ -90,7 +95,7 @@ fn read_report_power(mut r: impl BufRead, name: &str) -> Result<ActivityMap> {
     // internal, switching, leakage, total, total dynamic
     let mut sum = [None; 5];
     let mut cells = HashMap::new();
-    let mut found = 0;
+    let (mut found, mut derived) = (0, false);
     let mut table: Option<Table> = None;
     // Set by the rule closing a Group table: the unit of the `Total` row next.
     let mut group_summary_unit: Option<f64> = None;
@@ -115,7 +120,7 @@ fn read_report_power(mut r: impl BufRead, name: &str) -> Result<ActivityMap> {
         }
         if let Some(t) = &mut table {
             if !line.trim().is_empty() && !is_rule(line) {
-                t.row(line, units, &mut cells, &mut found);
+                t.row(line, units, &mut cells, &mut found, &mut derived);
                 above.rotate_left(1);
                 std::mem::swap(&mut above[1], &mut buf);
                 continue;
@@ -170,15 +175,18 @@ fn read_report_power(mut r: impl BufRead, name: &str) -> Result<ActivityMap> {
     let [internal_w, switching_w, leakage_w, total, total_dynamic] = sum;
     let dynamic = total_dynamic.or(internal_w.zip(switching_w).map(|(a, b)| a + b));
     let max_cell_power_w = cells.values().copied().fold(0.0, f64::max);
+    // A reported total wins; the dynamic total is never added to it again.
+    let total_w = total.or(dynamic.zip(leakage_w).map(|(d, l)| d + l));
     Ok(ActivityMap {
         source: Some(ActivitySource::ReportPower),
         cell_power_w: cells,
+        derived_cell_totals: derived,
         summary: PowerSummary {
             internal_w,
             switching_w,
             leakage_w,
-            // A reported total wins; the dynamic total is never added to it again.
-            total_w: total.or(dynamic.zip(leakage_w).map(|(d, l)| d + l)),
+            total_w,
+            total_derived: total.is_none() && total_w.is_some(),
         },
         max_cell_power_w,
         ..ActivityMap::default()
@@ -307,6 +315,7 @@ impl Table {
         units: Units,
         cells: &mut HashMap<SmolStr, f64>,
         found: &mut usize,
+        derived: &mut bool,
     ) {
         if let Rows::Groups(_) = self.rows {
             return;
@@ -335,8 +344,9 @@ impl Table {
             return;
         }
         let mut toks = line.split_whitespace().skip(rest).peekable();
-        // The first Total column, N/A or not, and the sum of the parts given.
-        let (mut own, mut parts) = (None, None);
+        // The first Total column, N/A or not, and the sum of the parts, whole
+        // only when each of the three is given.
+        let (mut own, mut parts, mut kinds, mut missing) = (None, 0.0, [false; 3], false);
         for c in &self.cols {
             let v = if toks.next_if_eq(&"N/A").is_some() {
                 None
@@ -349,17 +359,19 @@ impl Table {
             match c.kind {
                 Kind::Total => own = own.or(Some(v)),
                 Kind::Internal | Kind::Switching | Kind::Leakage => {
-                    if let Some(v) = v {
-                        parts = Some(parts.map_or(v, |p: f64| p + v));
+                    kinds[c.kind as usize] = true;
+                    match v {
+                        Some(v) => parts += v,
+                        None => missing = true,
                     }
                 }
                 Kind::Other => {}
             }
         }
-        let Some(total) = own.flatten().or(parts) else {
-            return;
-        };
-        *found += 1;
+        let parts = (kinds == [true; 3] && !missing).then_some(parts);
+        let total = own.flatten().or(parts);
+        *found += usize::from(total.is_some());
+        // A row without a total still opens its level of the hierarchy.
         let key = if self.rows == Rows::Hierarchy {
             while let Some(&(at, len)) = self.stack.last()
                 && at >= indent
@@ -383,6 +395,8 @@ impl Table {
         } else {
             hier_name(name, '/')
         };
+        let Some(total) = total else { return };
+        *derived |= own.flatten().is_none();
         cells.insert(key.into(), total);
     }
 }
@@ -501,13 +515,16 @@ mod tests {
                 vals.push((c.kind, Some(v * k)));
             }
             let own = |want: Kind| vals.iter().find(|v| v.0 == want).and_then(|v| v.1);
-            let parts = (vals.iter())
-                .filter(|v| matches!(v.0, Kind::Internal | Kind::Switching | Kind::Leakage))
-                .filter_map(|v| v.1)
-                .reduce(|a, b| a + b);
-            let Some(total) = own(Kind::Total).or(parts) else {
-                continue;
-            };
+            let has = |want: Kind| vals.iter().any(|v| v.0 == want);
+            let parts = (has(Kind::Internal) && has(Kind::Switching) && has(Kind::Leakage))
+                .then(|| {
+                    (vals.iter())
+                        .filter(|v| matches!(v.0, Kind::Internal | Kind::Switching | Kind::Leakage))
+                        .map(|v| v.1)
+                        .sum::<Option<f64>>()
+                })
+                .flatten();
+            let total = own(Kind::Total).or(parts);
             let key = if *rows == Rows::Hierarchy {
                 while stack.last().is_some_and(|s| s.0 >= indent) {
                     stack.pop();
@@ -521,6 +538,7 @@ mod tests {
             } else {
                 hier_name(name, '/')
             };
+            let Some(total) = total else { continue };
             cells.insert(key.into(), total);
         }
         i
@@ -533,6 +551,7 @@ mod tests {
             "Cell            Power     Power      Power",
             "                Leakage   Total",
             "                Int       Switch     Leak      Total",
+            "                Internal  Switching  Leakage",
             "Hierarchy       Power     Power      Power     Power (uW)",
             "Power Group     Internal  Total",
             "--------------------------------",

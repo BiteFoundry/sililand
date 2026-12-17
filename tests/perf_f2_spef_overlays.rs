@@ -197,6 +197,7 @@ fn spef_ties_keep_input_order_and_lookups_survive_clones() {
             total_res_ohm: i as f64,
             elmore_ps: next(4) as f64,
             rank_pct: 0.0,
+            line: 0,
         })
         .collect();
     let mut stable = input.clone();

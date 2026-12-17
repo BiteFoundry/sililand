@@ -1134,6 +1134,7 @@ fn cross_section_tui_interaction_and_inspector_keys_select_rc_and_cache() {
             total_res_ohm: 310.0,
             elmore_ps: 6.51,
             rank_pct: 0.0,
+            line: 0,
         })
         .collect();
     h.app

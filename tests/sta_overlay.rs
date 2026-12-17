@@ -116,6 +116,7 @@ fn report(status: SlackStatus, slack: f64, check: &str, rows: &[(&str, f64)]) ->
                 incr_ns: Some(incr),
                 path_ns: Some(at),
                 edge: Some(EdgeDir::Rise),
+                line: 0,
             }
         })
         .collect();
@@ -138,7 +139,12 @@ fn report(status: SlackStatus, slack: f64, check: &str, rows: &[(&str, f64)]) ->
             data_required_ns: at + slack,
             slack_ns: slack,
             status,
+            line: 0,
+            arrival_line: 0,
+            required_line: 0,
+            slack_line: 0,
         }],
+        ..TimingReport::default()
     }
 }
 
@@ -153,6 +159,7 @@ fn sdc(clocks: &[(&str, f64, &str)], io: &[(IoDelayKind, f64, SdcTarget)]) -> Sd
                 period_ns,
                 waveform: None,
                 targets: vec![SdcTarget::Port(port.into())],
+                line: 0,
             })
             .collect(),
         io_delays: io
@@ -164,6 +171,7 @@ fn sdc(clocks: &[(&str, f64, &str)], io: &[(IoDelayKind, f64, SdcTarget)]) -> Sd
                 is_min: false,
                 is_max: false,
                 targets: vec![target.clone()],
+                line: 0,
             })
             .collect(),
         ..SdcConstraints::default()
@@ -205,6 +213,7 @@ fn sdf(cells: &[(&str, &str, &str, &str, f64)], wires: &[(&str, &str, f64)]) -> 
                     cond: None,
                     rise: ns(d),
                     fall: Some(ns(d * 0.5)),
+                    line: 0,
                 }],
             })
             .collect(),
@@ -769,6 +778,7 @@ fn clock_tree_needs_clocks_and_trusts_only_liberty_clock_pins() {
             from: vec![SdcTarget::Port("instr".into())],
             through: Vec::new(),
             to: Vec::new(),
+            line: 0,
         }],
         ..SdcConstraints::default()
     };

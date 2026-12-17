@@ -2,6 +2,7 @@
 
 use std::io::BufRead;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use foldhash::{HashMap, HashSet};
@@ -35,7 +36,7 @@ impl DelayTriplet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SdfIoPath {
     pub from_pin: SmolStr,
     pub from_edge: Option<EdgeDir>,
@@ -43,7 +44,14 @@ pub struct SdfIoPath {
     pub cond: Option<SmolStr>,
     pub rise: DelayTriplet,
     pub fall: Option<DelayTriplet>,
+    /// 1-based line of the `(IOPATH`; 0 when unknown.
+    pub line: u32,
 }
+
+eq_ignoring!(SdfIoPath { from_pin, from_edge, to_pin, cond, rise, fall } ignoring { line });
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<SdfIoPath>() == 176);
 
 impl SdfIoPath {
     /// Worst-case representative delay across rising and falling arcs (never summed).
@@ -92,9 +100,11 @@ impl SdfInterconnect {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SdfData {
     pub source: SmolStr,
+    /// The file `load_sdf` read; `None` for a parsed string.
+    pub source_path: Option<Arc<Path>>,
     /// Hierarchy divider declared in SDF (IEEE 1497 default `.`).
     pub divider: char,
     /// Unit multiplier normalized to nanoseconds (default `1.0`).
@@ -103,10 +113,13 @@ pub struct SdfData {
     pub interconnects: Vec<SdfInterconnect>,
 }
 
+eq_ignoring!(SdfData { source, divider, timescale_ns, cells, interconnects } ignoring { source_path });
+
 impl Default for SdfData {
     fn default() -> Self {
         Self {
             source: SmolStr::default(),
+            source_path: None,
             divider: '.',
             timescale_ns: 1.0,
             cells: Vec::new(),
@@ -311,7 +324,9 @@ pub fn parse_sdf(src: &str, name: &str) -> Result<SdfData> {
 pub fn load_sdf(path: &Path) -> Result<SdfData> {
     let src = sililand_core::io::open_buf_tracked(path)
         .with_context(|| format!("cannot read SDF file {}", path.display()))?;
-    parse(src, &path.display().to_string())
+    let mut sdf = parse(src, &path.display().to_string())?;
+    sdf.source_path = Some(Arc::from(path));
+    Ok(sdf)
 }
 
 /// Parses SDF from `src` in one pass. The first top-level list is the root;
@@ -775,6 +790,8 @@ impl Build {
         let depth = lx.opens.len();
         // Where the second and the last item start, and whether the first is a string.
         let (mut second, mut last, mut named) = (None, None, false);
+        // The line of the last item's `(`, which the arc's own lexer starts on.
+        let mut last_line = 0;
         let mut first_in_list = true;
         loop {
             let top = lx.opens.len() == depth;
@@ -797,10 +814,16 @@ impl Build {
                     Some(_) => {}
                 }
                 last = Some(text.len());
+                last_line = 0;
             }
             first_in_list = matches!(tok, Tok::Open);
             match tok {
-                Tok::Open => text.push('('),
+                Tok::Open => {
+                    text.push('(');
+                    if top {
+                        last_line = lx.opens.last().copied().unwrap_or(0);
+                    }
+                }
                 Tok::Atom(word) => text.push_str(word),
                 Tok::Str(word) => {
                     text.push('"');
@@ -820,6 +843,7 @@ impl Build {
         );
         if text[last..].starts_with('(') {
             let mut arc = Lexer::new(&text.as_bytes()[last..], lx.name);
+            arc.line = last_line;
             arc.next()?;
             if let Some(kw) = arc.form()? {
                 self.arc(&mut arc, kw, Some(cond), cell)?;
@@ -838,6 +862,7 @@ impl Build {
         cond: Option<SmolStr>,
         cell: &mut SdfCell,
     ) -> Result<()> {
+        let line = (lx.opens.last().copied()).map_or(0, |l| u32::try_from(l).unwrap_or(0));
         // INTERCONNECT endpoints are relative to the cell's INSTANCE scope.
         let scope = if iopath {
             SmolStr::default()
@@ -891,6 +916,7 @@ impl Build {
                 cond,
                 rise,
                 fall,
+                line,
             });
         } else {
             self.sdf.interconnects.push(SdfInterconnect {

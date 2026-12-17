@@ -155,6 +155,7 @@ fn clock(name: &str, t: SdcTarget) -> ClockDef {
         period_ns: 10.0,
         waveform: None,
         targets: vec![t],
+        line: 0,
     }
 }
 
@@ -177,6 +178,7 @@ fn report(points: &[&str]) -> TimingReport {
         incr_ns: Some(0.1),
         path_ns: None,
         edge: None,
+        line: 0,
     };
     TimingReport {
         source: "h1.rpt".into(),
@@ -193,7 +195,12 @@ fn report(points: &[&str]) -> TimingReport {
             data_required_ns: 0.8,
             slack_ns: -0.2,
             status: SlackStatus::Violated,
+            line: 0,
+            arrival_line: 0,
+            required_line: 0,
+            slack_line: 0,
         }],
+        ..TimingReport::default()
     }
 }
 
@@ -216,6 +223,7 @@ fn h1_sdf() -> SdfData {
             cond: None,
             rise: ns(d),
             fall: None,
+            line: 0,
         }],
     };
     SdfData {
@@ -242,11 +250,14 @@ fn h1_cts() -> CtsReport {
         min_latency_ns: ns,
         max_latency_ns: ns,
         source_ns: 0.0,
+        min_line: 0,
+        max_line: 0,
     };
     let edge = |from: &str, to: &str| ClockEdge {
         from: from.into(),
         to: to.into(),
         delay_ns: 0.01,
+        line: 0,
     };
     CtsReport {
         path_skews: vec![None],
@@ -263,7 +274,9 @@ fn h1_cts() -> CtsReport {
             edges: vec![edge("clk", "buf1/A"), edge("buf1/Y", "u_blk/leaf/CK")],
             observed_skew_ns: Some(0.2),
             is_ideal: false,
+            line: 0,
         }],
+        source_path: None,
     }
 }
 
@@ -276,6 +289,7 @@ fn h1_sdc() -> SdcConstraints {
         is_min: false,
         is_max: true,
         targets: vec![t],
+        line: 0,
     };
     SdcConstraints {
         clocks: vec![

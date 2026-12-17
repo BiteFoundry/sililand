@@ -152,6 +152,7 @@ fn alu_timing_fixture_measures_each_side_from_its_own_edge() {
         from: "clk".into(),
         to: "u_rf/U_REG_0/CK".into(),
         delay_ns: 0.06,
+        line: 0,
     };
     assert_eq!(max.edges, [edge]);
     let min = domain(&c, Min, Rise);

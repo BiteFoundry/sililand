@@ -872,10 +872,11 @@ Totals (2 cells)  0.75       0.75      7.0       1.5     (100.00%)
     assert_eq!(w("u_c"), None);
     assert_eq!(w("top"), None);
     assert!(close(w("u_a/a_rather_long_instance_name").unwrap(), 1e-3));
-    // Switching first: 0.5 mW + 2 nW.
-    assert!(close(w("u_c/U1").unwrap(), 5e-4 + 2e-9));
+    // Internal N/A: no total from the two parts left.
+    assert_eq!(w("u_c/U1"), None);
     assert_eq!(w("Totals"), None);
-    assert_eq!(map.cell_power_w.len(), 4);
+    assert_eq!(map.cell_power_w.len(), 3);
+    assert!(map.derived_cell_totals);
 }
 
 #[test]

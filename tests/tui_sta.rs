@@ -87,6 +87,7 @@ fn point(name: &str, cell: Option<&str>, incr: Option<f64>, path: Option<f64>) -
         incr_ns: incr,
         path_ns: path,
         edge: None,
+        line: 0,
     }
 }
 
@@ -118,6 +119,10 @@ fn path(index: usize, check: &str, slack: f64) -> TimingPath {
         } else {
             SlackStatus::Met
         },
+        line: 0,
+        arrival_line: 0,
+        required_line: 0,
+        slack_line: 0,
     }
 }
 
@@ -129,6 +134,7 @@ fn report() -> TimingReport {
             path(1, "setup", 0.85),
             path(2, "hold", -0.05),
         ],
+        ..TimingReport::default()
     }
 }
 
@@ -140,6 +146,7 @@ fn clocks() -> SdcConstraints {
             period_ns: 10.0,
             waveform: None,
             targets: vec![SdcTarget::Port("clk".into())],
+            line: 0,
         }],
         io_delays: vec![IoDelay {
             kind: IoDelayKind::Input,
@@ -148,6 +155,7 @@ fn clocks() -> SdcConstraints {
             is_min: false,
             is_max: true,
             targets: vec![SdcTarget::AllInputs],
+            line: 0,
         }],
         exceptions: vec![false_path()],
         ..Default::default()
@@ -160,6 +168,7 @@ fn false_path() -> TimingException {
         from: vec![SdcTarget::Port("instr".into())],
         through: Vec::new(),
         to: vec![SdcTarget::Cell("u_rf".into())],
+        line: 0,
     }
 }
 
@@ -192,6 +201,7 @@ fn sdf() -> SdfData {
                 cond: None,
                 rise: typ(0.42),
                 fall: Some(typ(0.38)),
+                line: 0,
             }],
         }],
         interconnects: vec![SdfInterconnect {

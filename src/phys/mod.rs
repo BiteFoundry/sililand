@@ -59,6 +59,12 @@ pub use spef::{NetParasitics, SpefSummary, load_spef, parse_spef};
 /// The die: the top cell's own `prBoundary` outline, as a DEF `DIEAREA`
 /// draws it, else the bounds of everything drawn.
 pub fn die_area_bounds(phys: &PhysicalLayout) -> sililand_scene::Aabb {
+    die_area_bounds_with_kind(phys).0
+}
+
+/// [`die_area_bounds`], and whether it is an explicit `DIEAREA` /
+/// `prBoundary` outline rather than the bounds of everything drawn.
+pub fn die_area_bounds_with_kind(phys: &PhysicalLayout) -> (sililand_scene::Aabb, bool) {
     let boundary = (phys.layers.iter()).find(|l| l.name == "prBoundary");
     let die = (phys.cells.get(phys.top_cell).zip(boundary)).and_then(|(top, layer)| {
         top.shapes().find(|s| {
@@ -67,7 +73,9 @@ pub fn die_area_bounds(phys: &PhysicalLayout) -> sililand_scene::Aabb {
                 && matches!(s.geom, PhysGeom::Rect(_) | PhysGeom::Polygon(_))
         })
     });
-    die.map_or(phys.bounds, |s| chip_aabb_to_world(s.bbox()))
+    die.map_or((phys.bounds, false), |s| {
+        (chip_aabb_to_world(s.bbox()), true)
+    })
 }
 
 #[cfg(test)]

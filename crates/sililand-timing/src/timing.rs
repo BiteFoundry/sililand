@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use foldhash::fast::RandomState;
@@ -30,7 +31,7 @@ pub enum EdgeDir {
     Fall,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TimingPoint {
     pub point: SmolStr,
     pub cell_type: Option<SmolStr>,
@@ -38,9 +39,16 @@ pub struct TimingPoint {
     pub incr_ns: Option<f64>,
     pub path_ns: Option<f64>,
     pub edge: Option<EdgeDir>,
+    /// 1-based report line the point starts on; 0 when unknown.
+    pub line: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+eq_ignoring!(TimingPoint { point, cell_type, is_net, incr_ns, path_ns, edge } ignoring { line });
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<TimingPoint>() == 88);
+
+#[derive(Debug, Clone)]
 pub struct TimingPath {
     pub index: usize,
     pub startpoint: SmolStr,
@@ -55,7 +63,18 @@ pub struct TimingPath {
     pub data_required_ns: f64,
     pub slack_ns: f64,
     pub status: SlackStatus,
+    /// 1-based lines of `Startpoint:` and of the first arrival, required and
+    /// slack rows; 0 when unknown.
+    pub line: u32,
+    pub arrival_line: u32,
+    pub required_line: u32,
+    pub slack_line: u32,
 }
+
+eq_ignoring!(TimingPath {
+    index, startpoint, endpoint, path_group, path_type, check_kind, launch_clock_points,
+    data_points, data_arrival_ns, data_required_ns, slack_ns, status
+} ignoring { line, arrival_line, required_line, slack_line });
 
 impl TimingPath {
     pub fn is_violated(&self) -> bool {
@@ -124,10 +143,127 @@ impl TimingPath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct TimingReport {
     pub source: SmolStr,
+    /// The file `load_timing*` read; `None` for a parsed string.
+    pub source_path: Option<Arc<Path>>,
+    /// `Design :` of the report banner.
+    pub design: Option<SmolStr>,
+    /// `Time_unit` / `Time Units` of the banner as written. Every `*_ns` is
+    /// already in ns when the unit is known.
+    pub time_unit: Option<SmolStr>,
     pub paths: Vec<TimingPath>,
+}
+
+eq_ignoring!(TimingReport { source, design, time_unit, paths } ignoring { source_path });
+
+/// What the parser saw beyond the [`TimingReport`]: row details of each path
+/// and every place where it had to guess.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimingAudit {
+    /// `paths[i]` belongs to `TimingReport::paths[i]`.
+    pub paths: Vec<PathAudit>,
+    pub anomalies: Vec<ParseAnomaly>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PathAudit {
+    /// 0-based `Startpoint:` block, counting the dropped ones.
+    pub source_block_index: usize,
+    /// Rows from the first `data arrival time` up to the first `data required time`.
+    pub capture_clock_points: Vec<TimingPoint>,
+    /// One per point of `launch_clock_points`, `data_points` and `capture_clock_points`.
+    pub launch_points: Vec<PointAudit>,
+    pub data_points: Vec<PointAudit>,
+    pub capture_points: Vec<PointAudit>,
+    /// One unit of the last printed decimal of each summary value, in ns.
+    pub arrival_q_ns: Option<f64>,
+    pub required_q_ns: Option<f64>,
+    pub slack_q_ns: Option<f64>,
+    /// The repeated summary rows as printed (often negated), with their `q_ns`.
+    pub repeat_required_ns: Option<(f64, f64)>,
+    pub repeat_arrival_ns: Option<(f64, f64)>,
+    /// `check_kind` came from a `library <kind> time` row, not the path type.
+    pub explicit_check_kind: bool,
+    /// The slack label when it is neither `MET` nor `VIOLATED`.
+    pub raw_slack_label: Option<SmolStr>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PointAudit {
+    /// 1-based line of the numbers, below the name when the row wraps.
+    pub value_line: u32,
+    pub port_dir: Option<PortTag>,
+    pub markers: DelayMarkers,
+    /// One unit of the last printed decimal of `incr_ns` / `path_ns`, in ns.
+    pub incr_q_ns: Option<f64>,
+    pub path_q_ns: Option<f64>,
+}
+
+/// The `(in)`, `(out)` or `(inout)` of a port row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortTag {
+    In,
+    Out,
+    InOut,
+}
+
+/// Marks beside a delay: `*` (SDF back-annotated) and `&` (RC network).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct DelayMarkers {
+    pub sdf_star: bool,
+    pub rc_amp: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ParseAnomaly {
+    /// 1-based report line; 0 when unknown.
+    pub line: u32,
+    /// The `Startpoint:` block it is in, as `PathAudit::source_block_index`.
+    pub source_block_index: Option<usize>,
+    pub kind: AnomalyKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnomalyKind {
+    /// A `Startpoint:` block without its slack, arrival or required row.
+    DroppedBlock,
+    MissingEndpoint,
+    /// Several numbers nearest one `Incr`/`Path` column, or a header without one.
+    Column,
+    /// A summary value read from the `Incr` column for want of a `Path` one.
+    SummaryFallback,
+    /// No row names the startpoint pin: every row counts as data path.
+    SplitFallback,
+    UnknownTimeUnit,
+    UnknownSlackLabel,
+    /// `MET` on a negative slack or `VIOLATED` on a positive one.
+    SlackSignMismatch,
+}
+
+/// Nanoseconds in one `unit` such as `ns`, `1ps` or `10 ps`; `None` for
+/// anything but a positive multiple of `fs`, `ps`, `ns`, `us`, `ms` or `s`.
+pub fn time_unit_scale_ns(unit: &str) -> Option<f64> {
+    const UNITS: [(&str, f64); 6] = [
+        ("fs", 1e-6),
+        ("ps", 1e-3),
+        ("ns", 1.0),
+        ("us", 1e3),
+        ("ms", 1e6),
+        ("s", 1e9),
+    ];
+    let u = unit.trim();
+    let (k, ns) = UNITS.into_iter().find_map(|(suffix, ns)| {
+        let cut = u.len().checked_sub(suffix.len())?;
+        (u.get(cut..)?.eq_ignore_ascii_case(suffix)).then(|| (u[..cut].trim(), ns))
+    })?;
+    let k = if k.is_empty() {
+        1.0
+    } else {
+        k.parse::<f64>().ok()?
+    };
+    (k.is_finite() && k > 0.0).then_some(k * ns)
 }
 
 /// Parses a PrimeTime/DC/ICC2 `report_timing` or OpenSTA `report_checks -format full` string.
@@ -137,34 +273,84 @@ pub struct TimingReport {
 /// path, and later rows only supply the check name, required time and slack.
 /// Fragments without a slack row are not paths.
 pub fn parse_timing(src: &str, name: &str) -> Result<TimingReport> {
-    read_timing(src.as_bytes(), name, None)
+    read_timing(src.as_bytes(), name, None, None)
 }
 
 /// [`parse_timing`] plus the clock latencies of each accepted path:
 /// `CtsReport::path_skews[i]` belongs to `TimingReport::paths[i]`.
 pub fn parse_timing_with_cts(src: &str, name: &str) -> Result<(TimingReport, CtsReport)> {
+    with_cts(src.as_bytes(), name, None, None)
+}
+
+/// [`parse_timing_with_cts`] plus what the parser saw and guessed, in one pass.
+pub fn parse_timing_with_audit(
+    src: &str,
+    name: &str,
+) -> Result<(TimingReport, CtsReport, TimingAudit)> {
+    let mut audit = TimingAudit::default();
+    let (report, cts) = with_cts(src.as_bytes(), name, None, Some(&mut audit))?;
+    Ok((report, cts, audit))
+}
+
+/// Reads and parses a timing report file from disk.
+pub fn load_timing(path: &Path) -> Result<TimingReport> {
+    let name = path.display().to_string();
+    let mut report = read_timing(open_timing(path, &name)?, &name, None, None)?;
+    report.source_path = Some(Arc::from(path));
+    Ok(report)
+}
+
+/// [`load_timing`] plus the clock latencies of [`parse_timing_with_cts`].
+pub fn load_timing_with_cts(path: &Path) -> Result<(TimingReport, CtsReport)> {
+    let name = path.display().to_string();
+    with_cts(open_timing(path, &name)?, &name, Some(path), None)
+}
+
+/// [`load_timing_with_cts`] plus the audit of [`parse_timing_with_audit`].
+pub fn load_timing_with_audit(path: &Path) -> Result<(TimingReport, CtsReport, TimingAudit)> {
+    let name = path.display().to_string();
+    let mut audit = TimingAudit::default();
+    let (report, cts) = with_cts(
+        open_timing(path, &name)?,
+        &name,
+        Some(path),
+        Some(&mut audit),
+    )?;
+    Ok((report, cts, audit))
+}
+
+fn open_timing(path: &Path, name: &str) -> Result<impl BufRead> {
+    open_buf_tracked(path).with_context(|| format!("cannot read timing report {name}"))
+}
+
+fn with_cts(
+    r: impl BufRead,
+    name: &str,
+    path: Option<&Path>,
+    audit: Option<&mut TimingAudit>,
+) -> Result<(TimingReport, CtsReport)> {
     let mut cts = CtsBuilder::default();
-    let report = read_timing(src.as_bytes(), name, Some(&mut cts))?;
-    Ok((report, cts.finish()))
+    let mut report = read_timing(r, name, Some(&mut cts), audit)?;
+    report.source_path = path.map(Arc::from);
+    let mut cts = cts.finish();
+    cts.source_path.clone_from(&report.source_path);
+    Ok((report, cts))
 }
 
 /// The paths read a line at a time, each accepted one with its capture clock
-/// rows given to `cts` when there is one.
+/// rows given to `cts` and its audit to `audit` when there are.
 fn read_timing(
     mut r: impl BufRead,
     name: &str,
     mut cts: Option<&mut CtsBuilder>,
+    mut audit: Option<&mut TimingAudit>,
 ) -> Result<TimingReport> {
-    let mut paths = Vec::new();
-    let mut cells = CellTypes::default();
-    let mut keep = |draft: Option<Draft>, paths: &mut Vec<TimingPath>, cells: &mut CellTypes| {
-        if let Some((p, capture)) = draft.and_then(|d| d.finish(paths.len(), cells)) {
-            if let Some(cts) = cts.as_deref_mut() {
-                cts.record(&p, &capture);
-            }
-            paths.push(p);
-        }
+    let mut report = TimingReport {
+        source: name.into(),
+        ..TimingReport::default()
     };
+    let mut seen = Seen::default();
+    let (mut line_no, mut blocks, mut scale) = (0usize, 0usize, 1.0);
     let mut draft: Option<Draft> = None;
     let mut buf = String::new();
     loop {
@@ -174,12 +360,23 @@ fn read_timing(
         if n == 0 {
             break;
         }
+        line_no += 1;
+        let ln = u32::try_from(line_no).unwrap_or(0);
         // Without its `\n` or `\r\n`, as `str::lines` gives it.
         let line = (buf.strip_suffix('\n')).map_or(&*buf, |l| l.strip_suffix('\r').unwrap_or(l));
         let t = line.trim();
         if let Some(v) = t.strip_prefix("Startpoint:") {
-            keep(draft.take(), &mut paths, &mut cells);
-            draft = Some(Draft::new(first_word(v)));
+            if let Some(d) = draft.take() {
+                keep(
+                    d,
+                    &mut report.paths,
+                    &mut seen,
+                    cts.as_deref_mut(),
+                    audit.as_deref_mut(),
+                );
+            }
+            draft = Some(Draft::new(first_word(v), ln, blocks, scale));
+            blocks += 1;
         } else if let Some(d) = draft.as_mut() {
             if let Some(v) = t.strip_prefix("Endpoint:") {
                 d.end = first_word(v).into();
@@ -193,22 +390,88 @@ fn read_timing(
                 };
             } else if d.header.is_none() {
                 d.header = Header::parse(line);
+                let has = |want| {
+                    d.header
+                        .as_ref()
+                        .is_some_and(|h| h.cols.iter().any(|c| c.0 == want))
+                };
+                if d.header.is_some() && !(has(Col::Incr) && has(Col::Path)) {
+                    seen.flag(ln, Some(d.block), AnomalyKind::Column);
+                }
             } else if d.slack.is_none() {
                 // Rows past the slack add nothing to the path.
-                d.line(line, &mut cells);
+                d.line(line, ln, &mut seen);
             }
+        } else if let Some(v) = banner(t, &["Design"]) {
+            report.design.get_or_insert_with(|| first_word(v).into());
+        } else if report.time_unit.is_none()
+            && let Some(v) = banner(t, &["Time_unit", "Time_units", "Time Units", "Time unit"])
+        {
+            match time_unit_scale_ns(v) {
+                Some(s) => scale = s,
+                None => seen.flag(ln, None, AnomalyKind::UnknownTimeUnit),
+            }
+            report.time_unit = Some(v.into());
         }
     }
-    keep(draft, &mut paths, &mut cells);
-    if paths.is_empty() {
+    if let Some(d) = draft {
+        keep(d, &mut report.paths, &mut seen, cts, audit.as_deref_mut());
+    }
+    if report.paths.is_empty() {
         bail!(
             "{name}: no complete timing paths found (expected PrimeTime/DC/ICC2 report_timing or OpenSTA report_checks -format full)"
         );
     }
-    Ok(TimingReport {
-        source: name.into(),
-        paths,
+    if let Some(audit) = audit {
+        audit.anomalies = seen.anomalies;
+    }
+    Ok(report)
+}
+
+/// Adds the path of `d` when it is complete, else notes the dropped block.
+fn keep(
+    d: Draft,
+    paths: &mut Vec<TimingPath>,
+    seen: &mut Seen,
+    cts: Option<&mut CtsBuilder>,
+    audit: Option<&mut TimingAudit>,
+) {
+    let (line, block) = (d.line, d.block);
+    let Some((p, a)) = d.finish(paths.len(), seen) else {
+        return seen.flag(line, Some(block), AnomalyKind::DroppedBlock);
+    };
+    if let Some(cts) = cts {
+        cts.record(&p, &a.capture_clock_points);
+    }
+    if let Some(audit) = audit {
+        audit.paths.push(a);
+    }
+    paths.push(p);
+}
+
+/// The value of a `key : value` or `key = value` banner line.
+fn banner<'a>(t: &'a str, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| {
+        let rest = t.strip_prefix(k)?.trim_start();
+        rest.strip_prefix([':', '=']).map(str::trim)
     })
+}
+
+/// What every path of one report shares: cell type names and anomalies.
+#[derive(Default)]
+struct Seen {
+    cells: CellTypes,
+    anomalies: Vec<ParseAnomaly>,
+}
+
+impl Seen {
+    fn flag(&mut self, line: u32, source_block_index: Option<usize>, kind: AnomalyKind) {
+        self.anomalies.push(ParseAnomaly {
+            line,
+            source_block_index,
+            kind,
+        });
+    }
 }
 
 /// The cell types of one report: one shared copy of each name too long to
@@ -246,48 +509,70 @@ enum Col {
     Other,
 }
 
-/// One table line: point text, numbers with their right edges, and edge mark.
+/// A number with its right edge and one unit of its last decimal, in ns.
+#[derive(Clone, Copy)]
+struct Num {
+    end: usize,
+    ns: f64,
+    q_ns: f64,
+}
+
+/// One table line, or a wrapped point joined from several: point text,
+/// numbers, edge and delay marks, and the lines of its text and numbers.
 struct Row {
     text: String,
-    nums: Vec<(usize, f64)>,
+    nums: Vec<Num>,
     edge: Option<EdgeDir>,
+    markers: DelayMarkers,
+    line: u32,
+    value_line: u32,
 }
 
 impl Header {
     fn parse(line: &str) -> Option<Header> {
         let t = line.trim();
         let desc_last = t.ends_with("Description");
-        (desc_last || t.starts_with("Point")).then(|| Header {
-            cols: tokens(line)
-                .into_iter()
-                .filter(|(_, w)| !matches!(*w, "Point" | "Description"))
-                .map(|(end, w)| {
-                    // PrimeTime/DC/ICC2 `Incr`/`Path`, OpenSTA `Delay`/`Time`.
-                    let col = match w {
-                        "Incr" | "Delay" => Col::Incr,
-                        "Path" | "Time" => Col::Path,
-                        _ => Col::Other,
-                    };
-                    (col, end)
-                })
-                .collect(),
-            desc_last,
-        })
+        if !desc_last && !t.starts_with("Point") {
+            return None;
+        }
+        let toks = tokens(line);
+        let mut cols = Vec::new();
+        let mut i = 0;
+        while let Some(&(end, w)) = toks.get(i) {
+            i += 1;
+            // Two-word labels are one column ending at the second word.
+            if let Some(&(end2, w2)) = toks.get(i)
+                && matches!((w, w2), ("Delta", "Delay") | ("Arrival", "Time"))
+            {
+                cols.push((Col::Other, end2));
+                i += 1;
+                continue;
+            }
+            // PrimeTime/DC/ICC2 `Incr`/`Path`, OpenSTA `Delay`/`Time`.
+            let col = match (w, desc_last) {
+                ("Point" | "Description", _) => continue,
+                ("Incr", false) | ("Delay", true) => Col::Incr,
+                ("Path", false) | ("Time", true) => Col::Path,
+                _ => Col::Other,
+            };
+            cols.push((col, end));
+        }
+        Some(Header { cols, desc_last })
     }
 
-    /// The number whose right edge is nearest a `want` column.
-    fn value(&self, nums: &[(usize, f64)], want: Col) -> Option<f64> {
-        nums.iter()
-            .find(|(end, _)| {
-                self.cols
-                    .iter()
-                    .min_by_key(|(_, col)| col.abs_diff(*end))
-                    .is_some_and(|&(col, _)| col == want)
-            })
-            .map(|&(_, v)| v)
+    /// The first number whose right edge is nearest a `want` column, and
+    /// whether another one is nearest it too.
+    fn value(&self, nums: &[Num], want: Col) -> (Option<Num>, bool) {
+        let nearest = |end: usize| {
+            (self.cols.iter())
+                .min_by_key(|(_, col)| col.abs_diff(end))
+                .is_some_and(|&(col, _)| col == want)
+        };
+        let mut hits = nums.iter().filter(|n| nearest(n.end));
+        (hits.next().copied(), hits.next().is_some())
     }
 
-    fn row(&self, line: &str) -> Row {
+    fn row(&self, line: &str, ln: u32, scale: f64) -> Row {
         let toks = tokens(line);
         let is_num = |w: &str| number(w).is_some();
         let first = toks
@@ -311,15 +596,38 @@ impl Header {
         {
             (edge, text) = (Some(e), tail);
         }
+        let mut markers = DelayMarkers::default();
+        for &(_, w) in rest {
+            markers.sdf_star |= w.ends_with('*');
+            markers.rc_amp |= w.ends_with('&');
+        }
         Row {
             text: text.iter().map(|&(_, w)| w).collect::<Vec<_>>().join(" "),
-            nums: toks
-                .iter()
-                .filter_map(|&(e, w)| number(w).map(|v| (e, v)))
+            nums: (toks.iter())
+                .filter_map(|&(end, w)| {
+                    let (v, exp) = number(w)?;
+                    let q_ns = 10f64.powi(exp) * scale;
+                    Some(Num {
+                        end,
+                        ns: v * scale,
+                        q_ns,
+                    })
+                })
                 .collect(),
             edge,
+            markers,
+            line: ln,
+            value_line: ln,
         }
     }
+}
+
+/// The first and later summary rows of one kind, and the slack.
+#[derive(Clone, Copy)]
+struct Summary {
+    ns: f64,
+    q_ns: f64,
+    line: u32,
 }
 
 /// A path being read, between its `Startpoint:` and the next one.
@@ -334,14 +642,24 @@ struct Draft {
     /// Capture clock rows, from the first `data arrival time` to the first
     /// `data required time`.
     capture: Vec<TimingPoint>,
+    /// One per `rows` and `capture` entry.
+    audits: Vec<PointAudit>,
+    capture_audits: Vec<PointAudit>,
     check: Option<SmolStr>,
-    arrival: Option<f64>,
-    required: Option<f64>,
-    slack: Option<(f64, SlackStatus)>,
+    arrival: Option<Summary>,
+    required: Option<Summary>,
+    repeat_arrival: Option<(f64, f64)>,
+    repeat_required: Option<(f64, f64)>,
+    slack: Option<(Summary, SlackStatus)>,
+    raw_slack_label: Option<SmolStr>,
+    /// `Startpoint:` line, block index and nanoseconds per report unit.
+    line: u32,
+    block: usize,
+    scale: f64,
 }
 
 impl Draft {
-    fn new(start: &str) -> Self {
+    fn new(start: &str, line: u32, block: usize, scale: f64) -> Self {
         Self {
             start: start.into(),
             end: SmolStr::default(),
@@ -351,67 +669,94 @@ impl Draft {
             pending: None,
             rows: Vec::new(),
             capture: Vec::new(),
+            audits: Vec::new(),
+            capture_audits: Vec::new(),
             check: None,
             arrival: None,
             required: None,
+            repeat_arrival: None,
+            repeat_required: None,
             slack: None,
+            raw_slack_label: None,
+            line,
+            block,
+            scale,
         }
     }
 
-    fn line(&mut self, line: &str, cells: &mut CellTypes) {
+    fn line(&mut self, line: &str, ln: u32, seen: &mut Seen) {
         let Some(header) = &self.header else { return };
         let t = line.trim();
         if t.is_empty() || t.starts_with("---") {
             if let Some(p) = self.pending.take() {
-                self.accept(p, cells);
+                self.accept(p, seen);
             }
             return;
         }
-        let row = header.row(line);
-        match self.pending.take() {
-            // A wrapped point: its name alone, then its numbers on the next line.
-            Some(p) if row.text.is_empty() && !row.nums.is_empty() => {
-                return self.accept(
-                    Row {
-                        text: p.text,
-                        ..row
-                    },
-                    cells,
-                );
-            }
-            Some(p) => self.accept(p, cells),
-            None => {}
+        let desc_last = header.desc_last;
+        let mut row = header.row(line, ln, self.scale);
+        if let Some(p) = self.pending.take() {
+            row = match join(p, row, desc_last) {
+                (joined, None) => joined,
+                (p, Some(row)) => {
+                    self.accept(p, seen);
+                    row
+                }
+            };
         }
-        if row.nums.is_empty() {
-            self.pending = Some(row).filter(|r| !r.text.is_empty());
+        // Held while more of it may follow: a name without its numbers, or an
+        // OpenSTA pin without its `(CELL)`.
+        let hold = if row.nums.is_empty() {
+            !row.text.is_empty()
         } else {
-            self.accept(row, cells);
+            desc_last && row.edge.is_some() && split_point(&row.text).1.is_none()
+        };
+        if hold {
+            self.pending = Some(row);
+        } else if !row.nums.is_empty() {
+            self.accept(row, seen);
         }
     }
 
-    fn accept(&mut self, row: Row, cells: &mut CellTypes) {
+    fn accept(&mut self, row: Row, seen: &mut Seen) {
         let Some(header) = &self.header else { return };
         if self.slack.is_some() {
             return;
         }
-        let incr = header.value(&row.nums, Col::Incr);
-        let path = header.value(&row.nums, Col::Path);
-        let value = path.or(incr);
+        let block = Some(self.block);
+        let (incr, more_incr) = header.value(&row.nums, Col::Incr);
+        let (path, more_path) = header.value(&row.nums, Col::Path);
+        if more_incr || more_path {
+            seen.flag(row.value_line, block, AnomalyKind::Column);
+        }
         let text = row.text.as_str();
+        let is_slack = text.split(' ').next() == Some("slack");
+        let summary = is_slack || matches!(text, "data arrival time" | "data required time");
+        if summary && path.is_none() && incr.is_some() {
+            seen.flag(row.value_line, block, AnomalyKind::SummaryFallback);
+        }
+        let value = (path.or(incr)).map(|n| Summary {
+            ns: n.ns,
+            q_ns: n.q_ns,
+            line: row.line,
+        });
         match text {
             // Summaries repeat both times later, one of them negated: keep the first.
-            "data arrival time" => self.arrival = self.arrival.or(value),
-            "data required time" => self.required = self.required.or(value),
-            _ if text.split(' ').next() == Some("slack") => {
-                let status = if text.contains("VIOLATED") {
-                    SlackStatus::Violated
-                } else {
-                    SlackStatus::Met
-                };
-                self.slack = value.map(|v| (v, status));
+            "data arrival time" => {
+                first_or_repeat(&mut self.arrival, &mut self.repeat_arrival, value)
+            }
+            "data required time" => {
+                first_or_repeat(&mut self.required, &mut self.repeat_required, value)
+            }
+            _ if is_slack => {
+                let Some(v) = value else { return };
+                let status = self.slack_status(text, v, seen);
+                self.slack = Some((v, status));
             }
             _ if self.arrival.is_none() => {
-                self.rows.push(point(text, incr, path, row.edge, cells));
+                let (p, a) = point(row, incr, path, &mut seen.cells);
+                self.rows.push(p);
+                self.audits.push(a);
             }
             _ => {
                 if let Some(kind) = text
@@ -421,34 +766,75 @@ impl Draft {
                     self.check = Some(kind.into());
                 }
                 if self.required.is_none() {
-                    self.capture.push(point(text, incr, path, row.edge, cells));
+                    let (p, a) = point(row, incr, path, &mut seen.cells);
+                    self.capture.push(p);
+                    self.capture_audits.push(a);
                 }
             }
         }
     }
 
-    /// The path, with its capture clock rows.
-    fn finish(
-        mut self,
-        index: usize,
-        cells: &mut CellTypes,
-    ) -> Option<(TimingPath, Vec<TimingPoint>)> {
-        if let Some(p) = self.pending.take() {
-            self.accept(p, cells);
+    /// `VIOLATED` or `MET` in any case; any other label is kept and the
+    /// status taken from the sign.
+    fn slack_status(&mut self, text: &str, v: Summary, seen: &mut Seen) -> SlackStatus {
+        let block = Some(self.block);
+        let by_sign = if v.ns < 0.0 {
+            SlackStatus::Violated
+        } else {
+            SlackStatus::Met
+        };
+        let label = text["slack".len()..].trim();
+        let words = label.split(|c: char| !c.is_ascii_alphanumeric());
+        let known = words.into_iter().find_map(|w| {
+            if w.eq_ignore_ascii_case("VIOLATED") {
+                Some(SlackStatus::Violated)
+            } else if w.eq_ignore_ascii_case("MET") {
+                Some(SlackStatus::Met)
+            } else {
+                None
+            }
+        });
+        match known {
+            Some(status) => {
+                if v.ns != 0.0 && status != by_sign {
+                    seen.flag(v.line, block, AnomalyKind::SlackSignMismatch);
+                }
+                status
+            }
+            None => {
+                let raw = label.trim_start_matches('(').trim_end_matches(')');
+                self.raw_slack_label = Some(raw.into());
+                seen.flag(v.line, block, AnomalyKind::UnknownSlackLabel);
+                by_sign
+            }
         }
-        let (slack_ns, status) = self.slack?;
+    }
+
+    /// The path, with its audit.
+    fn finish(mut self, index: usize, seen: &mut Seen) -> Option<(TimingPath, PathAudit)> {
+        if let Some(p) = self.pending.take() {
+            self.accept(p, seen);
+        }
+        let (slack, status) = self.slack?;
+        let (arrival, required) = (self.arrival?, self.required?);
+        let block = Some(self.block);
+        if self.end.is_empty() {
+            seen.flag(self.line, block, AnomalyKind::MissingEndpoint);
+        }
         let start = self.start;
-        let at = self
-            .rows
-            .iter()
-            .position(|p| {
-                p.point
-                    .strip_prefix(start.as_str())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
-            .unwrap_or(0);
+        let at = self.rows.iter().position(|p| {
+            p.point
+                .strip_prefix(start.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+        if at.is_none() {
+            seen.flag(self.line, block, AnomalyKind::SplitFallback);
+        }
+        let at = at.unwrap_or(0);
         let data_points = self.rows.split_off(at);
+        let data_audits = self.audits.split_off(at);
         self.rows.shrink_to_fit();
+        let explicit_check_kind = self.check.is_some();
         let check_kind = self.check.unwrap_or_else(|| match self.path_type {
             PathType::Max => SmolStr::new_static("setup"),
             PathType::Min => SmolStr::new_static("hold"),
@@ -462,40 +848,150 @@ impl Draft {
             check_kind,
             launch_clock_points: self.rows,
             data_points,
-            data_arrival_ns: self.arrival?,
-            data_required_ns: self.required?,
-            slack_ns,
+            data_arrival_ns: arrival.ns,
+            data_required_ns: required.ns,
+            slack_ns: slack.ns,
             status,
+            line: self.line,
+            arrival_line: arrival.line,
+            required_line: required.line,
+            slack_line: slack.line,
         };
-        Some((path, self.capture))
+        let audit = PathAudit {
+            source_block_index: self.block,
+            capture_clock_points: self.capture,
+            launch_points: self.audits,
+            data_points: data_audits,
+            capture_points: self.capture_audits,
+            arrival_q_ns: Some(arrival.q_ns),
+            required_q_ns: Some(required.q_ns),
+            slack_q_ns: Some(slack.q_ns),
+            repeat_required_ns: self.repeat_required,
+            repeat_arrival_ns: self.repeat_arrival,
+            explicit_check_kind,
+            raw_slack_label: self.raw_slack_label,
+        };
+        Some((path, audit))
     }
+}
+
+/// The first value of a summary row, then the first repeat as printed.
+fn first_or_repeat(
+    first: &mut Option<Summary>,
+    repeat: &mut Option<(f64, f64)>,
+    v: Option<Summary>,
+) {
+    match (first.is_some(), v) {
+        (false, v) => *first = v,
+        (true, Some(v)) => {
+            repeat.get_or_insert((v.ns, v.q_ns));
+        }
+        (true, None) => {}
+    }
+}
+
+/// `p` and the row below it as one wrapped point, else both back.
+fn join(p: Row, row: Row, desc_last: bool) -> (Row, Option<Row>) {
+    let typed = |text: &str| split_point(text).1.is_some();
+    // Its numbers, alone on the line below a name.
+    if p.nums.is_empty() && row.text.is_empty() && !row.nums.is_empty() {
+        let joined = Row {
+            text: p.text,
+            line: p.line,
+            ..row
+        };
+        return (joined, None);
+    }
+    // PrimeTime/DC/ICC2: the `(CELL)` below a long name, with or without numbers.
+    let kind = first_word(&row.text);
+    if !desc_last
+        && p.nums.is_empty()
+        && !typed(&p.text)
+        && kind.len() > 2
+        && kind.starts_with('(')
+        && kind.ends_with(')')
+    {
+        let joined = Row {
+            text: format!("{} {}", p.text, row.text),
+            line: p.line,
+            ..row
+        };
+        return (joined, None);
+    }
+    // OpenSTA: the rest of a pin's description below its numbers.
+    if desc_last && !p.nums.is_empty() && row.nums.is_empty() && !row.text.is_empty() {
+        let sep = if row.text.starts_with('(') { " " } else { "" };
+        let joined = Row {
+            text: format!("{}{sep}{}", p.text, row.text),
+            ..p
+        };
+        return (joined, None);
+    }
+    (p, Some(row))
 }
 
 /// `inst/pin (CELL)`, `net (net)`, `port (in)`, or free text such as
 /// `clock network delay (ideal)`.
 fn point(
-    text: &str,
-    incr_ns: Option<f64>,
-    path_ns: Option<f64>,
-    edge: Option<EdgeDir>,
+    row: Row,
+    incr: Option<Num>,
+    path: Option<Num>,
     cells: &mut CellTypes,
-) -> TimingPoint {
-    let (name, kind) = match text.split_once(' ') {
-        Some((n, k)) if k.starts_with('(') && k.ends_with(')') && !k.contains(' ') => {
-            (n, Some(&k[1..k.len() - 1]))
-        }
-        _ => (text, None),
+) -> (TimingPoint, PointAudit) {
+    let (name, kind, marks) = split_point(&row.text);
+    let port_dir = match kind {
+        Some("in") => Some(PortTag::In),
+        Some("out") => Some(PortTag::Out),
+        Some("inout") => Some(PortTag::InOut),
+        _ => None,
     };
-    TimingPoint {
+    let point = TimingPoint {
         point: name.into(),
         cell_type: kind
             .filter(|k| !matches!(*k, "net" | "in" | "out" | "inout"))
             .map(|k| cells.get(k)),
         is_net: kind == Some("net"),
-        incr_ns,
-        path_ns,
-        edge,
+        incr_ns: incr.map(|n| n.ns),
+        path_ns: path.map(|n| n.ns),
+        edge: row.edge,
+        line: row.line,
+    };
+    let audit = PointAudit {
+        value_line: row.value_line,
+        port_dir,
+        markers: DelayMarkers {
+            sdf_star: row.markers.sdf_star || marks.sdf_star,
+            rc_amp: row.markers.rc_amp || marks.rc_amp,
+        },
+        incr_q_ns: incr.map(|n| n.q_ns),
+        path_q_ns: path.map(|n| n.q_ns),
+    };
+    (point, audit)
+}
+
+/// A point's name and `(kind)`, without the `<-`, `H`, `(opt)`, `*` or
+/// `&` marks after the kind, which come back as delay marks.
+fn split_point(text: &str) -> (&str, Option<&str>, DelayMarkers) {
+    let mut marks = DelayMarkers::default();
+    let whole = (text, None, marks);
+    let Some((name, rest)) = text.split_once(' ') else {
+        return whole;
+    };
+    let mut words = rest.split(' ');
+    let Some(kind) = (words.next()).and_then(|k| k.strip_prefix('(')?.strip_suffix(')')) else {
+        return whole;
+    };
+    for w in words {
+        match w {
+            "<-" | "H" | "(opt)" => {}
+            _ if w.trim_end_matches(['*', '&']).is_empty() => {
+                marks.sdf_star |= w.contains('*');
+                marks.rc_amp |= w.contains('&');
+            }
+            _ => return whole,
+        }
     }
+    (name, Some(kind), marks)
 }
 
 /// Whitespace-separated words with the byte offset where each ends.
@@ -506,12 +1002,20 @@ fn tokens(line: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
-/// A report number; a trailing `*` (SDF) or `&` (RC) annotation is dropped.
-fn number(word: &str) -> Option<f64> {
+/// A report number and the power of ten of its last printed digit; a
+/// trailing `*` (SDF) or `&` (RC) annotation is dropped.
+fn number(word: &str) -> Option<(f64, i32)> {
     let w = word.trim_end_matches(['*', '&']);
-    w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
-        .then(|| w.parse().ok())
-        .flatten()
+    if !w.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.')) {
+        return None;
+    }
+    let v = w.parse().ok()?;
+    let (mantissa, exp) = match w.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (w, 0),
+    };
+    let decimals = mantissa.split_once('.').map_or(0, |(_, f)| f.len());
+    Some((v, exp - i32::try_from(decimals).unwrap_or(0)))
 }
 
 fn edge_of(word: &str) -> Option<EdgeDir> {
@@ -526,24 +1030,6 @@ fn first_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or_default()
 }
 
-/// Reads and parses a timing report file from disk.
-pub fn load_timing(path: &Path) -> Result<TimingReport> {
-    let name = path.display().to_string();
-    read_timing(open_timing(path, &name)?, &name, None)
-}
-
-/// [`load_timing`] plus the clock latencies of [`parse_timing_with_cts`].
-pub fn load_timing_with_cts(path: &Path) -> Result<(TimingReport, CtsReport)> {
-    let name = path.display().to_string();
-    let mut cts = CtsBuilder::default();
-    let report = read_timing(open_timing(path, &name)?, &name, Some(&mut cts))?;
-    Ok((report, cts.finish()))
-}
-
-fn open_timing(path: &Path, name: &str) -> Result<impl BufRead> {
-    open_buf_tracked(path).with_context(|| format!("cannot read timing report {name}"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::BufReader;
@@ -556,11 +1042,20 @@ mod tests {
     fn any_chunk_size_reads_the_same_paths_with_or_without_cts() {
         let (whole, cts) = parse_timing_with_cts(CTS, "t").unwrap();
         for chunk in [1, 2, 3, 7, 64] {
-            let read = |cts| read_timing(BufReader::with_capacity(chunk, CTS.as_bytes()), "t", cts);
-            assert_eq!(read(None).unwrap(), whole, "by {chunk}");
+            let r = || BufReader::with_capacity(chunk, CTS.as_bytes());
+            assert_eq!(
+                read_timing(r(), "t", None, None).unwrap(),
+                whole,
+                "by {chunk}"
+            );
             let mut b = CtsBuilder::default();
-            assert_eq!(read(Some(&mut b)).unwrap(), whole, "by {chunk}");
+            let read = read_timing(r(), "t", Some(&mut b), None).unwrap();
+            assert_eq!(read, whole, "by {chunk}");
             assert_eq!(b.finish(), cts, "by {chunk}");
+            let mut a = TimingAudit::default();
+            let read = read_timing(r(), "t", None, Some(&mut a)).unwrap();
+            assert_eq!(read, whole, "by {chunk}");
+            assert_eq!((a.paths.len(), a.anomalies), (whole.paths.len(), vec![]));
         }
     }
 

@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::io::{self, BufRead, ErrorKind};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use memchr::{memchr, memchr2};
@@ -46,7 +47,9 @@ enum Kw {
 pub fn load_saif(path: &Path) -> Result<ActivityMap> {
     let name = path.display().to_string();
     let file = open_buf_tracked(path).with_context(|| format!("{name}: cannot read SAIF"))?;
-    read_saif(file, &name)
+    let mut map = read_saif(file, &name)?;
+    map.source_path = Some(Arc::from(path));
+    Ok(map)
 }
 
 /// Parses SAIF text; `name` labels errors. Comments, strings and escapes are
@@ -420,8 +423,9 @@ impl<'n, R: BufRead> Parser<'n, R> {
             if let Some(ig) = ig {
                 map.net_ig.insert(key.clone(), ig);
             }
-            if let [t0, Some(t1), tx] = t {
-                let sum = t0.unwrap_or(0.0) + t1 + tx.unwrap_or(0.0);
+            // Without `T0` the share of time at 1 is unknown.
+            if let [Some(t0), Some(t1), tx] = t {
+                let sum = t0 + t1 + tx.unwrap_or(0.0);
                 if sum > 0.0 {
                     map.net_duty.insert(key, (t1 / sum) as f32);
                 }
