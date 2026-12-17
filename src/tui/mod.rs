@@ -1399,9 +1399,11 @@ pub fn is_reload_event(event: &notify::Event) -> bool {
         && event.paths.iter().any(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             let name = name.to_ascii_lowercase();
-            let scratch = [".svg", ".svg.gz", ".md", ".swp", ".swx", ".tmp", "~"]
-                .iter()
-                .any(|end| name.ends_with(end))
+            let scratch = [
+                ".svg", ".svg.gz", ".png", ".md", ".swp", ".swx", ".tmp", "~",
+            ]
+            .iter()
+            .any(|end| name.ends_with(end))
                 || name.starts_with(".#")
                 || (name.starts_with('#') && name.ends_with('#'))
                 || name == "4913";

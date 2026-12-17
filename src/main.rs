@@ -12,9 +12,10 @@ use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sililand::export::PageFit;
 use sililand::export::cross_section::write_cross_section_svg_with_fit;
+use sililand::export::png::{self, DEFAULT_DPI};
 use sililand::export::scope::{self, Scope, Subset};
 use sililand::export::svg::{SvgTheme, write_svg_with_options};
-use sililand::io::{create_maybe_gz, effective_extension};
+use sililand::io::{create_maybe_gz, effective_extension, is_gz};
 use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::lab;
 use sililand::phys::flow::FlowInput;
@@ -121,7 +122,7 @@ enum Command {
     Layout(LayoutArgs),
     /// Run LibreLane, OpenROAD or a Synopsys Tcl shell in the background and watch each stage's layout live
     Flow(FlowArgs),
-    /// Export the schematic, the P&R layout (SVG or `.def`), or a GDSII/DEF/OASIS layout or its cross-section to SVG, gzip-compressed when -o ends in .gz
+    /// Export the schematic, the P&R layout (SVG or `.def`), or a GDSII/DEF/OASIS layout or its cross-section to SVG, gzip-compressed when -o ends in .gz, or (all but the cross-section) to PNG with -o *.png
     Export {
         #[command(flatten)]
         load: LoadConfig,
@@ -165,6 +166,9 @@ enum Command {
         /// Centre the SVG on a page: a4, a3 or letter (turned to the drawing, or :portrait / :landscape), or WxH in mm or px such as 300x200mm
         #[arg(long, value_name = "PAGE")]
         fit: Option<PageFit>,
+        /// PNG only: pixels per inch for a --fit page in mm; px pages and the default 4096 px long side ignore it [default: 150]
+        #[arg(long, value_name = "DPI", value_parser = parse_dpi)]
+        dpi: Option<f64>,
         /// What of the schematic to keep: all, the --path stages, the --select object or its logic cone
         #[arg(long, value_enum, default_value_t = ScopeArg::All)]
         scope: ScopeArg,
@@ -248,6 +252,15 @@ struct VerifyArgs {
 enum FormatArg {
     Text,
     Json,
+}
+
+fn parse_dpi(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err(format!(
+            "expected a positive number of pixels per inch, got {s}"
+        )),
+    }
 }
 
 fn parse_tol(s: &str) -> Result<f64, String> {
@@ -692,6 +705,7 @@ fn main() -> Result<ExitCode> {
             activity,
             cross_section,
             fit,
+            dpi,
             scope,
             path,
             select,
@@ -777,6 +791,24 @@ fn main() -> Result<ExitCode> {
             }
             if def_out {
                 reject([("--fit", fit.is_some())], "to DEF output (-o *.def)")?;
+            }
+            let png_out = out_ext.is_some_and(|e| e.eq_ignore_ascii_case("png"));
+            if png_out {
+                if is_gz(&output) {
+                    bail!(
+                        "a PNG is not gzip-compressed: use -o *.png, not {}",
+                        output.display()
+                    );
+                }
+                let plotter = matches!(theme, ThemeArg::Plotter);
+                let given = [
+                    ("--cross-section", cross_section.is_some()),
+                    ("--theme plotter", plotter),
+                ];
+                reject(given, "to PNG output (-o *.png)")?;
+                png::png_size(fit, dpi.unwrap_or(DEFAULT_DPI), (1.0, 1.0))?;
+            } else {
+                reject([("--dpi", dpi.is_some())], "without PNG output (-o *.png)")?;
             }
             let no_timing = sta.timing.is_none();
             reject(
@@ -987,6 +1019,21 @@ fn main() -> Result<ExitCode> {
                     }
                 }
             };
+            if png_out {
+                let dpi = dpi.unwrap_or(DEFAULT_DPI);
+                let (w, h) = png::png_size(fit, dpi, png::natural_size(&scene))?;
+                let light = theme == SvgTheme::Light;
+                // Encoded whole before `output` is touched.
+                let bytes = png::encode_png(&scene, light, (w, h)).with_context(writing)?;
+                std::fs::write(&output, bytes).with_context(writing)?;
+                println!(
+                    "Exported {} to {} ({w}x{h} px, {} items{routed})",
+                    scene.title,
+                    output.display(),
+                    scene.items.len()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             let mut out = create_maybe_gz(&output).with_context(writing)?;
             write_svg_with_options(&scene, theme, fit, &mut out).with_context(writing)?;
             out.finish().with_context(writing)?;

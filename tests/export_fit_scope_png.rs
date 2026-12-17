@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use sililand::export::png::{encode_png, natural_size, png_size};
 use sililand::export::scope::{Scope, Subset, select};
 use sililand::export::svg::{SvgTheme, export_svg, write_svg_with_options};
 use sililand::export::{FitUnit, Orientation, PageFit};
@@ -13,8 +14,9 @@ use sililand::liberty::parse_liberty_str;
 use sililand::scene::{Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 use sililand::schematic::{ConeDir, ConeOptions, layout_module_with_pg};
 use sililand::sta::{TimingReport, apply_timing_to_schematic, load_timing};
-use sililand::tui::LoadConfig;
+use sililand::tui::{LoadConfig, is_reload_event};
 use sililand::verilog::parse_verilog_str;
+use tiny_skia::Pixmap;
 
 const VG: &str = "fixtures/synopsys/alu_syn.vg";
 const LIB: &str = "fixtures/synopsys/mini_stdcell.lib";
@@ -747,4 +749,252 @@ fn scope_and_fit_refusals_leave_the_output_alone() {
         assert_eq!(fs::read(&lef).unwrap(), lef_bytes);
     }
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The size in a PNG's header, after checking its signature.
+fn png_dims(bytes: &[u8]) -> (u32, u32) {
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&bytes[12..16], b"IHDR");
+    let be = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    (be(16), be(20))
+}
+
+fn render(scene: &Scene, light: bool, size: (u32, u32)) -> Pixmap {
+    let bytes = encode_png(scene, light, size).unwrap();
+    assert_eq!(png_dims(&bytes), size);
+    Pixmap::decode_png(&bytes).unwrap()
+}
+
+fn rgb(img: &Pixmap, x: u32, y: u32) -> [u8; 3] {
+    let c = img.pixel(x, y).unwrap();
+    [c.red(), c.green(), c.blue()]
+}
+
+/// WCAG contrast ratio of two sRGB colours.
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let lum = |c: [u8; 3]| {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+fn wire(points: &[(f64, f64)]) -> SceneItem {
+    SceneItem {
+        layer: LayerId::WIRES,
+        design_ref: None,
+        primitive: Primitive::Polyline {
+            points: points.iter().map(|&(x, y)| Point::new(x, y)).collect(),
+            is_bus: false,
+            stroke: Rgba::rgb(140, 220, 160),
+        },
+    }
+}
+
+#[test]
+fn png_size_rounds_after_converting_and_holds_the_caps() {
+    let size = |fit: &str, dpi: f64| png_size(Some(fit.parse().unwrap()), dpi, (2.0, 1.0));
+    // Written px sizes are exact and keep their order; dpi does not touch them.
+    assert_eq!(size("803x601px", 150.0).unwrap(), (803, 601));
+    assert_eq!(size("601x803px", 1e9).unwrap(), (601, 803));
+    // mm at dpi, rounded: A4 at 150 dpi is 1753.9 x 1240.2 px, turned to the drawing.
+    assert_eq!(size("a4", 150.0).unwrap(), (1754, 1240));
+    let tall = png_size(Some("a4".parse().unwrap()), 150.0, (1.0, 2.0));
+    assert_eq!(tall.unwrap(), (1240, 1754));
+    assert_eq!(size("10x10mm", 96.0).unwrap(), (38, 38));
+    assert_eq!(size("1x1mm", 38.1).unwrap(), (2, 2));
+    assert_eq!(size("1x1mm", 12.7).unwrap(), (1, 1));
+    // The caps hold exactly, after rounding.
+    assert_eq!(size("16384x1px", 150.0).unwrap(), (16384, 1));
+    assert_eq!(size("16384.4x1px", 150.0).unwrap(), (16384, 1));
+    assert_eq!(size("8192x8192px", 150.0).unwrap(), (8192, 8192));
+    assert_eq!(size("16384x4096px", 150.0).unwrap(), (16384, 4096));
+    for (fit, dpi) in [
+        ("16385x1px", 150.0),
+        ("1x16385px", 150.0),
+        ("16384.5x1px", 150.0),
+        ("8193x8192px", 150.0),
+        ("16384x4097px", 150.0),
+        ("0.4x10px", 150.0),
+        ("1x1mm", 12.6),
+        ("a4", f64::INFINITY),
+        ("a4", f64::NAN),
+        ("1e300x1e300mm", 1e300),
+    ] {
+        let err = size(fit, dpi).unwrap_err().to_string();
+        assert!(err.contains("PNG is out of range"), "{fit} at {dpi}: {err}");
+    }
+    // Without --fit: the drawing's shape with a 4096 px long side, each side at least 1.
+    let auto = |w, h| png_size(None, 150.0, (w, h)).unwrap();
+    assert_eq!(auto(8000.0, 2000.0), (4096, 1024));
+    assert_eq!(auto(100.0, 50.0), (4096, 2048));
+    assert_eq!(auto(30.0, 40.0), (3072, 4096));
+    assert_eq!(auto(1e7, 1.0), (4096, 1));
+    assert_eq!(auto(1.0, 1e12), (1, 4096));
+}
+
+#[test]
+fn png_export_writes_the_size_asked_for_in_every_view() {
+    let dir = tmp("png");
+    let sch = [VG, "--lib", LIB];
+    let png = |args: &[&str], name: &str| {
+        let out = dir.join(name);
+        let o = sililand(&[&["export"], args, &["-o", s(&out)]].concat());
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let dims = png_dims(&fs::read(&out).unwrap());
+        assert!(
+            said.contains(&format!("({}x{} px, ", dims.0, dims.1)),
+            "{said}"
+        );
+        dims
+    };
+    let (w, h) = png(&sch, "plain.png");
+    assert!(w == 4096 && (1..4096).contains(&h), "{w}x{h}");
+    assert_eq!(
+        png(&[&sch[..], &["--fit", "803x601px"]].concat(), "px.PNG"),
+        (803, 601)
+    );
+    // A4 at 100 dpi: 1169.3 x 826.8 px, landscape for the wide schematic.
+    let a4 = [
+        &sch[..],
+        &["--fit", "a4", "--dpi", "100", "--theme", "light"],
+    ]
+    .concat();
+    assert_eq!(png(&a4, "a4.png"), (1169, 827));
+    let pnr = [&sch[..], &["--mode", "pnr", "--fit", "300x200px"]].concat();
+    assert_eq!(png(&pnr, "pnr.png"), (300, 200));
+    let (w, h) = png(&[DEF, "--lef", LEF], "layout.png");
+    assert!(w.max(h) == 4096 && w.min(h) >= 1, "{w}x{h}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn huge_and_ultra_thin_scenes_fit_whole_inside_the_image() {
+    // A 1e9 µm diagonal: far below the TUI camera's smallest zoom.
+    let mut huge = Scene::new(M, "huge");
+    huge.isotropic_svg = true;
+    huge.push(wire(&[(0.0, 0.0), (1e9, 1e9)]));
+    let default = png_size(None, 150.0, natural_size(&huge)).unwrap();
+    assert_eq!(default, (4096, 4096));
+    let img = render(&huge, false, (400, 400));
+    let page = rgb(&img, 0, 0);
+    let ink = |x0: u32, y0: u32, r: u32| {
+        (x0 - r..=x0 + r).any(|x| (y0 - r..=y0 + r).any(|y| rgb(&img, x, y) != page))
+    };
+    // A 4% margin puts each end 400 * 0.04 / 1.08 = 14.8 px in from its corner.
+    assert!(ink(15, 15, 2) && ink(385, 385, 2));
+    assert!(!ink(6, 6, 4) && !ink(394, 394, 4));
+
+    // A million cells long and no height: one pixel row, drawn end to end.
+    let mut thin = Scene::new(M, "thin");
+    thin.push(wire(&[(0.0, 0.0), (1e6, 0.0)]));
+    let size = png_size(None, 150.0, natural_size(&thin)).unwrap();
+    assert_eq!(size, (4096, 1));
+    let row = render(&thin, false, size);
+    for x in [0, 1, 2048, 4094, 4095] {
+        assert_ne!(rgb(&row, x, 0), page, "column {x}");
+    }
+}
+
+#[test]
+fn light_and_dark_pngs_keep_every_layer_readable() {
+    let (design, top, _) = alu();
+    let scene = layout_module_with_pg(&design, top, false);
+    let shown = [
+        LayerId::BLOCKS,
+        LayerId::WIRES,
+        LayerId::BUSES,
+        LayerId::PORTS,
+        LayerId::LABELS,
+    ];
+    for light in [false, true] {
+        for layer in shown {
+            let mut one = scene.clone();
+            for l in &mut one.layers {
+                l.visible = l.id == layer;
+            }
+            let img = render(&one, light, (1000, 402));
+            let page = rgb(&img, 0, 0);
+            let white = contrast(page, [255; 3]);
+            assert!(if light { white == 1.0 } else { white > 15.0 }, "{page:?}");
+            let best = (img.pixels().iter())
+                .map(|c| contrast([c.red(), c.green(), c.blue()], page))
+                .fold(0.0, f64::max);
+            assert!(best >= 4.5, "{layer:?} light={light}: {best:.2}");
+        }
+    }
+}
+
+#[test]
+fn png_refusals_leave_the_output_alone() {
+    let dir = tmp("png_refuse");
+    let sch = [VG, "--lib", LIB];
+    let with = |extra: &[&'static str]| [&sch[..], extra].concat();
+    let not_png = "--dpi does not apply without PNG output (-o *.png)";
+    let cases: Vec<(Vec<&str>, &str, &str)> = vec![
+        (sch.to_vec(), "png.gz", "a PNG is not gzip-compressed"),
+        (sch.to_vec(), "PNG.GZ", "a PNG is not gzip-compressed"),
+        (
+            with(&["--theme", "plotter"]),
+            "png",
+            "--theme plotter does not apply to PNG output (-o *.png)",
+        ),
+        (
+            vec![DEF, "--lef", LEF, "--cross-section", CUT],
+            "Png",
+            "--cross-section does not apply to PNG output (-o *.png)",
+        ),
+        (with(&["--dpi", "300"]), "svg", not_png),
+        (with(&["--dpi", "300"]), "svg.gz", not_png),
+        (with(&["--fit", "16385x1px"]), "png", "PNG is out of range"),
+        (
+            with(&["--fit", "8193x8192px"]),
+            "png",
+            "PNG is out of range",
+        ),
+        (
+            with(&["--fit", "a3", "--dpi", "1200"]),
+            "png",
+            "a 14031x19843 px PNG is out of range",
+        ),
+        (with(&["--dpi", "0"]), "png", "pixels per inch, got 0"),
+        (with(&["--dpi", "inf"]), "png", "pixels per inch, got inf"),
+        (with(&["--dpi", "nan"]), "png", "pixels per inch, got nan"),
+    ];
+    for (args, ext, want) in cases {
+        let err = refused(&args, &dir, ext);
+        assert!(err.contains(want), "{args:?} -o *.{ext}: {err}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn watch_skips_exported_pngs_but_not_their_neighbours() {
+    use notify::event::{ModifyKind, RenameMode};
+    let event = |kind, names: &[&str]| {
+        (names.iter()).fold(notify::Event::new(kind), |e, n| {
+            e.add_path(PathBuf::from(n))
+        })
+    };
+    let modify = notify::EventKind::Modify(ModifyKind::Any);
+    let rename = notify::EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+    for png in ["top.png", "a.PNG", "out/b.Png"] {
+        assert!(!is_reload_event(&event(modify, &[png])), "{png}");
+    }
+    assert!(is_reload_event(&event(modify, &["fooapng"])));
+    assert!(is_reload_event(&event(rename, &["top.png", "top.v"])));
+    assert!(is_reload_event(&event(rename, &["top.v", "top.png"])));
 }

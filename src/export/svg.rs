@@ -5,7 +5,9 @@ use std::ops::Range;
 use super::PageFit;
 use crate::ir::GateKind;
 use crate::render::geom::{GateBox, marker_shape};
-use crate::scene::{Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
+use crate::scene::{
+    Aabb, Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SvgTheme {
@@ -68,7 +70,7 @@ pub fn write_svg_with_options(
     if scene.isotropic_svg {
         return write_physical_svg(scene, theme, fit, &mut w);
     }
-    let b = scene.bounds.expand(PAD);
+    let (b, ..) = frame(scene);
     let (width, height) = (b.width() * CELL_W, b.height() * CELL_H);
     let view = [b.min_x * CELL_W, b.min_y * CELL_H, width, height];
     open_svg(&mut w, view, 1, fit, "16", theme)?;
@@ -904,9 +906,7 @@ fn write_physical_svg(
     fit: Option<PageFit>,
     w: &mut impl io::Write,
 ) -> io::Result<()> {
-    let scale = 10.0;
-    let margin = (scene.bounds.width().max(scene.bounds.height()) * 0.04).max(1.0);
-    let b = scene.bounds.expand(margin);
+    let (b, scale, _) = frame(scene);
     let (width, height) = ((b.width() * scale).max(1.0), (b.height() * scale).max(1.0));
     let view = [b.min_x * scale, b.min_y * scale, width, height];
     let stroke_w = ((b.width().max(b.height()) * scale) / 1000.0).clamp(0.4, 2.0);
@@ -1055,6 +1055,18 @@ fn phys_primitive(
         }
     }
     w.write_all(b"\n")
+}
+
+/// The drawing's extent as an export frames it, the scene bounds and their
+/// margin, and the pixels per world unit across and down: 10 × 10 on a
+/// physical layout, 10 × 20 (terminal cells) on a schematic or P&R frame.
+pub(super) fn frame(scene: &Scene) -> (Aabb, f64, f64) {
+    if scene.isotropic_svg {
+        let margin = (scene.bounds.width().max(scene.bounds.height()) * 0.04).max(1.0);
+        (scene.bounds.expand(margin), 10.0, 10.0)
+    } else {
+        (scene.bounds.expand(PAD), CELL_W, CELL_H)
+    }
 }
 
 /// Opens the svg element over `view` (`x y width height`, `digits`

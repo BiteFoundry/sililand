@@ -515,6 +515,8 @@ pub(crate) struct LabelPlacer {
     area: Rect,
     /// Whether the surface paints the optical die under its labels.
     optical_surface: bool,
+    /// Labels go on a white page (a light PNG export), at half brightness.
+    pub(crate) light: bool,
     /// Bit ranges of gate symbol text, reserved right after overlays.
     symbols: Vec<(usize, usize)>,
     cands: Vec<Candidate>,
@@ -678,8 +680,14 @@ impl LabelPlacer {
                 continue;
             };
             let color = color.with_opacity(layers.opacity(item.layer));
+            let (color, page) = if self.light {
+                let (r, g, b) = (color.r / 2, color.g / 2, color.b / 2);
+                (Rgba { r, g, b, ..color }, Rgba::rgb(255, 255, 255))
+            } else {
+                (color, BACKGROUND)
+            };
             let color = if color.a < 255 {
-                color.blend_over(BACKGROUND)
+                color.blend_over(page)
             } else {
                 color
             };

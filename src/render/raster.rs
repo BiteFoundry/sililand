@@ -4,7 +4,8 @@
 use image::{DynamicImage, RgbaImage};
 use ratatui::layout::Rect;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, IntRect, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke,
+    Transform,
 };
 
 use super::FrameContext;
@@ -14,7 +15,7 @@ use super::labels::LabelPlacer;
 use super::pixel::{BACKGROUND, TRACE_ALPHA, die_covers, die_dots, die_mix, faded, item_style};
 use crate::ir::{DesignRef, GateKind};
 use crate::phys::DieMap;
-use crate::scene::{Camera, LayerId, Point, Primitive, Rgba, Scene, SceneSortScratch};
+use crate::scene::{Aabb, Camera, LayerId, Point, Primitive, Rgba, Scene, SceneSortScratch};
 
 /// The dark translucent pill under each label's cells, so text stays
 /// legible over bright metal and the optical die.
@@ -22,6 +23,14 @@ const LABEL_PILL_BG: Rgba = Rgba {
     r: 10,
     g: 12,
     b: 18,
+    a: 185,
+};
+/// The light page's background and its label pill.
+const WHITE: Rgba = Rgba::rgb(255, 255, 255);
+const LIGHT_PILL_BG: Rgba = Rgba {
+    r: 255,
+    g: 255,
+    b: 255,
     a: 185,
 };
 
@@ -123,28 +132,79 @@ pub(super) fn rasterize_to_pixmap(
             Pixmap::new(width, height).expect("pixmap_size keeps the frame within tiny-skia")
         }
     };
+    let view = (f64::from(area.width), f64::from(area.height));
+    let (scene_cam, look) = ((scene, camera, highlight, ctx), (view, area, false));
+    draw(scene_cam, pixmap, (fw, fh), look, scratch)
+}
 
+/// `scene` whole, fitted and centred on a `width` × `height` image, for
+/// `export -o *.png`: `frame` holds the padded bounds and the pixels per
+/// world unit, so one unit spans `fw` × `fh` pixels at zoom 1. Labels go
+/// where the TUI would place them, on the dark or a `light` page.
+pub(crate) fn rasterize_export(
+    scene: &Scene,
+    (width, height): (u32, u32),
+    (b, fw, fh): (Aabb, f64, f64),
+    light: bool,
+) -> Option<Pixmap> {
+    let zoom = (f64::from(width) / fw / b.width()).min(f64::from(height) / fh / b.height());
+    // tiny-skia draws no hairline on a pixmap 2 px or less across, so an
+    // image that thin is drawn 1 px larger all round and cut out.
+    let pad = u32::from(width.min(height) < 3);
+    let (pw, ph) = (width + 2 * pad, height + 2 * pad);
+    let (view_w, view_h) = (f64::from(pw) / fw, f64::from(ph) / fh);
+    let c = b.center();
+    let camera = Camera {
+        offset_x: c.x - view_w / 2.0 / zoom,
+        offset_y: c.y - view_h / 2.0 / zoom,
+        zoom,
+    };
+    // The label placer counts whole cells.
+    let area = Rect::new(0, 0, view_w.ceil() as u16, view_h.ceil() as u16);
+    let pixmap = Pixmap::new(pw, ph)?;
+    let scene_cam = (scene, &camera, None, FrameContext::default());
+    let look = ((view_w, view_h), area, light);
+    let scratch = &mut RasterScratch::default();
+    let full = draw(scene_cam, pixmap, (fw, fh), look, scratch);
+    match pad {
+        0 => Some(full),
+        _ => full.clone_rect(IntRect::from_xywh(1, 1, width, height)?),
+    }
+}
+
+/// Draws `scene` through `camera` into `pixmap` at `fw` × `fh` pixels a
+/// cell over `view` cells, placing labels on `area`, on the dark page or a
+/// light one.
+fn draw(
+    (scene, camera, highlight, ctx): (&Scene, &Camera, Option<DesignRef>, FrameContext),
+    pixmap: Pixmap,
+    (fw, fh): (f64, f64),
+    ((view_w, view_h), area, light): ((f64, f64), Rect, bool),
+    scratch: &mut RasterScratch,
+) -> Pixmap {
     let mut r = Raster {
         pixmap,
         camera,
         fw,
         fh,
         line: (fh / 14.0).max(1.0) as f32,
+        light,
     };
     let die_mix = die_mix(scene, camera, area, ctx);
     let die = scene.die_map.as_deref().filter(|_| die_mix > 0.0);
     // An opaque die over every pixel writes the whole frame itself.
     let bounds = (r.pixmap.width() as i32, r.pixmap.height() as i32);
     if !die.is_some_and(|d| die_alpha(die_mix) >= 255 && die_covers(r.die_corners(d), bounds)) {
-        r.pixmap.fill(color(BACKGROUND));
+        r.pixmap.fill(color(if light { WHITE } else { BACKGROUND }));
     }
     if let Some(die) = die {
         r.die(die, die_mix);
     }
     let zoom = camera.zoom as f32;
     let zoom_scale = zoom.sqrt().clamp(0.55, 2.2);
-    let view = camera.viewport_aabb(f64::from(area.width), f64::from(area.height));
+    let view = camera.viewport_aabb(view_w, view_h);
     scratch.placer.reset(area, true);
+    scratch.placer.light = light;
     let layers =
         scene.visible_items_into_with_scratch(view, &mut scratch.visible, &mut scratch.sort);
     for &(_, idx) in &scratch.visible {
@@ -180,7 +240,7 @@ pub(super) fn rasterize_to_pixmap(
                 let (w, h) = (b.0 - a.0, b.1 - a.1);
                 let k = outline(fill.is_some(), w.min(h));
                 if let Some(fill) = fill {
-                    let c = tone.fill_rgba(fill.with_opacity(layer_op));
+                    let c = r.fill_ink(tone.fill_rgba(fill.with_opacity(layer_op)));
                     match trace(*fill, c).filter(|_| k == 0.0 && w.min(h) < 1.0) {
                         // Along the centreline of the long side, in place of
                         // a fill that would round away.
@@ -196,7 +256,7 @@ pub(super) fn rasterize_to_pixmap(
                     }
                 }
                 if k > 0.0 {
-                    let c = faded(tone.rgba(stroke.with_opacity(layer_op)), k);
+                    let c = faded(r.ink(tone.rgba(stroke.with_opacity(layer_op))), k);
                     r.outline(a, b, c);
                     let inset = r.line * 3.0;
                     if *double_border && w > 2.0 * inset && h > 2.0 * inset {
@@ -217,7 +277,7 @@ pub(super) fn rasterize_to_pixmap(
                     });
                     let k = outline(fill.is_some(), short);
                     if let Some(fill) = fill {
-                        let c = tone.fill_rgba(fill.with_opacity(layer_op));
+                        let c = r.fill_ink(tone.fill_rgba(fill.with_opacity(layer_op)));
                         match trace(*fill, c).filter(|_| k == 0.0 && r.ribbon_width(points) < 1.0) {
                             // Along the polygon's own path, bends included.
                             Some(t) => r.stroke(&p, HAIRLINE, t),
@@ -225,7 +285,7 @@ pub(super) fn rasterize_to_pixmap(
                         }
                     }
                     if k > 0.0 {
-                        let c = faded(tone.rgba(stroke.with_opacity(layer_op)), k);
+                        let c = faded(r.ink(tone.rgba(stroke.with_opacity(layer_op))), k);
                         r.stroke(&p, HAIRLINE, c);
                     }
                 }
@@ -250,12 +310,12 @@ pub(super) fn rasterize_to_pixmap(
                     (false, _) => HAIRLINE,
                 };
                 let p = path(points.iter().map(|&p| r.px(p)), false);
-                r.stroke(&p, width, tone.rgba(stroke.with_opacity(layer_op)));
+                r.stroke(&p, width, r.ink(tone.rgba(stroke.with_opacity(layer_op))));
             }
             Primitive::Marker { pos, kind, color } => {
                 let (outline, filled) = marker_outline(*pos, *kind);
                 let p = path(outline.iter().map(|&p| r.px(p)), true);
-                let c = tone.rgba(color.with_opacity(layer_op));
+                let c = r.ink(tone.rgba(color.with_opacity(layer_op)));
                 if filled {
                     r.fill(&p, c);
                 }
@@ -263,13 +323,13 @@ pub(super) fn rasterize_to_pixmap(
             }
             Primitive::Label { .. } => {}
             Primitive::Symbol(sym) => {
-                let stroke = tone.rgba(sym.stroke.with_opacity(layer_op));
+                let stroke = r.ink(tone.rgba(sym.stroke.with_opacity(layer_op)));
                 let outline = gate_outline(sym.kind, sym.min, sym.max);
                 for (i, part) in outline.iter().enumerate() {
                     let closed = part.first() == part.last();
                     let p = path(part.iter().map(|&p| r.px(p)), closed);
                     if let (0, Some(fill)) = (i, sym.fill) {
-                        r.fill(&p, tone.fill_rgba(fill.with_opacity(layer_op)));
+                        r.fill(&p, r.fill_ink(tone.fill_rgba(fill.with_opacity(layer_op))));
                     }
                     r.stroke(&p, (r.line * 1.5 * zoom_scale).max(1.0), stroke);
                 }
@@ -303,7 +363,8 @@ pub(super) fn rasterize_to_pixmap(
             let len = text.chars().count() as i32;
             let (x0, y0) = (f64::from(p.col) * fw, f64::from(p.row) * fh);
             let (x1, y1) = (f64::from(p.col + len) * fw, f64::from(p.row + 1) * fh);
-            r.blend_box(x0 as f32, y0 as f32, x1 as f32, y1 as f32, LABEL_PILL_BG);
+            let pill = if light { LIGHT_PILL_BG } else { LABEL_PILL_BG };
+            r.blend_box(x0 as f32, y0 as f32, x1 as f32, y1 as f32, pill);
         }
         r.text((p.col, p.row), text, p.color);
     }
@@ -318,6 +379,9 @@ struct Raster<'a> {
     /// Pixel unit of the bus width, double-border inset and gate outline;
     /// 1-bit strokes are [`HAIRLINE`]s.
     line: f32,
+    /// A white page: lines and text at half their brightness, fills at a
+    /// fifth of their alpha, as the SVG's light theme draws them.
+    light: bool,
 }
 
 /// tiny-skia's one-pixel hairline stroke width.
@@ -328,6 +392,24 @@ const HAIRLINE: f32 = 0.0;
 const CAP: f32 = std::f32::consts::FRAC_PI_8;
 
 impl Raster<'_> {
+    fn ink(&self, c: Rgba) -> Rgba {
+        if self.light {
+            Rgba {
+                r: c.r / 2,
+                g: c.g / 2,
+                b: c.b / 2,
+                a: c.a,
+            }
+        } else {
+            c
+        }
+    }
+
+    fn fill_ink(&self, c: Rgba) -> Rgba {
+        let a = if self.light { c.a / 5 } else { c.a };
+        Rgba { a, ..c }
+    }
+
     fn px(&self, p: Point) -> (f32, f32) {
         let (x, y) = self.px64(p);
         (x as f32, y as f32)

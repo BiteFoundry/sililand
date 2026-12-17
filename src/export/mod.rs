@@ -1,4 +1,5 @@
 pub mod cross_section;
+pub mod png;
 pub mod scope;
 pub mod svg;
 
