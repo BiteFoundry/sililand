@@ -108,6 +108,17 @@ sililand lab pnr     # Lesson 10: watch the built-in mini P&R place (SA) and rou
 
 > **Note**: Lesson 6 (`full`) opens a pre-loaded full-stack Split view with embedded DEF/RTL/STA/SPEF/DRC/VCD overlays for instant exploration; to run an external EDA tool (`librelane`, `openroad`, `fc_shell`, `icc2_shell`, `dc_shell`) live in the background, use `sililand flow` below.
 
+### STA Algorithm Playground (`sililand play`)
+
+Separate from the `lab` lessons: step through a built-in `[MODEL]` timing scenario (ps / fF / Ω) one trace event at a time, rewind, ask why each number is what it is, and edit its inputs — no files needed:
+
+```bash
+sililand play --list  # List the built-in scenarios (merge)
+sililand play merge   # GBA vs PBA at one merge pin: GBA's 160 ps pairs A's arrival with B's slew, a path no real input takes (default scenario)
+```
+
+Keys: `n`/`p` step, `r` rewind, `R` reset inputs, `m` cycle GBA / PBA all / PBA worst-arrival, `w` Why? (jump to the operand's step), `1`/`2` arrival/slew source, `y` Why not?, `e` edit `R(out)` / `B.arrival` / `B.slew`, `[`/`]` Candidates / Compare / Trace, `c` Compare, `Tab` focus, `q` quit.
+
 ### Working with Local Files & Bundled `fixtures/`
 
 All commands below work directly with the repository's `fixtures/` directory:
@@ -362,7 +373,7 @@ GDSII / OASIS / DEF+LEF + DRC  ────────────┴──▶ 
                                                   └── pnr::export_def / to_physical_layout
 ```
 
-Cargo workspace: the `sililand` library + binary crate over eight `crates/sililand-*` libraries (`core`, `scene`, `liberty`, `netlist`, `spef`, `vcd`, `timing`, `phys`; `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `cargo bench --workspace --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
+Cargo workspace: the `sililand` library + binary crate over nine `crates/sililand-*` libraries (`core`, `scene`, `liberty`, `netlist`, `spef`, `vcd`, `timing`, `phys`, `playground`; `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `cargo bench --workspace --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
 
 > **Library API note**: `RenderSurface::render` takes an explicit 5-field `FrameContext { scene_gen: 0, obscured: false, interactive: false, die_view: false, label_mode: LabelMode::Auto }` (`Default` values shown; 5-argument `rasterize_scene` defaults to `die_view: true` while 6-argument `rasterize_scene_with_context` takes an explicit `FrameContext`), `Primitive::Symbol(Box<SymbolData>)` keeps `SceneItem <= 64 B`, and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`). A die map is built with the free function `sililand::phys::build_die_map(&layout) -> Option<DieMap>` (formerly `DieMap::build`); `PhysicalLayout::build_die_map()` still caches it in `layout.die_map`.
 

@@ -7,7 +7,8 @@ use std::iter::once;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sililand::export::cross_section::write_cross_section_svg;
 use sililand::export::svg::{SvgTheme, write_svg};
 use sililand::io::{create_maybe_gz, effective_extension};
@@ -104,6 +105,8 @@ enum Command {
     Schematic(ViewArgs),
     /// Open the built-in ASIC learning lab: ten lessons, no files needed
     Lab(LabArgs),
+    /// Step through a built-in STA algorithm scenario (MODEL numbers, no files needed)
+    Play(PlayArgs),
     /// Place and route the top module and watch it live
     Pnr(PnrArgs),
     /// Open a GDSII, OASIS or DEF/LEF layout, alone or beside its RTL in a Split view
@@ -167,6 +170,17 @@ struct LabArgs {
     /// Canvas drawing surface (`auto` picks Box for schematics and HalfBlock for physical layouts and P&R)
     #[arg(long, value_enum, default_value_t = SurfaceArg::Auto)]
     surface: SurfaceArg,
+}
+
+#[derive(Debug, Args)]
+struct PlayArgs {
+    /// Scenario id (default: merge); `sililand play --list` prints them
+    #[arg(value_name = "SCENARIO")]
+    scenario: Option<String>,
+
+    /// Print the built-in playground scenarios and exit
+    #[arg(long, conflicts_with = "scenario")]
+    list: bool,
 }
 
 #[derive(Debug, Args)]
@@ -734,6 +748,7 @@ fn main() -> Result<()> {
         }
         Some(Command::Schematic(view)) => open(view),
         Some(Command::Lab(args)) => open_lab(args),
+        Some(Command::Play(args)) => open_play(args),
         Some(Command::Layout(args)) => open_layout(args),
         Some(Command::Flow(args)) => open_flow(args),
         Some(Command::Pnr(args)) => {
@@ -763,6 +778,29 @@ fn open_lab(args: LabArgs) -> Result<()> {
         None => (1, true),
     };
     tui::run_lab(lab::load_lesson(id)?, args.surface, open_picker)
+}
+
+/// `sililand play`: the scenario list, or one scenario (`merge` by default).
+fn open_play(args: PlayArgs) -> Result<()> {
+    use sililand_playground::{SCENARIOS, find_scenario};
+    if args.list {
+        println!("Built-in STA playground scenarios:\n");
+        for s in SCENARIOS {
+            println!("  {:<8} {}", s.id, s.title);
+        }
+        println!("\nRun one with `sililand play <SCENARIO>` (default: merge).");
+        return Ok(());
+    }
+    let id = args.scenario.as_deref().unwrap_or("merge");
+    let Some(scenario) = find_scenario(id) else {
+        let ids: Vec<&str> = SCENARIOS.iter().map(|s| s.id).collect();
+        let msg = format!(
+            "unknown playground scenario `{id}`: choose one of {} (run `sililand play --list`)",
+            ids.join(", ")
+        );
+        Cli::command().error(ErrorKind::InvalidValue, msg).exit();
+    };
+    tui::run_playground(tui::PlaygroundApp::new(scenario))
 }
 
 fn open(mut view: ViewArgs) -> Result<()> {

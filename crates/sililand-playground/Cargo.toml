@@ -1,0 +1,12 @@
+[package]
+name = "sililand-playground"
+version.workspace = true
+edition.workspace = true
+description = "Deterministic, UI-independent STA algorithm playground engine"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

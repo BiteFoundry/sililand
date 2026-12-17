@@ -10,6 +10,7 @@ mod inspector;
 mod loading;
 mod modals;
 mod palette;
+mod playground;
 mod pnr_session;
 mod ruler;
 mod sandbox;
@@ -21,7 +22,7 @@ mod waveform;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +49,7 @@ pub use cross_section::{BottomDock, CrossSectionState, CutPick};
 pub use flow_session::{FlowSession, FlowStageEntry};
 pub use loading::{ASYNC_LOAD_MIN_BYTES, LoadOutcome, run_with_spinner};
 pub use modals::Modal;
+pub use playground::PlaygroundApp;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
 pub use ruler::Ruler;
 pub use search::{Search, SearchHit};
@@ -473,6 +475,30 @@ pub fn run_lab(loaded: LoadedLesson, surface: SurfaceArg, open_picker: bool) -> 
         app.open_lab_picker();
     }
     run_app(app, None)
+}
+
+/// Opens `sililand play` on `app`. Refuses a piped stdin or stdout before
+/// touching the terminal; restores the terminal however the loop ends.
+pub fn run_playground(mut app: PlaygroundApp) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        anyhow::bail!(
+            "`sililand play` needs an interactive terminal; run `sililand play --list` to print the scenarios"
+        );
+    }
+    let result = (|| -> Result<()> {
+        enter_raw_mode()?;
+        execute!(io::stdout(), EnterAlternateScreen)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        terminal.draw(|frame| app.render(frame))?;
+        while !app.should_quit {
+            if app.handle_event(&event::read()?) {
+                terminal.draw(|frame| app.render(frame))?;
+            }
+        }
+        Ok(())
+    })();
+    restore_terminal();
+    result
 }
 
 /// Buffers a frame's output inside a `DECSET 2026` synchronized update so

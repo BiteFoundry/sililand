@@ -2379,6 +2379,7 @@ dependencies = [
  "sililand-liberty",
  "sililand-netlist",
  "sililand-phys",
+ "sililand-playground",
  "sililand-scene",
  "sililand-spef",
  "sililand-timing",
@@ -2438,6 +2439,10 @@ dependencies = [
  "smol_str",
  "toml 1.2.3+spec-1.1.0",
 ]
+
+[[package]]
+name = "sililand-playground"
+version = "0.10.0"
 
 [[package]]
 name = "sililand-scene"
