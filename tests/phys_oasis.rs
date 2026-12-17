@@ -14,8 +14,9 @@ use gds21::{
     GdsStructRef, GdsTextElem,
 };
 use sililand::phys::{
-    Affine2d, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout, load_gds_with_stack,
-    load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
+    Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysGeom, PhysShape, PhysicalLayout,
+    load_gds_with_stack, load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack,
+    load_oasis_with_stack,
 };
 use sililand::scene::{Aabb, LayerId, Point};
 
@@ -103,9 +104,13 @@ fn expanded(shapes: &[PhysShape]) -> Vec<(LayerId, PhysGeom)> {
         .collect()
 }
 
+fn owned(cell: &PhysCellDef) -> Vec<PhysShape> {
+    cell.shapes().map(|s| s.into_owned()).collect()
+}
+
 fn top_geoms(layout: &PhysicalLayout) -> Vec<PhysGeom> {
-    let top = &layout.cells[layout.top_cell].shapes;
-    expanded(top).into_iter().map(|(_, g)| g).collect()
+    let top = owned(&layout.cells[layout.top_cell]);
+    expanded(&top).into_iter().map(|(_, g)| g).collect()
 }
 
 fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> PhysGeom {
@@ -443,7 +448,7 @@ fn name_property_and_xgeometry_records_keep_the_stream_in_step() {
         [rect(30, 40, 32, 42), rect(40, 40, 42, 42)]
     );
     let top = &layout.cells[layout.top_cell];
-    assert_eq!(layer_name(&layout, top.shapes[0].layer), "L5/6");
+    assert_eq!(layer_name(&layout, top.shape(0).layer), "L5/6");
 }
 
 #[test]
@@ -494,14 +499,15 @@ fn forward_names_with_tables_in_end_and_a_signature() {
     let layout = load("forward", &[MAGIC, &start, &body, &end].concat()).unwrap();
     assert_eq!(layout.title, "TOP");
     let top = &layout.cells[layout.top_cell];
-    assert_eq!(top.refs.len(), 1);
-    let leaf = &layout.cells[top.refs[0].cell_idx];
+    assert_eq!(top.ref_count(), 1);
+    let r = layout.ref_at(layout.top_cell, 0);
+    let leaf = &layout.cells[r.cell_idx];
     assert_eq!(leaf.name, "LEAF");
-    assert_point(top.refs[0].origin, Point::new(10.0, 0.0));
-    assert_eq!(leaf.shapes.len(), 2);
-    assert_eq!(leaf.shapes[0].geom, rect(0, 0, 2, 2));
-    let PhysGeom::Label(label) = &leaf.shapes[1].geom else {
-        panic!("{:?} is not a label", leaf.shapes[1].geom);
+    assert_point(r.origin, Point::new(10.0, 0.0));
+    assert_eq!(leaf.shape_count(), 2);
+    assert_eq!(leaf.shape(0).geom, rect(0, 0, 2, 2));
+    let PhysGeom::Label(label) = &leaf.shape(1).geom else {
+        panic!("{:?} is not a label", leaf.shape(1).geom);
     };
     assert_eq!(label.text, "hi");
     assert_point(label.pos, Point::new(1.0, 1.0));
@@ -556,8 +562,9 @@ fn placements_and_regular_repetitions_become_array_grids() {
         ((140.0, 0.0), 0.0, false, 1.0, 2, 1, (4.0, 0.0), (0.0, 0.0)),
         ((160.0, 0.0), 0.0, false, 1.0, 1, 2, (0.0, 0.0), (0.0, 6.0)),
     ];
-    assert_eq!(top.refs.len(), want.len());
-    for (r, w) in top.refs.iter().zip(want) {
+    assert_eq!(top.ref_count(), want.len());
+    let refs: Vec<_> = top.decoded_refs(&layout.cells).collect();
+    for (r, w) in refs.iter().zip(want) {
         let (origin, angle, reflect, mag, cols, rows, col, row) = w;
         assert_eq!(layout.cells[r.cell_idx].name, "LEAF");
         assert_point(r.origin, Point::new(origin.0, origin.1));
@@ -570,7 +577,7 @@ fn placements_and_regular_repetitions_become_array_grids() {
         assert_point(r.row_step(), Point::new(row.0, row.1));
     }
     // The 3 x 2 grid of 2 x 1 cells spans (0, 0)..(12, 4).
-    assert_close(top.refs[0].parent_bbox, Aabb::new(0.0, 0.0, 12.0, 4.0));
+    assert_close(refs[0].parent_bbox, Aabb::new(0.0, 0.0, 12.0, 4.0));
 }
 
 #[test]
@@ -659,11 +666,7 @@ fn layers_resolve_through_the_stack_and_past_i16() {
     ]);
     let layout = load("layers", &file(&body)).unwrap();
     let top = &layout.cells[layout.top_cell];
-    let names: Vec<String> = top
-        .shapes
-        .iter()
-        .map(|s| layer_name(&layout, s.layer))
-        .collect();
+    let names: Vec<String> = top.shapes().map(|s| layer_name(&layout, s.layer)).collect();
     assert_eq!(names, ["prBoundary", "L40000/1"]);
 }
 
@@ -1322,14 +1325,14 @@ fn assert_same_layout(a: &PhysicalLayout, b: &PhysicalLayout) {
     for (ca, cb) in a.cells.iter().zip(&b.cells) {
         assert_eq!(ca.name, cb.name);
         assert_close(ca.local_bbox, cb.local_bbox);
-        let (sa, sb) = (expanded(&ca.shapes), expanded(&cb.shapes));
+        let (sa, sb) = (expanded(&owned(ca)), expanded(&owned(cb)));
         assert_eq!(sa.len(), sb.len(), "shapes of {}", ca.name);
         for ((la, ga), (lb, gb)) in sa.iter().zip(&sb) {
             assert_eq!(layer_name(a, *la), layer_name(b, *lb));
             assert_same_geom(ga, gb);
         }
-        assert_eq!(ca.refs.len(), cb.refs.len(), "refs of {}", ca.name);
-        for (ra, rb) in ca.refs.iter().zip(&cb.refs) {
+        assert_eq!(ca.ref_count(), cb.ref_count(), "refs of {}", ca.name);
+        for (ra, rb) in ca.decoded_refs(&a.cells).zip(cb.decoded_refs(&b.cells)) {
             assert_eq!(
                 (
                     ra.cell_idx,
@@ -1353,8 +1356,8 @@ fn assert_same_layout(a: &PhysicalLayout, b: &PhysicalLayout) {
             assert_close(ra.parent_bbox, rb.parent_bbox);
         }
     }
-    assert_eq!(a.components.len(), b.components.len());
-    for (x, y) in a.components.iter().zip(&b.components) {
+    assert_eq!(a.component_count(), b.component_count());
+    for (x, y) in a.iter_components().zip(b.iter_components()) {
         assert_eq!(
             (&x.inst_name, &x.macro_name, &x.orient),
             (&y.inst_name, &y.macro_name, &y.orient)
@@ -1399,13 +1402,13 @@ fn alu_top_fixture_matches_its_generator_and_the_def_floorplan() {
 
     // The prBoundary die rectangle, and every top-level shape inside it.
     let on = |name: &str| -> Vec<PhysGeom> {
-        (expanded(&top.shapes).into_iter())
+        (expanded(&owned(top)).into_iter())
             .filter(|(l, _)| layer_name(&layout, *l) == name)
             .map(|(_, g)| g)
             .collect()
     };
     assert_eq!(on("prBoundary"), [PhysGeom::Rect(die)]);
-    for s in &top.shapes {
+    for s in top.shapes() {
         let b = s.bbox();
         assert!(
             b.min_x >= 0.0 && b.min_y >= 0.0 && b.max_x <= 80.0 && b.max_y <= 50.0,
@@ -1434,8 +1437,8 @@ fn alu_top_fixture_matches_its_generator_and_the_def_floorplan() {
     assert_eq!(on("via").len(), 6);
 
     // Placements: the DEF's three blocks, the row array and two transformed cells.
-    let refs: Vec<(&str, Point)> = top
-        .refs
+    let placed: Vec<CellRef> = top.decoded_refs(&layout.cells).collect();
+    let refs: Vec<(&str, Point)> = placed
         .iter()
         .map(|r| (layout.cells[r.cell_idx].name.as_str(), r.origin))
         .collect();
@@ -1453,12 +1456,12 @@ fn alu_top_fixture_matches_its_generator_and_the_def_floorplan() {
         assert_eq!(refs[i].0, name);
         assert_point(refs[i].1, Point::new(x, y));
     }
-    let rows = &top.refs[3];
+    let rows = &placed[3];
     assert_eq!((rows.cols(), rows.rows()), (30, 6));
     assert_point(rows.col_step(), Point::new(2.3, 0.0));
     assert_point(rows.row_step(), Point::new(0.0, 2.72));
     assert_close(rows.parent_bbox, Aabb::new(2.0, 31.76, 70.08, 48.56));
-    let (turned, big) = (&top.refs[4], &top.refs[5]);
+    let (turned, big) = (&placed[4], &placed[5]);
     assert_eq!(
         (turned.angle_deg, turned.reflect_x, turned.mag),
         (90.0, true, 1.0)
@@ -1477,7 +1480,7 @@ fn indexed_loads_build_shape_indexes_and_unindexed_ones_do_not() {
         indexed
             .cells
             .iter()
-            .all(|c| c.shape_tree.size() == c.shapes.len())
+            .all(|c| c.shape_tree.size() == c.shape_count())
     );
     assert!(flat.cells.iter().all(|c| c.shape_tree.size() == 0));
     // The preset loaders and an explicit top cell.

@@ -78,7 +78,7 @@ type NetShape = (String, String, String);
 /// Every net shape of the top cell as (net name, layer name, geometry in DBU).
 fn net_shapes(layout: &PhysicalLayout) -> Vec<NetShape> {
     let top = &layout.cells[layout.top_cell];
-    let mut out: Vec<NetShape> = (top.shapes.iter())
+    let mut out: Vec<NetShape> = (top.shapes())
         .filter_map(|s| {
             let Some(PhysRef::Net(id)) = s.ref_id else {
                 return None;
@@ -305,7 +305,7 @@ fn def_reloads_with_the_direct_layouts_names_layers_and_coordinates_on_every_pdk
         assert_eq!(net_shapes(&direct), want, "{pdk:?}");
         // Without LEF the reload marks each placement with a component via of its own.
         let top = &loaded.cells[loaded.top_cell];
-        let marks = (top.shapes.iter())
+        let marks = (top.shapes())
             .filter(|s| {
                 matches!(
                     (&s.geom, s.ref_id),
@@ -566,7 +566,7 @@ fn unrouted_and_partly_routed_frames_write_connections_and_real_metal_only() {
         // No flylines or congestion: the die, two shapes per cell and per pin, real metal.
         let top = &direct.cells[0];
         let count = 1 + 2 * nl.cells.len() + 2 * nl.pins.len() + segs.len() + vias.len();
-        assert_eq!(top.shapes.len(), count);
+        assert_eq!(top.shape_count(), count);
         for &i in &open {
             let has_pin =
                 (nl.nets[i].terminals.iter()).any(|t| matches!(t, Terminal::IoPin { .. }));
@@ -605,7 +605,7 @@ fn direct_layout_is_indexed_with_real_cell_outlines() {
         ('/', ('[', ']'))
     );
     let top = &layout.cells[0];
-    assert_eq!(top.shape_tree.size(), top.shapes.len());
+    assert_eq!(top.shape_tree.size(), top.shape_count());
 
     // Cell (x, y, w, h): chip [x, H - y - h, x + w, H - y], world [x, y - H, x + w, y + h - H].
     let h = f64::from(fp.die_h);
@@ -651,9 +651,9 @@ fn direct_layout_is_indexed_with_real_cell_outlines() {
 
     // The export walks every shape, metal far from that view included.
     let export = layout.export_scene(None).unwrap();
-    assert_eq!(export.items.len(), top.shapes.len());
+    assert_eq!(export.items.len(), top.shape_count());
     let on_net = |i: &&SceneItem| matches!(i.design_ref, Some(DesignRef::PhysicalNet(_)));
-    let tagged = (top.shapes.iter())
+    let tagged = (top.shapes())
         .filter(|s| matches!(s.ref_id, Some(PhysRef::Net(_))))
         .count();
     assert_eq!(export.items.iter().filter(on_net).count(), tagged);

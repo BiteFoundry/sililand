@@ -71,8 +71,7 @@ fn def_statement_past_4_mib_keeps_the_text_after_it() {
     // DEF components keep their name labels.
     let top = &layout.cells[layout.top_cell];
     let labels = top
-        .shapes
-        .iter()
+        .shapes()
         .filter(|s| s.ref_id == Some(PhysRef::Component(0)))
         .filter(|s| matches!(s.geom, PhysGeom::Label(_)))
         .count();
@@ -81,9 +80,8 @@ fn def_statement_past_4_mib_keeps_the_text_after_it() {
     // Three segments on two layers; the layer looked up once per layer still lands.
     assert_eq!(layout.nets.len(), 1);
     assert_eq!(layout.nets[0].net_name, "n1");
-    let wires: Vec<&PhysShape> = top
-        .shapes
-        .iter()
+    let wires: Vec<_> = top
+        .shapes()
         .filter(|s| s.ref_id == Some(PhysRef::Net(0)))
         .collect();
     assert_eq!(wires.len(), 3);
@@ -123,8 +121,7 @@ fn def_section_counts_are_whole_numbers_and_only_a_hint() {
     let layout = load_def(&path.0, None, PdkPreset::Generic).unwrap();
     let top = &layout.cells[layout.top_cell];
     let vias = top
-        .shapes
-        .iter()
+        .shapes()
         .filter(|s| matches!(s.geom, PhysGeom::Via(_)))
         .count();
     assert_eq!(vias, 3);
@@ -174,6 +171,7 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -234,8 +232,8 @@ fn die_map_is_none_only_without_a_top_area_or_with_a_cycle() {
         PhysCellDef::new("b", vec![rect(MET1, 0.0, 0.0, 1.0, 1.0)], vec![]),
     ];
     let (to_b, to_a) = (place(&cyclic, 1, 2.0), place(&cyclic, 0, 2.0));
-    cyclic[0].refs.push(to_b);
-    cyclic[1].refs.push(to_a);
+    cyclic[0].push_ref(to_b);
+    cyclic[1].push_ref(to_a);
     assert!(build_die_map(&layout(cyclic)).is_none());
 }
 
@@ -275,7 +273,10 @@ fn gds_two_point_paths_are_rects_unless_diagonal() {
         ..Default::default()
     };
     let layout = load_lib("paths.gds", vec![top]);
-    let shapes = &layout.cells[layout.top_cell].shapes;
+    let shapes: Vec<_> = layout.cells[layout.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     assert_eq!(shapes.len(), 5);
     // Horizontal and vertical segments are their bounding boxes; the diagonal
     // one keeps its four corners.
@@ -319,7 +320,9 @@ fn gds_references_by_one_name_share_one_cell() {
         ..Default::default()
     };
     let layout = load_lib("sname.gds", vec![leaf, top]);
-    let refs = &layout.cells[layout.top_cell].refs;
+    let refs: Vec<_> = layout.cells[layout.top_cell]
+        .decoded_refs(&layout.cells)
+        .collect();
     assert_eq!(refs.len(), 3);
     assert!(refs.iter().all(|r| r.cell_idx == refs[0].cell_idx));
     assert_eq!(layout.cells[refs[0].cell_idx].name, "leaf");
@@ -386,7 +389,10 @@ fn oasis_grid_repetitions_load_as_one_shape_each() {
     ]
     .concat();
     let layout = load_oas("budget.oas", &body).unwrap();
-    let shapes = &layout.cells[layout.top_cell].shapes;
+    let shapes: Vec<_> = layout.cells[layout.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     assert_eq!(shapes.len(), 2);
     let copies = |s: &PhysShape| match &s.geom {
         PhysGeom::Repeated(r) => u64::from(r.grid.cols) * u64::from(r.grid.rows),
@@ -403,7 +409,7 @@ fn oasis_grid_repetitions_load_as_one_shape_each() {
     let layout = load_oas("huge.oas", &body).unwrap();
     let max = f64::from(u32::MAX);
     assert_aabb(
-        layout.cells[layout.top_cell].shapes[0].geom.bbox(),
+        layout.cells[layout.top_cell].shape(0).geom.bbox(),
         [0.0, 0.0, max, max],
     );
     let err = format!("{:#}", layout.export_scene(None).unwrap_err());
@@ -414,7 +420,12 @@ fn oasis_grid_repetitions_load_as_one_shape_each() {
         0x14, 0x7F, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x01, 0x00, 0x02, 0x03,
     ];
     let layout = load_oas("small.oas", &body).unwrap();
-    let boxes = copy_boxes(&layout.cells[layout.top_cell].shapes);
+    let boxes = copy_boxes(
+        &layout.cells[layout.top_cell]
+            .shapes()
+            .map(|s| s.into_owned())
+            .collect::<Vec<_>>(),
+    );
     let expected = [(0, 0), (2, 0), (4, 0), (0, 3), (2, 3), (4, 3)];
     assert_eq!(boxes.len(), expected.len());
     for (b, (x, y)) in boxes.into_iter().zip(expected) {
@@ -452,7 +463,10 @@ fn oasis_closed_outlines_drop_only_a_repeated_first_point() {
     ]
     .concat();
     let layout = load_oas("outline.oas", &body).unwrap();
-    let shapes = &layout.cells[layout.top_cell].shapes;
+    let shapes: Vec<_> = layout.cells[layout.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     assert_eq!(
         shapes[0].geom,
         PhysGeom::Rect(Aabb::new(0.0, 0.0, 10.0, 5.0))

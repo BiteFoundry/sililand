@@ -11,13 +11,18 @@ pub mod gds;
 pub mod hier;
 pub mod oasis;
 pub mod pdk;
+mod seg_vec;
 pub mod techmap;
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
+use anyhow::{Result, anyhow, bail};
 use foldhash::{HashMap, HashMapExt};
 use sililand_scene::{Aabb, Anchor, Layer, LayerId, Point};
-use smol_str::SmolStr;
+use smol_str::{SmolStr, format_smolstr};
+
+use seg_vec::SegVec;
 
 pub use congestion::{
     CONGESTION_MAX_DIM, CongestionMap, GCell, apply_congestion_overlay,
@@ -230,14 +235,191 @@ const PAR_ITEMS: usize = 4_096;
 /// indexed on several threads.
 const PAR_CELLS: usize = 8_192;
 
+/// A reference in 16 bytes. `tag` holds the quarter turns it gives its child
+/// (bits 0..=1), a mirror across X before them (bit 2), and whether a
+/// `RefExtra` describes it instead (bit 3), numbered by bits 4..32.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedRef {
+    pub cell_idx: u32,
+    pub x_dbu: i32,
+    pub y_dbu: i32,
+    pub tag: u32,
+}
+
+/// An axis-aligned rectangle in 20 bytes, in database units.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackedRect {
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub layer: u32,
+}
+
+const REFLECT: u32 = 1 << 2;
+const HAS_EXTRA: u32 = 1 << 3;
+const EXTRA_SHIFT: u32 = 4;
+/// `RefExtra`s a cell can number in `PackedRef::tag`.
+const MAX_EXTRAS: usize = 1 << (32 - EXTRA_SHIFT);
+/// `RectRefs` code of a rectangle that belongs to nothing.
+pub(crate) const NO_REF: u32 = u32::MAX;
+const NET_BIT: u32 = 1 << 31;
+/// The box of a cell drawing nothing, and of a reference before its child gives one.
+pub(crate) const NO_BOX: Aabb = Aabb::new(0.0, 0.0, 0.0, 0.0);
+
+/// What a reference holds beyond a right-angle placement at whole database
+/// units: an array, another angle, a scale, an origin off the grid, a box its
+/// caller gave, or component id `u32::MAX`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RefExtra {
+    origin_um: Point,
+    angle_deg: f64,
+    reflect_x: bool,
+    mag: f64,
+    array: Option<Box<ArrayGrid>>,
+    explicit_bbox: Option<Aabb>,
+    /// `comp_id` is `u32::MAX`, which `CompIds::Dense` keeps for `None`.
+    max_comp: bool,
+}
+
+impl RefExtra {
+    /// Bounds of every copy placed of a child bounded by `child`: its
+    /// transformed box, and that box at the far corners of an array.
+    fn placed_bbox(&self, child: Aabb) -> Aabb {
+        let xf = Affine2d::from_gds(self.origin_um, self.angle_deg, self.reflect_x, self.mag);
+        let base = xf.apply_aabb(child);
+        let Some(a) = &self.array else {
+            return base;
+        };
+        let (cn, rn) = (f64::from(a.cols - 1), f64::from(a.rows - 1));
+        let (col_step, row_step) = (a.col_step, a.row_step);
+        let mut bbox = base;
+        for (dx, dy) in [
+            (cn * col_step.x, cn * col_step.y),
+            (rn * row_step.x, rn * row_step.y),
+            (
+                cn * col_step.x + rn * row_step.x,
+                cn * col_step.y + rn * row_step.y,
+            ),
+        ] {
+            bbox = bbox.union(Aabb::new(
+                base.min_x + dx,
+                base.min_y + dy,
+                base.max_x + dx,
+                base.max_y + dy,
+            ));
+        }
+        bbox
+    }
+}
+
+/// The `comp_id` of each reference of a cell.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum CompIds {
+    /// None has one.
+    #[default]
+    None,
+    /// Reference `i` is component `i`, as each top-level GDSII / OASIS placement.
+    Identity,
+    /// One per reference, `u32::MAX` for `None`.
+    Dense(Vec<u32>),
+}
+
+impl CompIds {
+    /// Records `comp` for reference `i`, the next one; true when it is
+    /// `u32::MAX`, which a `RefExtra` has to tell from `None`.
+    fn push(&mut self, i: usize, comp: Option<u32>) -> bool {
+        let identity = comp.is_some_and(|c| c as usize == i);
+        match self {
+            CompIds::None if comp.is_none() => false,
+            CompIds::None if identity && i == 0 => {
+                *self = CompIds::Identity;
+                false
+            }
+            CompIds::Identity if identity => false,
+            _ => {
+                let mut ids = match std::mem::take(self) {
+                    CompIds::Dense(ids) => ids,
+                    CompIds::Identity => (0..i as u32).collect(),
+                    CompIds::None => vec![u32::MAX; i],
+                };
+                ids.push(comp.unwrap_or(u32::MAX));
+                *self = CompIds::Dense(ids);
+                comp == Some(u32::MAX)
+            }
+        }
+    }
+}
+
+/// The `PhysRef` of each packed rectangle as a code: bit 31 clear for
+/// `Component(id)`, set for `Net(id)`, and `NO_REF` for `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) enum RectRefs {
+    /// No rectangle belongs to anything.
+    #[default]
+    Empty,
+    Packed(SegVec<u32>),
+}
+
+/// The code of `r`; `None` for an id a code cannot tell from another.
+fn ref_code(r: Option<PhysRef>) -> Option<u32> {
+    match r {
+        None => Some(NO_REF),
+        Some(PhysRef::Component(id)) => (id < NET_BIT).then_some(id),
+        Some(PhysRef::Net(id)) => (id < NO_REF & !NET_BIT).then_some(NET_BIT | id),
+    }
+}
+
+fn ref_of(code: u32) -> Option<PhysRef> {
+    match code {
+        NO_REF => None,
+        c if c & NET_BIT != 0 => Some(PhysRef::Net(c & !NET_BIT)),
+        c => Some(PhysRef::Component(c)),
+    }
+}
+
+/// `b` mirrored across X when `reflect`, turned by `rot` quarter turns and
+/// moved to `at`: what `Affine2d::from_gds(at, 90 * rot, reflect, 1)` makes of
+/// it, its products all by 0 or ±1.
+fn right_angle_bbox(b: Aabb, at: Point, rot: u32, reflect: bool) -> Aabb {
+    let (x0, x1) = (b.min_x, b.max_x);
+    let (y0, y1) = if reflect {
+        (-b.max_y, -b.min_y)
+    } else {
+        (b.min_y, b.max_y)
+    };
+    let (min_x, min_y, max_x, max_y) = match rot {
+        0 => (x0, y0, x1, y1),
+        1 => (-y1, x0, -y0, x1),
+        2 => (-x1, -y1, -x0, -y0),
+        _ => (y0, -x1, y1, -x0),
+    };
+    Aabb::new(at.x + min_x, at.y + min_y, at.x + max_x, at.y + max_y)
+}
+
+/// A cell's shapes and references. Rectangles and right-angle placements at
+/// whole database units are packed; any other shape stays whole in
+/// `spilled` at its place among them all, and any other reference keeps
+/// what the packing leaves out in a `RefExtra`.
 #[derive(Debug, Clone)]
 pub struct PhysCellDef {
     pub name: SmolStr,
     pub local_bbox: Aabb,
-    pub shapes: Vec<PhysShape>,
     pub shape_tree: ShapeIndex,
-    pub refs: Vec<CellRef>,
-    /// `refs` by `parent_bbox`, built only past `REF_TREE_MIN` references.
+    /// The packed rectangles in order, the spilled shapes left out.
+    pub(crate) rects: SegVec<PackedRect>,
+    pub(crate) rect_refs: RectRefs,
+    /// Shapes `rects` cannot hold, after their positions among all shapes.
+    pub(crate) spilled: Vec<(u32, PhysShape)>,
+    pub(crate) packed_refs: SegVec<PackedRef>,
+    pub(crate) ref_extras: Vec<RefExtra>,
+    pub(crate) comp_ids: CompIds,
+    /// μm per database unit of `rects` and `packed_refs`; 0 for a cell
+    /// built from shapes and references in μm, which packs none.
+    pub(crate) um_per_dbu: f64,
+    /// References by box, built only past `REF_TREE_MIN` references.
     pub(crate) ref_tree: FlatBvh,
     /// Whether this cell or any descendant draws geometry. Bottom-up loaders
     /// resolve `Some(bool)` eagerly; `None` is lazily memoized during walks for
@@ -253,16 +435,28 @@ impl PhysCellDef {
     }
 
     /// A cell with an empty `shape_tree`, for whole-cell walks such as SVG
-    /// export; `build_index` fills it for viewport queries.
+    /// export; `build_index` fills it for viewport queries. Each reference
+    /// keeps the `parent_bbox` it is given.
+    ///
+    /// # Panics
+    ///
+    /// Past 2^32 shapes or 2^28 references, which a cell in μm cannot number.
     pub fn new_unindexed(
         name: impl Into<SmolStr>,
         shapes: Vec<PhysShape>,
         refs: Vec<CellRef>,
     ) -> Self {
-        let mut cell = Self::assemble(name, shapes, refs, |_| true);
-        cell.has_geometry = if !cell.shapes.is_empty() {
+        let mut cell = Self::empty(name, 0.0);
+        for s in shapes {
+            cell.push_shape(s);
+        }
+        for r in refs {
+            cell.push_ref(r);
+        }
+        cell.settle(|_| Some(NO_BOX));
+        cell.has_geometry = if cell.shape_count() > 0 {
             Some(true)
-        } else if cell.refs.is_empty() {
+        } else if cell.ref_count() == 0 {
             Some(false)
         } else {
             None
@@ -270,52 +464,344 @@ impl PhysCellDef {
         cell
     }
 
-    /// `new_unindexed` where `bounded(r)` tells whether reference `r` places
-    /// anything: a reference to an empty cell keeps its place in `refs` but
-    /// does not stretch `local_bbox` toward its placement.
-    pub(crate) fn assemble(
-        name: impl Into<SmolStr>,
-        shapes: Vec<PhysShape>,
-        refs: Vec<CellRef>,
-        bounded: impl Fn(&CellRef) -> bool,
-    ) -> Self {
-        let local_bbox = shapes
-            .iter()
-            .map(PhysShape::bbox)
-            .chain(refs.iter().filter(|r| bounded(r)).map(|r| r.parent_bbox))
-            .reduce(Aabb::union);
-        let has_geometry = Some(local_bbox.is_some());
+    /// A cell with nothing in it yet, packing at `um_per_dbu` μm per database unit.
+    pub(crate) fn empty(name: impl Into<SmolStr>, um_per_dbu: f64) -> Self {
         Self {
             name: name.into(),
-            local_bbox: local_bbox.unwrap_or(Aabb::new(0.0, 0.0, 0.0, 0.0)),
-            shapes,
+            local_bbox: NO_BOX,
             shape_tree: ShapeIndex::default(),
-            refs,
+            rects: SegVec::default(),
+            rect_refs: RectRefs::Empty,
+            spilled: Vec::new(),
+            packed_refs: SegVec::default(),
+            ref_extras: Vec::new(),
+            comp_ids: CompIds::None,
+            um_per_dbu,
             ref_tree: FlatBvh::default(),
-            has_geometry,
+            has_geometry: None,
         }
     }
 
-    /// Builds `shape_tree` from `shapes`, and `ref_tree` for a cell with many references.
-    /// A list too long for `u32` positions is left unindexed and scanned.
-    pub fn build_index(&mut self) {
-        self.build_index_on(sililand_core::worker_budget(), &[]);
+    /// Adds `shape` after the others, as `Vec::push` would: `local_bbox` and
+    /// the indexes stay as they are until rebuilt.
+    ///
+    /// # Panics
+    ///
+    /// When it cannot be packed and 2^32 shapes come before it.
+    pub fn push_shape(&mut self, shape: PhysShape) {
+        self.add_shape(shape)
+            .expect("a cell numbers its shapes in 32 bits");
     }
 
-    /// `build_index` on up to `budget` threads. A reference to a cell
-    /// `empty` marks stays out of `ref_tree`: it draws nothing, so no box
-    /// over a cluster of placements may reach out to it.
-    fn build_index_on(&mut self, budget: usize, empty: &[bool]) {
-        self.shape_tree = ShapeIndex::build(&self.shapes, budget);
+    /// Adds `r` after the other references with its `parent_bbox` as given;
+    /// `ref_tree` stays as it is until rebuilt.
+    ///
+    /// # Panics
+    ///
+    /// Past 2^28 references added so, or a `cell_idx` past `u32`.
+    pub fn push_ref(&mut self, r: CellRef) {
+        self.add_ref(r, true)
+            .expect("a cell numbers its references in 32 bits");
+    }
+
+    /// Adds `shape`, packed when it is a rectangle at whole database units of
+    /// an id a code can hold; past 2^32 shapes any other one is an error.
+    pub(crate) fn add_shape(&mut self, shape: PhysShape) -> Result<()> {
+        if let PhysGeom::Rect(b) = shape.geom
+            && let Some(code) = ref_code(shape.ref_id)
+            && let (Some(min_x), Some(min_y), Some(max_x), Some(max_y)) = (
+                self.to_dbu(b.min_x),
+                self.to_dbu(b.min_y),
+                self.to_dbu(b.max_x),
+                self.to_dbu(b.max_y),
+            )
+        {
+            let rect = PackedRect {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+                layer: shape.layer.0,
+            };
+            self.push_rect(rect, code);
+            return Ok(());
+        }
+        let at = self.shape_count();
+        let at = u32::try_from(at).map_err(|_| anyhow!("a cell holds more than 2^32 shapes"))?;
+        self.spilled.push((at, shape));
+        Ok(())
+    }
+
+    /// Adds a rectangle already in database units, of `RectRefs` code `code`.
+    pub(crate) fn push_rect(&mut self, rect: PackedRect, code: u32) {
+        match &mut self.rect_refs {
+            RectRefs::Packed(codes) => codes.push(code),
+            RectRefs::Empty if code != NO_REF => {
+                let mut codes = SegVec::default();
+                for _ in 0..self.rects.len() {
+                    codes.push(NO_REF);
+                }
+                codes.push(code);
+                self.rect_refs = RectRefs::Packed(codes);
+            }
+            RectRefs::Empty => {}
+        }
+        self.rects.push(rect);
+    }
+
+    /// Adds reference `r`, packed when it is an unscaled right-angle
+    /// placement at a whole database unit; `keep_bbox` keeps its `parent_bbox`
+    /// as given rather than worked out from its child.
+    pub(crate) fn add_ref(&mut self, r: CellRef, keep_bbox: bool) -> Result<()> {
+        let cell_idx = u32::try_from(r.cell_idx)
+            .map_err(|_| anyhow!("cell index {} does not fit in 32 bits", r.cell_idx))?;
+        let max_comp = self.comp_ids.push(self.packed_refs.len(), r.comp_id);
+        let rot = [0.0_f64, 90.0, 180.0, 270.0]
+            .iter()
+            .position(|a| a.to_bits() == r.angle_deg.to_bits());
+        let plain =
+            !keep_bbox && !max_comp && r.array.is_none() && r.mag.to_bits() == 1.0_f64.to_bits();
+        let packed = match (rot, self.to_dbu(r.origin.x), self.to_dbu(r.origin.y)) {
+            (Some(rot), Some(x_dbu), Some(y_dbu)) if plain => PackedRef {
+                cell_idx,
+                x_dbu,
+                y_dbu,
+                tag: rot as u32 | if r.reflect_x { REFLECT } else { 0 },
+            },
+            _ => {
+                let extra = self.ref_extras.len();
+                if extra >= MAX_EXTRAS {
+                    bail!(
+                        "cell `{}` has more than 2^28 references that are arrays, scaled, \
+                         turned off a right angle or placed off the database grid",
+                        self.name
+                    );
+                }
+                self.ref_extras.push(RefExtra {
+                    origin_um: r.origin,
+                    angle_deg: r.angle_deg,
+                    reflect_x: r.reflect_x,
+                    mag: r.mag,
+                    array: r.array,
+                    explicit_bbox: keep_bbox.then_some(r.parent_bbox),
+                    max_comp,
+                });
+                PackedRef {
+                    cell_idx,
+                    x_dbu: 0,
+                    y_dbu: 0,
+                    tag: HAS_EXTRA | (extra as u32) << EXTRA_SHIFT,
+                }
+            }
+        };
+        self.packed_refs.push(packed);
+        Ok(())
+    }
+
+    /// `v` μm as a whole number of database units that gives it back bit
+    /// for bit, if there is one.
+    fn to_dbu(&self, v: f64) -> Option<i32> {
+        let u = self.um_per_dbu;
+        if u <= 0.0 {
+            return None;
+        }
+        // `as` saturates; the round trip turns down what it changed.
+        let n = (v / u).round() as i32;
+        ((f64::from(n) * u).to_bits() == v.to_bits()).then_some(n)
+    }
+
+    fn um(&self, v: i32) -> f64 {
+        f64::from(v) * self.um_per_dbu
+    }
+
+    /// Sets `local_bbox` and `has_geometry` from the shapes and the references
+    /// whose child `child(cell_idx)` bounds; `None` for a child drawing nothing.
+    pub(crate) fn settle(&mut self, child: impl Fn(usize) -> Option<Aabb>) {
+        let refs =
+            (0..self.ref_count()).filter_map(|i| self.ref_bbox(i, Some(child(self.ref_cell(i))?)));
+        let bbox = self
+            .shapes()
+            .map(|s| s.bbox())
+            .chain(refs)
+            .reduce(Aabb::union);
+        self.has_geometry = Some(bbox.is_some());
+        self.local_bbox = bbox.unwrap_or(NO_BOX);
+    }
+
+    /// The layer of each shape, packed ones first.
+    pub(crate) fn layers(&self) -> impl Iterator<Item = LayerId> + '_ {
+        (self.rects.iter().map(|r| LayerId(r.layer))).chain(self.spilled.iter().map(|s| s.1.layer))
+    }
+
+    /// Number of shapes, packed and spilled.
+    pub fn shape_count(&self) -> usize {
+        self.rects.len() + self.spilled.len()
+    }
+
+    /// Shape `i` in insertion order.
+    ///
+    /// # Panics
+    ///
+    /// When `i` is not below `shape_count()`.
+    pub fn shape(&self, i: usize) -> Cow<'_, PhysShape> {
+        if self.rects.is_empty() {
+            return Cow::Borrowed(&self.spilled[i].1);
+        }
+        let k = self.spilled.partition_point(|&(at, _)| (at as usize) < i);
+        match self.spilled.get(k) {
+            Some((at, s)) if *at as usize == i => Cow::Borrowed(s),
+            _ => Cow::Owned(self.rect_shape(i - k)),
+        }
+    }
+
+    /// Every shape in insertion order: the packed rectangles and the spilled
+    /// shapes merged by their positions.
+    pub fn shapes(&self) -> impl Iterator<Item = Cow<'_, PhysShape>> + '_ {
+        let mut spilled = self.spilled.iter().peekable();
+        let mut k = 0;
+        (0..self.shape_count()).map(
+            move |i| match spilled.next_if(|&&(at, _)| at as usize == i) {
+                Some((_, s)) => Cow::Borrowed(s),
+                None => {
+                    k += 1;
+                    Cow::Owned(self.rect_shape(k - 1))
+                }
+            },
+        )
+    }
+
+    /// Packed rectangle `k` in μm.
+    fn rect_shape(&self, k: usize) -> PhysShape {
+        let r = self.rects[k];
+        let code = match &self.rect_refs {
+            RectRefs::Packed(codes) => codes[k],
+            RectRefs::Empty => NO_REF,
+        };
+        PhysShape {
+            layer: LayerId(r.layer),
+            ref_id: ref_of(code),
+            geom: PhysGeom::Rect(Aabb::new(
+                self.um(r.min_x),
+                self.um(r.min_y),
+                self.um(r.max_x),
+                self.um(r.max_y),
+            )),
+        }
+    }
+
+    pub fn ref_count(&self) -> usize {
+        self.packed_refs.len()
+    }
+
+    /// The cell reference `i` places, without unpacking the rest of it.
+    pub fn ref_cell(&self, i: usize) -> usize {
+        self.packed_refs[i].cell_idx as usize
+    }
+
+    /// Reference `i` unpacked; `cells`, the layout's, hold its child, whose
+    /// box gives `parent_bbox` unless the reference keeps one of its own.
+    pub fn decode_ref(&self, i: usize, cells: &[PhysCellDef]) -> CellRef {
+        self.unpack_ref(i, |c| cells[c].local_bbox)
+    }
+
+    /// Every reference unpacked in order, as `decode_ref` gives them.
+    pub fn decoded_refs<'a>(
+        &'a self,
+        cells: &'a [PhysCellDef],
+    ) -> impl Iterator<Item = CellRef> + 'a {
+        (0..self.ref_count()).map(|i| self.decode_ref(i, cells))
+    }
+
+    /// Reference `i`, its child bounded by `child(cell_idx)`.
+    pub(crate) fn unpack_ref(&self, i: usize, child: impl FnOnce(usize) -> Aabb) -> CellRef {
+        let p = self.packed_refs[i];
+        let cell_idx = p.cell_idx as usize;
+        let extra = self.extra(p);
+        let comp_id = match &self.comp_ids {
+            CompIds::None => None,
+            CompIds::Identity => Some(i as u32),
+            CompIds::Dense(ids) => match ids[i] {
+                u32::MAX => extra.filter(|e| e.max_comp).map(|_| u32::MAX),
+                id => Some(id),
+            },
+        };
+        let Some(e) = extra else {
+            let origin = Point::new(self.um(p.x_dbu), self.um(p.y_dbu));
+            let (rot, reflect_x) = (p.tag & 3, p.tag & REFLECT != 0);
+            return CellRef {
+                cell_idx,
+                comp_id,
+                origin,
+                angle_deg: f64::from(rot) * 90.0,
+                reflect_x,
+                mag: 1.0,
+                array: None,
+                parent_bbox: right_angle_bbox(child(cell_idx), origin, rot, reflect_x),
+            };
+        };
+        CellRef {
+            cell_idx,
+            comp_id,
+            origin: e.origin_um,
+            angle_deg: e.angle_deg,
+            reflect_x: e.reflect_x,
+            mag: e.mag,
+            array: e.array.clone(),
+            parent_bbox: e
+                .explicit_bbox
+                .unwrap_or_else(|| e.placed_bbox(child(cell_idx))),
+        }
+    }
+
+    /// The box of reference `i` in this cell, its child bounded by `child`;
+    /// with `None` only a box the reference keeps is known.
+    fn ref_bbox(&self, i: usize, child: Option<Aabb>) -> Option<Aabb> {
+        let p = self.packed_refs[i];
+        match self.extra(p) {
+            None => Some(right_angle_bbox(
+                child?,
+                Point::new(self.um(p.x_dbu), self.um(p.y_dbu)),
+                p.tag & 3,
+                p.tag & REFLECT != 0,
+            )),
+            Some(e) => e.explicit_bbox.or_else(|| Some(e.placed_bbox(child?))),
+        }
+    }
+
+    fn extra(&self, p: PackedRef) -> Option<&RefExtra> {
+        (p.tag & HAS_EXTRA != 0).then(|| &self.ref_extras[(p.tag >> EXTRA_SHIFT) as usize])
+    }
+
+    /// Builds `shape_tree` from the shapes, and `ref_tree` for a cell with many
+    /// references when it holds their boxes itself, as `new` makes them; a
+    /// loaded cell's references take theirs from their children, which
+    /// `PhysicalLayout::build_cell_index` sees. A list too long for `u32`
+    /// positions is left unindexed and scanned.
+    pub fn build_index(&mut self) {
+        self.build_index_on(sililand_core::worker_budget(), &[], &[]);
+    }
+
+    /// `build_index` on up to `budget` threads, the children bounded by
+    /// `children` by cell index. A reference to a cell `empty` marks stays out
+    /// of `ref_tree`: it draws nothing, so no box over a cluster of
+    /// placements may reach out to it. Without every box, references are scanned.
+    fn build_index_on(&mut self, budget: usize, empty: &[bool], children: &[Aabb]) {
+        self.shape_tree = ShapeIndex::build(self, budget);
         self.ref_tree = FlatBvh::default();
-        let placed = |&i: &u32| empty.get(self.refs[i as usize].cell_idx) != Some(&true);
-        if let Ok(n) = u32::try_from(self.refs.len())
-            && self.refs.len() > REF_TREE_MIN
+        let refs = &self.packed_refs;
+        let placed = |&i: &u32| empty.get(refs[i as usize].cell_idx as usize) != Some(&true);
+        if let Ok(n) = u32::try_from(refs.len())
+            && refs.len() > REF_TREE_MIN
             && (0..n).any(|i| placed(&i))
         {
-            let boxes: Vec<Aabb> = self.refs.iter().map(|r| r.parent_bbox).collect();
-            self.ref_tree
-                .add_tree_on((0..n).filter(placed), &boxes, budget);
+            let child = |i: usize| children.get(refs[i].cell_idx as usize).copied();
+            let boxes: Option<Vec<Aabb>> = (0..refs.len())
+                .map(|i| self.ref_bbox(i, child(i)))
+                .collect();
+            if let Some(boxes) = boxes {
+                self.ref_tree
+                    .add_tree_on((0..n).filter(placed), &boxes, budget);
+            }
         }
     }
 }
@@ -328,15 +814,16 @@ pub(crate) fn build_indexes(cells: &mut [PhysCellDef], budget: usize) {
         .iter()
         .map(|c| c.has_geometry == Some(false))
         .collect();
+    let children: Vec<Aabb> = cells.iter().map(|c| c.local_bbox).collect();
     let (big, small): (Vec<_>, Vec<_>) = cells
         .iter_mut()
-        .partition(|c| c.shapes.len().max(c.refs.len()) >= PAR_ITEMS);
+        .partition(|c| c.shape_count().max(c.ref_count()) >= PAR_ITEMS);
     for c in big {
-        c.build_index_on(budget, &empty);
+        c.build_index_on(budget, &empty, &children);
     }
-    let items: usize = small.iter().map(|c| c.shapes.len() + c.refs.len()).sum();
+    let items: usize = small.iter().map(|c| c.shape_count() + c.ref_count()).sum();
     let budget = if items >= PAR_CELLS { budget } else { 1 };
-    run_on(small, budget, |c| c.build_index_on(1, &empty));
+    run_on(small, budget, |c| c.build_index_on(1, &empty, &children));
 }
 
 /// Runs `work` on each task, on the caller and `budget - 1` scoped threads,
@@ -403,23 +890,21 @@ impl ShapeIndex {
     /// Groups by counting sort: sizes first, then each position into its
     /// group's run of `indices`, in `shapes` order; the trees are built on up
     /// to `budget` threads.
-    fn build(shapes: &[PhysShape], budget: usize) -> Self {
-        if u32::try_from(shapes.len()).is_err() {
+    fn build(cell: &PhysCellDef, budget: usize) -> Self {
+        let n = cell.shape_count();
+        if u32::try_from(n).is_err() {
             return Self::default();
         }
         // The f64 boxes give the split centres, extents and ties; nodes keep `Aabb32`.
-        let boxes: Vec<Aabb> = shapes.iter().map(PhysShape::bbox).collect();
+        let mut boxes: Vec<Aabb> = Vec::with_capacity(n);
         // A repetition splits and meets views by its whole box, but is seen
-        // at the size of one element.
-        let extent = |i: u32| match &shapes[i as usize].geom {
-            PhysGeom::Repeated(r) => side(r.geom.bbox()),
-            _ => side(boxes[i as usize]),
-        };
+        // at the size of one element: `(position, extent)` of each.
+        let mut repeated: Vec<(u32, f64)> = Vec::new();
         let mut slots: HashMap<(LayerId, ShapeKind), u32> = HashMap::new();
         let mut keys: Vec<(LayerId, ShapeKind)> = Vec::new();
         let mut lens: Vec<usize> = Vec::new();
-        let mut group = Vec::with_capacity(shapes.len());
-        for s in shapes {
+        let mut group = Vec::with_capacity(n);
+        for (i, s) in cell.shapes().enumerate() {
             let key = (s.layer, ShapeKind::of(&s.geom));
             let g = *slots.entry(key).or_insert_with(|| {
                 keys.push(key);
@@ -428,7 +913,15 @@ impl ShapeIndex {
             });
             lens[g as usize] += 1;
             group.push(g);
+            boxes.push(s.bbox());
+            if let PhysGeom::Repeated(r) = &s.geom {
+                repeated.push((i as u32, side(r.geom.bbox())));
+            }
         }
+        let extent = |i: u32| match repeated.binary_search_by_key(&i, |r| r.0) {
+            Ok(k) => repeated[k].1,
+            Err(_) => side(boxes[i as usize]),
+        };
         let mut next = Vec::with_capacity(lens.len());
         let mut end = 0;
         for &n in &lens {
@@ -437,7 +930,7 @@ impl ShapeIndex {
         }
         let mut tree = FlatBvh {
             nodes: Vec::new(),
-            indices: vec![0; shapes.len()],
+            indices: vec![0; n],
         };
         for (i, g) in group.into_iter().enumerate() {
             let at = &mut next[g as usize];
@@ -812,7 +1305,11 @@ pub struct PhysicalLayout {
     pub bounds: Aabb,
     pub layers: Vec<Layer>,
     pub cells: Vec<PhysCellDef>,
+    /// The components as read (DEF); empty when `synthetic_components`.
     pub components: Vec<PhysComponentMeta>,
+    /// Each top-level reference is component `i` of its position, made when
+    /// asked for (GDSII / OASIS): see `component` and `iter_components`.
+    pub synthetic_components: bool,
     pub nets: Vec<PhysNetMeta>,
     /// Hierarchy separator of component and net names (DEF `DIVIDERCHAR`, `/`).
     pub divider_char: char,
@@ -828,12 +1325,75 @@ impl PhysicalLayout {
         self.die_map = die_map::build_die_map(self).map(Arc::new);
     }
 
-    /// Component `id`: its index when ids are dense, a search when they are not.
-    pub fn component(&self, id: u32) -> Option<&PhysComponentMeta> {
+    /// Rebuilds the indexes of cell `cell`, as after adding to its shapes or
+    /// references, with the boxes of its children.
+    pub fn build_cell_index(&mut self, cell: usize) {
+        let empty: Vec<bool> = (self.cells.iter())
+            .map(|c| c.has_geometry == Some(false))
+            .collect();
+        let children: Vec<Aabb> = self.cells.iter().map(|c| c.local_bbox).collect();
+        let budget = sililand_core::worker_budget();
+        self.cells[cell].build_index_on(budget, &empty, &children);
+    }
+
+    /// Reference `i` of cell `cell`, unpacked.
+    pub fn ref_at(&self, cell: usize, i: usize) -> CellRef {
+        self.cells[cell].decode_ref(i, &self.cells)
+    }
+
+    /// Number of components, synthetic or read.
+    pub fn component_count(&self) -> usize {
+        if self.synthetic_components {
+            self.cells
+                .get(self.top_cell)
+                .map_or(0, PhysCellDef::ref_count)
+        } else {
+            self.components.len()
+        }
+    }
+
+    /// Component `id`: made from top-level reference `id` when synthetic,
+    /// otherwise its index when ids are dense, a search when they are not.
+    pub fn component(&self, id: u32) -> Option<Cow<'_, PhysComponentMeta>> {
+        if self.synthetic_components {
+            return self.synthetic_component(id).map(Cow::Owned);
+        }
         self.components
             .get(id as usize)
             .filter(|c| c.id == id)
             .or_else(|| self.components.iter().find(|c| c.id == id))
+            .map(Cow::Borrowed)
+    }
+
+    /// Every component in id order (synthetic) or as read.
+    pub fn iter_components(&self) -> impl Iterator<Item = Cow<'_, PhysComponentMeta>> + '_ {
+        let (listed, synthetic) = if self.synthetic_components {
+            (&[][..], self.component_count())
+        } else {
+            (&self.components[..], 0)
+        };
+        (listed.iter().map(Cow::Borrowed)).chain(
+            (0..synthetic).filter_map(|i| self.synthetic_component(i as u32).map(Cow::Owned)),
+        )
+    }
+
+    /// Top-level reference `id` as component `{macro}_{id}` of its child.
+    fn synthetic_component(&self, id: u32) -> Option<PhysComponentMeta> {
+        let top = self.cells.get(self.top_cell)?;
+        if id as usize >= top.ref_count() {
+            return None;
+        }
+        let r = top.decode_ref(id as usize, &self.cells);
+        let macro_name = self.cells[r.cell_idx].name.clone();
+        Some(PhysComponentMeta {
+            id,
+            inst_name: format_smolstr!("{macro_name}_{id}"),
+            macro_name,
+            bbox: chip_aabb_to_world(r.parent_bbox),
+            origin_um: r.origin,
+            orient: orient_name(r.reflect_x, r.angle_deg),
+            has_lef_size: true,
+        })
     }
 
     /// Net `id`: its index when ids are dense, a search when they are not.
@@ -842,6 +1402,25 @@ impl PhysicalLayout {
             .get(id as usize)
             .filter(|n| n.id == id)
             .or_else(|| self.nets.iter().find(|n| n.id == id))
+    }
+}
+
+/// A reference's orientation as `[MX ]R<angle>`; the eight orthogonal ones
+/// are shared, not written out.
+pub(crate) fn orient_name(reflect_x: bool, angle_deg: f64) -> SmolStr {
+    const ORIENTS: [[&str; 4]; 2] = [
+        ["R0", "R90", "R180", "R270"],
+        ["MX R0", "MX R90", "MX R180", "MX R270"],
+    ];
+    let quarter = [0.0_f64, 90.0, 180.0, 270.0]
+        .iter()
+        .position(|a| a.to_bits() == angle_deg.to_bits());
+    match quarter {
+        Some(q) => SmolStr::new_static(ORIENTS[usize::from(reflect_x)][q]),
+        None => {
+            let reflect = if reflect_x { "MX " } else { "" };
+            format_smolstr!("{reflect}R{angle_deg}")
+        }
     }
 }
 
@@ -960,6 +1539,158 @@ impl Affine2d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect_shape(layer: u32, ref_id: Option<PhysRef>, b: [f64; 4]) -> PhysShape {
+        let geom = PhysGeom::Rect(Aabb::new(b[0], b[1], b[2], b[3]));
+        PhysShape {
+            layer: LayerId(layer),
+            ref_id,
+            geom,
+        }
+    }
+
+    #[test]
+    fn shapes_pack_or_spill_and_come_back_in_order() {
+        let unit = [0.0, 0.0, 1.0, 1.0];
+        let other = |geom| PhysShape {
+            layer: LayerId(2),
+            ref_id: None,
+            geom,
+        };
+        let shapes = vec![
+            rect_shape(1, None, unit),
+            other(PhysGeom::polygon(vec![
+                Point::new(0.0, 0.0),
+                Point::new(1.0, 0.0),
+                Point::new(0.0, 1.0),
+            ])),
+            rect_shape(1, Some(PhysRef::Net(3)), unit),
+            other(PhysGeom::label(Point::new(0.5, 0.5), "a", Anchor::Left)),
+            rect_shape(1, Some(PhysRef::Component(0x7fff_ffff)), unit),
+            rect_shape(1, Some(PhysRef::Net(0x7fff_fffe)), unit),
+            // Codes past these are `NO_REF` or the net bit.
+            rect_shape(1, Some(PhysRef::Net(0x7fff_ffff)), unit),
+            rect_shape(1, Some(PhysRef::Component(0x8000_0000)), unit),
+            // Off the grid, a sign a unit count drops, and past `i32` units.
+            rect_shape(1, None, [0.0005, 0.0, 1.0, 1.0]),
+            rect_shape(1, None, [-0.0, 0.0, 1.0, 1.0]),
+            rect_shape(1, None, [0.0, 0.0, 3e6, 1.0]),
+        ];
+        let mut cell = PhysCellDef::empty("c", 0.001);
+        for s in &shapes {
+            cell.add_shape(s.clone()).unwrap();
+        }
+        let at: Vec<u32> = cell.spilled.iter().map(|s| s.0).collect();
+        assert_eq!(at, [1, 3, 6, 7, 8, 9, 10]);
+        assert_eq!(cell.rects.len(), 4);
+        let RectRefs::Packed(codes) = &cell.rect_refs else {
+            panic!("a rectangle with an owner packs the codes");
+        };
+        let codes: Vec<u32> = codes.iter().copied().collect();
+        assert_eq!(
+            codes,
+            [NO_REF, NET_BIT | 3, 0x7fff_ffff, NET_BIT | 0x7fff_fffe]
+        );
+        // Bit for bit, `-0.0` too.
+        let got: Vec<PhysShape> = cell.shapes().map(Cow::into_owned).collect();
+        assert_eq!(format!("{got:?}"), format!("{shapes:?}"));
+        for (i, s) in shapes.iter().enumerate() {
+            assert_eq!(
+                format!("{:?}", cell.shape(i)),
+                format!("{s:?}"),
+                "shape {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn rectangles_owned_by_nothing_keep_no_codes_until_one_is_owned() {
+        let mut cell = PhysCellDef::empty("c", 1.0);
+        for _ in 0..3 {
+            cell.add_shape(rect_shape(1, None, [0.0, 0.0, 1.0, 1.0]))
+                .unwrap();
+        }
+        assert_eq!(cell.rect_refs, RectRefs::Empty);
+        let owned = rect_shape(1, Some(PhysRef::Component(4)), [0.0, 0.0, 2.0, 2.0]);
+        cell.add_shape(owned).unwrap();
+        let RectRefs::Packed(codes) = &cell.rect_refs else {
+            panic!("still empty");
+        };
+        assert_eq!(
+            codes.iter().copied().collect::<Vec<_>>(),
+            [NO_REF, NO_REF, NO_REF, 4]
+        );
+        let refs: Vec<Option<PhysRef>> = cell.shapes().map(|s| s.ref_id).collect();
+        assert_eq!(refs, [None, None, None, Some(PhysRef::Component(4))]);
+    }
+
+    #[test]
+    fn def_units_pack_a_coordinate_only_when_it_reads_back_the_same() {
+        // A DEF coordinate is `n / dbu` μm, packed as `n` at `1 / dbu` μm each.
+        for dbu in [100.0, 1000.0, 2000.0] {
+            let cell = PhysCellDef::empty("def", 1.0 / dbu);
+            let mut packed = 0;
+            for n in (-100_000..100_000).step_by(7) {
+                let v = f64::from(n) / dbu;
+                if let Some(k) = cell.to_dbu(v) {
+                    assert_eq!((k, cell.um(k).to_bits()), (n, v.to_bits()), "{n} / {dbu}");
+                    packed += 1;
+                }
+            }
+            // Most pack: about 87 in 100 at these units.
+            assert!(packed * 10 > 28_571 * 8, "{packed} of 28571 at {dbu}");
+        }
+    }
+
+    #[test]
+    fn references_round_trip_packed_or_through_their_extra() {
+        let child = Aabb::new(0.0, 0.0, 2.0, 1.0);
+        let at = Point::new(1.0, 2.0);
+        let place = |origin, angle_deg, reflect_x, mag, array, comp_id| CellRef {
+            cell_idx: 0,
+            comp_id,
+            origin,
+            angle_deg,
+            reflect_x,
+            mag,
+            array,
+            parent_bbox: NO_BOX,
+        };
+        let grid = ArrayGrid {
+            cols: 3,
+            rows: 2,
+            col_step: Point::new(4.0, 0.0),
+            row_step: Point::new(0.0, 2.0),
+        };
+        let refs = [
+            place(at, 270.0, true, 1.0, None, Some(0)),
+            place(at, 45.0, false, 1.0, None, Some(1)),
+            place(at, 0.0, false, 2.0, None, None),
+            place(at, 90.0, false, 1.0, Some(Box::new(grid)), Some(u32::MAX)),
+            place(Point::new(0.0005, 2.0), 0.0, false, 1.0, None, Some(7)),
+        ];
+        let mut cell = PhysCellDef::empty("top", 0.001);
+        for r in &refs {
+            cell.add_ref(r.clone(), false).unwrap();
+        }
+        assert_eq!(cell.packed_refs[0].tag, 3 | REFLECT);
+        assert_eq!(cell.ref_extras.len(), 4);
+        for (i, want) in refs.iter().enumerate() {
+            let got = cell.unpack_ref(i, |_| child);
+            let bbox = match &want.array {
+                // Turned a quarter to (0, 2)..(1, 4), then 2 more columns and 1 row.
+                Some(_) => Aabb::new(0.0, 2.0, 9.0, 6.0),
+                None => Affine2d::from_gds(want.origin, want.angle_deg, want.reflect_x, want.mag)
+                    .apply_aabb(child),
+            };
+            assert_eq!(got.parent_bbox, bbox, "reference {i}");
+            let got = CellRef {
+                parent_bbox: NO_BOX,
+                ..got
+            };
+            assert_eq!(&got, want, "reference {i}");
+        }
+    }
 
     #[test]
     fn bvh_node_fits_in_28_bytes() {
@@ -1182,10 +1913,11 @@ mod tests {
         // sized root is split here before the threads share it out.
         for n in [4_097, 9_001] {
             let shapes = mixed_shapes(n, u64::from(n));
-            let serial = ShapeIndex::build(&shapes, 1);
+            let cell = PhysCellDef::new_unindexed("mixed", shapes.clone(), Vec::new());
+            let serial = ShapeIndex::build(&cell, 1);
             assert!(serial.roots.len() >= 7, "{:?}", serial.roots);
             for budget in 2..=4 {
-                let par = ShapeIndex::build(&shapes, budget);
+                let par = ShapeIndex::build(&cell, budget);
                 assert_eq!(par.roots, serial.roots, "{n} on {budget}");
                 assert_eq!(bits(&par.tree), bits(&serial.tree), "{n} on {budget}");
             }
@@ -1242,8 +1974,8 @@ mod tests {
                 assert_eq!(a.shape_tree.roots, b.shape_tree.roots);
                 assert_eq!(bits(&a.shape_tree.tree), bits(&b.shape_tree.tree));
                 assert_eq!(bits(&a.ref_tree), bits(&b.ref_tree));
-                assert_eq!(a.shape_tree.size(), a.shapes.len());
-                assert_eq!(a.ref_tree.is_empty(), a.refs.len() <= REF_TREE_MIN);
+                assert_eq!(a.shape_tree.size(), a.shape_count());
+                assert_eq!(a.ref_tree.is_empty(), a.ref_count() <= REF_TREE_MIN);
             }
         }
     }

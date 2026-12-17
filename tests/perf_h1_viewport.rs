@@ -232,6 +232,7 @@ fn boxes_no_component_owns_stay_within_the_budget() {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     };
     let zoom = fit(&chip);
     let all = chip.query_viewport(chip.bounds, zoom, None, None);

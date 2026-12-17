@@ -108,7 +108,10 @@ fn summary(l: &PhysicalLayout) -> String {
         writeln!(
             s,
             "{} {:?} {:?} {:?}",
-            c.name, c.local_bbox, c.shapes, c.refs
+            c.name,
+            c.local_bbox,
+            c.shapes().collect::<Vec<_>>(),
+            c.decoded_refs(&l.cells).collect::<Vec<_>>()
         )
         .unwrap();
     }
@@ -122,8 +125,7 @@ fn summary(l: &PhysicalLayout) -> String {
 fn net_rects(layout: &PhysicalLayout, name: &str) -> Vec<Aabb> {
     let id = layout.nets.iter().find(|n| n.net_name == name).unwrap().id;
     layout.cells[layout.top_cell]
-        .shapes
-        .iter()
+        .shapes()
         .filter(|s| s.ref_id == Some(PhysRef::Net(id)))
         .filter_map(|s| match s.geom {
             PhysGeom::Rect(r) => Some(r),

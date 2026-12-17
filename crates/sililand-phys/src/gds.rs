@@ -2,7 +2,6 @@
 //! `PhysicalLayout` in authentic chip coordinates (`+Y` up, μm).
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::hash::BuildHasher;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -14,11 +13,11 @@ use smol_str::SmolStr;
 
 use crate::pdk::UsedLayers;
 use crate::{
-    Affine2d, ArrayGrid, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom,
-    PhysShape, PhysicalLayout, chip_aabb_to_world,
+    ArrayGrid, CellRef, CompIds, NO_BOX, NO_REF, PackedRect, PdkPreset, PdkStack, PhysCellDef,
+    PhysGeom, PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
 use sililand_core::io::{finish_gz, is_gz, open_buf_tracked};
-use sililand_scene::{Aabb, Anchor, Point};
+use sililand_scene::{Aabb, Anchor, LayerId, Point};
 
 /// Width used for zero-width (or width-less) `PATH` elements so they stay visible.
 const DEFAULT_PATH_WIDTH_UM: f64 = 0.1;
@@ -56,7 +55,7 @@ const BGNEXTN: u8 = 0x30;
 const ENDEXTN: u8 = 0x31;
 
 pub fn load_gds(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    read_gds(path, top, PdkStack::from_preset(pdk), true, true)
+    read_gds(path, top, PdkStack::from_preset(pdk), true)
 }
 
 /// `load_gds` without the per-cell indexes, for whole-layout export.
@@ -65,7 +64,7 @@ pub fn load_gds_unindexed(
     top: Option<&str>,
     pdk: PdkPreset,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, PdkStack::from_preset(pdk), false, true)
+    read_gds(path, top, PdkStack::from_preset(pdk), false)
 }
 
 /// `load_gds` on a copy of `stack`, such as a `--layer-map`, so the file's
@@ -75,7 +74,7 @@ pub fn load_gds_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, stack.clone(), true, true)
+    read_gds(path, top, stack.clone(), true)
 }
 
 /// `load_gds_unindexed` on a copy of `stack`.
@@ -84,37 +83,41 @@ pub fn load_gds_unindexed_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_gds(path, top, stack.clone(), false, true)
+    read_gds(path, top, stack.clone(), false)
 }
 
-/// `load_gds_unindexed_with_stack` that leaves `components` empty, for a
-/// cross-section, which reads no component names; each top-level reference
-/// keeps its `comp_id`.
-pub fn load_gds_without_components_with_stack(
-    path: &Path,
-    top: Option<&str>,
-    stack: &PdkStack,
-) -> Result<PhysicalLayout> {
-    read_gds(path, top, stack.clone(), false, false)
-}
-
-/// A structure as read: its drawn shapes, its references by name, and how
-/// many elements it holds for picking the top cell.
-#[derive(Default)]
+/// A structure as read, and how many elements it holds for picking the top
+/// cell. Until the layout resolves them, the `cell_idx` of each of its
+/// references is the position of its child's name in the file's [`RefNames`].
 pub(crate) struct RawCell {
-    pub(crate) name: SmolStr,
-    pub(crate) shapes: Vec<PhysShape>,
-    pub(crate) refs: Vec<RawRef>,
+    pub(crate) cell: PhysCellDef,
     pub(crate) elems: usize,
 }
 
-/// An `SREF` / `AREF` / OASIS `PLACEMENT` before its child cell is built, in μm.
-pub(crate) struct RawRef {
-    /// Position of the child's name in the file's [`RefNames`].
-    pub(crate) name_id: u32,
-    pub(crate) origin: Point,
-    pub(crate) strans: (f64, bool, f64),
-    pub(crate) array: Option<Box<ArrayGrid>>,
+impl RawCell {
+    /// An empty structure at `um_per_dbu` μm per database unit.
+    pub(crate) fn new(um_per_dbu: f64) -> Self {
+        Self {
+            cell: PhysCellDef::empty("", um_per_dbu),
+            elems: 0,
+        }
+    }
+
+    /// Adds an axis-aligned rectangle in database units on `layer`.
+    pub(crate) fn push_rect(
+        &mut self,
+        (min_x, min_y, max_x, max_y): (i32, i32, i32, i32),
+        layer: LayerId,
+    ) {
+        let rect = PackedRect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            layer: layer.0,
+        };
+        self.cell.push_rect(rect, NO_REF);
+    }
 }
 
 /// The cell names references point at, each stored once.
@@ -128,24 +131,30 @@ pub(crate) struct RefNames {
 
 impl RefNames {
     /// The position of `name`, added at its first use.
-    pub(crate) fn intern(&mut self, name: &str) -> u32 {
+    pub(crate) fn intern(&mut self, name: &str) -> Result<u32> {
         let hash = self.hasher.hash_one(name);
         let names = &self.names;
         if let Some(&id) = self.ids.find(hash, |&id| names[id as usize] == name) {
-            return id;
+            return Ok(id);
         }
-        let id = self.names.len() as u32;
+        let id = self.next_id()?;
         self.names.push(SmolStr::new(name));
         let (names, hasher) = (&self.names, &self.hasher);
         self.ids
             .insert_unique(hash, id, |&id| hasher.hash_one(names[id as usize].as_str()));
-        id
+        Ok(id)
     }
 
     /// A position for a name the file gives later, set in `names` then.
-    pub(crate) fn later(&mut self) -> u32 {
+    pub(crate) fn later(&mut self) -> Result<u32> {
+        let id = self.next_id()?;
         self.names.push(SmolStr::default());
-        (self.names.len() - 1) as u32
+        Ok(id)
+    }
+
+    fn next_id(&self) -> Result<u32> {
+        u32::try_from(self.names.len())
+            .map_err(|_| anyhow!("references name more than 2^32 different cells"))
     }
 }
 
@@ -187,7 +196,6 @@ fn read_gds(
     top: Option<&str>,
     mut stack: PdkStack,
     index: bool,
-    components: bool,
 ) -> Result<PhysicalLayout> {
     let raw = open_buf_tracked(path)
         .map_err(anyhow::Error::from)
@@ -197,25 +205,25 @@ fn read_gds(
             Ok(cells)
         })
         .map_err(|e| anyhow!("failed to read GDSII file {}: {e:#}", path.display()))?;
-    build_physical_layout(raw, path, top, stack, (index, components), "GDSII")
+    build_physical_layout(raw, path, top, stack, index, "GDSII")
 }
 
 /// Assembles raw hierarchical cells (GDSII or OASIS) and the names their
 /// references use bottom-up into a [`PhysicalLayout`], building per-cell
-/// spatial indexes once when `index` is true and a component per top-level
-/// reference when `components` is.
+/// spatial indexes once when `index` is true. Each top-level reference is
+/// component `i` of its position, made when asked for.
 pub(crate) fn build_physical_layout(
     (mut raw, ref_names): (Vec<RawCell>, Vec<SmolStr>),
     path: &Path,
     top: Option<&str>,
     stack: PdkStack,
-    (index, with_components): (bool, bool),
+    index: bool,
     format: &str,
 ) -> Result<PhysicalLayout> {
     let by_name: HashMap<SmolStr, usize> = raw
         .iter()
         .enumerate()
-        .map(|(i, c)| (c.name.clone(), i))
+        .map(|(i, c)| (c.cell.name.clone(), i))
         .collect();
     // The struct each reference name stands for, `None` for an undefined one.
     let target: Vec<Option<usize>> = ref_names.iter().map(|n| by_name.get(n).copied()).collect();
@@ -225,29 +233,26 @@ pub(crate) fn build_physical_layout(
     drop(children);
 
     // Struct index -> cell index; cells are stored bottom-up so children precede parents.
-    let mut cell_of = vec![usize::MAX; raw.len()];
+    let mut cell_of = vec![u32::MAX; raw.len()];
     let mut used = UsedLayers::default();
     let mut cells: Vec<PhysCellDef> = Vec::with_capacity(order.len());
     for &s in &order {
-        let RawCell {
-            name, shapes, refs, ..
-        } = std::mem::take(&mut raw[s]);
-        let mut placed = Vec::with_capacity(refs.len());
-        for r in refs {
-            let Some(child) = target[r.name_id as usize] else {
-                let missing = &ref_names[r.name_id as usize];
-                bail!("cell `{name}` references undefined cell `{missing}`");
+        let mut cell = std::mem::replace(&mut raw[s], RawCell::new(0.0)).cell;
+        // Name numbers become cell indexes in place.
+        for r in cell.packed_refs.iter_mut() {
+            let Some(child) = target[r.cell_idx as usize] else {
+                let missing = &ref_names[r.cell_idx as usize];
+                bail!("cell `{}` references undefined cell `{missing}`", cell.name);
             };
-            let cell_idx = cell_of[child];
-            placed.push(cell_ref(&cells[cell_idx], cell_idx, r));
+            r.cell_idx = cell_of[child];
         }
-        for shape in &shapes {
-            used.insert(shape.layer);
+        cell.settle(|c| (cells[c].has_geometry == Some(true)).then_some(cells[c].local_bbox));
+        for layer in cell.layers() {
+            used.insert(layer);
         }
-        cells.push(PhysCellDef::assemble(name, shapes, placed, |r| {
-            cells[r.cell_idx].has_geometry == Some(true)
-        }));
-        cell_of[s] = cells.len() - 1;
+        cell_of[s] = u32::try_from(cells.len())
+            .map_err(|_| anyhow!("{format} file {} has more than 2^32 cells", path.display()))?;
+        cells.push(cell);
     }
     // The indexes are built only once the unreachable cells are freed.
     drop(raw);
@@ -256,30 +261,12 @@ pub(crate) fn build_physical_layout(
     }
 
     let top_cell = cells.len() - 1;
-    let mut top_refs = std::mem::take(&mut cells[top_cell].refs);
-    let mut components = Vec::with_capacity(if with_components { top_refs.len() } else { 0 });
-    // `{macro_name}_{id}` of each component, written over one buffer.
-    let mut inst = String::new();
-    for (id, r) in top_refs.iter_mut().enumerate() {
-        let id = id as u32;
-        r.comp_id = Some(id);
-        if !with_components {
-            continue;
-        }
-        let macro_name = cells[r.cell_idx].name.clone();
-        inst.clear();
-        write!(inst, "{macro_name}_{id}").expect("writing to a String");
-        components.push(PhysComponentMeta {
-            id,
-            inst_name: SmolStr::new(&inst),
-            macro_name,
-            bbox: chip_aabb_to_world(r.parent_bbox),
-            origin_um: r.origin,
-            orient: orient_name(r.reflect_x, r.angle_deg),
-            has_lef_size: true,
-        });
+    let top = &mut cells[top_cell];
+    if let Some(last) = top.ref_count().checked_sub(1) {
+        u32::try_from(last)
+            .map_err(|_| anyhow!("top cell `{}` places more than 2^32 components", top.name))?;
+        top.comp_ids = CompIds::Identity;
     }
-    cells[top_cell].refs = top_refs;
 
     // Only layers the shown cells draw, so the layer panel lists what is on screen.
     let layers = stack.used_layers(&used.to_set());
@@ -289,7 +276,8 @@ pub(crate) fn build_physical_layout(
         bounds: chip_aabb_to_world(cells[top_cell].local_bbox),
         layers,
         cells,
-        components,
+        components: Vec::new(),
+        synthetic_components: true,
         nets: Vec::new(),
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
@@ -310,8 +298,8 @@ fn child_lists(raw: &[RawCell], target: &[Option<usize>]) -> Vec<Vec<usize>> {
     (raw.iter().enumerate())
         .map(|(i, c)| {
             let mut kids = Vec::new();
-            for r in &c.refs {
-                if let Some(k) = target[r.name_id as usize]
+            for r in c.cell.packed_refs.iter() {
+                if let Some(k) = target[r.cell_idx as usize]
                     && seen[k] != i
                 {
                     seen[k] = i;
@@ -358,18 +346,18 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<(Vec<RawCell>, Ve
             }
             ENDLIB => {
                 if let Some(c) = cell {
-                    bail!("cell `{}` has no ENDSTR", c.name);
+                    bail!("cell `{}` has no ENDSTR", c.cell.name);
                 }
                 return Ok((cells, names.names));
             }
             BGNSTR => {
                 if let Some(c) = &cell {
-                    bail!("cell `{}` has no ENDSTR", c.name);
+                    bail!("cell `{}` has no ENDSTR", c.cell.name);
                 }
-                dbu.context("no UNITS record before the first cell")?;
-                cell = Some(RawCell::default());
+                let dbu = dbu.context("no UNITS record before the first cell")?;
+                cell = Some(RawCell::new(dbu));
             }
-            STRNAME => cell.as_mut().context("STRNAME outside a cell")?.name = string(&p),
+            STRNAME => cell.as_mut().context("STRNAME outside a cell")?.cell.name = string(&p),
             ENDSTR => cells.push(cell.take().context("ENDSTR outside a cell")?),
             BOUNDARY | PATH | SREF | AREF | TEXT | NODE | BOX => {
                 cell.as_mut().context("element outside a cell")?.elems += 1;
@@ -401,7 +389,7 @@ fn parse_gds(mut r: impl Read, stack: &mut PdkStack) -> Result<(Vec<RawCell>, Ve
                 el.start(0);
             }
             SNAME => {
-                el.name_id = Some(names.intern(&String::from_utf8_lossy(&p[..unpadded(&p)])));
+                el.name_id = Some(names.intern(&String::from_utf8_lossy(&p[..unpadded(&p)]))?);
             }
             COLROW => el.colrow = (int2(0)?, int2(2)?),
             STRING => el.text = string(&p),
@@ -450,7 +438,9 @@ fn unpadded(p: &[u8]) -> usize {
     p.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)
 }
 
-/// Files element `el` in `cell`: references by name, everything drawn as a shape.
+/// Files element `el` in `cell`: references by name, everything drawn as a
+/// shape, a rectangle or a straight Manhattan `PATH` of even width straight
+/// in database units.
 fn finish(
     el: &mut Elem,
     cell: &mut RawCell,
@@ -459,39 +449,52 @@ fn finish(
     names: &mut RefNames,
 ) -> Result<()> {
     let geom = match el.kind {
-        BOUNDARY | BOX if !el.xy.is_empty() => boundary_geom(&el.xy, dbu),
-        PATH => match path_geom(el, dbu) {
-            Some(geom) => geom,
-            None => return Ok(()),
-        },
+        BOUNDARY | BOX if !el.xy.is_empty() => {
+            if let Some(rect) = boundary_rect(&el.xy) {
+                cell.push_rect(rect, stack.resolve_gds(el.layer, el.datatype));
+                return Ok(());
+            }
+            boundary_geom(&el.xy, dbu)
+        }
+        PATH => {
+            if let Some(rect) = path_rect(el) {
+                cell.push_rect(rect, stack.resolve_gds(el.layer, el.datatype));
+                return Ok(());
+            }
+            match path_geom(el, dbu) {
+                Some(geom) => geom,
+                None => return Ok(()),
+            }
+        }
         TEXT => {
             let Some(&p) = el.xy.first() else {
-                bail!("cell `{}` has a TEXT without a position", cell.name);
+                bail!("cell `{}` has a TEXT without a position", cell.cell.name);
             };
             PhysGeom::label(um(p, dbu), std::mem::take(&mut el.text), Anchor::Left)
         }
         SREF | AREF => {
-            let r = raw_ref(el, dbu, names).with_context(|| format!("in cell `{}`", cell.name))?;
-            cell.refs.push(r);
-            return Ok(());
+            let name = &cell.cell.name;
+            let r = raw_ref(el, dbu, names).with_context(|| format!("in cell `{name}`"))?;
+            return cell.cell.add_ref(r, false);
         }
         // NODE, and boundaries without points.
         _ => return Ok(()),
     };
     let layer = stack.resolve_gds(el.layer, el.datatype);
-    cell.shapes.push(PhysShape {
+    cell.cell.add_shape(PhysShape {
         layer,
         ref_id: None,
         geom,
-    });
-    Ok(())
+    })
 }
 
-fn raw_ref(el: &mut Elem, dbu: f64, names: &mut RefNames) -> Result<RawRef> {
+/// A reference to the cell its `SNAME` names, by the name's number, its box
+/// left for its child to give.
+fn raw_ref(el: &mut Elem, dbu: f64, names: &mut RefNames) -> Result<CellRef> {
     // A reference without an `SNAME` names the empty cell name.
     let name_id = match el.name_id {
         Some(id) => id,
-        None => names.intern(""),
+        None => names.intern("")?,
     };
     let name = &names.names[name_id as usize];
     let array = el.kind == AREF;
@@ -523,11 +526,15 @@ fn raw_ref(el: &mut Elem, dbu: f64, names: &mut RefNames) -> Result<RawRef> {
             row_step: step(el.xy[2], rows),
         })
     });
-    Ok(RawRef {
-        name_id,
+    Ok(CellRef {
+        cell_idx: name_id as usize,
+        comp_id: None,
         origin: p0,
-        strans: (el.angle.unwrap_or(0.0), el.reflect, mag),
+        angle_deg: el.angle.unwrap_or(0.0),
+        reflect_x: el.reflect,
+        mag,
         array: grid,
+        parent_bbox: NO_BOX,
     })
 }
 
@@ -546,7 +553,7 @@ fn select_top(
     }
     if let Some(name) = top {
         return by_name.get(name).copied().ok_or_else(|| {
-            let names: Vec<&str> = cells.iter().map(|s| s.name.as_str()).collect();
+            let names: Vec<&str> = cells.iter().map(|s| s.cell.name.as_str()).collect();
             anyhow!(
                 "top cell `{name}` not found in {}; available cells: {}",
                 path.display(),
@@ -605,76 +612,15 @@ fn post_order(
                 let start = stack.iter().position(|&(p, _)| p == child).unwrap_or(0);
                 let mut cycle: Vec<&str> = stack[start..]
                     .iter()
-                    .map(|&(p, _)| cells[p].name.as_str())
+                    .map(|&(p, _)| cells[p].cell.name.as_str())
                     .collect();
-                cycle.push(&cells[child].name);
+                cycle.push(&cells[child].cell.name);
                 bail!("cyclic {format} cell reference: {}", cycle.join(" -> "));
             }
             Mark::Done => {}
         }
     }
     Ok(order)
-}
-
-/// Builds a lazy reference whose `parent_bbox` covers every array element: the child's
-/// transformed bbox unioned at the four corner placements of the `cols x rows` grid.
-fn cell_ref(child: &PhysCellDef, cell_idx: usize, r: RawRef) -> CellRef {
-    let RawRef {
-        origin,
-        strans: (angle_deg, reflect_x, mag),
-        array,
-        ..
-    } = r;
-    let base = Affine2d::from_gds(origin, angle_deg, reflect_x, mag).apply_aabb(child.local_bbox);
-    let mut parent_bbox = base;
-    if let Some(a) = &array {
-        let (cn, rn) = ((a.cols - 1) as f64, (a.rows - 1) as f64);
-        let (col_step, row_step) = (a.col_step, a.row_step);
-        for (dx, dy) in [
-            (cn * col_step.x, cn * col_step.y),
-            (rn * row_step.x, rn * row_step.y),
-            (
-                cn * col_step.x + rn * row_step.x,
-                cn * col_step.y + rn * row_step.y,
-            ),
-        ] {
-            parent_bbox = parent_bbox.union(Aabb::new(
-                base.min_x + dx,
-                base.min_y + dy,
-                base.max_x + dx,
-                base.max_y + dy,
-            ));
-        }
-    }
-    CellRef {
-        cell_idx,
-        comp_id: None,
-        origin,
-        angle_deg,
-        reflect_x,
-        mag,
-        array,
-        parent_bbox,
-    }
-}
-
-/// A reference's orientation as `[MX ]R<angle>`; the eight orthogonal ones
-/// are shared, not written out.
-fn orient_name(reflect_x: bool, angle_deg: f64) -> SmolStr {
-    const ORIENTS: [[&str; 4]; 2] = [
-        ["R0", "R90", "R180", "R270"],
-        ["MX R0", "MX R90", "MX R180", "MX R270"],
-    ];
-    let quarter = [0.0_f64, 90.0, 180.0, 270.0]
-        .iter()
-        .position(|a| a.to_bits() == angle_deg.to_bits());
-    match quarter {
-        Some(q) => SmolStr::new_static(ORIENTS[usize::from(reflect_x)][q]),
-        None => {
-            let reflect = if reflect_x { "MX " } else { "" };
-            SmolStr::new(format!("{reflect}R{angle_deg}"))
-        }
-    }
 }
 
 fn um((x, y): (i32, i32), dbu: f64) -> Point {
@@ -703,6 +649,83 @@ fn boundary_geom(xy: &[(i32, i32)], dbu: f64) -> PhysGeom {
     } else {
         PhysGeom::polygon(pts.iter().map(|&p| um(p, dbu)).collect())
     }
+}
+
+/// A boundary of four axis-aligned corners, also closed by repeating its
+/// first, as `(min_x, min_y, max_x, max_y)`.
+fn boundary_rect(xy: &[(i32, i32)]) -> Option<(i32, i32, i32, i32)> {
+    let pts = match xy {
+        [first, .., last] if first == last => &xy[..xy.len() - 1],
+        _ => xy,
+    };
+    let axis_rect = pts.len() == 4
+        && (0..4).all(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % 4]);
+            (a.0 == b.0) != (a.1 == b.1)
+        });
+    axis_rect.then(|| {
+        let (xs, ys) = (pts.iter().map(|p| p.0), pts.iter().map(|p| p.1));
+        (
+            xs.clone().min().unwrap_or(0),
+            ys.clone().min().unwrap_or(0),
+            xs.max().unwrap_or(0),
+            ys.max().unwrap_or(0),
+        )
+    })
+}
+
+/// The rectangle a two-point horizontal or vertical `PATH` of even `WIDTH`
+/// covers in database units.
+fn path_rect(p: &Elem) -> Option<(i32, i32, i32, i32)> {
+    let [a, b] = p.xy[..] else {
+        return None;
+    };
+    let w = i64::from(p.width?.unsigned_abs());
+    if w % 2 != 0 {
+        return None;
+    }
+    let hw = w / 2;
+    let ext = match p.path_type {
+        1 | 2 => (hw, hw),
+        4 => (i64::from(p.ext.0), i64::from(p.ext.1)),
+        _ => (0, 0),
+    };
+    let at = |(x, y): (i32, i32)| (i64::from(x), i64::from(y));
+    manhattan_rect(at(a), at(b), hw, ext)
+}
+
+/// The rectangle a horizontal or vertical segment `a` -> `b` of half-width
+/// `hw` covers once its ends move out by `begin` and `end`, all in database
+/// units, as `ribbon_polygon` draws it; `None` for a slanted or empty one,
+/// one whose ends overrun each other, or one with a side outside `i32`.
+pub(crate) fn manhattan_rect(
+    a: (i64, i64),
+    b: (i64, i64),
+    hw: i64,
+    (begin, end): (i64, i64),
+) -> Option<(i32, i32, i32, i32)> {
+    if hw <= 0 || a == b || (a.0 != b.0 && a.1 != b.1) {
+        return None;
+    }
+    let wide = |(x, y): (i64, i64)| (i128::from(x), i128::from(y));
+    let (a, b, hw) = (wide(a), wide(b), i128::from(hw));
+    let (begin, end) = (i128::from(begin), i128::from(end));
+    let (dx, dy) = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+    let len = (b.0 - a.0).abs() + (b.1 - a.1).abs();
+    if len + begin + end < 0 {
+        return None;
+    }
+    let (x0, y0) = (a.0 - dx * begin, a.1 - dy * begin);
+    let (x1, y1) = (b.0 + dx * end, b.1 + dy * end);
+    // Half a width across the segment: along y for a horizontal one.
+    let (nx, ny) = (dy.abs() * hw, dx.abs() * hw);
+    let side = |v: i128| i32::try_from(v).ok();
+    Some((
+        side(x0.min(x1) - nx)?,
+        side(y0.min(y1) - ny)?,
+        side(x0.max(x1) + nx)?,
+        side(y0.max(y1) + ny)?,
+    ))
 }
 
 /// Converts a `PATH` centerline into a closed ribbon polygon of the path's physical width,
@@ -841,34 +864,61 @@ mod tests {
     /// A struct named `name` placing the reference names `refs`, each one at
     /// x = its position.
     fn raw_cell(name: &str, refs: &[u32]) -> RawCell {
-        RawCell {
-            name: name.into(),
-            shapes: Vec::new(),
-            refs: (refs.iter().enumerate())
-                .map(|(i, &name_id)| RawRef {
-                    name_id,
-                    origin: Point::new(i as f64, 0.0),
-                    strans: (0.0, false, 1.0),
-                    array: None,
-                })
-                .collect(),
-            elems: refs.len(),
+        let mut raw = RawCell::new(1.0);
+        raw.cell.name = name.into();
+        for (i, &name_id) in refs.iter().enumerate() {
+            let r = CellRef {
+                cell_idx: name_id as usize,
+                comp_id: None,
+                origin: Point::new(i as f64, 0.0),
+                angle_deg: 0.0,
+                reflect_x: false,
+                mag: 1.0,
+                array: None,
+                parent_bbox: NO_BOX,
+            };
+            raw.cell.add_ref(r, false).unwrap();
         }
+        raw.elems = refs.len();
+        raw
+    }
+
+    #[test]
+    fn paths_pack_at_an_even_width_with_every_side_in_i32() {
+        let path = |width, path_type, xy: &[(i32, i32)]| Elem {
+            width: Some(width),
+            path_type,
+            xy: xy.to_vec(),
+            ..Elem::default()
+        };
+        let flat = [(0, 0), (10, 0)];
+        assert_eq!(path_rect(&path(4, 0, &flat)), Some((0, -2, 10, 2)));
+        assert_eq!(path_rect(&path(-4, 2, &flat)), Some((-2, -2, 12, 2)));
+        // Half of an odd width is no whole unit.
+        assert_eq!(path_rect(&path(3, 0, &flat)), None);
+        assert_eq!(path_rect(&path(4, 0, &[(0, 0), (10, 10)])), None);
+        // A side one unit past `i32`, and one just inside.
+        let top = [(0, i32::MAX - 1), (10, i32::MAX - 1)];
+        assert_eq!(path_rect(&path(4, 0, &top)), None);
+        assert_eq!(
+            path_rect(&path(2, 0, &top)),
+            Some((0, i32::MAX - 2, 10, i32::MAX))
+        );
     }
 
     #[test]
     fn raw_refs_keep_a_name_number() {
-        assert_eq!(std::mem::size_of::<RawRef>(), 56);
         let mut names = RefNames::default();
-        let (b, a) = (names.intern("b"), names.intern("a"));
-        let later = names.later();
+        let id = |id: Result<u32>| id.unwrap();
+        let (b, a) = (id(names.intern("b")), id(names.intern("a")));
+        let later = id(names.later());
         assert_eq!((b, a, later), (0, 1, 2));
         // Past a few regrowths of the table every name still finds its number.
         for i in 0..1000 {
-            assert_eq!(names.intern(&format!("cell_{i}")), i + 3);
+            assert_eq!(id(names.intern(&format!("cell_{i}"))), i + 3);
         }
-        assert_eq!((names.intern("a"), names.intern("b")), (1, 0));
-        assert_eq!(names.intern("cell_999"), 1002);
+        assert_eq!((id(names.intern("a")), id(names.intern("b"))), (1, 0));
+        assert_eq!(id(names.intern("cell_999")), 1002);
         assert_eq!(names.names.len(), 1003);
         assert_eq!(names.names[..3], ["b", "a", ""]);
     }
@@ -899,7 +949,7 @@ mod tests {
             path,
             Some("top"),
             stack(),
-            (false, true),
+            false,
             "GDSII",
         )
         .unwrap();
@@ -907,7 +957,7 @@ mod tests {
         let cells: Vec<&str> = layout.cells.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(cells, ["b", "a", "top"]);
         let top = &layout.cells[layout.top_cell];
-        let placed: Vec<(&str, f64)> = (top.refs.iter())
+        let placed: Vec<(&str, f64)> = (top.decoded_refs(&layout.cells))
             .map(|r| (layout.cells[r.cell_idx].name.as_str(), r.origin.x))
             .collect();
         assert_eq!(
@@ -921,7 +971,7 @@ mod tests {
             path,
             Some("orphan"),
             stack(),
-            (false, true),
+            false,
             "GDSII",
         )
         .unwrap_err();

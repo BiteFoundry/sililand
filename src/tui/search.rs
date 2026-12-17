@@ -5,6 +5,7 @@
 //! typing and then walks in slices between frames, so input stays live on a
 //! large design.
 
+use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
@@ -331,18 +332,24 @@ impl App {
                         continue;
                     };
                     *at = At::Phys(i + 1);
-                    let (kind, name, target, item) = if let Some(c) = phys.components.get(i) {
+                    // Synthetic components list nothing: component `i` is reference `i`.
+                    let comp = match phys.components.get(i) {
+                        Some(c) => Some(Cow::Borrowed(c)),
+                        None if phys.synthetic_components => phys.component(i as u32),
+                        None => None,
+                    };
+                    let (kind, name, target, item) = if let Some(c) = comp {
                         let id = c.id;
                         (
                             "cell",
-                            &c.inst_name,
+                            c.inst_name.clone(),
                             DesignRef::PhysicalCell(id),
                             PhysRef::Component(id),
                         )
-                    } else if let Some(n) = phys.nets.get(i - phys.components.len()) {
+                    } else if let Some(n) = phys.nets.get(i - phys.component_count()) {
                         (
                             "net",
-                            &n.net_name,
+                            n.net_name.clone(),
                             DesignRef::PhysicalNet(n.id),
                             PhysRef::Net(n.id),
                         )
@@ -356,7 +363,7 @@ impl App {
                             DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
                         )
                     });
-                    return (unmatched && contains_folded(name, needle)).then(|| SearchHit {
+                    return (unmatched && contains_folded(&name, needle)).then(|| SearchHit {
                         kind,
                         label: name.to_string(),
                         path: HierarchyPath::default(),
@@ -596,7 +603,7 @@ mod tests {
             app.layout.phys.as_ref().unwrap(),
             app.layout.xprobe.as_ref(),
         );
-        let items = (phys.components.iter().map(|c| PhysRef::Component(c.id)))
+        let items = (phys.iter_components().map(|c| PhysRef::Component(c.id)))
             .chain(phys.nets.iter().map(|n| PhysRef::Net(n.id)));
         let mut mapped = 0;
         for (i, item) in items.enumerate() {

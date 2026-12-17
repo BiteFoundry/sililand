@@ -10,15 +10,18 @@ use flate2::bufread::DeflateDecoder;
 use foldhash::{HashMap, HashMapExt};
 use smol_str::SmolStr;
 
-use crate::gds::{RawCell, RawRef, RefNames, build_physical_layout, ribbon_polygon};
-use crate::{ArrayGrid, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout, RepeatedGeom};
+use crate::gds::{RawCell, RefNames, build_physical_layout, manhattan_rect, ribbon_polygon};
+use crate::{
+    ArrayGrid, CellRef, NO_BOX, PdkPreset, PdkStack, PhysGeom, PhysShape, PhysicalLayout,
+    RepeatedGeom,
+};
 use sililand_core::io::{finish_gz, is_gz, open_buf_tracked};
 use sililand_scene::{Aabb, Anchor, LayerId, Point};
 
 const MAGIC: &[u8; 13] = b"%SEMI-OASIS\r\n";
 
 pub fn load_oasis(path: &Path, top: Option<&str>, pdk: PdkPreset) -> Result<PhysicalLayout> {
-    read_oasis(path, top, PdkStack::from_preset(pdk), true, true)
+    read_oasis(path, top, PdkStack::from_preset(pdk), true)
 }
 
 /// `load_oasis` without the per-cell indexes, for whole-layout export.
@@ -27,7 +30,7 @@ pub fn load_oasis_unindexed(
     top: Option<&str>,
     pdk: PdkPreset,
 ) -> Result<PhysicalLayout> {
-    read_oasis(path, top, PdkStack::from_preset(pdk), false, true)
+    read_oasis(path, top, PdkStack::from_preset(pdk), false)
 }
 
 /// `load_oasis` on a copy of `stack`, such as a `--layer-map`, so the file's
@@ -37,7 +40,7 @@ pub fn load_oasis_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_oasis(path, top, stack.clone(), true, true)
+    read_oasis(path, top, stack.clone(), true)
 }
 
 /// `load_oasis_unindexed` on a copy of `stack`.
@@ -46,18 +49,7 @@ pub fn load_oasis_unindexed_with_stack(
     top: Option<&str>,
     stack: &PdkStack,
 ) -> Result<PhysicalLayout> {
-    read_oasis(path, top, stack.clone(), false, true)
-}
-
-/// `load_oasis_unindexed_with_stack` that leaves `components` empty, for a
-/// cross-section, which reads no component names; each top-level reference
-/// keeps its `comp_id`.
-pub fn load_oasis_without_components_with_stack(
-    path: &Path,
-    top: Option<&str>,
-    stack: &PdkStack,
-) -> Result<PhysicalLayout> {
-    read_oasis(path, top, stack.clone(), false, false)
+    read_oasis(path, top, stack.clone(), false)
 }
 
 /// `load_oasis_with_stack` on in-memory OASIS bytes, with `name` standing in
@@ -70,7 +62,7 @@ pub fn parse_oasis_with_stack(
 ) -> Result<PhysicalLayout> {
     let mut stack = stack.clone();
     let raw = Reader::new(bytes, &mut stack).read()?;
-    build_physical_layout(raw, Path::new(name), top, stack, (true, true), "OASIS")
+    build_physical_layout(raw, Path::new(name), top, stack, true, "OASIS")
 }
 
 fn read_oasis(
@@ -78,7 +70,6 @@ fn read_oasis(
     top: Option<&str>,
     mut stack: PdkStack,
     index: bool,
-    components: bool,
 ) -> Result<PhysicalLayout> {
     let raw = open_buf_tracked(path)
         .map_err(anyhow::Error::from)
@@ -88,7 +79,7 @@ fn read_oasis(
             Ok(cells)
         })
         .map_err(|e| anyhow!("failed to read OASIS file {}: {e:#}", path.display()))?;
-    build_physical_layout(raw, path, top, stack, (index, components), "OASIS")
+    build_physical_layout(raw, path, top, stack, index, "OASIS")
 }
 
 /// A cell or text name: inline, or a reference number into the `CELLNAME` /
@@ -158,7 +149,7 @@ fn modal<T: Clone>(v: &Option<T>, name: &str) -> Result<T> {
 struct Cell {
     name: NameRef,
     raw: RawCell,
-    /// Labels in `raw.shapes` and their text.
+    /// Labels by their place in `raw.cell.spilled`, and their text.
     texts: Vec<(usize, NameRef)>,
 }
 
@@ -652,7 +643,7 @@ impl<'a, R: BufRead> Reader<'a, R> {
                 };
                 self.cells.push(Cell {
                     name,
-                    raw: RawCell::default(),
+                    raw: RawCell::new(self.dbu),
                     texts: Vec::new(),
                 });
                 self.m = Modals::default();
@@ -755,11 +746,16 @@ impl<'a, R: BufRead> Reader<'a, R> {
         if info & 0x80 != 0 {
             self.m.cell = Some(if info & 0x40 != 0 {
                 let n = self.src.uint()?;
-                *(self.ref_ids)
-                    .entry(n)
-                    .or_insert_with(|| self.ref_names.later())
+                match self.ref_ids.get(&n) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.ref_names.later()?;
+                        self.ref_ids.insert(n, id);
+                        id
+                    }
+                }
             } else {
-                self.ref_names.intern(&self.src.string()?)
+                self.ref_names.intern(&self.src.string()?)?
             });
         }
         let name_id = modal(&self.m.cell, "placement-cell")?;
@@ -785,27 +781,29 @@ impl<'a, R: BufRead> Reader<'a, R> {
             .src
             .xy(info, 0x20, self.m.relative, &mut self.m.placement_xy)?;
         let rep = self.rep(info & 0x08 != 0)?;
-        let strans = (angle, info & 1 != 0, mag);
-        let refs: Vec<RawRef> = match self.grid(rep.as_ref()) {
-            Some(grid) => vec![RawRef {
-                name_id,
-                origin: self.um((x, y)),
-                strans,
-                array: Some(Box::new(grid)),
-            }],
+        // The child by its name's number until the layout resolves it.
+        let place = |origin, array| CellRef {
+            cell_idx: name_id as usize,
+            comp_id: None,
+            origin,
+            angle_deg: angle,
+            reflect_x: info & 1 != 0,
+            mag,
+            array,
+            parent_bbox: NO_BOX,
+        };
+        let refs: Vec<CellRef> = match self.grid(rep.as_ref()) {
+            Some(grid) => vec![place(self.um((x, y)), Some(Box::new(grid)))],
             None => offsets(rep.as_ref())
                 .iter()
-                .map(|&(dx, dy)| RawRef {
-                    name_id,
-                    origin: self.um((x + dx, y + dy)),
-                    strans,
-                    array: None,
-                })
+                .map(|&(dx, dy)| place(self.um((x + dx, y + dy)), None))
                 .collect(),
         };
         let cell = self.cell()?;
         cell.raw.elems += 1;
-        cell.raw.refs.extend(refs);
+        for r in refs {
+            cell.raw.cell.add_ref(r, false)?;
+        }
         Ok(())
     }
 
@@ -854,8 +852,9 @@ impl<'a, R: BufRead> Reader<'a, R> {
         let cell = self.cell()?;
         cell.raw.elems += 1;
         for shape in labels {
-            cell.texts.push((cell.raw.shapes.len(), text.clone()));
-            cell.raw.shapes.push(shape);
+            // A label is never packed, so it is the next spilled shape.
+            cell.texts.push((cell.raw.cell.spilled.len(), text.clone()));
+            cell.raw.cell.add_shape(shape)?;
         }
         Ok(())
     }
@@ -976,6 +975,36 @@ impl<'a, R: BufRead> Reader<'a, R> {
         // The points of one placement in μm, reused by the next.
         let mut pts = Vec::new();
         for &(dx, dy) in offsets.iter() {
+            // A rectangle, or a straight Manhattan path, goes in database units.
+            let (ox, oy) = (
+                i128::from(x) + i128::from(dx),
+                i128::from(y) + i128::from(dy),
+            );
+            let dbu_rect = match &shape {
+                _ if grid.is_some() => None,
+                &Shape::Rect(w, h) if w > 0 && h > 0 => {
+                    let side = |v: i128| i32::try_from(v).ok();
+                    (|| {
+                        let (w, h) = (i128::from(w), i128::from(h));
+                        Some((side(ox)?, side(oy)?, side(ox + w)?, side(oy + h)?))
+                    })()
+                }
+                Shape::Path { pts: line, hw, ext } => match line[..] {
+                    [a, b] => {
+                        let at = |(px, py): (i64, i64)| {
+                            let wide = |v: i128| i64::try_from(v).ok();
+                            Some((wide(ox + i128::from(px))?, wide(oy + i128::from(py))?))
+                        };
+                        (|| manhattan_rect(at(a)?, at(b)?, *hw, *ext))()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(rect) = dbu_rect {
+                cell.raw.push_rect(rect, layer);
+                continue;
+            }
             let at = |&(px, py): &(i64, i64)| {
                 Point::new((x + dx + px) as f64 * dbu, (y + dy + py) as f64 * dbu)
             };
@@ -999,14 +1028,16 @@ impl<'a, R: BufRead> Reader<'a, R> {
                     )
                 }
             };
-            cell.raw.shapes.extend(geom.map(|geom| PhysShape {
-                layer,
-                ref_id: None,
-                geom: match grid {
-                    Some(grid) => PhysGeom::Repeated(Box::new(RepeatedGeom::new(geom, grid))),
-                    None => geom,
-                },
-            }));
+            if let Some(geom) = geom {
+                cell.raw.cell.add_shape(PhysShape {
+                    layer,
+                    ref_id: None,
+                    geom: match grid {
+                        Some(grid) => PhysGeom::Repeated(Box::new(RepeatedGeom::new(geom, grid))),
+                        None => geom,
+                    },
+                })?;
+            }
         }
         Ok(())
     }
@@ -1092,10 +1123,10 @@ impl<'a, R: BufRead> Reader<'a, R> {
             .into_iter()
             .map(|c| {
                 let mut raw = c.raw;
-                raw.name = name(&c.name, &self.cellnames, "CELLNAME")?;
+                raw.cell.name = name(&c.name, &self.cellnames, "CELLNAME")?;
                 for (i, n) in &c.texts {
                     // A repeated label names all its copies at once.
-                    let geom = match &mut raw.shapes[*i].geom {
+                    let geom = match &mut raw.cell.spilled[*i].1.geom {
                         PhysGeom::Repeated(r) => &mut r.geom,
                         g => g,
                     };

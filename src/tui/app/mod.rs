@@ -1023,10 +1023,9 @@ pub(super) fn ref_levels(phys: &PhysicalLayout) -> usize {
             return done;
         }
         memo[cell] = Some(None);
-        let n = phys.cells[cell]
-            .refs
-            .iter()
-            .filter_map(|r| levels(phys, r.cell_idx, memo))
+        let c = &phys.cells[cell];
+        let n = (0..c.ref_count())
+            .filter_map(|i| levels(phys, c.ref_cell(i), memo))
             .map(|n| n + 1)
             .max()
             .unwrap_or(0);

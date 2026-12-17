@@ -767,8 +767,10 @@ fn requery_keeps_capacity_across_zoom_cycles_and_releases_on_layout_swap() {
             geom: crate::phys::PhysGeom::Rect(b),
         }
     });
-    phys.cells[top].shapes.extend(wires);
-    phys.cells[top].build_index();
+    for w in wires {
+        phys.cells[top].push_shape(w);
+    }
+    phys.build_cell_index(top);
     let (mut app, _term) = drawn(App::new_layout(phys, None), 160, 50);
     let unselectable = |app: &App| {
         let s = &app.left.scene;
@@ -840,18 +842,18 @@ fn ref_levels_ends_on_cycles_and_empty_layouts() {
     let mut phys = chip();
     assert_eq!(ref_levels(&phys), 1);
     let top = phys.top_cell;
-    let down = phys.cells[top].refs[0].clone();
+    let down = phys.ref_at(top, 0);
     let child = down.cell_idx;
     // The child refers back to the top and to itself.
     for cell_idx in [top, child] {
-        phys.cells[child].refs.push(CellRef {
+        phys.cells[child].push_ref(CellRef {
             cell_idx,
             ..down.clone()
         });
     }
     assert_eq!(ref_levels(&phys), 1);
     // A self-reference on the top is skipped too.
-    phys.cells[top].refs.push(CellRef {
+    phys.cells[top].push_ref(CellRef {
         cell_idx: top,
         ..down
     });

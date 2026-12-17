@@ -438,7 +438,7 @@ fn carry_selection(
     match selected? {
         DesignRef::PhysicalCell(id) => {
             let name = &old?.component(id)?.inst_name;
-            unique(new.components.iter().filter(|c| &c.inst_name == name))
+            unique(new.iter_components().filter(|c| &c.inst_name == name))
                 .map(|c| DesignRef::PhysicalCell(c.id))
         }
         DesignRef::PhysicalNet(id) => {

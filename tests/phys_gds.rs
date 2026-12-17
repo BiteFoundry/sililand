@@ -240,37 +240,38 @@ fn sample_chip_selects_top_and_keeps_refs_lazy() {
     let top = &layout.cells[layout.top_cell];
     let inv = cell_named(&layout, "inv_cell");
     assert_eq!(top.name, "top_chip");
-    assert_eq!(layout.cells[inv].shapes.len(), 10);
+    assert_eq!(layout.cells[inv].shape_count(), 10);
     assert_eq!(
-        top.shapes.len(),
+        top.shape_count(),
         3,
         "top holds only its own path and labels"
     );
-    assert_eq!(top.refs.len(), 2);
+    assert_eq!(top.ref_count(), 2);
 
-    let s = &top.refs[0];
+    let refs: Vec<CellRef> = top.decoded_refs(&layout.cells).collect();
+    let s = &refs[0];
     assert_eq!((s.cell_idx, s.cols(), s.rows()), (inv, 1, 1));
     assert_eq!((s.angle_deg, s.reflect_x, s.mag), (90.0, true, 1.0));
     assert_point(s.origin, Point::new(0.0, 6.0));
     // inv bbox (0,-0.24)-(1.38,2.96), mirrored then rotated 90°, moved to (0, 6).
     assert_close(s.parent_bbox, Aabb::new(-0.24, 6.0, 2.96, 7.38));
 
-    let a = &top.refs[1];
+    let a = &refs[1];
     assert_eq!((a.cell_idx, a.cols(), a.rows()), (inv, 3, 2));
     assert_point(a.origin, Point::new(5.0, 0.0));
     assert_point(a.col_step(), Point::new(1.5, 0.0));
     assert_point(a.row_step(), Point::new(0.0, 3.2));
     assert_close(a.parent_bbox, Aabb::new(5.0, -0.24, 9.38, 6.16));
 
-    assert_eq!(layout.components.len(), 2);
-    for (i, (r, c)) in top.refs.iter().zip(&layout.components).enumerate() {
+    assert_eq!(layout.component_count(), 2);
+    for (i, (r, c)) in refs.iter().zip(layout.iter_components()).enumerate() {
         assert_eq!(r.comp_id, Some(i as u32));
         assert_eq!(c.id, i as u32);
         assert_eq!(c.macro_name, "inv_cell");
         assert_eq!(c.bbox, chip_aabb_to_world(r.parent_bbox));
         assert_eq!(c.origin_um, r.origin);
     }
-    assert_eq!(layout.components[0].orient, "MX R90");
+    assert_eq!(layout.component(0).unwrap().orient, "MX R90");
 
     // Chip bbox covers both instances and the met2 path; bounds are in screen-world (Y flipped).
     let chip = top.local_bbox;
@@ -298,10 +299,10 @@ fn sample_chip_resolves_sky130_layers() {
             .all(|w| (w[0].z_order, w[0].id) <= (w[1].z_order, w[1].id))
     );
     for c in &layout.cells {
-        for s in &c.shapes {
+        for s in c.shapes() {
             assert!(layout.layers.iter().any(|l| l.id == s.layer));
         }
-        assert_eq!(c.shape_tree.size(), c.shapes.len());
+        assert_eq!(c.shape_tree.size(), c.shape_count());
     }
 }
 
@@ -319,13 +320,13 @@ fn unindexed_loads_skip_the_r_trees_and_export_the_same_scene() {
             load_def_unindexed(&def, None, pdk).unwrap(),
         ),
     ] {
-        assert!(unindexed.cells.iter().any(|c| !c.shapes.is_empty()));
+        assert!(unindexed.cells.iter().any(|c| c.shape_count() > 0));
         assert!(unindexed.cells.iter().all(|c| c.shape_tree.size() == 0));
         assert!(
             indexed
                 .cells
                 .iter()
-                .all(|c| c.shape_tree.size() == c.shapes.len())
+                .all(|c| c.shape_tree.size() == c.shape_count())
         );
         assert_eq!(
             unindexed.export_scene(None).unwrap().items,
@@ -341,14 +342,12 @@ fn sample_chip_converts_boundary_path_and_text() {
     let top = &layout.cells[layout.top_cell];
 
     let rects = inv
-        .shapes
-        .iter()
+        .shapes()
         .filter(|s| matches!(s.geom, PhysGeom::Rect(_)))
         .count();
     assert_eq!(rects, 7);
     let l_shape = inv
-        .shapes
-        .iter()
+        .shapes()
         .find(|s| matches!(s.geom, PhysGeom::Polygon(_)))
         .unwrap();
     assert_eq!(layer_name(&layout, l_shape.layer), pdk_layer_name(66, 20));
@@ -359,8 +358,7 @@ fn sample_chip_converts_boundary_path_and_text() {
     assert_point(pts[4], Point::new(0.65, 0.45));
     assert_close(l_shape.bbox(), Aabb::new(0.2, 0.25, 0.8, 2.45));
     let via = inv
-        .shapes
-        .iter()
+        .shapes()
         .find(|s| layer_name(&layout, s.layer) == pdk_layer_name(68, 44))
         .unwrap();
     assert_eq!(via.geom, PhysGeom::Rect(via.bbox()));
@@ -368,8 +366,7 @@ fn sample_chip_converts_boundary_path_and_text() {
 
     // PATH -> closed 0.3 μm ribbon: 4 left + 4 right vertices.
     let wire = top
-        .shapes
-        .iter()
+        .shapes()
         .find(|s| matches!(s.geom, PhysGeom::Polygon(_)))
         .unwrap();
     assert_eq!(layer_name(&layout, wire.layer), pdk_layer_name(69, 20));
@@ -392,7 +389,7 @@ fn sample_chip_converts_boundary_path_and_text() {
     let labels: Vec<(String, Point, Anchor)> = layout
         .cells
         .iter()
-        .flat_map(|c| &c.shapes)
+        .flat_map(|c| c.shapes())
         .filter_map(|s| match &s.geom {
             PhysGeom::Label(l) => Some((l.text.to_string(), l.pos, l.anchor)),
             _ => None,
@@ -413,8 +410,9 @@ fn leaf() -> GdsStruct {
     cell("leaf", vec![rect(MET1, 20, (0, 0), (2000, 1000))])
 }
 
-fn refs_of(layout: &PhysicalLayout) -> &[CellRef] {
-    &layout.cells[layout.top_cell].refs
+fn refs_of(layout: &PhysicalLayout) -> Vec<CellRef> {
+    let top = &layout.cells[layout.top_cell];
+    top.decoded_refs(&layout.cells).collect()
 }
 
 #[test]
@@ -491,7 +489,7 @@ fn aref_steps_come_from_the_three_reference_points() {
     assert_point(b.col_step(), Point::new(2.0, 1.0));
     assert_point(b.row_step(), Point::new(-1.0, 2.0));
     assert_close(b.parent_bbox, Aabb::new(20.0, 0.0, 26.0, 3.0));
-    assert_eq!(layout.components.len(), 2);
+    assert_eq!(layout.component_count(), 2);
 }
 
 #[test]
@@ -520,7 +518,7 @@ fn path_end_types_default_width_and_box() {
         ],
     )]);
     let layout = load_temp("paths", &lib, None).unwrap();
-    let shapes = &layout.cells[0].shapes;
+    let shapes: Vec<_> = layout.cells[0].shapes().map(|s| s.into_owned()).collect();
     // PATHTYPE 2 extends both ends by half the width; a Manhattan segment is a Rect.
     assert!(matches!(shapes[0].geom, PhysGeom::Rect(_)), "{shapes:?}");
     assert_close(shapes[0].bbox(), Aabb::new(-0.1, -0.1, 1.1, 0.1));
@@ -540,7 +538,7 @@ fn explicit_top_loads_only_reachable_cells() {
     let layout = load_temp("top", &sample_chip_library(), Some("inv_cell")).unwrap();
     assert_eq!(layout.title, "inv_cell");
     assert_eq!(layout.cells.len(), 1);
-    assert!(layout.components.is_empty());
+    assert_eq!(layout.component_count(), 0);
 }
 
 #[test]
@@ -752,7 +750,7 @@ fn real_world_records_load_where_gds21_refused_them() {
         .end();
     let layout = load_raw("records", &bytes, None).unwrap();
     assert_eq!(layout.title, "top");
-    let shapes = &layout.cells[0].shapes;
+    let shapes: Vec<_> = layout.cells[0].shapes().map(|s| s.into_owned()).collect();
     assert_eq!(shapes.len(), 3, "{shapes:?}");
     let PhysGeom::Polygon(pts) = &shapes[0].geom else {
         panic!("{:?}", shapes[0].geom)
@@ -827,14 +825,14 @@ fn references_need_their_points_and_a_positive_mag() {
 
     // An omitted MAG is 1; an explicit one must be positive.
     let ok = load_raw("mag1", &top(|r| r.sref(b"leaf", &[(5, 5)], None)), None).unwrap();
-    assert_eq!(ok.cells[ok.top_cell].refs[0].mag, 1.0);
+    assert_eq!(ok.ref_at(ok.top_cell, 0).mag, 1.0);
     let ok = load_raw(
         "mag2",
         &top(|r| r.sref(b"leaf", &[(5, 5)], Some(0.5))),
         None,
     )
     .unwrap();
-    assert_eq!(ok.cells[ok.top_cell].refs[0].mag, 0.5);
+    assert_eq!(ok.ref_at(ok.top_cell, 0).mag, 0.5);
     for (tag, bytes, want) in [
         (
             "mag0",
@@ -890,7 +888,7 @@ fn negative_path_extension_keeps_the_ribbon_direction() {
         })],
     )]);
     let layout = load_temp("negext", &lib, None).unwrap();
-    let PhysGeom::Polygon(ring) = &layout.cells[0].shapes[0].geom else {
+    let PhysGeom::Polygon(ring) = &layout.cells[0].shape(0).geom else {
         panic!()
     };
     // Left of the original +X direction is +Y, at the moved start (1.5, 0).
@@ -898,7 +896,7 @@ fn negative_path_extension_keeps_the_ribbon_direction() {
     assert_point(ring[1], Point::new(1.0, 0.1));
     assert_point(ring[3], Point::new(1.5, -0.1));
     assert_close(
-        layout.cells[0].shapes[0].bbox(),
+        layout.cells[0].shape(0).bbox(),
         Aabb::new(1.0, -0.1, 1.5, 0.1),
     );
 }
@@ -919,7 +917,7 @@ fn bends_sharper_than_the_miter_limit_are_bevelled_on_both_sides() {
         vec![bend(110.0), bend(130.0), bend(175.0)],
     )]);
     let layout = load_temp("bevel", &lib, None).unwrap();
-    let ring = |i: usize| match &layout.cells[0].shapes[i].geom {
+    let ring = |i: usize| match &layout.cells[0].shape(i).geom {
         PhysGeom::Polygon(p) => p.clone(),
         g => panic!("{g:?}"),
     };
@@ -944,7 +942,7 @@ fn bends_sharper_than_the_miter_limit_are_bevelled_on_both_sides() {
             .map(|p| (p.x - 10.0).hypot(p.y))
             .fold(0.0, f64::max);
         assert!((far - hw).abs() < 1e-6, "bend {i}: {ring:?}");
-        let b = layout.cells[0].shapes[i].bbox();
+        let b = layout.cells[0].shape(i).bbox();
         assert!(b.max_x <= 10.0 + hw + 1e-9, "no outer spike: {b:?}");
         assert!(b.min_y >= -hw - 1e-9, "no inner spike: {b:?}");
     }
@@ -963,7 +961,7 @@ fn rotated_box_is_a_polygon() {
         })],
     )]);
     let layout = load_temp("diamond", &lib, None).unwrap();
-    let shape = &layout.cells[0].shapes[0];
+    let shape = &layout.cells[0].shape(0);
     assert!(
         matches!(&shape.geom, PhysGeom::Polygon(p) if p.len() == 4),
         "{shape:?}"
@@ -1064,7 +1062,7 @@ fn empty_children_add_no_bounds_or_boxes_but_origin_labels_do() {
     assert_close(top.local_bbox, Aabb::new(10.0, 10.0, 20.0, 20.0));
     assert_eq!(layout.bounds, chip_aabb_to_world(top.local_bbox));
     // The references and their component ids stay.
-    assert_eq!((top.refs.len(), layout.components.len()), (3, 3));
+    assert_eq!((top.ref_count(), layout.component_count()), (3, 3));
     // Zoomed far out, every placement would collapse to a box: empty ones draw none.
     let scene = layout.query_viewport(world, 1e-6, None, None);
     assert!(scene.items.is_empty(), "{:?}", scene.items);

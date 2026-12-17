@@ -64,16 +64,14 @@ fn tagged(layout: &PhysicalLayout, r: Option<PhysRef>) -> Vec<(&str, PhysGeom)> 
     };
     let top = &layout.cells[layout.top_cell];
     let own = top
-        .shapes
-        .iter()
+        .shapes()
         .filter(|s| s.ref_id == r)
         .map(|s| (name(s.layer), s.geom.clone()));
-    let placed = top.refs.iter().flat_map(|c| {
+    let placed = top.decoded_refs(&layout.cells).flat_map(|c| {
         let xf = Affine2d::from_gds(c.origin, c.angle_deg, c.reflect_x, c.mag);
         let comp = c.comp_id.map(PhysRef::Component);
         layout.cells[c.cell_idx]
-            .shapes
-            .iter()
+            .shapes()
             .filter(move |s| s.ref_id.or(comp) == r)
             .map(move |s| (name(s.layer), place(&s.geom, xf)))
     });
@@ -155,7 +153,7 @@ fn def_with_lef_draws_components_pins_and_routing() {
     assert_eq!(layout.title, "alu_top");
     // One shared cell per placed macro, then the top cell placing each once.
     assert_eq!(layout.cells.len(), 4);
-    assert_eq!(layout.cells[layout.top_cell].refs.len(), 3);
+    assert_eq!(layout.cells[layout.top_cell].ref_count(), 3);
     // Die (0..80, 0..50) widened by the I/O pins that straddle its left and right edges.
     assert_aabb(layout.bounds, [-0.5, -50.0, 80.5, 0.0]);
     assert_eq!(
@@ -283,8 +281,7 @@ fn def_with_lef_draws_components_pins_and_routing() {
         &[("via2", 72.0, 36.0), ("via2", 36.0, 36.0)],
     );
     let all_vias = layout.cells[layout.top_cell]
-        .shapes
-        .iter()
+        .shapes()
         .filter(|s| matches!(s.geom, PhysGeom::Via(_)))
         .count();
     assert_eq!(all_vias, 7);
@@ -440,7 +437,7 @@ fn def_index_draws_what_the_unindexed_export_does_with_and_without_lef() {
             indexed
                 .cells
                 .iter()
-                .all(|c| c.shape_tree.size() == c.shapes.len())
+                .all(|c| c.shape_tree.size() == c.shape_count())
         );
         assert!(unindexed.cells.iter().all(|c| c.shape_tree.size() == 0));
         let export = unindexed.export_scene(None).unwrap().items;

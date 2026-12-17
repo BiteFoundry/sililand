@@ -53,7 +53,7 @@ fn load_text(name: &str, body: &str, lef: Option<&LefLibrary>) -> PhysicalLayout
     load_def(&tmp(&format!("{name}.def"), &text), lef, PdkPreset::Sky130).unwrap()
 }
 
-type Shape<'l> = (&'l str, &'l PhysGeom);
+type Shape<'l> = (&'l str, PhysGeom);
 
 /// Top-cell shapes tagged `r`, as (layer name, geometry), in drawing order.
 fn shapes(layout: &PhysicalLayout, r: Option<PhysRef>) -> Vec<Shape<'_>> {
@@ -62,10 +62,9 @@ fn shapes(layout: &PhysicalLayout, r: Option<PhysRef>) -> Vec<Shape<'_>> {
         layer.name.as_str()
     };
     let top = &layout.cells[layout.top_cell];
-    top.shapes
-        .iter()
+    top.shapes()
         .filter(|s| s.ref_id == r)
-        .map(|s| (name(s.layer), &s.geom))
+        .map(|s| (name(s.layer), s.into_owned().geom))
         .collect()
 }
 
@@ -86,8 +85,8 @@ fn comp_id(layout: &PhysicalLayout, name: &str) -> u32 {
 
 fn rects(shapes: &[Shape], layer: &str) -> Vec<Aabb> {
     (shapes.iter())
-        .filter_map(|&(l, g)| match g {
-            PhysGeom::Rect(r) if l == layer => Some(*r),
+        .filter_map(|(l, g)| match g {
+            PhysGeom::Rect(r) if *l == layer => Some(*r),
             _ => None,
         })
         .collect()
@@ -95,8 +94,8 @@ fn rects(shapes: &[Shape], layer: &str) -> Vec<Aabb> {
 
 fn polygons(shapes: &[Shape], layer: &str) -> Vec<Vec<Point>> {
     (shapes.iter())
-        .filter_map(|&(l, g)| match g {
-            PhysGeom::Polygon(p) if l == layer => Some(p.to_vec()),
+        .filter_map(|(l, g)| match g {
+            PhysGeom::Polygon(p) if *l == layer => Some(p.to_vec()),
             _ => None,
         })
         .collect()
@@ -104,7 +103,7 @@ fn polygons(shapes: &[Shape], layer: &str) -> Vec<Vec<Point>> {
 
 fn markers(shapes: &[Shape]) -> Vec<(String, Point)> {
     (shapes.iter())
-        .filter_map(|&(l, g)| match g {
+        .filter_map(|(l, g)| match g {
             PhysGeom::Via(p) => Some((l.to_string(), *p)),
             _ => None,
         })
@@ -113,7 +112,7 @@ fn markers(shapes: &[Shape]) -> Vec<(String, Point)> {
 
 fn labels(shapes: &[Shape]) -> Vec<String> {
     (shapes.iter())
-        .filter_map(|&(_, g)| match g {
+        .filter_map(|(_, g)| match g {
             PhysGeom::Label(l) => Some(l.text.to_string()),
             _ => None,
         })
@@ -131,8 +130,8 @@ fn near<'l>(shapes: &[Shape<'l>], p: Point, r: f64) -> Vec<Shape<'l>> {
     };
     shapes
         .iter()
-        .copied()
         .filter(|(_, g)| inside(g.bbox()))
+        .cloned()
         .collect()
 }
 

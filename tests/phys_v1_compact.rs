@@ -66,6 +66,7 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 

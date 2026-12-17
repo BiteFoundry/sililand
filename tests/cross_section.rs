@@ -145,6 +145,7 @@ fn chip(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -283,7 +284,12 @@ fn cross_section_geometry_and_hierarchy_transforms() {
 fn unindexed(layout: &PhysicalLayout) -> PhysicalLayout {
     let mut p = layout.clone();
     for c in &mut p.cells {
-        *c = PhysCellDef::new_unindexed(c.name.clone(), c.shapes.clone(), c.refs.clone());
+        let shapes = c.shapes().map(|s| s.into_owned()).collect();
+        *c = PhysCellDef::new_unindexed(
+            c.name.clone(),
+            shapes,
+            c.decoded_refs(&layout.cells).collect(),
+        );
     }
     p
 }
@@ -718,7 +724,7 @@ fn cross_section_stack_classification_sky130_gds_aux_layers_and_datatypes() {
     );
     // nwell's drawing, pin and label, and pwell's pin and label, each one layer.
     let top = &p.cells[p.top_cell];
-    let count = |n: &str| (top.shapes.iter()).filter(|s| s.layer == layer(n)).count();
+    let count = |n: &str| (top.shapes()).filter(|s| s.layer == layer(n)).count();
     assert_eq!([count("nwell"), count("pwell")], [3, 2]);
 
     let s = cut(&p, (-1.0, 1.0), (11.0, 1.0));
@@ -1469,13 +1475,10 @@ fn flat_candidates(chip: &PhysicalLayout, a: Point, b: Point) -> usize {
         a.y.max(b.y) + r,
     );
     let top = &chip.cells[chip.top_cell];
-    if !top.refs.is_empty() {
+    if top.ref_count() > 0 {
         return 0;
     }
-    top.shapes
-        .iter()
-        .filter(|s| s.bbox().intersects(view))
-        .count()
+    top.shapes().filter(|s| s.bbox().intersects(view)).count()
 }
 
 /// Median and worst milliseconds of 15 slices after one warm-up, and the

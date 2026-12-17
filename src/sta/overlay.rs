@@ -1274,7 +1274,7 @@ impl<'a> Phys<'a> {
             return;
         }
         let mut buf = String::new();
-        for c in &self.phys.components {
+        for c in self.phys.iter_components() {
             if let Some(id) = self.comps.get_mut(plain_into(&c.inst_name, &mut buf)) {
                 id.get_or_insert(c.id);
             }
@@ -1342,7 +1342,7 @@ impl<'a> Phys<'a> {
             return WireMap::default();
         }
         let top = self.phys.cells.get(self.phys.top_cell);
-        for s in top.iter().flat_map(|c| &c.shapes) {
+        for s in top.iter().flat_map(|c| c.shapes()) {
             let Some(lines) = s.ref_id.and_then(net).and_then(|id| out.get_mut(&id)) else {
                 continue;
             };

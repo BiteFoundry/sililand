@@ -38,17 +38,17 @@ fn budgeted_query_never_drops_selectable_refs_or_rc_targets() {
     let (dx, dy) = (die.width() / 300.0, die.height() / 240.0);
     let side = dx.min(dy) / 2.0;
     let layer = chip.layers.iter().find(|l| l.visible).unwrap().id;
-    let top = &mut chip.cells[chip.top_cell];
+    let top = chip.top_cell;
     for i in 0..300 * 240 {
         let x = die.min_x + f64::from(i % 300) * dx;
         let y = die.min_y + f64::from(i / 300) * dy;
-        top.shapes.push(PhysShape {
+        chip.cells[top].push_shape(PhysShape {
             layer,
             ref_id: None,
             geom: PhysGeom::Rect(Aabb::new(x, y, x + side, y + side)),
         });
     }
-    top.build_index();
+    chip.build_cell_index(top);
     let zoom = 1.0 / side;
     let xprobe = xprobe.as_ref();
     let all = chip.query_viewport(chip.bounds, zoom, None, xprobe);

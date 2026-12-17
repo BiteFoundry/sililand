@@ -138,6 +138,7 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -304,7 +305,7 @@ fn only_visible_metal_of_positive_area_counts() {
         vec![sref(&cells, 0, (1.0, 1.0), 0.0)],
     ));
     let back = sref(&cells, 1, (0.0, 0.0), 0.0);
-    cells[0].refs.push(back);
+    cells[0].push_ref(back);
     assert_eq!(CongestionMap::build(&layout(cells)), None);
 }
 

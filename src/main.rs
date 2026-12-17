@@ -16,12 +16,10 @@ use sililand::lab;
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, chip_to_world,
-    gds::load_gds_without_components_with_stack,
     load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc,
     load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
     load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
     load_spef,
-    oasis::load_oasis_without_components_with_stack,
     spef::{apply_layout_rc_overlay_clean, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
@@ -583,7 +581,7 @@ fn main() -> Result<()> {
             };
             let writing = || format!("writing {}", output.display());
             if let (Some(file), Some((a, b))) = (layout, cross_section) {
-                let mut phys = load_section_layout(file, &pdk, load.top.as_deref())?;
+                let mut phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
                 if !layers.is_empty() {
                     phys.layers = phys.filter_layers(&layers)?;
                 }
@@ -1274,22 +1272,6 @@ fn load_layout(
             (None, true) => load_gds(file, top, pdk),
             (None, false) => load_gds_unindexed(file, top, pdk),
         }
-    }
-}
-
-/// [`load_layout`] for a cross-section, which needs no components: a GDSII
-/// or OASIS file is read without them.
-fn load_section_layout(file: &Path, pdk: &PdkArgs, top: Option<&str>) -> Result<PhysicalLayout> {
-    let ext = effective_extension(file);
-    let is = |exts: &[&str]| ext.is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)));
-    if is(&["def"]) {
-        return load_layout(file, pdk, top, false);
-    }
-    let stack = (pdk.layer_stack()?).unwrap_or_else(|| PdkStack::from_preset(pdk.preset()));
-    if is(&["oas", "oasis"]) {
-        load_oasis_without_components_with_stack(file, top, &stack)
-    } else {
-        load_gds_without_components_with_stack(file, top, &stack)
     }
 }
 

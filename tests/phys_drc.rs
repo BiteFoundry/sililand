@@ -58,8 +58,7 @@ fn die_area(layout: &PhysicalLayout) -> Aabb {
         .expect("no prBoundary layer")
         .id;
     layout.cells[layout.top_cell]
-        .shapes
-        .iter()
+        .shapes()
         .find_map(|s| match s.geom {
             PhysGeom::Rect(b) if s.layer == boundary => Some(b),
             _ => None,

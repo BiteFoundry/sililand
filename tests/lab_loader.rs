@@ -11,8 +11,8 @@ use sililand::lab::{
     load_lesson,
 };
 use sililand::phys::{
-    CrossProbeMap, DrcReport, PdkStack, PhysRef, PhysicalLayout, SpefSummary, load_def_with_stack,
-    load_drc, load_lef, load_oasis_with_stack, load_spef,
+    CrossProbeMap, DrcReport, PdkStack, PhysCellDef, PhysRef, PhysicalLayout, SpefSummary,
+    load_def_with_stack, load_drc, load_lef, load_oasis_with_stack, load_spef,
 };
 use sililand::schematic::CompareMap;
 use sililand::sim::SimMetadata;
@@ -160,7 +160,7 @@ fn assert_same_layout(a: &PhysicalLayout, b: &PhysicalLayout) {
     assert_eq!(a.top_cell, b.top_cell);
     assert_eq!(a.bounds, b.bounds);
     assert_eq!(a.layers, b.layers);
-    assert_eq!(a.components, b.components);
+    assert!(a.iter_components().eq(b.iter_components()));
     assert_eq!(a.nets, b.nets);
     assert_eq!(
         (a.divider_char, a.bus_bit_chars),
@@ -171,8 +171,13 @@ fn assert_same_layout(a: &PhysicalLayout, b: &PhysicalLayout) {
     for (x, y) in a.cells.iter().zip(&b.cells) {
         assert_eq!(x.name, y.name);
         assert_eq!(x.local_bbox, y.local_bbox);
-        assert_eq!(x.shapes, y.shapes);
-        assert_eq!(x.refs, y.refs);
+        assert_eq!(
+            x.shapes().collect::<Vec<_>>(),
+            y.shapes().collect::<Vec<_>>()
+        );
+        let refs =
+            |l: &PhysicalLayout, c: &PhysCellDef| c.decoded_refs(&l.cells).collect::<Vec<_>>();
+        assert_eq!(refs(a, x), refs(b, y));
         assert_eq!(x.shape_tree.size(), y.shape_tree.size(), "{}", x.name);
     }
 }
@@ -193,7 +198,7 @@ fn assert_def_split(layout: Layout) -> Design {
     );
     assert!(phys.die_map.is_some());
     for c in &phys.cells {
-        assert_eq!(c.shape_tree.size(), c.shapes.len(), "{} unindexed", c.name);
+        assert_eq!(c.shape_tree.size(), c.shape_count(), "{} unindexed", c.name);
     }
 
     let (design, xprobe) = rtl.expect("DEF Split carries the gate netlist");
@@ -411,7 +416,7 @@ fn lesson_5_oasis_tapeout_with_drc() {
     assert_eq!(
         (
             phys.cells.len(),
-            phys.components.len(),
+            phys.component_count(),
             phys.nets.len(),
             phys.layers.len()
         ),
@@ -419,7 +424,10 @@ fn lesson_5_oasis_tapeout_with_drc() {
     );
     assert!(phys.die_map.is_some());
     let top = &phys.cells[phys.top_cell];
-    assert!(top.refs.iter().any(|r| (r.cols(), r.rows()) == (30, 6)));
+    assert!(
+        top.decoded_refs(&phys.cells)
+            .any(|r| (r.cols(), r.rows()) == (30, 6))
+    );
 
     let drc = options.drc.unwrap();
     assert_eq!(drc, disk_drc());

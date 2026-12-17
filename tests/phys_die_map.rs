@@ -138,6 +138,7 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -279,8 +280,8 @@ fn empty_degenerate_label_guide_and_cyclic_layouts() {
     ];
     let to_b = sref(&cyclic, 1, (2.0, 0.0), 0.0, false);
     let to_a = sref(&cyclic, 0, (2.0, 0.0), 0.0, false);
-    cyclic[0].refs.push(to_b);
-    cyclic[1].refs.push(to_a);
+    cyclic[0].push_ref(to_b);
+    cyclic[1].push_ref(to_a);
     assert!(build_die_map(&layout(cyclic)).is_none());
 }
 
@@ -432,7 +433,7 @@ fn reflection_keeps_and_quarter_turns_flip_anisotropy() {
         let chip = layout(cells);
         let map = build_die_map(&chip).unwrap();
         for (i, &(_, angle, reflect, sign)) in placements.iter().enumerate() {
-            let at = chip.cells[chip.top_cell].refs[i].parent_bbox.expand(1.0);
+            let at = chip.ref_at(chip.top_cell, i).parent_bbox.expand(1.0);
             let aniso = mean_aniso(&lit_in(&map, at));
             assert!(
                 aniso * sign > 60.0,

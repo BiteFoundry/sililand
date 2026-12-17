@@ -5,9 +5,9 @@ pub mod flow;
 pub mod spef;
 
 pub use sililand_phys::{
-    Affine2d, ArrayGrid, CellRef, PhysCellDef, PhysComponentMeta, PhysGeom, PhysLabel, PhysNetMeta,
-    PhysRef, PhysShape, PhysicalLayout, RepeatedGeom, ShapeIndex, chip_aabb_to_world,
-    chip_to_world, world_aabb_to_chip, world_to_chip,
+    Affine2d, ArrayGrid, CellRef, PackedRect, PackedRef, PhysCellDef, PhysComponentMeta, PhysGeom,
+    PhysLabel, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout, RepeatedGeom, ShapeIndex,
+    chip_aabb_to_world, chip_to_world, world_aabb_to_chip, world_to_chip,
 };
 pub use sililand_phys::{
     CONGESTION_MAX_DIM, CongestionMap, CrossProbeMap, CrossSection, CrossSpan, DrcGeom, DrcReport,
@@ -61,7 +61,7 @@ pub use spef::{NetParasitics, SpefSummary, load_spef, parse_spef};
 pub fn die_area_bounds(phys: &PhysicalLayout) -> sililand_scene::Aabb {
     let boundary = (phys.layers.iter()).find(|l| l.name == "prBoundary");
     let die = (phys.cells.get(phys.top_cell).zip(boundary)).and_then(|(top, layer)| {
-        top.shapes.iter().find(|s| {
+        top.shapes().find(|s| {
             s.layer == layer.id
                 && s.ref_id.is_none()
                 && matches!(s.geom, PhysGeom::Rect(_) | PhysGeom::Polygon(_))

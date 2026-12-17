@@ -134,6 +134,7 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -417,7 +418,10 @@ const MAX_GRID: [u8; 21] = [
 #[test]
 fn a_max_grid_loads_and_its_export_fails_before_any_file() {
     let l = load_oas("max.oas", &MAX_GRID);
-    let shapes = &l.cells[l.top_cell].shapes;
+    let shapes: Vec<_> = l.cells[l.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     assert_eq!(shapes.len(), 1);
     let PhysGeom::Repeated(r) = &shapes[0].geom else {
         panic!("{:?}", shapes[0].geom);
@@ -471,7 +475,10 @@ fn repeated_text_is_named_once_and_never_abbreviated() {
         0x06, 0x02, b'h', b'i', 0x05,
     ];
     let l = load_oas("text.oas", &body);
-    let shapes = &l.cells[l.top_cell].shapes;
+    let shapes: Vec<_> = l.cells[l.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     assert_eq!(shapes.len(), 3);
     for s in &shapes[..2] {
         let PhysGeom::Repeated(r) = &s.geom else {

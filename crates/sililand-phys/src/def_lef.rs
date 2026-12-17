@@ -15,8 +15,8 @@ use smol_str::SmolStr;
 
 use crate::pdk::UsedLayers;
 use crate::{
-    Affine2d, CellRef, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta,
-    PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
+    Affine2d, CellRef, NO_BOX, PdkPreset, PdkStack, PhysCellDef, PhysComponentMeta, PhysGeom,
+    PhysNetMeta, PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
 use sililand_core::io::{open_buf_tracked, read_to_string_maybe_gz, strip_gz};
 use sililand_core::name::unescape_def;
@@ -319,10 +319,9 @@ fn parse_def(
         boundary_layer: None,
         pdk,
         used: UsedLayers::default(),
-        shapes: Vec::new(),
+        top: PhysCellDef::empty(stem, 1.0 / 1000.0),
         cells: Vec::new(),
         macro_cells: FastMap::new(),
-        refs: Vec::new(),
         components: Vec::new(),
         long_insts: HashTable::new(),
         bare_macros: FastSet::default(),
@@ -365,6 +364,10 @@ fn parse_def(
                     return Err(anyhow!("UNITS gives {dbu} database units per micron").into());
                 }
                 b.dbu = dbu;
+                // Shapes before `UNITS` stay at the scale they were packed at.
+                if b.top.shape_count() == 0 && b.top.ref_count() == 0 {
+                    b.top.um_per_dbu = 1.0 / dbu;
+                }
             }
             "DIEAREA" => b.die_area(Lexer::new(s.rest()?).stmt())?,
             "COMPONENTS" => section(&mut s, &mut b, "COMPONENTS", |b, st| b.component(st))?,
@@ -389,13 +392,11 @@ fn parse_def(
     }
     // What follows `END DESIGN` is no DEF, but still has to read as text.
     while s.token()?.is_some() {}
-    b.draw_rows();
-    b.shapes.shrink_to_fit();
-    b.refs.shrink_to_fit();
+    b.draw_rows()?;
     let mut cells = b.cells;
-    let top = PhysCellDef::assemble(title.clone(), b.shapes, b.refs, |r| {
-        cells[r.cell_idx].has_geometry == Some(true)
-    });
+    let mut top = b.top;
+    top.name = title.clone();
+    top.settle(|c| (cells[c].has_geometry == Some(true)).then_some(cells[c].local_bbox));
     cells.push(top);
     let top_cell = cells.len() - 1;
     Ok(PhysicalLayout {
@@ -405,6 +406,7 @@ fn parse_def(
         layers: b.pdk.used_layers(&b.used.to_set()),
         cells,
         components: b.components,
+        synthetic_components: false,
         nets: b.nets,
         divider_char,
         bus_bit_chars,
@@ -585,13 +587,12 @@ struct DefBuilder<'l> {
     boundary_layer: Option<LayerId>,
     pdk: PdkStack,
     used: UsedLayers,
-    /// Shapes of the top cell.
-    shapes: Vec<PhysShape>,
+    /// The top cell: its shapes, and its placements of `cells`, one per
+    /// component with a LEF macro.
+    top: PhysCellDef,
     /// One shared cell per placed LEF macro, before the top cell.
     cells: Vec<PhysCellDef>,
     macro_cells: FastMap<&'l str, usize>,
-    /// The top cell's placements of `cells`, one per component.
-    refs: Vec<CellRef>,
     components: Vec<PhysComponentMeta>,
     /// Components whose names are too long to be inline, by `name_hash`, so
     /// net pins share those names.
@@ -633,36 +634,26 @@ impl<'l> DefBuilder<'l> {
         layer
     }
 
-    fn push(&mut self, layer: &str, ref_id: Option<PhysRef>, geom: PhysGeom) {
+    fn push(&mut self, layer: &str, ref_id: Option<PhysRef>, geom: PhysGeom) -> Result<()> {
         let layer = self.pdk.resolve_def(layer);
-        self.push_id(layer, ref_id, geom);
+        self.push_id(layer, ref_id, geom)
     }
 
     /// `push` on a layer already resolved.
-    fn push_id(&mut self, layer: LayerId, ref_id: Option<PhysRef>, geom: PhysGeom) {
+    fn push_id(&mut self, layer: LayerId, ref_id: Option<PhysRef>, geom: PhysGeom) -> Result<()> {
         let shape = PhysShape {
             layer,
             ref_id,
             geom,
         };
-        put(&mut self.shapes, &mut self.nets, &mut self.used, shape);
+        put(&mut self.top, &mut self.nets, &mut self.used, shape)
     }
 
     /// Room for the `n` entries the header of DEF section `name` declares; a
     /// count that cannot be had up front leaves the lists to grow as they read.
     fn reserve(&mut self, name: &str, n: usize) {
         let _ = match name {
-            "COMPONENTS" => {
-                // Each component places a cell when the LEF has macros.
-                let refs = if self.lef.is_some_and(|l| !l.macros.is_empty()) {
-                    n
-                } else {
-                    0
-                };
-                (self.components.try_reserve(n))
-                    .and(self.shapes.try_reserve(n))
-                    .and(self.refs.try_reserve(refs))
-            }
+            "COMPONENTS" => self.components.try_reserve(n),
             "NETS" | "SPECIALNETS" => {
                 let (nets, hasher) = (&self.nets, &self.hasher);
                 let _ = (self.net_ids)
@@ -670,7 +661,8 @@ impl<'l> DefBuilder<'l> {
                 self.nets.try_reserve(n)
             }
             "VIAS" => (self.via_defs.try_reserve(n)).and(self.via_ids.try_reserve(n)),
-            _ => self.shapes.try_reserve(n),
+            // The shapes grow a chunk at a time.
+            _ => Ok(()),
         };
     }
 
@@ -736,14 +728,14 @@ impl<'l> DefBuilder<'l> {
 
     /// Draws a guide shape that selects nothing on layer `(name, z, color)`,
     /// unless the stack already has a layer of that name.
-    fn guide(&mut self, (name, z, color): (&str, i32, Rgba), geom: PhysGeom) {
+    fn guide(&mut self, (name, z, color): (&str, i32, Rgba), geom: PhysGeom) -> Result<()> {
         let layer = self.pdk.resolve_def_with_default(name, z, color);
         self.used.insert(layer);
-        self.shapes.push(PhysShape {
+        self.top.add_shape(PhysShape {
             layer,
             ref_id: None,
             geom,
-        });
+        })
     }
 
     /// A new net that no later entry joins by name.
@@ -809,8 +801,7 @@ impl<'l> DefBuilder<'l> {
     fn die_area(&mut self, mut s: Stmt) -> Result<()> {
         let geom = outline(self.points(&mut s)?)?;
         let boundary = self.boundary();
-        self.push_id(boundary, None, geom);
-        Ok(())
+        self.push_id(boundary, None, geom)
     }
 
     /// `BOUNDARY_LAYER`, taken from `pdk` at its first use like any other layer.
@@ -827,7 +818,8 @@ impl<'l> DefBuilder<'l> {
         }
         let (origin, orient) = self.placement(&mut s)?;
         let (rot, angle_deg, reflect_x) = orientation(orient)?;
-        let id = self.components.len() as u32;
+        let id = u32::try_from(self.components.len())
+            .map_err(|_| anyhow!("more than 2^32 components"))?;
         let r = Some(PhysRef::Component(id));
         let inst_name = SmolStr::new(inst);
         let lef_macro = self.lef.and_then(|l| l.macros.get(macro_name));
@@ -842,7 +834,8 @@ impl<'l> DefBuilder<'l> {
                     ty: origin.y - body.min_y,
                     ..rot
                 };
-                self.refs.push(CellRef {
+                // Its box comes from the macro cell once the layout is assembled.
+                let place = CellRef {
                     cell_idx,
                     comp_id: Some(id),
                     origin: Point::new(xf.tx, xf.ty),
@@ -850,19 +843,20 @@ impl<'l> DefBuilder<'l> {
                     reflect_x,
                     mag: 1.0,
                     array: None,
-                    parent_bbox: xf.apply_aabb(self.cells[cell_idx].local_bbox),
-                });
+                    parent_bbox: NO_BOX,
+                };
+                self.top.add_ref(place, false)?;
                 let outline = xf.apply_aabb(size);
                 let name = PhysGeom::label(outline.center(), shown(&inst_name), Anchor::Center);
                 let boundary = self.boundary();
-                self.push_id(boundary, r, name);
+                self.push_id(boundary, r, name)?;
                 (outline, m.name.clone())
             }
             None => {
                 let boundary = self.boundary();
-                self.push_id(boundary, r, PhysGeom::Via(origin));
+                self.push_id(boundary, r, PhysGeom::Via(origin))?;
                 let name = PhysGeom::label(origin, shown(&inst_name), Anchor::Left);
-                self.push_id(boundary, r, name);
+                self.push_id(boundary, r, name)?;
                 let macro_name = if macro_name.len() <= INLINE_LEN {
                     macro_name.into()
                 } else if let Some(shared) = self.bare_macros.get(macro_name) {
@@ -943,7 +937,7 @@ impl<'l> DefBuilder<'l> {
             if !layers.contains(&layer) {
                 layers.push(layer);
             }
-            self.push(layer, r, geom);
+            self.push(layer, r, geom)?;
         }
         if let Some(bbox) = bbox {
             // One name per port: the view draws the copy on the first visible layer.
@@ -951,7 +945,7 @@ impl<'l> DefBuilder<'l> {
             self.next_port_id += 1;
             for layer in layers {
                 let name = PhysGeom::port_label(bbox.center(), text.clone(), Anchor::Center, id);
-                self.push(layer, r, name);
+                self.push(layer, r, name)?;
             }
         }
         Ok(())
@@ -989,7 +983,7 @@ impl<'l> DefBuilder<'l> {
                     // Special-net shapes, in absolute coordinates.
                     "RECT" | "POLYGON" => {
                         let (l, geom) = self.shape(&mut s)?;
-                        self.push(l, r, geom);
+                        self.push(l, r, geom)?;
                         layer = None;
                     }
                     // Any other option ends the wire.
@@ -1015,7 +1009,7 @@ impl<'l> DefBuilder<'l> {
                         let a = Point::new(p.x + d[0], p.y + d[1]);
                         let b = Point::new(p.x + d[2], p.y + d[3]);
                         let l = *layer_id.get_or_insert_with(|| self.pdk.resolve_def(l));
-                        self.push_id(l, r, PhysGeom::Rect(corners(a, b)));
+                        self.push_id(l, r, PhysGeom::Rect(corners(a, b)))?;
                     }
                 }
                 // The wire goes on from here without a segment to it.
@@ -1041,7 +1035,7 @@ impl<'l> DefBuilder<'l> {
                                 }
                             };
                             let l = *layer_id.get_or_insert_with(|| self.pdk.resolve_def(l));
-                            self.push_id(l, r, PhysGeom::Rect(rect));
+                            self.push_id(l, r, PhysGeom::Rect(rect))?;
                         }
                         last = Some((p, ext));
                     }
@@ -1124,10 +1118,10 @@ impl<'l> DefBuilder<'l> {
                             ref_id: r,
                             geom: placed(geom.clone(), xf),
                         };
-                        put(&mut self.shapes, &mut self.nets, &mut self.used, shape);
+                        put(&mut self.top, &mut self.nets, &mut self.used, shape)?;
                     }
                 }
-                None => self.push(name, r, PhysGeom::Via(at)),
+                None => self.push(name, r, PhysGeom::Via(at))?,
             }
         }
         Ok(())
@@ -1209,7 +1203,7 @@ impl<'l> DefBuilder<'l> {
         while let Some(w) = s.next() {
             if matches!(w, "RECT" | "POLYGON") {
                 let geom = outline(self.points(&mut s)?)?;
-                self.guide(kind, geom);
+                self.guide(kind, geom)?;
             }
         }
         Ok(())
@@ -1240,7 +1234,7 @@ impl<'l> DefBuilder<'l> {
     /// Draws each `ROW` from its first site over its repeats. A site the LEF
     /// does not give is as tall as the nearest gap between rows (1 μm for a
     /// lone row) and has no width, so the row spans only its repeat points.
-    fn draw_rows(&mut self) {
+    fn draw_rows(&mut self) -> Result<()> {
         let mut ys: Vec<f64> = self.rows.iter().map(|r| r.0.y).collect();
         ys.sort_by(f64::total_cmp);
         let pitch = (ys.windows(2).map(|w| w[1] - w[0]))
@@ -1251,8 +1245,9 @@ impl<'l> DefBuilder<'l> {
             let (w, h) = size.unwrap_or((0.0, pitch));
             let (sx, sy) = step.unwrap_or((w, h));
             let end = Point::new(o.x + (nx - 1.0) * sx + w, o.y + (ny - 1.0) * sy + h);
-            self.guide(ROWS, PhysGeom::Rect(corners(o, end)));
+            self.guide(ROWS, PhysGeom::Rect(corners(o, end)))?;
         }
+        Ok(())
     }
 }
 
@@ -1283,20 +1278,20 @@ fn orientation(o: &str) -> Result<(Affine2d, f64, bool)> {
     Ok((matrix, angle, reflect))
 }
 
-/// Adds `shape`, growing the bbox of the net it belongs to.
+/// Adds `shape` to `top`, growing the bbox of the net it belongs to.
 fn put(
-    shapes: &mut Vec<PhysShape>,
+    top: &mut PhysCellDef,
     nets: &mut [PhysNetMeta],
     used: &mut UsedLayers,
     shape: PhysShape,
-) {
+) -> Result<()> {
     if let Some(PhysRef::Net(id)) = shape.ref_id {
         let world = chip_aabb_to_world(shape.geom.bbox());
         let meta = &mut nets[id as usize];
         meta.bbox = Some(meta.bbox.map_or(world, |b| b.union(world)));
     }
     used.insert(shape.layer);
-    shapes.push(shape);
+    top.add_shape(shape)
 }
 
 fn corners(a: Point, b: Point) -> Aabb {
@@ -1734,7 +1729,7 @@ mod tests {
         assert!(entry.len() > 64 * 1024);
         let def = format!("DESIGN g ;\nSPECIALNETS 1 ;\n{entry}\nEND SPECIALNETS\nEND DESIGN\n");
         let layout = parse(BufReader::with_capacity(7, def.as_bytes()), None).unwrap();
-        assert_eq!(layout.cells[layout.top_cell].shapes.len(), 4001);
+        assert_eq!(layout.cells[layout.top_cell].shape_count(), 4001);
         let mut s = stream(def.as_bytes(), 7);
         for want in ["DESIGN", "SPECIALNETS"] {
             assert_eq!(s.token().unwrap(), Some(want));

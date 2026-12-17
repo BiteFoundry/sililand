@@ -302,8 +302,8 @@ impl Slicer<'_> {
         };
         let index = &cell.shape_tree;
         if index.roots.is_empty() {
-            for s in cell.shapes.iter().filter(|s| s.bbox().intersects(view)) {
-                self.shape(s, la, lb, xform, comp);
+            for s in cell.shapes().filter(|s| s.bbox().intersects(view)) {
+                self.shape(&s, la, lb, xform, comp);
             }
         }
         for &(layer, _, root) in &index.roots {
@@ -311,9 +311,9 @@ impl Slicer<'_> {
                 continue;
             }
             index.tree.query_by(root, &meets, &mut |i| {
-                let s = &cell.shapes[i as usize];
+                let s = cell.shape(i as usize);
                 if s.bbox().intersects(view) {
-                    self.shape(s, la, lb, xform, comp);
+                    self.shape(&s, la, lb, xform, comp);
                 }
             });
         }
@@ -322,14 +322,15 @@ impl Slicer<'_> {
             return;
         }
         if cell.ref_tree.is_empty() {
-            for r in &cell.refs {
-                self.cell_ref(r, xform, view, depth, comp);
+            for r in cell.decoded_refs(&layout.cells) {
+                self.cell_ref(&r, xform, view, depth, comp);
             }
         } else {
             let mut hits = Vec::new();
             cell.ref_tree.query_by(0, &meets, &mut |i| hits.push(i));
             for i in hits {
-                self.cell_ref(&cell.refs[i as usize], xform, view, depth, comp);
+                let r = cell.decode_ref(i as usize, &layout.cells);
+                self.cell_ref(&r, xform, view, depth, comp);
             }
         }
     }

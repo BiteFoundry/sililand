@@ -5,8 +5,6 @@
 use std::path::{Path, PathBuf};
 
 use gds21::{GdsElement, GdsLibrary, GdsPath, GdsPoint, GdsStrans, GdsStruct, GdsStructRef};
-use sililand::phys::gds::load_gds_without_components_with_stack;
-use sililand::phys::oasis::load_oasis_without_components_with_stack;
 use sililand::phys::{
     PdkPreset, PdkStack, PhysGeom, PhysicalLayout, load_gds, load_gds_with_stack,
     load_oasis_with_stack, parse_def_with_stack,
@@ -86,7 +84,10 @@ fn two_point_manhattan_paths_are_rects_and_the_rest_stay_polygons() {
     ];
     let file = save("paths.gds", vec![gds_cell("top", elems)]);
     let layout = load_gds(&file.0, None, PdkPreset::Sky130).unwrap();
-    let shapes = &layout.cells[layout.top_cell].shapes;
+    let shapes: Vec<_> = layout.cells[layout.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     assert_eq!(shapes.len(), 8);
 
     let rects = [
@@ -172,14 +173,13 @@ fn gds_components_are_named_by_cell_and_number_and_turned() {
     let file = placed_leaf("named.gds");
     let layout = load_gds(&file.0, None, PdkPreset::Sky130).unwrap();
     let top = &layout.cells[layout.top_cell];
-    assert_eq!((top.refs.len(), layout.components.len()), (9, 9));
+    assert_eq!((top.ref_count(), layout.component_count()), (9, 9));
     let orients = [
         "R0", "R90", "R180", "R270", "MX R0", "MX R90", "MX R180", "MX R270", "R45",
     ];
     for (i, ((r, c), orient)) in top
-        .refs
-        .iter()
-        .zip(&layout.components)
+        .decoded_refs(&layout.cells)
+        .zip(layout.iter_components())
         .zip(orients)
         .enumerate()
     {
@@ -193,32 +193,28 @@ fn gds_components_are_named_by_cell_and_number_and_turned() {
 }
 
 #[test]
-fn layouts_without_components_keep_each_reference_number() {
-    let file = placed_leaf("bare.gds");
+fn stream_components_are_made_on_demand_from_each_top_reference() {
+    let file = placed_leaf("lazy.gds");
     let stack = PdkStack::from_preset(PdkPreset::Sky130);
-    let full = load_gds_with_stack(&file.0, None, &stack).unwrap();
-    let bare = load_gds_without_components_with_stack(&file.0, None, &stack).unwrap();
-    assert!(bare.components.is_empty());
-    assert_eq!(full.components.len(), 9);
+    let gds = load_gds_with_stack(&file.0, None, &stack).unwrap();
     let comp_ids = |l: &PhysicalLayout| -> Vec<Option<u32>> {
-        l.cells[l.top_cell].refs.iter().map(|r| r.comp_id).collect()
+        let top = &l.cells[l.top_cell];
+        top.decoded_refs(&l.cells).map(|r| r.comp_id).collect()
     };
-    assert_eq!(comp_ids(&bare), (0..9).map(Some).collect::<Vec<_>>());
-    assert_eq!(comp_ids(&bare), comp_ids(&full));
-    assert_eq!(bare.cells.len(), full.cells.len());
-    assert_eq!(bare.bounds, full.bounds);
+    assert!(gds.components.is_empty());
+    assert_eq!(gds.component_count(), 9);
+    assert_eq!(comp_ids(&gds), (0..9).map(Some).collect::<Vec<_>>());
+    assert_eq!(gds.component(8).unwrap().inst_name, "leaf_8");
+    assert!(gds.component(9).is_none());
 
     // The OASIS twin, on the lab's ALU fixture.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/synopsys");
     let stack = PdkStack::from_layer_map_file(&root.join("mini_pdk.map")).unwrap();
-    let oas = root.join("alu_top.oas");
-    let full = load_oasis_with_stack(&oas, None, &stack).unwrap();
-    let bare = load_oasis_without_components_with_stack(&oas, None, &stack).unwrap();
-    assert!(bare.components.is_empty());
-    assert!(!full.components.is_empty());
-    assert_eq!(comp_ids(&bare), comp_ids(&full));
-    assert!(comp_ids(&bare).iter().all(Option::is_some));
-    assert_eq!(bare.bounds, full.bounds);
+    let oas = load_oasis_with_stack(&root.join("alu_top.oas"), None, &stack).unwrap();
+    let n = oas.component_count();
+    assert!(oas.components.is_empty() && n > 0);
+    assert_eq!(comp_ids(&oas), (0..n as u32).map(Some).collect::<Vec<_>>());
+    assert_eq!(oas.iter_components().count(), n);
 }
 
 // ---- DEF ----
@@ -268,7 +264,7 @@ fn def_long_names_are_stored_once_and_net_pins_fill_their_room() {
     assert_eq!(comps[2].inst_name, "u_core\\/escaped_instance_name_2");
 
     // Each instance label is its name; an unescaped one needs its own text.
-    let labels: Vec<SmolStr> = (layout.cells[layout.top_cell].shapes.iter())
+    let labels: Vec<SmolStr> = (layout.cells[layout.top_cell].shapes())
         .filter_map(|s| match &s.geom {
             PhysGeom::Label(l) => Some(l.text.clone()),
             _ => None,

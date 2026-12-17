@@ -1103,7 +1103,7 @@ fn chip_lines(phys: &PhysicalLayout) -> Vec<Line<'static>> {
         heading("Chip", &phys.title),
         field("Die", um_size(die_area_bounds(phys))),
         field("Cells", phys.cells.len().to_string()),
-        field("Components", phys.components.len().to_string()),
+        field("Components", phys.component_count().to_string()),
         field("Nets", phys.nets.len().to_string()),
         field("Layers", phys.layers.len().to_string()),
     ]

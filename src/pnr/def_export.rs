@@ -217,6 +217,7 @@ pub fn to_physical_layout(
         layers: stack.used_layers(&used),
         cells: vec![top],
         components,
+        synthetic_components: false,
         nets: (names.iter().zip(net_bbox).enumerate())
             .map(|(id, (&name, bbox))| PhysNetMeta {
                 id: id as u32,

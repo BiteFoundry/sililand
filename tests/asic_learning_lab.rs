@@ -20,9 +20,9 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use sililand::ir::DesignRef;
 use sililand::phys::{
-    CrossProbeMap, DrcGeom, FlowConfig, FlowEvent, FlowRun, FlowStage, FlowTool, PdkPreset,
-    PdkStack, PhysGeom, PhysRef, load_def_with_stack, load_drc, load_lef, load_oasis_with_stack,
-    load_spef,
+    CellRef, CrossProbeMap, DrcGeom, FlowConfig, FlowEvent, FlowRun, FlowStage, FlowTool,
+    PdkPreset, PdkStack, PhysGeom, PhysRef, PhysShape, load_def_with_stack, load_drc, load_lef,
+    load_oasis_with_stack, load_spef,
 };
 use sililand::render::{BoxSurface, TerminalCaps};
 use sililand::scene::{Aabb, LayerId, Point};
@@ -196,6 +196,8 @@ fn lab_oasis_tapeout_geometry_and_drc_coordinates() {
     assert_eq!(phys.title.as_str(), "alu_top");
 
     let top = &phys.cells[phys.top_cell];
+    let shapes: Vec<PhysShape> = top.shapes().map(|s| s.into_owned()).collect();
+    let refs: Vec<CellRef> = top.decoded_refs(&phys.cells).collect();
     let die = Aabb::new(0.0, 0.0, 80.0, 50.0);
     let layer_name = |id: LayerId| {
         phys.layers
@@ -207,8 +209,7 @@ fn lab_oasis_tapeout_geometry_and_drc_coordinates() {
     };
 
     // Explicit prBoundary (235:4) rectangle matching alu_icc2.def DIEAREA.
-    let prb: Vec<&PhysGeom> = top
-        .shapes
+    let prb: Vec<&PhysGeom> = shapes
         .iter()
         .filter(|s| layer_name(s.layer) == "prBoundary")
         .map(|s| &s.geom)
@@ -217,14 +218,12 @@ fn lab_oasis_tapeout_geometry_and_drc_coordinates() {
 
     // Representative met1 (68:20) wiring + labels (68:5); each wire is one
     // horizontal segment, so a Rect.
-    let met1_wires = top
-        .shapes
+    let met1_wires = shapes
         .iter()
         .filter(|s| layer_name(s.layer) == "met1" && matches!(s.geom, PhysGeom::Rect(_)))
         .count();
     assert_eq!(met1_wires, 11);
-    let met1_labels: Vec<&str> = top
-        .shapes
+    let met1_labels: Vec<&str> = shapes
         .iter()
         .filter(|s| layer_name(s.layer) == "met1")
         .filter_map(|s| match &s.geom {
@@ -235,18 +234,16 @@ fn lab_oasis_tapeout_geometry_and_drc_coordinates() {
     assert_eq!(met1_labels, ["clk", "instr", "alu_result[0]", "zero_flag"]);
 
     // Lazy ArrayGrid row array + rotated/magnified placements.
-    let array_ref = top
-        .refs
+    let array_ref = refs
         .iter()
         .find(|r| r.cols() == 30 && r.rows() == 6)
         .expect("alu_top.oas should keep a 30x6 ArrayGrid placement");
     assert!((array_ref.origin.x - 2.0).abs() < 1e-6 && (array_ref.origin.y - 32.0).abs() < 1e-6);
     assert!(
-        top.refs
-            .iter()
+        refs.iter()
             .any(|r| (r.angle_deg - 90.0).abs() < 1e-6 && r.reflect_x)
     );
-    assert!(top.refs.iter().any(|r| (r.mag - 2.0).abs() < 1e-6));
+    assert!(refs.iter().any(|r| (r.mag - 2.0).abs() < 1e-6));
 
     // All 4 DRC violations sit inside the explicit prBoundary die rectangle.
     let drc = load_drc(&fixture(ALU_DRC)).unwrap();
@@ -528,9 +525,13 @@ fn lab_mock_fc_shell_streams_def_and_real_oasis_stages() {
                         "expected hierarchical OASIS cells from alu_top.oas"
                     );
                     let top_cell = &snap.layout.cells[snap.layout.top_cell];
-                    assert!(top_cell.refs.iter().any(|r| r.cols() == 30
-                        && r.rows() == 6
-                        && r.origin == Point::new(2.0, 32.0)));
+                    assert!(
+                        top_cell
+                            .decoded_refs(&snap.layout.cells)
+                            .any(|r| r.cols() == 30
+                                && r.rows() == 6
+                                && r.origin == Point::new(2.0, 32.0))
+                    );
                     saw_oasis = true;
                 }
             }

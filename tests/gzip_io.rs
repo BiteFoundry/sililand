@@ -565,7 +565,7 @@ fn loads_500k_component_def_and_500k_boundary_gds_through_gzip() {
     let layout = timed("500k .gds.gz", &gds, |p| {
         load_gds(p, None, PdkPreset::Sky130).unwrap()
     });
-    assert_eq!(layout.cells[layout.top_cell].shapes.len(), 500_000);
+    assert_eq!(layout.cells[layout.top_cell].shape_count(), 500_000);
     drop(layout);
     fs::remove_dir_all(&dir).unwrap();
 }

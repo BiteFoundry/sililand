@@ -468,10 +468,8 @@ impl<'a> Walk<'a> {
         if let Some(draws) = self.draws_cache[idx] {
             return draws;
         }
-        let draws = layout.cells[idx]
-            .refs
-            .iter()
-            .any(|r| self.cell_draws(r.cell_idx));
+        let cell = &layout.cells[idx];
+        let draws = (0..cell.ref_count()).any(|i| self.cell_draws(cell.ref_cell(i)));
         self.draws_cache[idx] = Some(draws);
         draws
     }
@@ -485,11 +483,11 @@ impl<'a> Walk<'a> {
         }
         let visible = |l: LayerId| self.colors.get(l.index()).copied().flatten().is_some();
         let show = self.layout.cells.iter().all(|c| {
-            c.shapes.is_empty()
-                || if c.shape_tree.size() == c.shapes.len() {
+            c.shape_count() == 0
+                || if c.shape_tree.size() == c.shape_count() {
                     c.shape_tree.roots.iter().any(|&(l, ..)| visible(l))
                 } else {
-                    c.shapes.iter().any(|s| visible(s.layer))
+                    c.layers().any(visible)
                 }
         });
         self.shapes_show = Some(show);
@@ -513,7 +511,7 @@ impl<'a> Walk<'a> {
             items.zip(points).ok_or_else(overflow)
         };
         let mut size = (0, 0);
-        for s in &cell.shapes {
+        for s in cell.shapes() {
             if self
                 .colors
                 .get(s.layer.index())
@@ -534,7 +532,8 @@ impl<'a> Walk<'a> {
             };
             size = add(size, (1, points), n)?;
         }
-        for r in &cell.refs {
+        for i in 0..cell.ref_count() {
+            let r = cell.decode_ref(i, &self.layout.cells);
             let child = self.export_size(r.cell_idx)?;
             size = add(size, child, u64::from(r.cols()) * u64::from(r.rows()))?;
         }
@@ -563,23 +562,23 @@ impl<'a> Walk<'a> {
             }
         });
         match local_view {
-            Some(v) if cell.shape_tree.size() == cell.shapes.len() => {
+            Some(v) if cell.shape_tree.size() == cell.shape_count() => {
                 self.indexed_shapes(cell, v, xform, identity, comp);
             }
             // Without an index, the same view test shape by shape.
             Some(v) => {
-                for s in cell.shapes.iter().filter(|s| s.bbox().intersects(v)) {
-                    self.shape(s, xform, identity, comp, local_view);
+                for s in cell.shapes().filter(|s| s.bbox().intersects(v)) {
+                    self.shape(&s, xform, identity, comp, local_view);
                 }
             }
             None => {
-                for s in &cell.shapes {
-                    self.shape(s, xform, identity, comp, None);
+                for s in cell.shapes() {
+                    self.shape(&s, xform, identity, comp, None);
                 }
             }
         }
         match local_view {
-            Some(v) if cell.refs.len() > REF_TREE_MIN && !cell.ref_tree.is_empty() => {
+            Some(v) if cell.ref_count() > REF_TREE_MIN && !cell.ref_tree.is_empty() => {
                 // Visited in `refs` order, as a scan would. The hits of the
                 // cells placed below go after these and are gone on return.
                 let mut hits = std::mem::take(&mut self.ref_hits);
@@ -608,14 +607,14 @@ impl<'a> Walk<'a> {
                 hits[start..].sort_unstable();
                 self.ref_hits = hits;
                 for k in start..self.ref_hits.len() {
-                    let r = &cell.refs[self.ref_hits[k] as usize];
-                    self.cell_ref(r, xform, identity, local_view, depth, comp);
+                    let r = cell.decode_ref(self.ref_hits[k] as usize, &layout.cells);
+                    self.cell_ref(&r, xform, identity, local_view, depth, comp);
                 }
                 self.ref_hits.truncate(start);
             }
             _ => {
-                for r in &cell.refs {
-                    self.cell_ref(r, xform, identity, local_view, depth, comp);
+                for r in cell.decoded_refs(&layout.cells) {
+                    self.cell_ref(&r, xform, identity, local_view, depth, comp);
                 }
             }
         }
@@ -643,9 +642,9 @@ impl<'a> Walk<'a> {
                 continue;
             }
             let mut emit = |i: u32| {
-                let s = &cell.shapes[i as usize];
+                let s = cell.shape(i as usize);
                 if s.bbox().intersects(view) {
-                    self.shape(s, xform, identity, comp, Some(view));
+                    self.shape(&s, xform, identity, comp, Some(view));
                 }
             };
             match kind {
@@ -972,16 +971,18 @@ impl<'a> Walk<'a> {
         let layout = self.layout;
         let cell = &layout.cells[idx];
         let at = Aabb::from_point(p);
-        let refs: Vec<&CellRef> = if cell.refs.len() > REF_TREE_MIN && !cell.ref_tree.is_empty() {
+        // Positions of the references to test, `None` for all of them.
+        let hits = (cell.ref_count() > REF_TREE_MIN && !cell.ref_tree.is_empty()).then(|| {
             let mut hits = Vec::new();
             cell.ref_tree.query(0, at, &|_| true, &mut |i| hits.push(i));
             hits.sort_unstable();
-            hits.iter().map(|&i| &cell.refs[i as usize]).collect()
-        } else {
-            cell.refs.iter().collect()
-        };
+            hits
+        });
         let deep = self.max_depth.is_some_and(|m| depth >= m);
-        for r in refs {
+        let n = hits.as_ref().map_or(cell.ref_count(), Vec::len);
+        for k in 0..n {
+            let i = hits.as_ref().map_or(k, |h| h[k] as usize);
+            let r = &cell.decode_ref(i, &layout.cells);
             if !r.parent_bbox.contains(p) || !self.cell_draws(r.cell_idx) {
                 continue;
             }
@@ -1420,6 +1421,7 @@ mod tests {
             layers: layers(),
             cells,
             components: Vec::new(),
+            synthetic_components: false,
             nets: Vec::new(),
             divider_char: '/',
             bus_bit_chars: ('[', ']'),

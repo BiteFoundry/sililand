@@ -77,7 +77,7 @@ impl CrossProbeMap {
         // Forward only: the reverse map forms from the tables when first asked.
         let link = |map: &mut Self, phys: PhysRef, rtl: DesignRef| {
             let (table, len, id) = match phys {
-                PhysRef::Component(id) => (&mut map.comp_to_rtl, layout.components.len(), id),
+                PhysRef::Component(id) => (&mut map.comp_to_rtl, layout.component_count(), id),
                 PhysRef::Net(id) => (&mut map.net_to_rtl, layout.nets.len(), id),
             };
             if table.capacity() == 0 {
@@ -99,7 +99,7 @@ impl CrossProbeMap {
         let mut by_suffix: FastMap<InstanceId, Slot> = FastMap::new();
         // Instances some component matched exactly, sized on the first such match.
         let mut claimed: Vec<bool> = Vec::new();
-        for comp in &layout.components {
+        for comp in layout.iter_components() {
             let name = comp.inst_name.trim();
             let owner = top.insts.get(&*unescape_def(name)).or_else(|| {
                 let cut = cuts(name, divider).next()?;

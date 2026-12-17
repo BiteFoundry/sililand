@@ -14,8 +14,8 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use sililand::ir::{DesignRef, InstanceId, ModuleId};
 use sililand::phys::{
-    Affine2d, ArrayGrid, CellRef, CrossProbeMap, PdkPreset, PdkStack, PhysCellDef,
-    PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout,
+    Affine2d, ArrayGrid, CellRef, CrossProbeMap, PackedRect, PackedRef, PdkPreset, PdkStack,
+    PhysCellDef, PhysComponentMeta, PhysGeom, PhysNetMeta, PhysRef, PhysShape, PhysicalLayout,
     chip_aabb_to_world, load_def_unindexed_with_stack, load_def_with_stack,
     load_gds_unindexed_with_stack, load_gds_with_stack,
 };
@@ -43,6 +43,8 @@ fn shapes_and_references_stay_small() {
     for (name, size, most) in sizes {
         assert!(size <= most, "{name} is {size} bytes, over {most}");
     }
+    assert_eq!(size_of::<PackedRef>(), 16);
+    assert_eq!(size_of::<PackedRect>(), 20);
 }
 
 #[test]
@@ -361,7 +363,7 @@ fn layer_map_file_loads_and_each_file_draws_on_a_copy() {
         assert_eq!(names(&layout), ["m1", "odd"]);
         assert_eq!(layout.layers[1].id, LayerId(LayerId::PHYS_BASE.0 + 2));
         let top = &layout.cells[layout.top_cell];
-        assert_eq!(top.shape_tree.size() == top.shapes.len(), indexed);
+        assert_eq!(top.shape_tree.size() == top.shape_count(), indexed);
     }
     for (layout, indexed) in [
         (load_gds_with_stack(&gds, None, &stack).unwrap(), true),
@@ -373,7 +375,7 @@ fn layer_map_file_loads_and_each_file_draws_on_a_copy() {
         assert_eq!(names(&layout), ["m1", "L77/0"]);
         assert_eq!(layout.layers[1].id, LayerId(LayerId::PHYS_BASE.0 + 2));
         let top = &layout.cells[layout.top_cell];
-        assert_eq!(top.shape_tree.size() == top.shapes.len(), indexed);
+        assert_eq!(top.shape_tree.size() == top.shape_count(), indexed);
     }
     assert!(load_gds_with_stack(&gds, Some("NOPE"), &stack).is_err());
     assert_eq!(stack.layers.len(), 2);
@@ -587,6 +589,7 @@ fn layout(cells: Vec<PhysCellDef>) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -744,8 +747,14 @@ fn rotated_sref_and_placement_refs_resolve_without_touching_cells() {
     );
     assert_eq!(count(&scene, DesignRef::PhysicalNet(5)), 2);
     for (a, b) in before.iter().zip(&chip.cells) {
-        assert_eq!(a.shapes, b.shapes);
-        assert_eq!(a.refs, b.refs);
+        assert_eq!(
+            a.shapes().collect::<Vec<_>>(),
+            b.shapes().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            a.decoded_refs(&before).collect::<Vec<_>>(),
+            b.decoded_refs(&chip.cells).collect::<Vec<_>>()
+        );
     }
 }
 
@@ -1033,15 +1042,15 @@ fn layout_from_gds(lib: &GdsLibrary) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
 fn flat_polygons(chip: &PhysicalLayout, idx: usize) -> usize {
     let cell = &chip.cells[idx];
-    cell.shapes.len()
+    cell.shape_count()
         + cell
-            .refs
-            .iter()
+            .decoded_refs(&chip.cells)
             .map(|r| (r.cols() * r.rows()) as usize * flat_polygons(chip, r.cell_idx))
             .sum::<usize>()
 }

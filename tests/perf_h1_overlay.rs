@@ -105,7 +105,10 @@ fn name_of(l: &PhysicalLayout, r: DesignRef) -> String {
 /// The components (by placement marker) and nets (by wire outline) that
 /// `layer` outlines, sorted.
 fn touched(l: &PhysicalLayout, scene: &Scene, layer: LayerId) -> Vec<String> {
-    let shapes = &l.cells[l.top_cell].shapes;
+    let shapes: Vec<_> = l.cells[l.top_cell]
+        .shapes()
+        .map(|s| s.into_owned())
+        .collect();
     let mut out = Vec::new();
     for it in scene.items.iter().filter(|i| i.layer == layer) {
         match &it.primitive {
@@ -117,7 +120,7 @@ fn touched(l: &PhysicalLayout, scene: &Scene, layer: LayerId) -> Vec<String> {
                 out.extend(at.map(|c| c.inst_name.to_string()));
             }
             Primitive::Rect { min, max, .. } => {
-                for s in shapes {
+                for s in &shapes {
                     if let (Some(PhysRef::Net(id)), PhysGeom::Rect(b)) = (s.ref_id, &s.geom) {
                         let b = chip_aabb_to_world(*b);
                         if (b.min_x, b.min_y, b.max_x, b.max_y) == (min.x, min.y, max.x, max.y) {

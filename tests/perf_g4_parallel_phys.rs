@@ -195,6 +195,7 @@ fn die(indexed: bool) -> PhysicalLayout {
         divider_char: '/',
         bus_bit_chars: ('[', ']'),
         die_map: None,
+        synthetic_components: false,
     }
 }
 
@@ -227,7 +228,7 @@ fn assert_same_queries(a: &PhysicalLayout, b: &PhysicalLayout) {
 fn large_top_die_map_matches_its_one_band_copy() {
     let direct = die(false);
     let top = &direct.cells[direct.top_cell];
-    assert!(top.shapes.len() + top.refs.len() >= MANY as usize);
+    assert!(top.shape_count() + top.ref_count() >= MANY as usize);
     // The same top placed once, unturned at the origin, by a top of one
     // reference: that placement is the identity, and one reference is placed
     // in a single band.
@@ -249,7 +250,7 @@ fn large_top_die_map_matches_its_one_band_copy() {
 fn cells_indexed_on_threads_query_as_their_scans() {
     let (indexed, scanned) = (die(true), die(false));
     let top = &indexed.cells[indexed.top_cell];
-    assert_eq!(top.shape_tree.size(), top.shapes.len());
+    assert_eq!(top.shape_tree.size(), top.shape_count());
     assert_same_queries(&indexed, &scanned);
 }
 
@@ -322,7 +323,7 @@ fn gds_cells_indexed_together_query_as_their_scans() {
         indexed
             .cells
             .iter()
-            .all(|c| c.shape_tree.size() == c.shapes.len())
+            .all(|c| c.shape_tree.size() == c.shape_count())
     );
     assert_same_queries(&indexed, &scanned);
     assert_eq!(indexed.die_map.as_deref(), build_die_map(&scanned).as_ref());

@@ -116,8 +116,9 @@ impl CongestionMap {
         };
         // The top's own shapes need no summary, only its children's.
         b.memo[layout.top_cell] = Some(Memo::Visiting);
-        for r in &layout.cells[layout.top_cell].refs {
-            b.summarize(r.cell_idx)?;
+        let top = &layout.cells[layout.top_cell];
+        for i in 0..top.ref_count() {
+            b.summarize(top.ref_cell(i))?;
         }
         b.place(layout.top_cell, Affine2d::IDENTITY);
         if b.shapes == 0 {
@@ -330,18 +331,18 @@ impl Builder<'_> {
         let cell = &self.layout.cells[idx];
         let mut total = Load::default();
         let mut outline = std::mem::take(&mut self.outline);
-        for s in &cell.shapes {
+        for s in cell.shapes() {
             // A repetition loads once per copy.
             let (g, n) = match &s.geom {
                 PhysGeom::Repeated(r) => (&r.geom, copies(&r.grid)),
                 g => (g, 1),
             };
-            if let Some((_, l)) = self.footprint(s, g, Affine2d::IDENTITY, &mut outline) {
+            if let Some((_, l)) = self.footprint(&s, g, Affine2d::IDENTITY, &mut outline) {
                 total.add(l, n);
             }
         }
         self.outline = outline;
-        for r in &cell.refs {
+        for r in cell.decoded_refs(&self.layout.cells) {
             let child = self.summarize(r.cell_idx)?;
             let base = Affine2d::from_gds(r.origin, r.angle_deg, r.reflect_x, r.mag);
             total.add(
@@ -498,17 +499,17 @@ impl Builder<'_> {
             std::mem::take(&mut self.outline),
             std::mem::take(&mut self.bands),
         );
-        for s in &cell.shapes {
+        for s in cell.shapes() {
             match &s.geom {
-                PhysGeom::Repeated(r) => self.place_repeated(s, r, x, &mut outline, &mut bands),
+                PhysGeom::Repeated(r) => self.place_repeated(&s, r, x, &mut outline, &mut bands),
                 g => {
-                    self.deposit(s, g, x, 1, &mut outline, &mut bands);
+                    self.deposit(&s, g, x, 1, &mut outline, &mut bands);
                 }
             }
         }
         (self.outline, self.bands) = (outline, bands);
-        for r in &cell.refs {
-            self.place_ref(r, x);
+        for r in cell.decoded_refs(&self.layout.cells) {
+            self.place_ref(&r, x);
         }
     }
 

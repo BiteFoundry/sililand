@@ -58,7 +58,7 @@ fn a_def_port_is_named_once_on_its_first_visible_layer() {
     let mut layout = ports_layout();
     // One centred name per layer the port touches, for the view to choose from.
     let top = &layout.cells[layout.top_cell];
-    let m: Vec<Point> = (top.shapes.iter())
+    let m: Vec<Point> = (top.shapes())
         .filter_map(|s| match &s.geom {
             PhysGeom::Label(l) if l.text == "m" => Some(l.pos),
             _ => None,

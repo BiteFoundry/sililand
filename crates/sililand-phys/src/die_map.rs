@@ -67,11 +67,11 @@ fn accumulate(
     };
     // The top's own shapes need no summary, only its children's.
     b.memo[layout.top_cell] = Some(Memo::Visiting);
-    for r in &top.refs {
-        b.summarize(r.cell_idx)?;
+    for i in 0..top.ref_count() {
+        b.summarize(top.ref_cell(i))?;
     }
     let mut acc = vec![CellOpticalSummary::default(); w * h];
-    let threads = if top.shapes.len() + top.refs.len() >= PAR_PLACES {
+    let threads = if top.shape_count() + top.ref_count() >= PAR_PLACES {
         budget.min(h)
     } else {
         1
@@ -227,7 +227,7 @@ impl Builder<'_> {
         let layout = self.layout;
         let cell = &layout.cells[idx];
         let mut total = CellOpticalSummary::default();
-        for s in &cell.shapes {
+        for s in cell.shapes() {
             // A repetition deposits once per copy.
             let (g, n) = match &s.geom {
                 PhysGeom::Repeated(r) => (&r.geom, f64::from(r.grid.cols) * f64::from(r.grid.rows)),
@@ -237,7 +237,7 @@ impl Builder<'_> {
                 total.add(m, a * n);
             }
         }
-        for r in &cell.refs {
+        for r in cell.decoded_refs(&layout.cells) {
             let child = self.summarize(r.cell_idx)?;
             let count = u64::from(r.cols()) * u64::from(r.rows());
             let a = area(layout.cells[r.cell_idx].local_bbox) * r.mag * r.mag * count as f64;
@@ -327,14 +327,14 @@ impl Placer<'_, '_> {
     fn place(&mut self, idx: usize, xform: Affine2d) {
         let layout = self.layout;
         let cell = &layout.cells[idx];
-        for s in &cell.shapes {
+        for s in cell.shapes() {
             match &s.geom {
                 PhysGeom::Repeated(r) => self.place_repeated(s.layer, r, xform),
                 g => self.deposit(s.layer, g, xform),
             }
         }
-        for r in &cell.refs {
-            self.place_ref(r, xform);
+        for r in cell.decoded_refs(&layout.cells) {
+            self.place_ref(&r, xform);
         }
     }
 
@@ -800,6 +800,7 @@ mod tests {
             layers: layers.to_vec(),
             cells,
             components: Vec::new(),
+            synthetic_components: false,
             nets: Vec::new(),
             divider_char: '/',
             bus_bit_chars: ('[', ']'),

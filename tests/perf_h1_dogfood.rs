@@ -375,7 +375,7 @@ fn the_die_is_the_top_cell_outline_it_owns_by_itself() {
         .unwrap()
         .id;
     let top = owned.top_cell;
-    owned.cells[top].shapes.push(PhysShape {
+    owned.cells[top].push_shape(PhysShape {
         layer: boundary,
         ref_id: Some(PhysRef::Component(0)),
         geom: PhysGeom::Rect(Aabb::new(60.0, 30.0, 61.0, 31.0)),
