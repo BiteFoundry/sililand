@@ -65,7 +65,8 @@ impl App {
             self.quit = true;
             return true;
         }
-        // Ctrl+P opens the palette over the panes; in it, Ctrl+P / Ctrl+N move.
+        // Ctrl+P opens the palette over the panes; in it or the path list,
+        // Ctrl+P / Ctrl+N move.
         let ctrl = match key.code {
             KeyCode::Char(c)
                 if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -76,9 +77,17 @@ impl App {
             _ => None,
         };
         let editing = self.sandbox.as_ref().is_some_and(|sb| sb.edit.is_some());
-        if matches!(self.modal, Some(Modal::CommandPalette { .. })) {
+        if matches!(
+            self.modal,
+            Some(Modal::CommandPalette { .. } | Modal::PathPicker { .. })
+        ) {
             if let Some(c @ ('p' | 'n')) = ctrl {
-                self.palette_key(if c == 'p' { KeyCode::Up } else { KeyCode::Down });
+                let code = if c == 'p' { KeyCode::Up } else { KeyCode::Down };
+                if matches!(self.modal, Some(Modal::PathPicker { .. })) {
+                    self.path_picker_key(code);
+                } else {
+                    self.palette_key(code);
+                }
                 return true;
             }
         } else if ctrl == Some('p')
@@ -141,6 +150,10 @@ impl App {
                 self.palette_key(key.code);
                 return true;
             }
+            Some(Modal::PathPicker { .. }) => {
+                self.path_picker_key(key.code);
+                return true;
+            }
             None => {}
         }
         if editing {
@@ -199,7 +212,7 @@ impl App {
     /// and typing into Search.
     fn repeats(&self, code: KeyCode) -> bool {
         match self.modal {
-            Some(Modal::Search(_) | Modal::CommandPalette { .. }) => {
+            Some(Modal::Search(_) | Modal::CommandPalette { .. } | Modal::PathPicker { .. }) => {
                 !matches!(code, KeyCode::Enter | KeyCode::Esc)
             }
             _ => {
@@ -246,6 +259,9 @@ impl App {
                 if self.sta.as_ref().is_some_and(|s| s.path_count() > 0) =>
             {
                 self.cycle_timing_path(if c == '}' { 1 } else { -1 });
+            }
+            KeyCode::Char('p') if self.sta.as_ref().is_some_and(|s| s.path_count() > 0) => {
+                self.open_path_picker();
             }
             KeyCode::Char('x') if self.sta.as_ref().is_some_and(|s| s.has_clocks()) => {
                 self.toggle_clock_overlay();
@@ -320,6 +336,7 @@ impl App {
             CommandId::Timing => self.toggle_timing_overlay(),
             CommandId::NextPath => self.cycle_timing_path(1),
             CommandId::PrevPath => self.cycle_timing_path(-1),
+            CommandId::PathPicker => self.open_path_picker(),
             CommandId::Clock => self.toggle_clock_overlay(),
             CommandId::Rc => self.toggle_rc_heatmap(),
             CommandId::Drc => self.toggle_drc(),

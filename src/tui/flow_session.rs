@@ -413,6 +413,7 @@ impl App {
             .max_depth
             .filter(|&d| d < self.layout.phys_levels);
         let old = self.layout.phys.replace(layout);
+        self.forget_parity();
         if self.layout_shown() {
             // The old layout's scene buffers fit it, not this one.
             let right = self.view_mode == ViewMode::Split;
@@ -548,5 +549,44 @@ mod tests {
         let flow = app.flow().unwrap();
         assert_eq!(flow.cursor, 2);
         assert!(flow.stages[1].layout.is_none());
+    }
+
+    #[test]
+    fn another_stage_forgets_the_parity_and_the_pin_of_a_selection_it_lacks() {
+        let (mut app, _run) = fed();
+        let rpt = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/synopsys/alu_timing.rpt");
+        let timing = crate::sta::load_timing(&rpt).unwrap();
+        app.set_sta(crate::sta::StaBundle {
+            timing: Some(timing),
+            ..Default::default()
+        });
+        let checked = |app: &mut App| app.sta.as_mut().unwrap().parity_errors.fill(Some(0));
+        let cell = app
+            .layout
+            .phys
+            .as_ref()
+            .unwrap()
+            .iter_components()
+            .next()
+            .unwrap()
+            .id;
+
+        // The same cell on the next stage keeps its pin.
+        checked(&mut app);
+        app.selected = Some(DesignRef::PhysicalCell(cell));
+        app.selected_pin = Some(("A".into(), false));
+        press(&mut app, '[');
+        assert_eq!(app.flow().unwrap().cursor, 2);
+        assert_eq!(app.sta.as_ref().unwrap().parity_errors, [None; 3]);
+        assert_eq!(app.selected_pin, Some(("A".into(), false)));
+
+        // A cell it lacks goes, and its pin with it.
+        checked(&mut app);
+        app.selected = Some(DesignRef::PhysicalCell(u32::MAX));
+        press(&mut app, ']');
+        settle(&mut app);
+        assert_eq!(app.flow().unwrap().cursor, 3);
+        assert_eq!(app.sta.as_ref().unwrap().parity_errors, [None; 3]);
+        assert_eq!((app.selected, app.selected_pin.clone()), (None, None));
     }
 }

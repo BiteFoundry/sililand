@@ -601,7 +601,7 @@ fn the_badge_and_key_hints_come_first_on_80_columns() {
 #[test]
 fn help_lists_the_sta_keys_after_p() {
     let mut app = App::new(alu());
-    let mut t = term(120, 55);
+    let mut t = term(120, 56);
     press(&mut app, '?');
     let screen = draw(&mut app, &mut t);
     let y = |what: &str| {
@@ -613,8 +613,9 @@ fn help_lists_the_sta_keys_after_p() {
     let pg = y("Schematic: toggle PG pins");
     assert_eq!(y("Schematic/Layout: toggle timing overlay"), pg + 1);
     assert_eq!(y("STA: previous / next timing path"), pg + 2);
-    assert_eq!(y("STA: toggle SDC clock overlay"), pg + 3);
-    assert!(y("Search its cells and nets") > pg + 3);
+    assert_eq!(y("STA: open timing path list"), pg + 3);
+    assert_eq!(y("STA: toggle SDC clock overlay"), pg + 4);
+    assert!(y("Search its cells and nets") > pg + 4);
 }
 
 #[test]

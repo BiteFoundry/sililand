@@ -3,6 +3,8 @@
 //! a `--watch` reload binds the overlays to the new design.
 
 use super::app::App;
+use super::modals::Modal;
+use super::search::contains_folded;
 use crate::lab::MissionGoal;
 use crate::scene::LayerId;
 use crate::sta::sdc::SdcIndex;
@@ -36,6 +38,9 @@ pub struct StaState {
     /// The active path checked against the designs on screen, until either
     /// changes.
     pub parity: Option<Parity>,
+    /// The parity errors of each path by rank once it was checked, kept
+    /// across path steps until the design or the views checked change.
+    pub parity_errors: Vec<Option<usize>>,
     /// The SDC exceptions by the names they target, for the Inspector.
     pub(in crate::tui) sdc_index: Option<SdcIndex>,
     /// The SDF delays by instance and pin, for the overlays and the Inspector.
@@ -48,6 +53,7 @@ impl StaState {
     pub fn from_bundle(mut bundle: StaBundle) -> Self {
         let path_order = bundle.timing.as_mut().map(worst_first).unwrap_or_default();
         Self {
+            parity_errors: vec![None; path_order.len()],
             path_order,
             show_timing: bundle.timing.is_some() || bundle.sdf.is_some(),
             show_clocks: bundle
@@ -80,11 +86,17 @@ impl StaState {
         self.audit.as_ref()?.paths.get(self.active_path)
     }
 
-    /// The active path's verdict and its colour: a slack label the parser
-    /// did not know shows as printed, in yellow.
+    /// The active path's verdict and its colour.
     pub fn verdict(&self, p: &TimingPath) -> (String, ratatui::style::Color) {
+        self.verdict_at(self.active_path, p)
+    }
+
+    /// The verdict of the path at `rank` and its colour: a slack label the
+    /// parser did not know shows as printed, in yellow.
+    pub fn verdict_at(&self, rank: usize, p: &TimingPath) -> (String, ratatui::style::Color) {
         use ratatui::style::Color;
-        match self.active_audit().and_then(|a| a.raw_slack_label.as_ref()) {
+        let audit = self.audit.as_ref().and_then(|a| a.paths.get(rank));
+        match audit.and_then(|a| a.raw_slack_label.as_ref()) {
             Some(label) => (label.to_string(), Color::Yellow),
             None if p.is_violated() => (verdict(p).to_string(), Color::Red),
             None => (verdict(p).to_string(), Color::Green),
@@ -115,6 +127,37 @@ impl StaState {
 
     pub fn active_timing_path(&self) -> Option<&TimingPath> {
         self.bundle.timing.as_ref()?.paths.get(self.active_path)
+    }
+
+    /// The ranks of the paths with every word of `query` in their start or
+    /// end point, group, check, verdict, `#` report number or rank, ASCII
+    /// case ignored; `None`, for all of them, when `query` has no words.
+    pub(in crate::tui) fn path_filter(&self, query: &str) -> Option<Vec<usize>> {
+        let words: Vec<String> = query
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        let paths = self.bundle.timing.as_ref().map_or(&[][..], |t| &t.paths);
+        let found = (paths.iter().enumerate()).filter(|&(rank, p)| {
+            let (verdict, _) = self.verdict_at(rank, p);
+            let (number, place) = (format!("#{}", p.index + 1), (rank + 1).to_string());
+            let fields = [
+                p.startpoint.as_str(),
+                p.endpoint.as_str(),
+                p.path_group.as_deref().unwrap_or(""),
+                p.check_kind.as_str(),
+                &verdict,
+                &number,
+                &place,
+            ];
+            words
+                .iter()
+                .all(|w| fields.iter().any(|f| contains_folded(f, w)))
+        });
+        Some(found.map(|(rank, _)| rank).collect())
     }
 
     /// Steps `delta` paths, wrapping at either end.
@@ -185,8 +228,10 @@ impl App {
         }
         sta.path_order = worst_first(&mut timing);
         sta.active_path = 0;
+        sta.parity_errors = vec![None; sta.path_order.len()];
         sta.bundle.timing = Some(timing);
         sta.audit = audit.map(|a| sorted_audit(a, &sta.path_order));
+        self.close_path_picker();
         self.invalidate_timing_views();
         self.redraw_slot(LayerId::TIMING_PATH);
         self.set_cts_report(cts);
@@ -225,7 +270,25 @@ impl App {
         if let Some(sta) = &mut self.sta {
             sta.audit = Some(sorted_audit(audit, &sta.path_order));
         }
+        self.forget_parity();
         self.invalidate_timing_views();
+    }
+
+    /// The design, the views checked or the layout changed: no path's
+    /// parity is known any more.
+    pub(in crate::tui) fn forget_parity(&mut self) {
+        if let Some(sta) = &mut self.sta {
+            sta.parity_errors.fill(None);
+        }
+    }
+
+    /// Another report: a path list of the old one closes, with the old
+    /// path's raw lines.
+    pub(in crate::tui) fn close_path_picker(&mut self) {
+        if matches!(self.modal, Some(Modal::PathPicker { .. })) {
+            self.modal = None;
+        }
+        self.preview = None;
     }
 
     /// After the view, path, level or report changed: what the timing
@@ -317,6 +380,9 @@ impl App {
             errors,
         };
         if let Some(sta) = &mut self.sta {
+            if let Some(n) = sta.parity_errors.get_mut(sta.active_path) {
+                *n = Some(parity.errors.len());
+            }
             sta.parity = Some(parity);
         }
     }
@@ -352,6 +418,14 @@ impl App {
     pub(super) fn cycle_timing_path(&mut self, delta: isize) {
         let Some(sta) = &mut self.sta else { return };
         sta.cycle_path(delta);
+        let rank = sta.active_path;
+        self.select_timing_path(rank);
+    }
+
+    /// The timing path at `rank`, worst first, shown.
+    pub(super) fn select_timing_path(&mut self, rank: usize) {
+        let Some(sta) = &mut self.sta else { return };
+        sta.active_path = rank;
         sta.show_timing = true;
         if let Some(p) = sta.active_timing_path() {
             self.status = format!(

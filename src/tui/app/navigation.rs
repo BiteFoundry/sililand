@@ -476,6 +476,7 @@ impl App {
         self.center_pane_on(false, &targets);
         self.snap_displays();
         self.requery();
+        self.forget_parity();
         self.invalidate_timing_views();
     }
 

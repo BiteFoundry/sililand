@@ -505,7 +505,7 @@ fn w_keeps_the_inspector_scroll_and_a_new_selection_resets_it() {
 #[test]
 fn help_lists_w_after_the_sta_keys_and_scrolls_to_it() {
     let mut app = App::new(alu());
-    let mut t = term(120, 55);
+    let mut t = term(120, 56);
     press(&mut app, '?');
     let screen = draw(&mut app, &mut t);
     let y = |what: &str| {

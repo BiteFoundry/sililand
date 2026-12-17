@@ -424,7 +424,7 @@ fn best(app: &mut App, t: &mut Terminal<TestBackend>, query: &str) -> String {
 }
 
 #[test]
-fn the_palette_has_43_commands_and_finds_the_analysis_ones() {
+fn the_palette_has_44_commands_and_finds_the_analysis_ones() {
     let mut app = lesson(6);
     let mut t = term(120, 40);
     draw(&mut app, &mut t);
@@ -433,7 +433,7 @@ fn the_palette_has_43_commands_and_finds_the_analysis_ones() {
         key(&mut app, KeyCode::Down);
     }
     match &app.modal {
-        Some(Modal::CommandPalette { cursor, .. }) => assert_eq!(*cursor, 42),
+        Some(Modal::CommandPalette { cursor, .. }) => assert_eq!(*cursor, 43),
         other => panic!("{other:?}"),
     }
     app.modal = None;

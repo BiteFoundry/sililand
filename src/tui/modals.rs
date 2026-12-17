@@ -1,8 +1,9 @@
-//! The Help, Search, command palette and lab lesson picker modals drawn
-//! over the panes.
+//! The Help, Search, command palette, timing path and lab lesson picker
+//! modals drawn over the panes.
 
 use std::time::Instant;
 
+use crossterm::event::KeyCode;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
@@ -12,8 +13,10 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph};
 use super::app::{App, Scroll};
 use super::palette;
 use super::search::Search;
+use super::sta_state::StaState;
 use super::view::{ACCENT, MUTED};
 use crate::lab::LAB_LESSONS;
+use crate::sta::TimingPath;
 
 #[derive(Debug, Clone)]
 pub enum Modal {
@@ -28,9 +31,15 @@ pub enum Modal {
         query: String,
         cursor: usize,
     },
+    /// The timing paths worst first, `cursor` on the highlighted match of
+    /// `query`.
+    PathPicker {
+        query: String,
+        cursor: usize,
+    },
 }
 
-const HELP: [(&str, &str); 53] = [
+const HELP: [(&str, &str); 54] = [
     ("h j k l, arrows", "Pan (k pans up)"),
     ("H J K L", "Fast pan"),
     ("+ = / -", "Zoom in / out"),
@@ -67,6 +76,7 @@ const HELP: [(&str, &str); 53] = [
     ("P", "Schematic: toggle PG pins"),
     ("t", "Schematic/Layout: toggle timing overlay"),
     ("{ / }", "STA: previous / next timing path"),
+    ("p", "STA: open timing path list"),
     ("x", "STA: toggle SDC clock overlay"),
     ("w", "Toggle SPEF parasitic RC heatmap"),
     ("V", "Layout: toggle DRC violation overlay"),
@@ -141,6 +151,116 @@ impl App {
         );
     }
 
+    /// The timing paths matching `query`, `cursor` on one: the active mark,
+    /// rank, report number, slack, verdict and parity first, so a narrow
+    /// list keeps them, then the group and end points.
+    pub(super) fn render_path_picker(&self, frame: &mut Frame, query: &str, cursor: usize) {
+        let Some(sta) = &self.sta else { return };
+        let paths = sta.bundle.timing.as_ref().map_or(&[][..], |t| &t.paths);
+        let ranks = sta.path_filter(query);
+        let len = ranks.as_ref().map_or(paths.len(), Vec::len);
+        let area = centered(frame.area(), 100, 24);
+        let block = Block::bordered()
+            .title(" Timing Paths ")
+            .border_style(Style::new().fg(ACCENT));
+        let inner = block.inner(area);
+        frame.render_widget(Clear, area);
+        frame.render_widget(block, area);
+        let [input, list, legend] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        let count = Span::styled(format!("  {len}/{}", paths.len()), Style::new().fg(MUTED));
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::raw(format!("> {query}")), count])),
+            input,
+        );
+        let keys = " ok: parity clean  PT!n: n errors  ·: not checked  Enter: Show  Esc: Close";
+        frame.render_widget(Paragraph::new(keys).fg(MUTED), legend);
+        let height = usize::from(list.height);
+        if len == 0 {
+            frame.render_widget(Paragraph::new(" No matching path").fg(MUTED), list);
+            return;
+        }
+        if height == 0 {
+            return;
+        }
+        let cursor = cursor.min(len - 1);
+        let offset = (cursor + 1).saturating_sub(height);
+        let items: Vec<ListItem> = (offset..len.min(offset + height))
+            .map(|i| {
+                let rank = ranks.as_ref().map_or(i, |r| r[i]);
+                ListItem::new(path_row(sta, rank, &paths[rank]))
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(Some(cursor - offset));
+        frame.render_stateful_widget(
+            List::new(items).highlight_style(Style::new().reversed()),
+            list,
+            &mut state,
+        );
+    }
+
+    /// `p`: the timing paths, the active one highlighted.
+    pub(super) fn open_path_picker(&mut self) {
+        if let Some(sta) = &self.sta {
+            self.modal = Some(Modal::PathPicker {
+                query: String::new(),
+                cursor: sta.active_path,
+            });
+        }
+    }
+
+    /// A key in the path list: every character filters, `Enter` shows the
+    /// highlighted path.
+    pub(super) fn path_picker_key(&mut self, code: KeyCode) {
+        let (Some(Modal::PathPicker { query, cursor }), Some(sta)) = (&self.modal, &self.sta)
+        else {
+            return;
+        };
+        let (mut query, mut cursor) = (query.clone(), *cursor);
+        let ranks = sta.path_filter(&query);
+        let last = ranks
+            .as_ref()
+            .map_or(sta.path_count(), Vec::len)
+            .checked_sub(1);
+        // A page of the list as last drawn: less its borders, filter and legend.
+        let page = usize::from(centered(self.area, 100, 24).height.saturating_sub(4)).max(1);
+        match code {
+            KeyCode::Esc => {
+                self.modal = None;
+                return;
+            }
+            KeyCode::Enter => {
+                let Some(last) = last else { return };
+                let i = cursor.min(last);
+                let rank = ranks.as_ref().map_or(i, |r| r[i]);
+                self.modal = None;
+                self.select_timing_path(rank);
+                return;
+            }
+            KeyCode::Up => cursor = cursor.saturating_sub(1),
+            KeyCode::Down => cursor += 1,
+            KeyCode::PageUp => cursor = cursor.saturating_sub(page),
+            KeyCode::PageDown => cursor += page,
+            KeyCode::Home => cursor = 0,
+            KeyCode::End => cursor = usize::MAX,
+            KeyCode::Backspace => {
+                query.pop();
+                cursor = 0;
+            }
+            KeyCode::Char(c) => {
+                query.push(c);
+                cursor = 0;
+            }
+            _ => return,
+        }
+        let cursor = cursor.min(last.unwrap_or(0));
+        self.modal = Some(Modal::PathPicker { query, cursor });
+    }
+
     /// The palette: the query, then `[Category] Title [State] Key` rows,
     /// those that cannot run here dimmed, scrolled to keep the cursor's row.
     pub(super) fn render_palette(&self, frame: &mut Frame, query: &str, cursor: usize) {
@@ -190,6 +310,31 @@ impl App {
             &mut state,
         );
     }
+}
+
+/// A path of the list: `◀` on the active one, its rank, `#` report number,
+/// slack, verdict, parity errors once checked, group and end points.
+fn path_row(sta: &StaState, rank: usize, p: &TimingPath) -> Line<'static> {
+    let mark = if rank == sta.active_path { "◀" } else { " " };
+    let (verdict, color) = sta.verdict_at(rank, p);
+    let (parity, checked) = match sta.parity_errors.get(rank).copied().flatten() {
+        Some(0) => ("ok".to_string(), Color::Green),
+        Some(n) => (format!("PT!{n}"), Color::Red),
+        None => ("·".to_string(), MUTED),
+    };
+    let group = (p.path_group.as_ref()).map_or(String::new(), |g| format!("[{g}] "));
+    Line::from(vec![
+        Span::styled(mark, Style::new().fg(Color::Yellow)),
+        Span::raw(format!(
+            "{:>5} {:<7}{:>9.3} ns ",
+            rank + 1,
+            format!("#{}", p.index + 1),
+            p.slack_ns
+        )),
+        Span::styled(format!("{verdict:<9}"), Style::new().fg(color)),
+        Span::styled(format!("{parity:<6}"), Style::new().fg(checked)),
+        Span::raw(format!("{group}{} → {}", p.startpoint, p.endpoint)),
+    ])
 }
 
 pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool) {

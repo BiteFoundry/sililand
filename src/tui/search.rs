@@ -275,7 +275,7 @@ impl Query {
 
 /// Whether `hay` lowercased contains `needle`, itself lowercase; ASCII
 /// labels are compared in place.
-fn contains_folded(hay: &str, needle: &str) -> bool {
+pub(in crate::tui) fn contains_folded(hay: &str, needle: &str) -> bool {
     if hay.is_ascii() {
         needle.is_ascii()
             && (needle.is_empty()

@@ -30,6 +30,7 @@ pub(super) enum CommandId {
     Timing,
     NextPath,
     PrevPath,
+    PathPicker,
     Clock,
     Rc,
     Drc,
@@ -167,7 +168,7 @@ use CommandId as C;
 use Needs as N;
 
 #[rustfmt::skip]
-pub(super) const COMMANDS: [CommandSpec; 43] = [
+pub(super) const COMMANDS: [CommandSpec; 44] = [
     cmd(C::CycleView, "View", "Cycle View Mode", "v", "schematic split layout p&r gate rtl", N::Design),
     cmd(C::Fit, "View", "Fit to View", "f", "zoom whole reset", N::Nothing),
     cmd(C::Minimap, "View", "Toggle Minimap", "m", "overview braille", N::Nothing),
@@ -185,6 +186,7 @@ pub(super) const COMMANDS: [CommandSpec; 43] = [
     cmd(C::Timing, "Analysis", "Toggle Timing Path Overlay", "t", "sta critical slack sdf", N::Timing),
     cmd(C::NextPath, "Analysis", "Next Timing Path", "}", "sta critical slack", N::Paths),
     cmd(C::PrevPath, "Analysis", "Previous Timing Path", "{", "sta critical slack", N::Paths),
+    cmd(C::PathPicker, "Analysis", "Open Timing Path Picker", "p", "sta critical slack list filter", N::Paths),
     cmd(C::Clock, "Analysis", "Toggle SDC Clock Overlay", "x", "sta clk domain", N::Clocks),
     cmd(C::Rc, "Analysis", "Toggle RC Heatmap", "w", "spef parasitic resistance capacitance", N::Spef),
     cmd(C::Drc, "Analysis", "Toggle DRC Overlay", "V", "violation rule tapeout", N::Drc),

@@ -177,6 +177,9 @@ impl App {
             Some(Modal::CommandPalette { query, cursor }) => {
                 self.render_palette(frame, query, *cursor);
             }
+            Some(Modal::PathPicker { query, cursor }) => {
+                self.render_path_picker(frame, query, *cursor);
+            }
             None => {}
         }
     }

@@ -948,6 +948,7 @@ impl App {
         self.relayout();
         self.snap_displays();
         self.requery();
+        self.forget_parity();
         self.invalidate_timing_views();
         self.status = if found.is_some() {
             "Reloaded".to_string()

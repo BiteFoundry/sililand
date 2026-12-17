@@ -84,6 +84,7 @@ impl App {
     /// and draws its overlays on the panes on screen, from the first frame.
     pub fn set_sta(&mut self, sta: StaBundle) {
         self.sta = (!sta.is_empty()).then(|| StaState::from_bundle(sta));
+        self.close_path_picker();
         // Clock latencies belong to the timing report they came with.
         self.cts = None;
         self.refresh_overlays();

@@ -26,7 +26,8 @@ use crate::ir::{
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
 use crate::lab::{LAB_LESSONS, LabGuide};
-use crate::phys::{DrcGeom, PhysicalLayout, SpefSummary};
+use crate::name::{cuts, plain, unescape_def};
+use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::schematic::CompareSummary;
 use crate::sim::{BitSrc, conn_bits};
 use crate::sta::sdc::SdcIndex;
@@ -656,7 +657,7 @@ impl App {
                 };
                 (n.net_name.to_string(), spef.lookup_index(&n.net_name))
             }
-            Some(DesignRef::Module(_)) | None => return rc_overview(spef),
+            Some(DesignRef::Module(_)) | None => return self.rc_here(spef),
             Some(DesignRef::Instance(..) | DesignRef::PhysicalCell(_)) => return Vec::new(),
         };
         let title = format!("{name}{}", spef_notes(spef));
@@ -687,6 +688,47 @@ impl App {
             derived(format!("{:.1} ps", p.elmore_ps)),
         ));
         out.push(field("Rank", derived(format!("{:.0}%", p.rank_pct))));
+        out
+    }
+
+    /// The SPEF overview; inside a submodule of the RTL, its count and
+    /// hottest nets are those below it.
+    fn rc_here(&self, spef: &SpefSummary) -> Vec<Line<'static>> {
+        let path = &self.path.0;
+        if self.design.is_none() || self.inspect_gate() || path.is_empty() {
+            return rc_overview(spef);
+        }
+        // Each instance's own name, so an escaped `/` stays in its segment.
+        let segs: Vec<String> = (1..=path.len())
+            .filter_map(|n| self.instance_at(&path[..n]))
+            .map(|i| plain(&i.name).into_owned())
+            .collect();
+        let below = |net: &str| {
+            let (mut start, mut at) = (0, cuts(net, spef.divider));
+            segs.iter().all(|seg| {
+                let Some(cut) = at.next() else { return false };
+                let same = unescape_def(&net[start..cut]) == seg.as_str();
+                start = cut + spef.divider.len_utf8();
+                same
+            })
+        };
+        let (mut matched, mut hot) = (0, Vec::with_capacity(3));
+        for (i, p) in (spef.nets.iter().enumerate()).filter(|(_, p)| below(&p.net_name)) {
+            if hot.len() < 3 {
+                hot.push((i, p));
+            }
+            matched += 1;
+        }
+        let prefix = segs.join("/");
+        let mut out = rc_summary(
+            spef,
+            format!("{matched} of {} extracted", spef.nets.len()),
+            format!("Hottest in {prefix} (0.5ΣRC est)"),
+            &hot,
+        );
+        if matched == 0 {
+            out.push(Line::from(format!(" (none under {prefix})")).fg(MUTED));
+        }
         out
     }
 
@@ -1530,13 +1572,26 @@ pub(super) fn log_tail(flow: &FlowSession, n: usize) -> Vec<Line<'static>> {
 
 /// How many nets the SPEF has, and its three hottest with their figures.
 fn rc_overview(spef: &SpefSummary) -> Vec<Line<'static>> {
+    let hot: Vec<_> = spef.top_nets(3).iter().enumerate().collect();
+    let nets = format!("{} extracted", spef.nets.len());
+    rc_summary(spef, nets, "Hottest (0.5ΣRC est)".to_string(), &hot)
+}
+
+/// The SPEF's heading, its net count `nets`, and `hot` by their index in
+/// it under `title`, each with its figures.
+fn rc_summary(
+    spef: &SpefSummary,
+    nets: String,
+    title: String,
+    hot: &[(usize, &NetParasitics)],
+) -> Vec<Line<'static>> {
     let mut out = vec![
         Line::default(),
         heading("SPEF", &format!("{}{}", spef.design, spef_notes(spef))),
-        field("Nets", format!("{} extracted", spef.nets.len())),
-        Line::from("Hottest (0.5ΣRC est)").bold(),
+        field("Nets", nets),
+        Line::from(title).bold(),
     ];
-    for (i, p) in spef.top_nets(3).iter().enumerate() {
+    for &(i, p) in hot {
         let (ps, ohm) = if spef.net_has_res(i) {
             (
                 format!("{:.1} ps", p.elmore_ps),

@@ -470,8 +470,8 @@ fn p_in_the_pnr_view_keeps_its_scene_until_the_schematic_returns() {
 #[test]
 fn help_lists_the_pg_toggle_after_the_minimap_and_still_scrolls() {
     let mut h = Harness::new(design(library()));
-    // The 53 rows of Help and its border show whole from 55 rows.
-    h.term = Terminal::new(TestBackend::new(160, 55)).unwrap();
+    // The 54 rows of Help and its border show whole from 56 rows.
+    h.term = Terminal::new(TestBackend::new(160, 56)).unwrap();
     h.press('?');
     let screen = h.draw();
     let at = |text: &str| {
