@@ -45,7 +45,7 @@ const LIST_ROWS: usize = 200;
 
 /// What the Inspector's item lines depend on: selection, whether it reads the
 /// Gate netlist, level, layout, shared analysis overlay generation, the
-/// VCD cursor's tick, and the lab missions done.
+/// VCD cursor's tick, the lab missions done, and the pin Search named.
 pub(super) type InspectorKey = (
     Option<DesignRef>,
     bool,
@@ -54,6 +54,7 @@ pub(super) type InspectorKey = (
     u64,
     Option<u64>,
     u8,
+    Option<(SmolStr, bool)>,
 );
 
 /// The Inspector's lines, wrapped to the width they were made for: the lab
@@ -219,6 +220,7 @@ impl App {
             self.overlay_gen,
             self.vcd.as_ref().map(VcdState::cursor_time),
             self.lab_missions_done,
+            self.selected_pin.clone(),
         );
         let cache = self.inspector_cache.take();
         let same = |c: &InspectorCache| {
@@ -231,7 +233,10 @@ impl App {
         }
         let rest =
             cache.filter(|c| same(c) && c.width == width && (c.key.4, c.key.6) == (key.4, key.6));
-        if rest.as_ref().is_some_and(|c| c.key.5 == key.5) {
+        if rest
+            .as_ref()
+            .is_some_and(|c| c.key.5 == key.5 && c.key.7 == key.7)
+        {
             self.inspector_cache = rest;
             return;
         }
@@ -316,7 +321,11 @@ impl App {
     fn item_lines(&self) -> Vec<Line<'static>> {
         if let Some(phys) = &self.layout.phys {
             match self.selected {
-                Some(DesignRef::PhysicalCell(id)) => return phys_cell_lines(phys, id),
+                Some(DesignRef::PhysicalCell(id)) => {
+                    let mut lines = phys_cell_lines(phys, id);
+                    lines.extend(self.pin_line());
+                    return lines;
+                }
                 Some(DesignRef::PhysicalNet(id)) => return phys_net_lines(phys, id),
                 _ if self.design.is_none() => return chip_lines(phys),
                 _ => {}
@@ -359,12 +368,16 @@ impl App {
                 }
                 out.push(field("Source", source(inst.source_span.as_ref())));
                 out.push(Line::from(format!("Ports ({})", inst.connections.len())).bold());
+                let pin = self.selected_pin.as_ref().map(|p| p.0.as_str());
+                let mut marked = false;
                 for conn in &inst.connections {
                     let dir = conn_port(child, conn).map(|p| p.dir);
+                    let label = conn_label(child, conn);
+                    let here = pin == Some(label.as_str());
+                    marked |= here;
                     let mut spans = vec![Span::raw(format!(
-                        " {} {} ─ {}",
+                        " {} {label} ─ {}",
                         dir_glyph(dir),
-                        conn_label(child, conn),
                         conn.expr
                     ))];
                     // The value beside its net, before the tags, so it stays on the row.
@@ -385,7 +398,15 @@ impl App {
                         }
                     }
                     spans.push(Span::raw(tags));
-                    out.push(Line::from(spans));
+                    if here {
+                        spans.push(Span::raw(" ◀"));
+                        out.push(Line::from(spans).bold());
+                    } else {
+                        out.push(Line::from(spans));
+                    }
+                }
+                if !marked {
+                    out.extend(self.pin_line());
                 }
                 let nets: HashSet<_> = inst.connections.iter().flat_map(|c| &c.net_ids).collect();
                 out.push(field("Nets", format!("{} connected", nets.len())));
@@ -855,6 +876,13 @@ impl App {
 }
 
 impl App {
+    /// `Pin` for the pin Search named when no row of the item shows it.
+    fn pin_line(&self) -> Option<Line<'static>> {
+        let (pin, verified) = self.selected_pin.as_ref()?;
+        let unverified = if *verified { "" } else { " (unverified)" };
+        Some(field("Pin", format!("{pin}{unverified}")))
+    }
+
     /// Whether the Inspector reads the Gate netlist: for its selection, or
     /// with nothing selected, while the active pane shows it.
     pub(super) fn inspect_gate(&self) -> bool {

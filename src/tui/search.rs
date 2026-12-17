@@ -4,16 +4,23 @@
 //! each key walks it at once; in the terminal viewer it waits for a pause in
 //! typing and then walks in slices between frames, so input stays live on a
 //! large design.
+//!
+//! A query is text anywhere in a row, a `*` / `?` glob over a whole name (over
+//! the path when it holds `/`), a `/regex/` over ASCII bytes, or a report path
+//! (`u_rf/U_REG_0/Q`) read by exact names, down to an instance's pin.
 
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
+use regex::bytes::{Regex, RegexBuilder};
+use smol_str::SmolStr;
 
 use super::app::{App, ViewMode};
 use super::modals::Modal;
-use crate::ir::{DesignRef, HierarchyPath, InstanceId, ModuleId};
-use crate::phys::PhysRef;
+use crate::ir::{DesignRef, HierarchyPath, Instance, InstanceId, ModuleId, ModuleKind};
+use crate::name::{cuts, hier_name, hier_name_into, plain, strip_bus_bit, unescape_def};
+use crate::phys::{PhysRef, PhysicalLayout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
@@ -22,15 +29,46 @@ pub struct SearchHit {
     /// Hierarchy level to show; `target` is selected in that level's scene.
     pub path: HierarchyPath,
     pub target: Option<DesignRef>,
+    /// The pin a report path names on `target`, an instance or a cell.
+    pub pin: Option<SmolStr>,
+    /// Whether the instance's ports or Liberty pins list `pin`; a layout's
+    /// cells list none.
+    pub pin_verified: bool,
 }
 
 impl SearchHit {
+    /// A row of the walk, without a pin.
+    fn row(
+        kind: &'static str,
+        label: String,
+        path: HierarchyPath,
+        target: Option<DesignRef>,
+    ) -> Self {
+        Self {
+            kind,
+            label,
+            path,
+            target,
+            pin: None,
+            pin_verified: false,
+        }
+    }
+
     /// A cell or net of the layout, found by its own name.
     pub fn physical(&self) -> bool {
         matches!(
             self.target,
             Some(DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_))
         )
+    }
+
+    /// The label, then the pin a report path names on it.
+    pub(in crate::tui) fn title(&self) -> String {
+        match &self.pin {
+            Some(pin) if self.pin_verified => format!("{} (pin {pin})", self.label),
+            Some(pin) => format!("{} (pin {pin}, unverified)", self.label),
+            None => self.label.clone(),
+        }
     }
 }
 
@@ -47,6 +85,8 @@ const SLICE_VISITS: usize = 256;
 pub struct Search {
     pub query: String,
     pub cursor: usize,
+    /// Why nothing is listed: a `/pattern/` that does not compile.
+    pub error: Option<String>,
     /// The first matches, in list order.
     hits: Vec<SearchHit>,
     /// Whether an entry past `hits` matches too.
@@ -64,6 +104,7 @@ impl Search {
         Self {
             query: String::new(),
             cursor: 0,
+            error: None,
             hits: Vec::new(),
             truncated: false,
             limit: SEARCH_PAGE,
@@ -72,8 +113,7 @@ impl Search {
         }
     }
 
-    /// Entries whose label contains the query, ignoring case, as far as
-    /// they have been found.
+    /// Entries the query matches, as far as they have been found.
     pub fn matches(&self) -> Vec<&SearchHit> {
         self.hits.iter().collect()
     }
@@ -95,13 +135,17 @@ impl Search {
 pub(super) struct SearchCursor {
     /// `App::search_gen` of the Search it fills.
     generation: u64,
-    needle: String,
+    query: Query,
     /// When the next slice may run: the end of the typing pause.
     due: Instant,
     at: At,
     /// The modules open from the top down, each with the next child to visit.
     frames: Vec<(ModuleId, usize)>,
     path: Vec<InstanceId>,
+    /// `path` by plain names, each ending in `/`, while the query matches
+    /// paths; `marks` holds its length before each step down.
+    hier: String,
+    marks: Vec<usize>,
     /// An instance row's label, written in place.
     label: String,
     /// The match after a full page, listed once a `Down` asks for more.
@@ -132,6 +176,103 @@ enum At {
     End,
 }
 
+/// What a Search query asks for, read once when its walk starts.
+enum Query {
+    /// Lowercased text anywhere in a row's label.
+    Text(String),
+    /// `*` / `?` over a whole name, or over the whole path when `true`.
+    Glob(String, bool),
+    /// `/pattern/`: ASCII bytes, any case, in a name or in its path.
+    Regex(Regex),
+    /// A report path: one RTL object, or an instance and its pin, by exact
+    /// names; else the layout's cells and nets.
+    Path(PathQuery),
+    /// An open `/pattern`, or one that does not compile.
+    Nothing,
+}
+
+/// A report path as typed, and as the layout's names read in `/` form with
+/// its bus brackets: whole, and cut at its last divider into cell and pin.
+struct PathQuery {
+    text: String,
+    phys: String,
+    cell_pin: Option<(String, SmolStr)>,
+}
+
+impl Query {
+    /// The trimmed query: a `/regex/` only between two slashes, then a glob,
+    /// then a path when it holds `/` or the layout's divider, else text.
+    fn parse(query: &str, phys: Option<&PhysicalLayout>) -> Result<Self, String> {
+        let q = query.trim();
+        if let Some(open) = q.strip_prefix('/') {
+            let Some(pat) = open.strip_suffix('/') else {
+                return Ok(Self::Nothing);
+            };
+            let pat = pat.replace("\\/", "/");
+            let re = RegexBuilder::new(&pat)
+                .unicode(false)
+                .case_insensitive(true)
+                .build();
+            return re.map(Self::Regex).map_err(|e| {
+                let e = e.to_string();
+                format!("regex {}", e.lines().last().unwrap_or_default().trim())
+            });
+        }
+        if q.contains(['*', '?']) {
+            return Ok(Self::Glob(q.to_owned(), q.contains('/')));
+        }
+        let (div, bus) = phys.map_or(('/', ('[', ']')), |p| (p.divider_char, p.bus_bit_chars));
+        if !q.contains(['/', div]) {
+            return Ok(Self::Text(q.to_lowercase()));
+        }
+        // Typed with the layout's divider, or with `/` as a report writes it.
+        let d = if q.contains(div) { div } else { '/' };
+        let to_phys = |s: &str| -> String {
+            (hier_name(s, d).chars())
+                .map(|c| match c {
+                    '[' => bus.0,
+                    ']' => bus.1,
+                    c => c,
+                })
+                .collect()
+        };
+        let cell_pin = cuts(q, d).last().map(|c| {
+            let pin = unescape_def(&q[c + d.len_utf8()..]);
+            (to_phys(&q[..c]), SmolStr::from(pin))
+        });
+        Ok(Self::Path(PathQuery {
+            text: q.to_owned(),
+            phys: to_phys(q),
+            cell_pin,
+        }))
+    }
+
+    /// Whether matching reads a row's path from the top.
+    fn wants_path(&self) -> bool {
+        matches!(self, Self::Glob(_, true) | Self::Regex(_))
+    }
+
+    /// Whether a row of the walk matches: `label` as listed, `name` its own,
+    /// in the module whose path `scope` holds while [`Self::wants_path`].
+    fn hits(&self, label: &str, name: &str, scope: &mut String) -> bool {
+        let name = match self {
+            Self::Text(needle) => return contains_folded(label, needle),
+            Self::Path(_) | Self::Nothing => return false,
+            Self::Glob(..) | Self::Regex(_) => plain(name),
+        };
+        let start = scope.len();
+        scope.push_str(&name);
+        let hit = match self {
+            Self::Glob(pat, true) => glob(pat.as_bytes(), scope.as_bytes()),
+            Self::Glob(pat, false) => glob(pat.as_bytes(), name.as_bytes()),
+            Self::Regex(re) => re.is_match(name.as_bytes()) || re.is_match(scope.as_bytes()),
+            _ => false,
+        };
+        scope.truncate(start);
+        hit
+    }
+}
+
 /// Whether `hay` lowercased contains `needle`, itself lowercase; ASCII
 /// labels are compared in place.
 fn contains_folded(hay: &str, needle: &str) -> bool {
@@ -142,6 +283,52 @@ fn contains_folded(hay: &str, needle: &str) -> bool {
                     .any(|w| w.eq_ignore_ascii_case(needle.as_bytes())))
     } else {
         hay.to_lowercase().contains(needle)
+    }
+}
+
+/// Whether `pat` matches all of `hay`, ASCII case ignored: `*` any run of
+/// bytes, `?` any one.
+fn glob(pat: &[u8], hay: &[u8]) -> bool {
+    let (mut p, mut h) = (0, 0);
+    // The last `*` seen, and the byte of `hay` it is matched up to.
+    let mut star = None;
+    while h < hay.len() {
+        match pat.get(p) {
+            Some(b'*') => {
+                star = Some((p, h));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&hay[h]) => {
+                p += 1;
+                h += 1;
+            }
+            _ => {
+                let Some((s, at)) = star else {
+                    return false;
+                };
+                star = Some((s, at + 1));
+                (p, h) = (s + 1, at + 1);
+            }
+        }
+    }
+    pat[p..].iter().all(|&c| c == b'*')
+}
+
+/// Whether `name` read plainly, its `\` escapes dropped as [`plain`] does, is `want`.
+fn plain_is(name: &str, want: &str) -> bool {
+    let name = name.trim();
+    if name.contains('\\') {
+        name.chars().filter(|&c| c != '\\').eq(want.chars())
+    } else {
+        name == want
+    }
+}
+
+/// Steps `path` out of its innermost instance, and `hier` with it.
+fn leave(path: &mut Vec<InstanceId>, marks: &mut Vec<usize>, hier: &mut String) {
+    path.pop();
+    if let Some(len) = marks.pop() {
+        hier.truncate(len);
     }
 }
 
@@ -159,19 +346,30 @@ fn aim(cur: &mut SearchCursor, search: &mut Search) {
 impl App {
     /// Lists `search`'s query from the first entry, its old rows dropped at
     /// once and its cursor's row kept for the rows to come; the viewer looks
-    /// after `delay`, headless at once.
+    /// after `delay`, headless at once. A query that lists nothing, an open
+    /// or broken `/regex/`, ends its walk at once.
     pub(super) fn start_search(&mut self, mut search: Search, delay: Duration) {
         self.search_gen += 1;
         search.generation = self.search_gen;
         search.hits.clear();
         search.truncated = false;
+        let phys = self.layout.phys.as_ref().filter(|_| self.layout_shown());
+        let query = Query::parse(&search.query, phys);
+        search.error = query.as_ref().err().cloned();
+        let query = query.unwrap_or(Query::Nothing);
+        let at = match query {
+            Query::Nothing => At::End,
+            _ => At::Top,
+        };
         let cur = SearchCursor {
             generation: self.search_gen,
-            needle: search.query.to_lowercase(),
+            query,
             due: Instant::now() + delay,
-            at: At::Top,
+            at,
             frames: Vec::new(),
             path: Vec::new(),
+            hier: String::new(),
+            marks: Vec::new(),
             label: String::new(),
             pending: None,
             target: Some(std::mem::take(&mut search.cursor)),
@@ -245,13 +443,16 @@ impl App {
     /// [`Self::hierarchy`] in its order, its instance and the ports and nets
     /// of a module it opens, unless a leaf; then the cells and nets of a
     /// layout on screen that have no RTL match, as the others are found by
-    /// RTL name.
+    /// RTL name. A report path is looked up from the top instead, and the
+    /// layout's every cell and net is read only when the RTL has none.
     fn visit(&self, cur: &mut SearchCursor) -> Option<SearchHit> {
         let SearchCursor {
-            needle,
+            query,
             at,
             frames,
             path,
+            hier,
+            marks,
             label,
             ..
         } = cur;
@@ -259,14 +460,21 @@ impl App {
             match *at {
                 At::Top if self.design.is_none() => *at = At::Phys(0),
                 At::Top => {
+                    if let Query::Path(q) = query {
+                        let hit = self.find_path(&q.text);
+                        *at = if hit.is_some() { At::End } else { At::Phys(0) };
+                        return hit;
+                    }
                     let top = self.rtl().module(self.top);
                     frames.push((self.top, 0));
                     *at = At::Items(self.top, 0, false);
-                    return contains_folded(&top.name, needle).then(|| SearchHit {
-                        kind: "module",
-                        label: top.name.to_string(),
-                        path: HierarchyPath::default(),
-                        target: None,
+                    return (query.hits(&top.name, &top.name, hier)).then(|| {
+                        SearchHit::row(
+                            "module",
+                            top.name.to_string(),
+                            HierarchyPath::default(),
+                            None,
+                        )
                     });
                 }
                 At::Items(id, i, pop) => {
@@ -282,16 +490,14 @@ impl App {
                     };
                     let Some((kind, name, target)) = entry else {
                         if pop {
-                            path.pop();
+                            leave(path, marks, hier);
                         }
                         *at = At::Tree;
                         continue;
                     };
-                    return contains_folded(name, needle).then(|| SearchHit {
-                        kind,
-                        label: name.to_string(),
-                        path: HierarchyPath(path.clone()),
-                        target: Some(target),
+                    return (query.hits(name, name, hier)).then(|| {
+                        let path = HierarchyPath(path.clone());
+                        SearchHit::row(kind, name.to_string(), path, Some(target))
                     });
                 }
                 At::Tree => {
@@ -302,7 +508,7 @@ impl App {
                     let parent = *parent;
                     let Some(inst) = self.rtl().module(parent).instances.get(*next) else {
                         frames.pop();
-                        path.pop();
+                        leave(path, marks, hier);
                         continue;
                     };
                     *next += 1;
@@ -310,13 +516,16 @@ impl App {
                     label.push_str(&inst.name);
                     label.push_str(" : ");
                     label.push_str(&inst.module_name);
-                    let hit = contains_folded(label, needle).then(|| SearchHit {
-                        kind: "inst",
-                        label: label.clone(),
-                        path: HierarchyPath(path.clone()),
-                        target: Some(DesignRef::Instance(parent, inst.id)),
+                    let hit = (query.hits(label, &inst.name, hier)).then(|| {
+                        let target = Some(DesignRef::Instance(parent, inst.id));
+                        SearchHit::row("inst", label.clone(), HierarchyPath(path.clone()), target)
                     });
                     path.push(inst.id);
+                    marks.push(hier.len());
+                    if query.wants_path() {
+                        hier.push_str(&plain(&inst.name));
+                        hier.push('/');
+                    }
                     // A module already open above it is listed, not opened again.
                     let open = frames.iter().any(|(m, _)| *m == inst.module_id);
                     if !open {
@@ -357,22 +566,133 @@ impl App {
                         *at = At::End;
                         continue;
                     };
-                    let unmatched = self.layout.xprobe.as_ref().is_none_or(|x| {
-                        matches!(
-                            x.resolve(item),
-                            DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
-                        )
-                    });
-                    return (unmatched && contains_folded(&name, needle)).then(|| SearchHit {
+                    let pin = if let Query::Path(q) = query {
+                        // Any cell or net of that name, an RTL one's too: the
+                        // RTL had none.
+                        let full = hier_name_into(&name, phys.divider_char, hier);
+                        let cell_pin = (q.cell_pin.as_ref())
+                            .filter(|(cell, _)| kind == "cell" && full == cell);
+                        let pin = (full == q.phys)
+                            .then_some(None)
+                            .or_else(|| cell_pin.map(|(_, pin)| Some(pin.clone())));
+                        hier.clear();
+                        pin
+                    } else {
+                        let unmatched = self.layout.xprobe.as_ref().is_none_or(|x| {
+                            matches!(
+                                x.resolve(item),
+                                DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
+                            )
+                        });
+                        (unmatched && query.hits(&name, &name, hier)).then_some(None)
+                    };
+                    return pin.map(|pin| SearchHit {
                         kind,
                         label: name.to_string(),
                         path: HierarchyPath::default(),
                         target: Some(target),
+                        pin,
+                        pin_verified: false,
                     });
                 }
                 At::End => return None,
             }
         }
+    }
+
+    /// The RTL object a report path names from the top (`u_alu/n1`), or an
+    /// instance and a pin its cell lists (`u_rf/U_REG_0/Q`): as typed, then
+    /// without a leading `top/`, then without a last bus bit.
+    fn find_path(&self, q: &str) -> Option<SearchHit> {
+        let top = self.rtl().module(self.top).name.as_str();
+        let tries = [
+            Some(q),
+            q.strip_prefix(top).and_then(|r| r.strip_prefix('/')),
+        ];
+        let bases = tries.map(|t| t.and_then(|t| strip_bus_bit(t, ('[', ']'))));
+        tries.into_iter().chain(bases).flatten().find_map(|t| {
+            let mut path = Vec::new();
+            let (target, pin) = self.find_below(self.top, t, &mut path)?;
+            let named = match pin {
+                Some(_) => &t[..cuts(t, '/').last()?],
+                None => t,
+            };
+            let kind = match target {
+                DesignRef::Port(..) => "port",
+                DesignRef::Net(..) => "net",
+                _ => "inst",
+            };
+            Some(SearchHit {
+                kind,
+                label: hier_name(named, '/'),
+                path: HierarchyPath(path),
+                target: Some(target),
+                pin_verified: pin.is_some(),
+                pin,
+            })
+        })
+    }
+
+    /// [`Self::find_path`] below module `id`, which `path` leads to: the whole
+    /// rest as an instance, a port or else a net (flattened names have `/`);
+    /// an instance and its pin; else down into a module instance its first
+    /// names name.
+    fn find_below(
+        &self,
+        id: ModuleId,
+        rest: &str,
+        path: &mut Vec<InstanceId>,
+    ) -> Option<(DesignRef, Option<SmolStr>)> {
+        let design = self.rtl();
+        let m = design.module(id);
+        let inst = |name: &str| m.instances.iter().find(|i| plain_is(&i.name, name));
+        let whole = unescape_def(rest);
+        if let Some(i) = inst(&whole) {
+            return Some((DesignRef::Instance(id, i.id), None));
+        }
+        if let Some(p) = m.ports.iter().find(|p| plain_is(&p.name, &whole)) {
+            return Some((DesignRef::Port(id, p.id), None));
+        }
+        if let Some(n) = m.nets.iter().find(|n| plain_is(&n.name, &whole)) {
+            return Some((DesignRef::Net(id, n.id), None));
+        }
+        let last = cuts(rest, '/').last()?;
+        if let Some(i) = inst(&unescape_def(&rest[..last]))
+            && let Some(pin) = self.listed_pin(i, &unescape_def(&rest[last + 1..]))
+        {
+            return Some((DesignRef::Instance(id, i.id), Some(pin)));
+        }
+        for cut in cuts(rest, '/') {
+            let head = unescape_def(&rest[..cut]);
+            let below = (m.instances.iter()).filter(|i| {
+                plain_is(&i.name, &head)
+                    && matches!(design.module(i.module_id).kind, ModuleKind::UserModule)
+            });
+            for i in below {
+                path.push(i.id);
+                if let Some(found) = self.find_below(i.module_id, &rest[cut + 1..], path) {
+                    return Some(found);
+                }
+                path.pop();
+            }
+        }
+        None
+    }
+
+    /// `pin` of `inst` as its Inspector row names it, when the child's ports
+    /// or Liberty pins list it as typed (`D[0]`), else by its bus (`A[3]` is `A`).
+    fn listed_pin(&self, inst: &Instance, pin: &str) -> Option<SmolStr> {
+        let design = self.rtl();
+        let child = design.module(inst.module_id);
+        let cell = design.cell_meta(inst.module_id);
+        let listed = |name: &&str| {
+            child.find_port(name).is_some() || cell.is_some_and(|c| c.find_pin(name).is_some())
+        };
+        ([Some(pin), strip_bus_bit(pin, ('[', ']'))]
+            .into_iter()
+            .flatten())
+        .find(listed)
+        .map(SmolStr::from)
     }
 
     /// A flow stage replaced the layout under an open Search: list the new
@@ -416,7 +736,11 @@ impl App {
                             self.select_ref(Some(target), false);
                             self.center_pane(self.view_mode == ViewMode::Split, target);
                         }
-                        _ => self.goto(hit.path, hit.target),
+                        _ => self.goto(hit.path.clone(), hit.target),
+                    }
+                    if let Some(pin) = &hit.pin {
+                        self.status = format!("Selected {}", hit.title());
+                        self.selected_pin = Some((pin.clone(), hit.pin_verified));
                     }
                     return;
                 }

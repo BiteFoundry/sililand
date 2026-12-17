@@ -101,6 +101,12 @@ impl App {
         let [input, list] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
         let mut prompt = vec![Span::raw(format!("/{}", search.query))];
+        if let Some(error) = &search.error {
+            prompt.push(Span::styled(
+                format!("  {error}"),
+                Style::new().fg(Color::Red),
+            ));
+        }
         if self.search_wait(Instant::now()).is_some() {
             prompt.push(Span::styled("  searching…", Style::new().fg(MUTED)));
         }
@@ -114,7 +120,7 @@ impl App {
             .map(|hit| {
                 ListItem::new(Line::from(vec![
                     Span::styled(format!("{:<7}", hit.kind), Style::new().fg(MUTED)),
-                    Span::raw(hit.label.clone()),
+                    Span::raw(hit.title()),
                     Span::styled(
                         if hit.physical() {
                             String::new()

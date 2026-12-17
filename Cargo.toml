@@ -88,6 +88,7 @@ itoa.workspace = true
 notify.workspace = true
 ratatui.workspace = true
 ratatui-image.workspace = true
+regex = { version = "1.13", default-features = false, features = ["std", "perf"] }
 serde.workspace = true
 serde_json.workspace = true
 smol_str.workspace = true

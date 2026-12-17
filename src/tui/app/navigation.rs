@@ -5,6 +5,7 @@ impl App {
     /// active cone follows it as its seed, and ends where there is none.
     pub(in crate::tui) fn select_ref(&mut self, target: Option<DesignRef>, is_gate: bool) {
         self.selected = target;
+        self.selected_pin = None;
         let mut redraw = (self.compare.as_mut())
             .map(|c| c.selected_is_gate = is_gate)
             .is_some();

@@ -225,6 +225,9 @@ pub struct App {
     pub top: ModuleId,
     pub path: HierarchyPath,
     pub selected: Option<DesignRef>,
+    /// The pin a Search report path named on `selected`, and whether its
+    /// cell lists it; any other selection drops it.
+    pub selected_pin: Option<(SmolStr, bool)>,
     pub focus: Focus,
     pub tree_cursor: usize,
     pub modal: Option<Modal>,
@@ -494,6 +497,7 @@ impl App {
             top: ModuleId(0),
             path: HierarchyPath::default(),
             selected: None,
+            selected_pin: None,
             focus: Focus::Canvas,
             tree_cursor: 0,
             modal: None,
@@ -925,6 +929,7 @@ impl App {
             .collect();
 
         self.selected = None;
+        self.selected_pin = None;
         if matches!(self.modal, Some(Modal::Search(_))) {
             self.modal = None;
             self.search_cursor = None;
