@@ -363,6 +363,42 @@ pub(crate) fn apply_timing_to_schematic_clean(
     sdf: Option<(&SdfData, &SdfIndex)>,
     visible: bool,
 ) -> OverlaySummary {
+    let (r, i) = (report, active_path);
+    schematic_timing(scene, design, module_id, path, r, i, sdf, visible, false)
+}
+
+/// [`apply_timing_to_schematic`] of the top module on a scene an export
+/// filtered: a flightline breaks at a stage the filter took out instead of
+/// jumping over it.
+pub(crate) fn apply_timing_to_filtered_schematic(
+    scene: &mut Scene,
+    design: &Design,
+    module_id: ModuleId,
+    report: Option<&TimingReport>,
+    active_path: usize,
+    sdf: Option<&SdfData>,
+) -> OverlaySummary {
+    strip_layer(scene, LayerId::TIMING_PATH);
+    let index = sdf.map(SdfIndex::new);
+    let (root, sdf) = (HierarchyPath::default(), sdf.zip(index.as_ref()));
+    let (r, i) = (report, active_path);
+    schematic_timing(scene, design, module_id, &root, r, i, sdf, true, true)
+}
+
+/// The timing overlay on a schematic; `cut` breaks flightlines at stages
+/// that resolve but have nothing drawn.
+#[allow(clippy::too_many_arguments)]
+fn schematic_timing(
+    scene: &mut Scene,
+    design: &Design,
+    module_id: ModuleId,
+    path: &HierarchyPath,
+    report: Option<&TimingReport>,
+    active_path: usize,
+    sdf: Option<(&SdfData, &SdfIndex)>,
+    visible: bool,
+    cut: bool,
+) -> OverlaySummary {
     if report.is_none() && sdf.is_none() {
         return OverlaySummary::default();
     }
@@ -380,7 +416,7 @@ pub(crate) fn apply_timing_to_schematic_clean(
         let marks = sch_marks(scene, found.iter().filter_map(|f| f.obj));
         let mark = |f: &Found<'_, DesignRef>| Some(Cow::Borrowed(marks.get(&f.obj?)?));
         let shown: Vec<_> = found.iter().map(|f| (f.obj, f.detail, mark(f))).collect();
-        prims = path_prims(tp, &shown, sdf, TimeFmt::of(r), 1.0, corner);
+        prims = path_prims(tp, &shown, sdf, TimeFmt::of(r), 1.0, corner, cut);
         summary = summary_of(tp, &shown);
     } else if let Some((sdf, index)) = sdf
         && report.is_none()
@@ -653,7 +689,8 @@ pub(super) fn layout_sta(
                     (f.obj.map(|r| ph.key(r)), ph.split_detail(f), mark)
                 })
                 .collect();
-            prims = path_prims(tp, &shown, sta.sdf, TimeFmt::of(r), ph.unit, corner);
+            let fmt = TimeFmt::of(r);
+            prims = path_prims(tp, &shown, sta.sdf, fmt, ph.unit, corner, false);
             summary = summary_of(tp, &shown);
         } else if let Some((sdf, index)) = lone_sdf {
             prims = ph.sdf_prims(sdf, index);
@@ -850,7 +887,8 @@ impl<'s> TimeFmt<'s> {
 
 /// Status and slack, one outline and label per object however often the path
 /// visits it, and flightlines through the stages in order, broken where a
-/// stage names nothing in the design. `shown` has one entry per data stage.
+/// stage names nothing in the design or, with `cut`, nothing drawn.
+/// `shown` has one entry per data stage.
 fn path_prims(
     path: &TimingPath,
     shown: &[Shown<'_>],
@@ -858,6 +896,7 @@ fn path_prims(
     fmt: TimeFmt<'_>,
     unit: f64,
     corner: Point,
+    cut: bool,
 ) -> Vec<Primitive> {
     let (ink, status) = if path.is_violated() {
         (VIOLATED, "VIOLATED")
@@ -901,7 +940,8 @@ fn path_prims(
     // A net's wires have no anchor: the line passes over them.
     let mut stop: Option<(DesignRef, Point)> = None;
     for (key, detail, mark) in shown {
-        if key.is_none() && *detail != ResolveDetail::NonDesignRow {
+        let undrawn = cut && key.is_some() && mark.is_none();
+        if undrawn || (key.is_none() && *detail != ResolveDetail::NonDesignRow) {
             stop = None;
         }
         let (Some(key), Some(at)) = (*key, mark.as_ref().and_then(|m| m.anchor())) else {

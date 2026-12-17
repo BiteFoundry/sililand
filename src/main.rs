@@ -10,8 +10,10 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
-use sililand::export::cross_section::write_cross_section_svg;
-use sililand::export::svg::{SvgTheme, write_svg};
+use sililand::export::PageFit;
+use sililand::export::cross_section::write_cross_section_svg_with_fit;
+use sililand::export::scope::{self, Scope, Subset};
+use sililand::export::svg::{SvgTheme, write_svg_with_options};
 use sililand::io::{create_maybe_gz, effective_extension};
 use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::lab;
@@ -31,7 +33,7 @@ use sililand::power::{
 };
 use sililand::render::{SurfaceArg, resolve_surface_arg};
 use sililand::scene::Point;
-use sililand::schematic;
+use sililand::schematic::{self, ConeDir, ConeOptions};
 use sililand::sim::SimMetadata;
 use sililand::sta::{
     OverlaySummary, StaBundle, Target, TimingReport, VerifyOptions, apply_clocks_to_schematic,
@@ -160,6 +162,20 @@ enum Command {
         /// Export the layout's cross-section under the cut line between two chip points (µm, negatives allowed) instead of its top view
         #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true, value_parser = parse_cut_line)]
         cross_section: Option<(Point, Point)>,
+        /// Centre the SVG on a page: a4, a3 or letter (turned to the drawing, or :portrait / :landscape), or WxH in mm or px such as 300x200mm
+        #[arg(long, value_name = "PAGE")]
+        fit: Option<PageFit>,
+        /// What of the schematic to keep: all, the --path stages, the --select object or its logic cone
+        #[arg(long, value_enum, default_value_t = ScopeArg::All)]
+        scope: ScopeArg,
+        /// Timing path to draw (and keep with --scope path): its 1-based number in the --timing report [default: the worst]
+        #[arg(long, value_name = "N")]
+        path: Option<usize>,
+        /// Top-module instance, port, net or pin (u1/A) for --scope cone or selection
+        #[arg(long, value_name = "REF")]
+        select: Option<String>,
+        #[command(flatten)]
+        cone: ConeFilterArgs,
     },
     /// Check a timing report: its sums and slacks, its names in RTL, a netlist or a DEF, and its rows against a reference report; exits 1 on a mismatch
     Verify(VerifyArgs),
@@ -586,6 +602,75 @@ enum ThemeArg {
     Plotter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ScopeArg {
+    All,
+    Path,
+    Cone,
+    Selection,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ConeDirArg {
+    In,
+    Out,
+    Both,
+}
+
+/// The logic cone `--scope cone` keeps around its `--select` object.
+#[derive(Debug, Clone, Default, Args)]
+struct ConeFilterArgs {
+    /// Direction of the logic cone for --scope cone [default: both]
+    #[arg(long, value_enum, value_name = "DIR")]
+    cone_dir: Option<ConeDirArg>,
+    /// Cells this many from the --select object end the cone
+    #[arg(long, value_name = "N")]
+    max_depth: Option<usize>,
+    /// Leave clock pins out of the cone
+    #[arg(long)]
+    exclude_clock: bool,
+    /// Leave scan pins out of the cone
+    #[arg(long)]
+    exclude_scan: bool,
+    /// Leave reset and set pins out of the cone
+    #[arg(long)]
+    exclude_reset: bool,
+    /// Pass through registers instead of ending the cone at them
+    #[arg(long)]
+    through_flops: bool,
+}
+
+impl ConeFilterArgs {
+    fn given(&self) -> [(&'static str, bool); 6] {
+        [
+            ("--cone-dir", self.cone_dir.is_some()),
+            ("--max-depth", self.max_depth.is_some()),
+            ("--exclude-clock", self.exclude_clock),
+            ("--exclude-scan", self.exclude_scan),
+            ("--exclude-reset", self.exclude_reset),
+            ("--through-flops", self.through_flops),
+        ]
+    }
+
+    fn dir(&self) -> ConeDir {
+        match self.cone_dir {
+            Some(ConeDirArg::In) => ConeDir::Fanin,
+            Some(ConeDirArg::Out) => ConeDir::Fanout,
+            Some(ConeDirArg::Both) | None => ConeDir::Both,
+        }
+    }
+
+    fn options(&self) -> ConeOptions {
+        ConeOptions {
+            exclude_scan: self.exclude_scan,
+            exclude_clock: self.exclude_clock,
+            exclude_reset: self.exclude_reset,
+            max_depth: self.max_depth,
+            stop_at_flop: !self.through_flops,
+        }
+    }
+}
+
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
@@ -606,6 +691,11 @@ fn main() -> Result<ExitCode> {
             vcd_time,
             activity,
             cross_section,
+            fit,
+            scope,
+            path,
+            select,
+            cone,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             if vcd_time.is_some() && vcd.is_none() {
@@ -621,7 +711,7 @@ fn main() -> Result<ExitCode> {
                 );
             }
             let canonical = |p: &Path| std::fs::canonicalize(p).ok();
-            if load.paths.iter().any(|p| {
+            if load.paths.iter().chain(&pdk.lef).any(|p| {
                 *p == output || canonical(p).is_some_and(|p| canonical(&output) == Some(p))
             }) {
                 bail!(
@@ -679,6 +769,36 @@ fn main() -> Result<ExitCode> {
                     "with --cross-section",
                 )?;
             }
+            let scoped = scope != ScopeArg::All;
+            if layout.is_some() {
+                reject([("--scope", scoped)], "to a GDSII/DEF/OASIS layout")?;
+            } else if matches!(mode, ModeArg::Pnr) {
+                reject([("--scope", scoped)], "with --mode pnr")?;
+            }
+            if def_out {
+                reject([("--fit", fit.is_some())], "to DEF output (-o *.def)")?;
+            }
+            let no_timing = sta.timing.is_none();
+            reject(
+                [
+                    ("--scope path", scope == ScopeArg::Path && no_timing),
+                    ("--path", path.is_some() && no_timing),
+                ],
+                "without --timing",
+            )?;
+            let picks = matches!(scope, ScopeArg::Cone | ScopeArg::Selection);
+            if picks && select.is_none() {
+                bail!("--scope cone and --scope selection require --select");
+            }
+            reject(
+                [("--select", select.is_some() && !picks)],
+                "without --scope cone or --scope selection",
+            )?;
+            let not_cone = scope != ScopeArg::Cone;
+            reject(
+                cone.given().map(|(n, on)| (n, on && not_cone)),
+                "without --scope cone",
+            )?;
             let theme = match theme {
                 ThemeArg::Dark => SvgTheme::Dark,
                 ThemeArg::Light => SvgTheme::Light,
@@ -694,7 +814,8 @@ fn main() -> Result<ExitCode> {
                 let (a, b) = (chip_to_world(a), chip_to_world(b));
                 let section = phys.slice_cross_section(a, b, None, None, drc_report.as_ref());
                 let mut out = create_maybe_gz(&output).with_context(writing)?;
-                write_cross_section_svg(&section, theme, drc_report.is_some(), &mut out)
+                let drc = drc_report.is_some();
+                write_cross_section_svg_with_fit(&section, theme, drc, fit, &mut out)
                     .with_context(writing)?;
                 out.finish().with_context(writing)?;
                 println!(
@@ -719,19 +840,20 @@ fn main() -> Result<ExitCode> {
                     apply_layout_rc_overlay_clean(&mut scene, &phys, None, spef);
                 }
                 if let Some(bundle) = &sta_bundle {
+                    let index = chosen_path(path, bundle.timing.as_ref())?;
                     let summary = apply_sta_to_layout_clean(
                         &mut scene,
                         &phys,
                         None,
                         bundle.sdc.as_ref(),
                         bundle.timing.as_ref(),
-                        worst_path(bundle.timing.as_ref()),
+                        index,
                         bundle.sdf.as_ref().map(|s| (s, None)),
                         None,
                         true,
                         true,
                     );
-                    warn_unmapped_stages(&sta, &summary);
+                    warn_unmapped_stages(&sta, &summary, path);
                 }
                 if let Some(map) = &activity_map {
                     let painted = apply_layout_activity_overlay_clean(
@@ -766,6 +888,29 @@ fn main() -> Result<ExitCode> {
                 match mode {
                     ModeArg::Schematic => {
                         let mut scene = schematic::layout_module_with_pg(&design, top, show_pg);
+                        let timing = sta_bundle.as_ref().and_then(|b| b.timing.as_ref());
+                        let index = chosen_path(path, timing)?;
+                        let subset = match (scope, select.as_deref()) {
+                            (ScopeArg::Path, _) => {
+                                let tp = timing.and_then(|t| t.paths.get(index));
+                                let tp =
+                                    tp.context("--scope path: the timing report has no path")?;
+                                Some(Subset::new(&design, top, Scope::Path(tp)))
+                            }
+                            (ScopeArg::Cone, Some(name)) => {
+                                let seed = scope::select(&design, top, name)?;
+                                let cone = Scope::Cone(seed, cone.dir(), cone.options());
+                                Some(Subset::new(&design, top, cone))
+                            }
+                            (ScopeArg::Selection, Some(name)) => {
+                                let r = scope::select(&design, top, name)?;
+                                Some(Subset::new(&design, top, Scope::Selection(r)))
+                            }
+                            _ => None,
+                        };
+                        if let Some(subset) = &subset {
+                            subset.filter(&mut scene)?;
+                        }
                         if let Some(spef) = &spef_summary {
                             apply_schematic_rc_overlay(&mut scene, &design, top, "", spef);
                         }
@@ -783,17 +928,23 @@ fn main() -> Result<ExitCode> {
                         if let Some(bundle) = &sta_bundle
                             && (bundle.timing.is_some() || bundle.sdf.is_some())
                         {
-                            let summary = apply_timing_to_schematic(
-                                &mut scene,
-                                &design,
-                                top,
-                                &HierarchyPath::default(),
-                                bundle.timing.as_ref(),
-                                worst_path(bundle.timing.as_ref()),
-                                bundle.sdf.as_ref(),
-                                true,
-                            );
-                            warn_unmapped_stages(&sta, &summary);
+                            let sdf = bundle.sdf.as_ref();
+                            let summary = match &subset {
+                                Some(s) => {
+                                    s.apply_timing(&mut scene, &design, top, timing, index, sdf)
+                                }
+                                None => apply_timing_to_schematic(
+                                    &mut scene,
+                                    &design,
+                                    top,
+                                    &HierarchyPath::default(),
+                                    timing,
+                                    index,
+                                    sdf,
+                                    true,
+                                ),
+                            };
+                            warn_unmapped_stages(&sta, &summary, path);
                         }
                         if let Some(map) = &activity_map {
                             let painted = apply_schematic_activity_overlay(
@@ -805,6 +956,9 @@ fn main() -> Result<ExitCode> {
                                 None,
                             );
                             warn_unpainted_power(&activity, map, painted);
+                        }
+                        if let Some(subset) = &subset {
+                            subset.finish(&mut scene);
                         }
                         (scene, String::new())
                     }
@@ -834,7 +988,7 @@ fn main() -> Result<ExitCode> {
                 }
             };
             let mut out = create_maybe_gz(&output).with_context(writing)?;
-            write_svg(&scene, theme, &mut out).with_context(writing)?;
+            write_svg_with_options(&scene, theme, fit, &mut out).with_context(writing)?;
             out.finish().with_context(writing)?;
             println!(
                 "Exported {} to {} ({} items{routed})",
@@ -1557,8 +1711,19 @@ fn display_name(p: &Path) -> std::borrow::Cow<'_, str> {
     p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
 }
 
-/// Says once when the exported worst path has stages naming nothing drawn.
-fn warn_unmapped_stages(sta: &StaArgs, s: &OverlaySummary) {
+/// The 0-based report index of the 1-based `--path`, else of the worst path.
+fn chosen_path(path: Option<usize>, timing: Option<&TimingReport>) -> Result<usize> {
+    match (path, timing) {
+        (Some(n), Some(t)) if !(1..=t.paths.len()).contains(&n) => {
+            bail!("--path {n}: expected 1 to {}", t.paths.len())
+        }
+        (Some(n), Some(_)) => Ok(n - 1),
+        _ => Ok(worst_path(timing)),
+    }
+}
+
+/// Says once when the exported path has stages naming nothing in the design.
+fn warn_unmapped_stages(sta: &StaArgs, s: &OverlaySummary, number: Option<usize>) {
     let Some(path) = sta
         .timing
         .as_deref()
@@ -1566,8 +1731,9 @@ fn warn_unmapped_stages(sta: &StaArgs, s: &OverlaySummary) {
     else {
         return;
     };
+    let which = number.map_or("the worst path".into(), |n| format!("path {n}"));
     eprintln!(
-        "warning: {}: {} of {} stages of the worst path match nothing in the design",
+        "warning: {}: {} of {} stages of {which} match nothing in the design",
         path.display(),
         s.total_stages - s.matched_stages,
         s.total_stages

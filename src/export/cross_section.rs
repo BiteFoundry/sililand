@@ -5,7 +5,8 @@
 
 use std::io;
 
-use super::svg::{Escaped, Hex, Num1, SvgTheme, TextPaint, background, ink};
+use super::PageFit;
+use super::svg::{Escaped, Hex, Num1, SvgTheme, TextPaint, background, ink, open_svg};
 use crate::phys::{CrossSection, CrossSpan, StackRole};
 use crate::scene::Rgba;
 
@@ -45,6 +46,17 @@ pub fn write_cross_section_svg(
     section: &CrossSection,
     theme: SvgTheme,
     show_drc: bool,
+    w: impl io::Write,
+) -> io::Result<()> {
+    write_cross_section_svg_with_fit(section, theme, show_drc, None, w)
+}
+
+/// [`write_cross_section_svg`] on the page `fit` names, when given.
+pub fn write_cross_section_svg_with_fit(
+    section: &CrossSection,
+    theme: SvgTheme,
+    show_drc: bool,
+    fit: Option<PageFit>,
     mut w: impl io::Write,
 ) -> io::Result<()> {
     let n = section.stack.len();
@@ -52,16 +64,20 @@ pub fn write_cross_section_svg(
     let (width, height) = (LEFT_W + PLOT_W + RIGHT_W, TOP_H + plot_h + SI_H + BOT_H);
     let y_center = |k: usize| TOP_H + (n - 1 - k) as f64 * ROW_H + ROW_H / 2.0;
     let text = TextPaint(Hex(ink(TEXT, theme)), theme);
-    let (w_, h_) = (Num1(width), Num1(height));
-    writeln!(
-        w,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_} {h_}" width="{w_}" height="{h_}" font-family="monospace" font-size="12">"#
-    )?;
-    writeln!(
-        w,
-        r#"  <rect x="0.0" y="0.0" width="{w_}" height="{h_}" fill="{}"/>"#,
-        background(theme)
-    )?;
+    if fit.is_some() {
+        open_svg(&mut w, [0.0, 0.0, width, height], 1, fit, "12", theme)?;
+    } else {
+        let (w_, h_) = (Num1(width), Num1(height));
+        writeln!(
+            w,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_} {h_}" width="{w_}" height="{h_}" font-family="monospace" font-size="12">"#
+        )?;
+        writeln!(
+            w,
+            r#"  <rect x="0.0" y="0.0" width="{w_}" height="{h_}" fill="{}"/>"#,
+            background(theme)
+        )?;
+    }
     let (a, b) = (section.a, section.b);
     let title = format!(
         "Cross-Section ({:.2}, {:.2}) -> ({:.2}, {:.2}) µm  L={:.2} µm",

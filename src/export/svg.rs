@@ -2,6 +2,7 @@ use std::fmt::{self, Display};
 use std::io;
 use std::ops::Range;
 
+use super::PageFit;
 use crate::ir::GateKind;
 use crate::render::geom::{GateBox, marker_shape};
 use crate::scene::{Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
@@ -53,25 +54,24 @@ pub fn export_svg(scene: &Scene, theme: SvgTheme) -> String {
 }
 
 /// Streams the document [`export_svg`] returns into `w`.
-pub fn write_svg(scene: &Scene, theme: SvgTheme, mut w: impl io::Write) -> io::Result<()> {
+pub fn write_svg(scene: &Scene, theme: SvgTheme, w: impl io::Write) -> io::Result<()> {
+    write_svg_with_options(scene, theme, None, w)
+}
+
+/// [`write_svg`] on the page `fit` names, when given.
+pub fn write_svg_with_options(
+    scene: &Scene,
+    theme: SvgTheme,
+    fit: Option<PageFit>,
+    mut w: impl io::Write,
+) -> io::Result<()> {
     if scene.isotropic_svg {
-        return write_physical_svg(scene, theme, &mut w);
+        return write_physical_svg(scene, theme, fit, &mut w);
     }
     let b = scene.bounds.expand(PAD);
-    let (x, y) = (Num1(b.min_x * CELL_W), Num1(b.min_y * CELL_H));
     let (width, height) = (b.width() * CELL_W, b.height() * CELL_H);
-    let (shown_w, shown_h) = display_size(width, height);
-    let (width, height, shown_w, shown_h) =
-        (Num1(width), Num1(height), Num1(shown_w), Num1(shown_h));
-    writeln!(
-        w,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{shown_w}" height="{shown_h}" font-family="monospace" font-size="16">"#
-    )?;
-    writeln!(
-        w,
-        r#"  <rect x="{x}" y="{y}" width="{width}" height="{height}" fill="{}"/>"#,
-        background(theme)
-    )?;
+    let view = [b.min_x * CELL_W, b.min_y * CELL_H, width, height];
+    open_svg(&mut w, view, 1, fit, "16", theme)?;
 
     let groups = Groups::new(scene);
     // Blocks sit below buses and wires, so paint order cannot hide the lines
@@ -898,27 +898,21 @@ fn lerp(a: (f64, f64), b: (f64, f64), t: f64) -> (f64, f64) {
 
 /// Isotropic 1:1 μm SVG export for GDSII / DEF physical layouts: no 10×20
 /// terminal aspect scaling, no half-cell shift, DBU-level precision.
-fn write_physical_svg(scene: &Scene, theme: SvgTheme, w: &mut impl io::Write) -> io::Result<()> {
+fn write_physical_svg(
+    scene: &Scene,
+    theme: SvgTheme,
+    fit: Option<PageFit>,
+    w: &mut impl io::Write,
+) -> io::Result<()> {
     let scale = 10.0;
     let margin = (scene.bounds.width().max(scene.bounds.height()) * 0.04).max(1.0);
     let b = scene.bounds.expand(margin);
-    let (x, y) = (Num3(b.min_x * scale), Num3(b.min_y * scale));
     let (width, height) = ((b.width() * scale).max(1.0), (b.height() * scale).max(1.0));
-    let (shown_w, shown_h) = display_size(width, height);
-    let (width, height, shown_w, shown_h) =
-        (Num3(width), Num3(height), Num3(shown_w), Num3(shown_h));
+    let view = [b.min_x * scale, b.min_y * scale, width, height];
     let stroke_w = ((b.width().max(b.height()) * scale) / 1000.0).clamp(0.4, 2.0);
     let font_sz = ((b.width().max(b.height()) * scale) / 65.0).clamp(4.0, 24.0);
     let via_r = (stroke_w * 2.5).max(1.5);
-    writeln!(
-        w,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" width="{shown_w}" height="{shown_h}" font-family="monospace" font-size="{font_sz:.2}">"#
-    )?;
-    writeln!(
-        w,
-        r#"  <rect x="{x}" y="{y}" width="{width}" height="{height}" fill="{}"/>"#,
-        background(theme)
-    )?;
+    open_svg(w, view, 3, fit, &format!("{font_sz:.2}"), theme)?;
     for (layer, items) in Groups::new(scene).iter() {
         open_group(w, layer, theme)?;
         for item in items.iter().filter(|i| i.layer == layer.id) {
@@ -1061,6 +1055,47 @@ fn phys_primitive(
         }
     }
     w.write_all(b"\n")
+}
+
+/// Opens the svg element over `view` (`x y width height`, `digits`
+/// decimals) and paints its background. With `fit`, `view` grows to the
+/// page's shape and the element states the page size; else its own size.
+pub(super) fn open_svg(
+    w: &mut impl io::Write,
+    view: [f64; 4],
+    digits: usize,
+    fit: Option<PageFit>,
+    font_size: &str,
+    theme: SvgTheme,
+) -> io::Result<()> {
+    let n = |v: f64| format!("{v:.digits$}");
+    let ([x, y, width, height], size) = match fit {
+        Some(fit) => {
+            let (view, (pw, ph)) = fit.fit(view);
+            let unit = fit.unit_name();
+            let size = format!(
+                r#"width="{pw}{unit}" height="{ph}{unit}" preserveAspectRatio="xMidYMid meet""#
+            );
+            (view, size)
+        }
+        None => {
+            let (shown_w, shown_h) = display_size(view[2], view[3]);
+            (
+                view,
+                format!(r#"width="{}" height="{}""#, n(shown_w), n(shown_h)),
+            )
+        }
+    };
+    let (x, y, width, height) = (n(x), n(y), n(width), n(height));
+    writeln!(
+        w,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{x} {y} {width} {height}" {size} font-family="monospace" font-size="{font_size}">"#
+    )?;
+    writeln!(
+        w,
+        r#"  <rect x="{x}" y="{y}" width="{width}" height="{height}" fill="{}"/>"#,
+        background(theme)
+    )
 }
 
 /// A coordinate with one decimal.
