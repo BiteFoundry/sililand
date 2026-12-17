@@ -1,4 +1,6 @@
 use super::*;
+use crate::ir::PinSource;
+use crate::tui::view::cone_scope;
 
 impl App {
     /// Whether a pane shows the layout as the optical die: Auto, all cell
@@ -443,18 +445,31 @@ impl App {
         self.schematic_shown(false) || self.schematic_shown(true)
     }
 
-    /// Whether a schematic on screen draws a design with Liberty cells, so
-    /// `P` has PG pins to show: the RTL, or the Gate netlist beside or
-    /// instead of it.
-    pub(in crate::tui) fn has_visible_pg_library(&self) -> bool {
-        let cells = |d: Option<&Design>| {
-            d.and_then(|d| d.cell_lib.as_ref())
-                .is_some_and(|lib| !lib.cells.is_empty())
-        };
+    /// The designs the schematics on screen draw: the RTL, the Gate netlist
+    /// beside or instead of it, or both.
+    fn visible_designs(&self) -> impl Iterator<Item = &Design> {
         let rtl = self.schematic_shown(false) && !self.is_gate_pane(false);
         let gate = self.is_gate_pane(false) || self.is_gate_pane(true);
-        (rtl && cells(self.design.as_ref()))
-            || (gate && cells(self.compare.as_ref().map(|c| &c.design)))
+        let gate = self.compare.as_ref().map(|c| &c.design).filter(|_| gate);
+        self.design.as_ref().filter(|_| rtl).into_iter().chain(gate)
+    }
+
+    /// Whether a schematic on screen draws a design with Liberty cells, or
+    /// leaf cells given power pins by LEF or inference, so `P` has PG pins
+    /// to show.
+    pub(in crate::tui) fn has_visible_pg_library(&self) -> bool {
+        self.visible_designs().any(|d| {
+            d.cell_lib.as_ref().is_some_and(|lib| !lib.cells.is_empty()) || adopts_pg_hint(d)
+        })
+    }
+
+    /// Whether a design on screen takes pins from LEF, and from inference.
+    pub(in crate::tui) fn visible_pin_hints(&self) -> (bool, bool) {
+        self.visible_designs()
+            .fold((false, false), |(lef, est), d| {
+                let (l, e) = d.pin_hint_counts();
+                (lef || l > 0, est || e > 0)
+            })
     }
 
     /// Whether the layout has an optical die map for `D`.
@@ -494,30 +509,67 @@ impl App {
     /// A pane's selection when it is an instance, port or net of the module shown.
     pub(super) fn cone_seed(&self, gate: bool) -> Option<DesignRef> {
         let seed = self.pane_selection(gate)?;
-        let (_, module) = self.design_of(gate);
-        matches!(seed, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if m == module)
-            .then_some(seed)
+        in_module(seed, self.design_of(gate).1).then_some(seed)
     }
 
     /// The cone of `seed` in a pane's design, walked on the connectivity
     /// kept for its module; none on a module too large to lay out.
     pub(super) fn pane_cone(&mut self, gate: bool, seed: DesignRef, dir: ConeDir) -> ConeResult {
         let module_id = self.design_of(gate).1;
-        let in_module = matches!(seed, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if m == module_id);
+        let options = self.cone_options;
         let design = match &self.compare {
             Some(cmp) if gate => &cmp.design,
             _ => self.design.as_ref().expect("RTL views have a design"),
         };
         let module = design.module(module_id);
-        if !dir.is_active() || !in_module || too_large(module) {
-            return ConeResult::empty(module_id, seed, dir);
+        if !dir.is_active() || !in_module(seed, module_id) || too_large(module) {
+            return ConeResult::empty_with_options(module_id, seed, dir, options);
         }
         let slot = &mut self.cone_graphs[usize::from(gate)];
         if slot.as_ref().is_none_or(|(m, _)| *m != module_id) {
             *slot = Some((module_id, Graph::new(design, module)));
         }
         let (_, graph) = slot.as_mut().expect("filled above");
-        graph.cone(module, module_id, seed, dir)
+        // `Graph::cone` is the default walk; outside tests only this calls it.
+        if options == ConeOptions::default() {
+            graph.cone(module, module_id, seed, dir)
+        } else {
+            graph.cone_with_options(module, module_id, seed, dir, options)
+        }
+    }
+
+    /// The cones on screen walked again from their seeds for new
+    /// [`App::cone_options`], on the graphs already built: the layout is
+    /// not queried again. A cone whose seed left the module shown ends.
+    pub(in crate::tui) fn refresh_cones(&mut self) {
+        // Without Compare, `cone_of(true)` is none: the RTL cone is not its slot.
+        for gate in [false, true] {
+            if let Some((seed, dir)) = self.cone_of(gate).map(|c| (c.seed, c.dir)) {
+                let cone = (in_module(seed, self.design_of(gate).1))
+                    .then(|| self.pane_cone(gate, seed, dir));
+                *self.cone_slot(gate) = cone;
+            }
+        }
+        for right in [false, true] {
+            if self.schematic_shown(right) {
+                self.sync_cone_layer(right);
+            }
+        }
+        self.bump_inspector_overlay();
+    }
+
+    /// A palette cone control: `edit` changes [`App::cone_options`] and the
+    /// cones on screen follow.
+    pub(in crate::tui) fn set_cone_options(&mut self, edit: impl FnOnce(&mut ConeOptions)) {
+        edit(&mut self.cone_options);
+        let assign_only = if self.cone_options.max_depth == Some(0) {
+            " (assign only)"
+        } else {
+            ""
+        };
+        let scope = cone_scope(self.cone_options);
+        self.status = format!("Cone scope: {scope}{assign_only}");
+        self.refresh_cones();
     }
 
     /// `B` / `F`: turns the fanin or fanout side of a schematic pane's
@@ -572,4 +624,21 @@ impl App {
         self.sync_cone_layer(right);
         self.bump_inspector_overlay();
     }
+}
+
+/// Whether `seed` is an instance, port or net of `module`.
+fn in_module(seed: DesignRef, module: ModuleId) -> bool {
+    matches!(seed, DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) if m == module)
+}
+
+/// Whether a leaf cell of `design` takes a power pin from LEF or inference.
+fn adopts_pg_hint(design: &Design) -> bool {
+    let hinted = |m: &Module, p: &crate::ir::Port| {
+        let source = design.is_effective_pg_pin(m.id, &p.name);
+        matches!(source, Some(PinSource::Lef | PinSource::Inferred))
+    };
+    design.pin_hints.is_some()
+        && (design.modules.iter())
+            .filter(|m| m.kind.is_leaf())
+            .any(|m| m.ports.iter().any(|p| hinted(m, p)))
 }

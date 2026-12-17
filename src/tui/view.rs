@@ -3,6 +3,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Sparkline};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::{App, DieViewMode, Focus, ViewMode};
 use super::cross_section::BottomDock;
@@ -15,7 +16,7 @@ use crate::ir::{DesignRef, InstanceId};
 use crate::phys::{PhysicalLayout, die_area_bounds_with_kind, die_blend};
 use crate::render::{FrameContext, LabelMode};
 use crate::scene::{Aabb, Layer};
-use crate::schematic::ConeDir;
+use crate::schematic::{ConeDir, ConeOptions};
 
 pub(super) const ACCENT: Color = Color::Cyan;
 pub(super) const MUTED: Color = Color::DarkGray;
@@ -164,7 +165,7 @@ impl App {
             self.render_sidebar(frame, side);
         }
         let hud = !info.is_empty() && self.render_info(frame, info);
-        frame.render_widget(Paragraph::new(self.top_line(hud)), top);
+        frame.render_widget(Paragraph::new(self.top_line(hud, top.width)), top);
         frame.render_widget(Paragraph::new(self.footer_lines(bottom.width)), bottom);
         match &self.modal {
             Some(Modal::Help) => {
@@ -435,8 +436,8 @@ impl App {
     }
 
     /// The mode, badges and name; `hud`: the P&R HUD, which says
-    /// `[MODEL]` itself, shows.
-    fn top_line(&self, hud: bool) -> Line<'static> {
+    /// `[MODEL]` itself, shows. Up to the cone, it fits `width` columns.
+    fn top_line(&self, hud: bool, width: u16) -> Line<'static> {
         let solo_gate = (self.compare.as_ref()).filter(|_| self.is_gate_pane(false));
         let name = match (&self.layout.phys, &self.flow, solo_gate) {
             (Some(phys), _, _) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
@@ -523,6 +524,7 @@ impl App {
                 spans.insert(2, Span::styled(badge, Style::new().fg(Color::Red).bold()));
             }
         }
+        let name_at = spans.len() - 1;
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
                 (true, _) => ("Running", Color::Yellow),
@@ -543,10 +545,14 @@ impl App {
                 Style::new().fg(color).bold(),
             ));
         }
+        if let Some(pins) = pins_label(self.visible_pin_hints()) {
+            spans.push(Span::raw(format!(" ─ [Pins: {pins}]")));
+        }
         if self.show_pg {
             spans.push(Span::raw(" ─ [PG]"));
         }
         let cone = self.cone_dir(self.is_gate_pane(right));
+        let mut detail = None;
         if let Some(badge) = cone.badge() {
             let color = match cone {
                 ConeDir::Fanin => Color::Cyan,
@@ -557,7 +563,13 @@ impl App {
                 format!(" ─ {badge}"),
                 Style::new().fg(color).bold(),
             ));
+            if self.cone_options != ConeOptions::default() {
+                detail = Some(spans.len());
+                let scope = cone_scope(self.cone_options);
+                spans.push(Span::styled(format!(" {scope}"), Style::new().fg(color)));
+            }
         }
+        fit_top(&mut spans, name_at, detail, width.into());
         spans.push(Span::raw(format!(" ─ Zoom: {:.0}%", camera.zoom * 100.0)));
         if self.layout_shown() {
             spans.push(Span::raw(match self.layout.max_depth {
@@ -952,4 +964,75 @@ pub(super) fn field(name: &str, value: String) -> Line<'static> {
         Span::styled(label, Style::new().fg(MUTED)),
         Span::raw(value),
     ])
+}
+
+/// Columns a name shortened for the top line keeps at least.
+const NAME_MIN: usize = 16;
+
+/// Shortens the name at `name_at` from its front, then drops the cone's
+/// options at `detail`, until `spans` fit `width` columns.
+fn fit_top(spans: &mut Vec<Span<'static>>, name_at: usize, detail: Option<usize>, width: usize) {
+    let used = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let over = used(spans).saturating_sub(width);
+    if over == 0 {
+        return;
+    }
+    let name = &spans[name_at].content;
+    let keep = name.width().saturating_sub(over).max(NAME_MIN);
+    spans[name_at].content = tail_fit(name, keep).into();
+    if let Some(at) = detail
+        && used(spans) > width
+    {
+        spans.remove(at);
+    }
+}
+
+/// `name` cut from its front to `width` columns, `…` in place of the rest.
+fn tail_fit(name: &str, width: usize) -> String {
+    if name.width() <= width {
+        return name.to_string();
+    }
+    let mut room = width.saturating_sub(1);
+    let fits = |c: &char| {
+        let w = c.width().unwrap_or(0);
+        let fits = w <= room;
+        if fits {
+            room -= w;
+        }
+        fits
+    };
+    let tail: String = name.chars().rev().take_while(fits).collect();
+    format!("…{}", tail.chars().rev().collect::<String>())
+}
+
+/// `LEF`, `est` or `LEF+est`: where a design's pins come from beyond its
+/// own ports and Liberty, from LEF and from inference.
+pub(super) fn pins_label((lef, est): (bool, bool)) -> Option<&'static str> {
+    match (lef, est) {
+        (true, true) => Some("LEF+est"),
+        (true, false) => Some("LEF"),
+        (false, true) => Some("est"),
+        (false, false) => None,
+    }
+}
+
+/// What options `o` leave out of a cone and how deep it reaches, in
+/// short; `default` for none of it.
+pub(super) fn cone_scope(o: ConeOptions) -> String {
+    let flags = [
+        (o.exclude_scan, "-scan"),
+        (o.exclude_clock, "-clock"),
+        (o.exclude_reset, "-reset"),
+        (!o.stop_at_flop, "thru-FF"),
+    ];
+    let mut parts: Vec<String> = (flags.into_iter())
+        .filter(|(on, _)| *on)
+        .map(|(_, tag)| tag.to_string())
+        .collect();
+    parts.extend(o.max_depth.map(|d| format!("d≤{d}")));
+    if parts.is_empty() {
+        "default".to_string()
+    } else {
+        parts.join(" ")
+    }
 }

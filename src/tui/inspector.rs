@@ -19,16 +19,16 @@ use unicode_width::UnicodeWidthStr;
 use super::app::{App, Focus};
 use super::flow_session::FlowSession;
 use super::sta_state::StaState;
-use super::view::{ACCENT, MUTED, die_field, field, heading, um_size};
+use super::view::{ACCENT, MUTED, cone_scope, die_field, field, heading, pins_label, um_size};
 use super::waveform::VcdState;
 use crate::ir::{
     BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
-    ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
+    ModuleKind, NetId, NetKind, PinSource, PortConn, PortDir, SourceSpan,
 };
 use crate::lab::{LAB_LESSONS, LabGuide};
 use crate::name::{cuts, plain, unescape_def};
 use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
-use crate::schematic::CompareSummary;
+use crate::schematic::{CompareSummary, ConeOptions};
 use crate::sim::{BitSrc, conn_bits};
 use crate::sta::sdc::SdcIndex;
 use crate::sta::sdf::SdfIndex;
@@ -345,11 +345,17 @@ impl App {
                 let inst = design.module(mod_id).instance(id);
                 let child = design.module(inst.module_id);
                 out.push(heading("Instance", &inst.name));
-                let kind = match child.kind {
+                let mut kind = match child.kind {
                     ModuleKind::PrimitiveGate(gate) => format!("{gate:?} gate"),
                     kind => format!("{kind:?}"),
                 };
+                if let Some(pins) = pins_label(hint_sources(design, child)) {
+                    kind.push_str(&format!(", pins: {pins}"));
+                }
                 out.push(field("Module", format!("{} ({kind})", child.name)));
+                if let Some((seq, PinSource::Inferred)) = design.effective_seq(child.id) {
+                    out.push(field("Seq", format!("{seq:?} (est)")));
+                }
                 if let Some(cell) = design.cell_meta(inst.module_id) {
                     if let Some(area) = cell.area {
                         out.push(field("Area", format!("{area:.3}")));
@@ -372,13 +378,14 @@ impl App {
                 let pin = self.selected_pin.as_ref().map(|p| p.0.as_str());
                 let mut marked = false;
                 for conn in &inst.connections {
-                    let dir = conn_port(child, conn).map(|p| p.dir);
+                    let port = conn_port(child, conn);
+                    let dir = port.map(|p| design.effective_pin_dir(child.id, &p.name, p.dir));
                     let label = conn_label(child, conn);
                     let here = pin == Some(label.as_str());
                     marked |= here;
                     let mut spans = vec![Span::raw(format!(
                         " {} {label} ─ {}",
-                        dir_glyph(dir),
+                        dir_glyph(dir.map(|d| d.0)),
                         conn.expr
                     ))];
                     // The value beside its net, before the tags, so it stays on the row.
@@ -396,6 +403,19 @@ impl App {
                         }
                         if let Some(pf) = pin.capacitance_pf {
                             tags.push_str(&format!(" Cap {}", cap(pf)));
+                        }
+                    }
+                    if let Some(p) = port.filter(|_| design.pin_hints.is_some()) {
+                        let roles = design.effective_pin_roles(child.id, &p.name);
+                        let sources = [
+                            (dir.and_then(|d| d.1), ""),
+                            (roles.clock, "CLK "),
+                            (roles.pg, "PG "),
+                        ];
+                        for (src, role) in sources {
+                            if let Some(src) = hint_tag(src) {
+                                tags.push_str(&format!(" [{role}{src}]"));
+                            }
                         }
                     }
                     spans.push(Span::raw(tags));
@@ -499,6 +519,10 @@ impl App {
                     ),
                 ));
                 out.push(field("Instances", module.instances.len().to_string()));
+                let (lef, est) = design.pin_hint_counts();
+                if (lef, est) != (0, 0) {
+                    out.push(field("Pins", format!("{lef} LEF, {est} est")));
+                }
                 let areas: Vec<f64> = (module.instances.iter())
                     .filter_map(|i| design.cell_meta(i.module_id)?.area)
                     .collect();
@@ -971,8 +995,9 @@ impl App {
                 cone.fanin_instances.len(),
                 cone.fanin_nets.len(),
                 cone.fanin_depth,
-                &cone.fanin_seq_stops,
+                [&cone.fanin_seq_stops, &cone.fanin_depth_stops],
                 &cone.fanin_ports,
+                cone.fanin_excluded,
             ),
             (
                 cone.dir.has_fanout(),
@@ -980,23 +1005,53 @@ impl App {
                 cone.fanout_instances.len(),
                 cone.fanout_nets.len(),
                 cone.fanout_depth,
-                &cone.fanout_seq_stops,
+                [&cone.fanout_seq_stops, &cone.fanout_depth_stops],
                 &cone.fanout_ports,
+                cone.fanout_excluded,
             ),
         ];
         let mut out = vec![Line::default(), Line::from("Logic Cone").bold()];
-        for (_, side, cells, nets, depth, stops, ports) in sides.into_iter().filter(|s| s.0) {
+        let options = cone.options;
+        if options != ConeOptions::default() || cone.used_inferred_hints {
+            let mut scope = cone_scope(options);
+            for (on, note) in [
+                (cone.used_name_filter, " (name est)"),
+                (cone.used_inferred_hints, " (pins est)"),
+                (options.max_depth == Some(0), " (assign only)"),
+            ] {
+                if on {
+                    scope.push_str(note);
+                }
+            }
+            out.push(field("Scope", scope));
+        }
+        let sides = sides.into_iter().filter(|s| s.0);
+        for (_, side, cells, nets, depth, ends, ports, skipped) in sides {
             out.push(field(
                 side,
                 format!("{cells} cells, {nets} nets, depth {depth}"),
             ));
-            if !stops.is_empty() {
-                let names = stops.iter().map(|&i| module.instance(i).name.as_str());
-                out.push(field(" [FF]", sorted(names.collect())));
+            for (stops, tag) in ends.into_iter().zip([" [FF]", " [Depth]"]) {
+                if !stops.is_empty() {
+                    let names = stops.iter().map(|&i| module.instance(i).name.as_str());
+                    out.push(field(tag, sorted(names.collect())));
+                }
             }
             if !ports.is_empty() {
                 let names = ports.iter().map(|&p| module.port(p).name.as_str());
                 out.push(field(" Ports", sorted(names.collect())));
+            }
+            let counts = [
+                (skipped.clock, "clock"),
+                (skipped.reset, "reset"),
+                (skipped.scan, "scan"),
+            ];
+            let counts: Vec<String> = (counts.into_iter())
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, role)| format!("{n} {role}"))
+                .collect();
+            if !counts.is_empty() {
+                out.push(field(" Skipped", counts.join(", ")));
             }
         }
         out
@@ -1843,6 +1898,31 @@ fn cap(pf: f64) -> String {
 
 fn conn_label(child: &Module, conn: &PortConn) -> String {
     conn_port(child, conn).map_or_else(|| format!("#{}", conn.port_index), |p| p.name.to_string())
+}
+
+/// Whether leaf `child` takes a pin's direction or role, or its register
+/// kind, from LEF, and from inference.
+fn hint_sources(design: &Design, child: &Module) -> (bool, bool) {
+    if design.pin_hints.is_none() {
+        return (false, false);
+    }
+    let mut sources = vec![design.effective_seq(child.id).map(|s| s.1)];
+    for p in &child.ports {
+        let r = design.effective_pin_roles(child.id, &p.name);
+        let dir = design.effective_pin_dir(child.id, &p.name, p.dir).1;
+        sources.extend([dir, r.pg, r.clock, r.reset, r.scan]);
+    }
+    let has = |s| sources.contains(&Some(s));
+    (has(PinSource::Lef), has(PinSource::Inferred))
+}
+
+/// `LEF` or `est` for what LEF or inference says of a pin.
+fn hint_tag(source: Option<PinSource>) -> Option<&'static str> {
+    match source? {
+        PinSource::Lef => Some("LEF"),
+        PinSource::Inferred => Some("est"),
+        PinSource::Declared | PinSource::Liberty => None,
+    }
 }
 
 fn dir_glyph(dir: Option<PortDir>) -> &'static str {

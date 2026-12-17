@@ -47,6 +47,12 @@ pub(super) enum CommandId {
     Pg,
     Fanin,
     Fanout,
+    ExcludeConeScan,
+    ExcludeConeClock,
+    ExcludeConeReset,
+    ToggleConeStopFlop,
+    DecreaseConeDepth,
+    IncreaseConeDepth,
     Ruler,
     Waveform,
     SaveVcd,
@@ -168,7 +174,7 @@ use CommandId as C;
 use Needs as N;
 
 #[rustfmt::skip]
-pub(super) const COMMANDS: [CommandSpec; 44] = [
+pub(super) const COMMANDS: [CommandSpec; 50] = [
     cmd(C::CycleView, "View", "Cycle View Mode", "v", "schematic split layout p&r gate rtl", N::Design),
     cmd(C::Fit, "View", "Fit to View", "f", "zoom whole reset", N::Nothing),
     cmd(C::Minimap, "View", "Toggle Minimap", "m", "overview braille", N::Nothing),
@@ -203,6 +209,12 @@ pub(super) const COMMANDS: [CommandSpec; 44] = [
     cmd(C::Pg, "Analysis", "Toggle PG Pins", "P", "power ground vdd vss", N::Design),
     cmd(C::Fanin, "Analysis", "Fanin Logic Cone", "B", "trace backward drivers", N::Schematic),
     cmd(C::Fanout, "Analysis", "Fanout Logic Cone", "F", "trace forward loads", N::Schematic),
+    cmd(C::ExcludeConeScan, "Analysis", "Exclude Scan from Cone", "", "dft test filter skip", N::Schematic),
+    cmd(C::ExcludeConeClock, "Analysis", "Exclude Clock from Cone", "", "clk filter skip", N::Schematic),
+    cmd(C::ExcludeConeReset, "Analysis", "Exclude Reset from Cone", "", "rst set clear preset filter skip", N::Schematic),
+    cmd(C::ToggleConeStopFlop, "Analysis", "Stop Cone at Flops", "", "register sequential through ff", N::Schematic),
+    cmd(C::DecreaseConeDepth, "Analysis", "Decrease Cone Max Depth", "", "levels limit fewer", N::Schematic),
+    cmd(C::IncreaseConeDepth, "Analysis", "Increase Cone Max Depth", "", "levels limit more", N::Schematic),
     cmd(C::Ruler, "Analysis", "Measure Distance (Ruler)", "d", "measure um length", N::Measurable),
     cmd(C::Waveform, "Simulate", "Toggle Waveform Panel", "W", "vcd wave signals dock", N::Wave),
     cmd(C::SaveVcd, "Export", "Save Waveform as VCD", "", "export vcd dump", N::Vcd),
@@ -252,6 +264,14 @@ impl CommandSpec {
             C::Waveform => on(app.vcd.as_ref().is_some_and(|v| v.visible)),
             C::Sandbox => on(app.sandbox.is_some()),
             C::Ruler => on(app.ruler.is_some()),
+            C::ExcludeConeScan => on(app.cone_options.exclude_scan),
+            C::ExcludeConeClock => on(app.cone_options.exclude_clock),
+            C::ExcludeConeReset => on(app.cone_options.exclude_reset),
+            C::ToggleConeStopFlop => on(app.cone_options.stop_at_flop),
+            C::DecreaseConeDepth | C::IncreaseConeDepth => Some(match app.cone_options.max_depth {
+                None => "[All]".into(),
+                Some(n) => format!("[d≤{n}]").into(),
+            }),
             C::Die => Some(match app.layout.die_view {
                 DieViewMode::Auto => "[Auto]".into(),
                 DieViewMode::Cad => "[CAD]".into(),

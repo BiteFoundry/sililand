@@ -48,7 +48,7 @@ use crate::render::{
 use crate::scene::{Aabb, Camera, Layer, LayerId, Point, Scene};
 use crate::schematic::cone::{Graph, apply_cone_overlay_clean};
 use crate::schematic::{
-    CompareMap, ConeDir, ConeResult, MAX_SCHEMATIC_NODES, append_compare_highlights,
+    CompareMap, ConeDir, ConeOptions, ConeResult, MAX_SCHEMATIC_NODES, append_compare_highlights,
     layout_module_with_pg, summary_scene,
 };
 use crate::sim::{Bit4, SimMetadata};
@@ -312,6 +312,9 @@ pub struct App {
     pub label_mode: LabelMode,
     /// Active logic cone for the RTL schematic (`None` == `ConeDir::Off`).
     pub cone: Option<ConeResult>,
+    /// What the cones of both designs leave out and how deep they reach,
+    /// set from the palette.
+    pub cone_options: ConeOptions,
     /// The connectivity cones walk, of the RTL module shown and of the Gate
     /// top, each with the module it was built for.
     pub(super) cone_graphs: [Option<(ModuleId, Graph)>; 2],
@@ -550,6 +553,7 @@ impl App {
             smooth_camera: false,
             label_mode: LabelMode::Auto,
             cone: None,
+            cone_options: ConeOptions::default(),
             cone_graphs: Default::default(),
             compare: None,
             vcd: None,

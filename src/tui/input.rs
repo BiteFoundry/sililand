@@ -353,6 +353,16 @@ impl App {
             CommandId::Pg => self.toggle_pg(),
             CommandId::Fanin => self.toggle_cone(right, true),
             CommandId::Fanout => self.toggle_cone(right, false),
+            CommandId::ExcludeConeScan => self.set_cone_options(|o| o.exclude_scan ^= true),
+            CommandId::ExcludeConeClock => self.set_cone_options(|o| o.exclude_clock ^= true),
+            CommandId::ExcludeConeReset => self.set_cone_options(|o| o.exclude_reset ^= true),
+            CommandId::ToggleConeStopFlop => self.set_cone_options(|o| o.stop_at_flop ^= true),
+            CommandId::DecreaseConeDepth => self.set_cone_options(|o| {
+                o.max_depth = o.max_depth.and_then(|n| n.checked_sub(1));
+            }),
+            CommandId::IncreaseConeDepth => self.set_cone_options(|o| {
+                o.max_depth = Some(o.max_depth.map_or(1, |n| n.saturating_add(1)));
+            }),
             CommandId::Ruler => self.toggle_ruler(right),
             CommandId::Waveform => self.toggle_waveform(),
             CommandId::SaveVcd => self.export_vcd(),

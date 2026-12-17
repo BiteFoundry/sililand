@@ -68,7 +68,12 @@ fn drawn(mut app: App, w: u16, h: u16) -> (App, Terminal<TestBackend>) {
 }
 
 fn split() -> App {
-    let design = rtl("01_counter.v");
+    split_of("01_counter.v")
+}
+
+/// An RTL file beside the chip layout, in Split.
+fn split_of(file: &str) -> App {
+    let design = rtl(file);
     let phys = chip();
     let xprobe = CrossProbeMap::build(&design, design.primary_top().unwrap(), &phys);
     App::new_layout(phys, Some((design, xprobe)))
@@ -1021,6 +1026,177 @@ fn selections_and_cones_leave_the_layout_query_alone() {
         app.right.scene_gen, queried,
         "the layout is not queried again"
     );
+}
+
+/// The cone frames on a scene.
+fn cone_layer(scene: &Scene) -> Vec<SceneItem> {
+    let on_cone = |it: &&SceneItem| it.layer == LayerId::LOGIC_CONE;
+    scene.items.iter().filter(on_cone).cloned().collect()
+}
+
+/// The cone frames `scene` shows when only `cone` is drawn on it.
+fn drawn_cone(scene: &Scene, cone: Option<&ConeResult>) -> Vec<SceneItem> {
+    let mut scene = scene.clone();
+    crate::schematic::cone::strip_cone_overlay(&mut scene);
+    if let Some(cone) = cone {
+        apply_cone_overlay_clean(&mut scene, cone);
+    }
+    cone_layer(&scene)
+}
+
+/// What walking a pane's cone again from scratch with the options set gives.
+fn walked_anew(app: &App, gate: bool) -> ConeResult {
+    let cone = app.cone_of(gate).unwrap();
+    let (design, m) = app.design_of(gate);
+    crate::schematic::compute_cone_with_options(
+        design,
+        m,
+        cone.seed,
+        cone.dir,
+        false,
+        app.cone_options,
+    )
+}
+
+#[test]
+fn cone_options_walk_the_kept_graph_and_leave_the_layout_query_alone() {
+    let (mut app, mut term) = drawn(split_of("02_alu_hier.v"), 160, 50);
+    let m = app.module_id();
+    let seed = DesignRef::Port(m, app.module().find_port("result_out").unwrap());
+    app.select_ref(Some(seed), false);
+    app.toggle_cone(false, true);
+    let cut_id = *(app.cone.as_ref().unwrap().fanin_instances.iter().next()).unwrap();
+    // The graph kept for the module, one cell's pins cut: the walk shows which it took.
+    let mut cut = app.module().clone();
+    cut.instances[cut_id.index()].connections.clear();
+    app.cone_graphs[0] = Some((m, Graph::new(app.rtl(), &cut)));
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(app.layout.last_query.is_some());
+    let (queried, overlays) = (app.right.scene_gen, app.overlay_gen);
+
+    app.execute_command(crate::tui::palette::CommandId::ToggleConeStopFlop);
+    let options = ConeOptions {
+        stop_at_flop: false,
+        ..ConeOptions::default()
+    };
+    assert_eq!(app.cone_options, options);
+    let walk = |module: &Module| {
+        let graph = &mut Graph::new(app.rtl(), module);
+        graph.cone_with_options(app.module(), m, seed, ConeDir::Fanin, options)
+    };
+    let (kept, anew) = (walk(&cut), walk(app.module()));
+    assert!(!kept.fanin_instances.contains(&cut_id) && anew.fanin_instances.contains(&cut_id));
+    assert_eq!(
+        app.cone.as_ref(),
+        Some(&kept),
+        "the kept graph walked again"
+    );
+    assert!(app.cone_graphs[0].as_ref().is_some_and(|(id, _)| *id == m));
+    assert_ne!(
+        app.overlay_gen, overlays,
+        "the Inspector shows the new cone"
+    );
+    term.draw(|f| app.render(f)).unwrap();
+    assert!(app.layout.last_query.is_some());
+    assert_eq!(
+        app.right.scene_gen, queried,
+        "the layout is not queried again"
+    );
+}
+
+#[test]
+fn a_cone_without_cells_and_the_reset_after_it_leave_no_stale_frames() {
+    let (mut app, mut term) = drawn(App::new(rtl("02_alu_hier.v")), 120, 40);
+    let m = app.module_id();
+    let seed = DesignRef::Port(m, app.module().find_port("result_out").unwrap());
+    app.select_ref(Some(seed), false);
+    app.toggle_cone(false, true);
+    let (cone, frames) = (app.cone.clone().unwrap(), cone_layer(&app.left.scene));
+    assert!(!cone.fanin_instances.is_empty() && !frames.is_empty());
+
+    // All, 1, then 0: only assigns, so no cells; then All again.
+    use crate::tui::palette::CommandId::{DecreaseConeDepth, IncreaseConeDepth};
+    for (id, depth) in [(IncreaseConeDepth, Some(1)), (DecreaseConeDepth, Some(0))] {
+        app.execute_command(id);
+        assert_eq!(app.cone_options.max_depth, depth);
+    }
+    assert_eq!(app.status, "Cone scope: d≤0 (assign only)");
+    // Without Compare there is no Gate slot: the RTL cone stays and walks again.
+    assert!(app.compare.is_none());
+    let none = app.cone.clone().unwrap();
+    assert!(none.fanin_instances.is_empty() && !none.fanin_depth_stops.is_empty());
+    assert_eq!(none, walked_anew(&app, false));
+    let shown = cone_layer(&app.left.scene);
+    assert!(shown.len() < frames.len());
+    assert_eq!(shown, drawn_cone(&app.left.scene, Some(&none)));
+
+    app.execute_command(DecreaseConeDepth);
+    assert_eq!(app.cone_options, ConeOptions::default());
+    assert_eq!(app.status, "Cone scope: default");
+    assert_eq!(app.cone.as_ref(), Some(&cone));
+    term.draw(|f| app.render(f)).unwrap();
+    assert_eq!(cone_layer(&app.left.scene), frames);
+}
+
+#[test]
+fn cone_options_follow_both_compare_panes_the_gate_alone_and_a_one_to_many_match() {
+    let (mut app, mut term) = drawn(compare_alu(), 200, 60);
+    let rtl = |app: &App, name| named(app.rtl(), app.top, name);
+    let gate = |app: &App, name| {
+        let cmp = app.compare.as_ref().unwrap();
+        named(&cmp.design, cmp.top, name)
+    };
+    let (u_alu, u_rf, alu) = (
+        rtl(&app, "u_alu"),
+        rtl(&app, "u_rf"),
+        gate(&app, "u_alu/U5"),
+    );
+    let rf = [gate(&app, "u_rf/U5"), gate(&app, "u_rf/U6")];
+    let map = &mut app.compare.as_mut().unwrap().map;
+    map.set_matches(u_alu, &[alu]);
+    map.set_matches(u_rf, &rf);
+    let panes_show_their_cones = |app: &App| {
+        for right in [false, true] {
+            let scene = &app.pane(right).scene;
+            let cone = app.cone_of(app.is_gate_pane(right));
+            assert_eq!(cone_layer(scene), drawn_cone(scene, cone), "right {right}");
+        }
+    };
+
+    // One RTL cell matching one gate: a cone on each pane.
+    app.select_ref(Some(u_alu), false);
+    app.toggle_cone(false, true);
+    app.toggle_cone(true, true);
+    app.set_cone_options(|o| o.max_depth = Some(1));
+    for gate in [false, true] {
+        let cone = app.cone_of(gate).unwrap();
+        assert_eq!(cone.options.max_depth, Some(1));
+        assert_eq!(cone, &walked_anew(&app, gate), "gate {gate}");
+    }
+    panes_show_their_cones(&app);
+
+    // The Gate alone, on the left pane; the RTL cone off screen follows too.
+    app.execute_command(crate::tui::palette::CommandId::CycleView);
+    assert!(app.is_gate_pane(false) && app.view_mode == ViewMode::Schematic);
+    app.set_cone_options(|o| o.max_depth = Some(0));
+    term.draw(|f| app.render(f)).unwrap();
+    let left = &app.left.scene;
+    assert_eq!(cone_layer(left), drawn_cone(left, app.cone_of(true)));
+    assert_eq!(app.cone_of(false).unwrap(), &walked_anew(&app, false));
+
+    // Back to Split: an RTL cell matching two gates frames both, and keeps them.
+    app.execute_command(crate::tui::palette::CommandId::CycleView);
+    app.execute_command(crate::tui::palette::CommandId::CycleView);
+    assert_eq!(app.view_mode, ViewMode::Split);
+    app.select_ref(Some(u_rf), false);
+    assert!(app.cone_of(true).is_none() && app.cone_of(false).is_some());
+    let frames = cone_layer(&app.right.scene);
+    assert_eq!(frames.len(), 2, "1:N frames");
+    app.set_cone_options(|o| o.max_depth = None);
+    assert_eq!(cone_layer(&app.right.scene), frames);
+    assert_eq!(app.cone_of(false).unwrap(), &walked_anew(&app, false));
+    let left = &app.left.scene;
+    assert_eq!(cone_layer(left), drawn_cone(left, app.cone_of(false)));
 }
 
 #[test]
