@@ -57,7 +57,7 @@ pub use sidecar::SidecarPlan;
 pub use sta_state::StaState;
 pub use waveform::{VCD_PLAY_MS, VcdState, col_to_time, time_to_col};
 
-use crate::ir::{CellPinHints, Design, Diagnostic, Module, ModuleId, PinHint, PinHintLibrary};
+use crate::ir::{CellPinHints, Design, Diagnostic, ModuleId, PinHint, PinHintLibrary};
 use crate::lab::LoadedLesson;
 use crate::phys::{
     CrossProbeMap, DrcReport, FlowConfig, FlowRun, LefLibrary, PhysicalLayout, SpefSummary,
@@ -71,7 +71,7 @@ use crate::sta::StaBundle;
 use crate::vcd::VcdData;
 use crate::verilog::ParseOptions;
 use crate::yosys;
-use sililand_core::pin_infer::CellContext;
+use sililand_core::pin_infer;
 use smol_str::SmolStr;
 
 /// Input selection shared by the viewer, `schematic` and `export`, kept by
@@ -235,7 +235,7 @@ fn set_pin_hints(
     lef: Option<&LefLibrary>,
     inferred: BTreeMap<SmolStr, CellPinHints>,
 ) {
-    let lef = (leaf_cells(design).into_keys())
+    let lef = (pin_infer::leaf_cells(design).into_keys())
         .filter_map(|name| {
             let mac = lef?.macros.get(name).filter(|m| !m.pin_meta.is_empty())?;
             let pins = (mac.pin_meta.iter()).map(|p| {
@@ -264,11 +264,10 @@ fn set_pin_hints(
 /// a Liberty cell only for the pins Liberty lacks.
 fn inferred_pin_hints(design: &Design) -> BTreeMap<SmolStr, CellPinHints> {
     let mut inferred = BTreeMap::new();
-    for (name, modules) in leaf_cells(design) {
+    for (name, modules) in pin_infer::leaf_cells(design) {
         let meta = design.cell_meta(modules[0].id);
         let ports = || modules.iter().flat_map(|m| &m.ports);
-        let names = ports().map(|p| p.name.as_str());
-        let ctx = CellContext::from_cell(name, meta.and_then(|c| c.seq), names);
+        let ctx = pin_infer::cell_context(design, &modules);
         let pins: BTreeMap<SmolStr, PinHint> = ports()
             .filter(|p| meta.is_none_or(|c| c.find_pin(&p.name).is_none()))
             .filter_map(|p| Some((p.name.clone(), ctx.classify_pin(&p.name)?)))
@@ -284,17 +283,6 @@ fn inferred_pin_hints(design: &Design) -> BTreeMap<SmolStr, CellPinHints> {
         }
     }
     inferred
-}
-
-/// The leaf modules hints may apply to (not built-in gates), by cell name.
-fn leaf_cells(design: &Design) -> BTreeMap<&SmolStr, Vec<&Module>> {
-    let mut cells: BTreeMap<_, Vec<_>> = BTreeMap::new();
-    for m in &design.modules {
-        if m.kind.is_leaf() && !m.is_builtin_gate() {
-            cells.entry(&m.name).or_default().push(m);
-        }
-    }
-    cells
 }
 
 /// `-D` values: `NAME` or `NAME=VALUE`.

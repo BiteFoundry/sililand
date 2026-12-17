@@ -13,7 +13,10 @@ pub mod cone;
 mod route;
 
 pub use compare::{CompareMap, CompareSummary, append_compare_highlights};
-pub use cone::{ConeDir, ConeResult, apply_cone_overlay, compute_cone, strip_cone_overlay};
+pub use cone::{
+    ConeDir, ConeExcluded, ConeOptions, ConeResult, apply_cone_overlay, compute_cone,
+    compute_cone_with_options, strip_cone_overlay,
+};
 
 use std::collections::HashMap;
 use std::iter;
@@ -22,8 +25,8 @@ use std::ops::Range;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
-    Design, DesignRef, GateKind, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, NetKind,
-    Port, PortDir, PortId,
+    Design, DesignRef, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, NetKind, Port,
+    PortDir, PortId,
 };
 use crate::scene::{
     Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
@@ -83,6 +86,8 @@ enum NodeKind {
 /// A box in the schematic. Left pins are loads, right pins are drivers.
 struct Node {
     kind: NodeKind,
+    /// An instance holding state (a register or latch): a loop's boundary.
+    seq: bool,
     title: SmolStr,
     left: Vec<Pin>,
     right: Vec<Pin>,
@@ -114,6 +119,7 @@ impl Node {
         };
         Self {
             kind,
+            seq: false,
             title,
             left,
             right,
@@ -209,25 +215,31 @@ fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> (Vec<Node>, B
     starts.push(0);
     for inst in &module.instances {
         let child = design.module(inst.module_id);
-        let ports = child_ports[inst.module_id.index()].get_or_insert_with(|| {
-            let meta = design.cell_meta(inst.module_id);
+        let id = inst.module_id;
+        // Directions and power pins as the design's pin hints read them.
+        let pin = |name: &str, dir| {
+            let dir = design.effective_pin_dir(id, name, dir).0;
+            (dir, design.is_effective_pg_pin(id, name).is_some())
+        };
+        let ports = child_ports[id.index()].get_or_insert_with(|| {
             let mut by_name = HashMap::with_capacity(child.ports.len());
             for p in &child.ports {
-                by_name.entry(p.name.as_str()).or_insert_with(|| {
-                    let pin = meta.and_then(|cell| cell.find_pin(&p.name));
-                    (p.dir, pin.is_some_and(|pin| pin.is_pg))
-                });
+                (by_name.entry(p.name.as_str())).or_insert_with(|| pin(&p.name, p.dir));
             }
             by_name
         });
         for conn in &inst.connections {
             let (name, dir, is_pg) = match &conn.port_name {
-                Some(name) => match ports.get(name.as_str()) {
-                    Some(&(dir, is_pg)) => (Some(name), Some(dir), is_pg),
-                    None => (Some(name), None, design.is_pg_pin(inst.module_id, name)),
-                },
+                Some(name) => {
+                    let (dir, is_pg) = (ports.get(name.as_str()).copied())
+                        .unwrap_or_else(|| pin(name, PortDir::InOut));
+                    (Some(name), Some(dir), is_pg)
+                }
                 None => match child.ports.get(conn.port_index) {
-                    Some(p) => (Some(&p.name), Some(p.dir), ports[p.name.as_str()].1),
+                    Some(p) => {
+                        let (dir, is_pg) = ports[p.name.as_str()];
+                        (Some(&p.name), Some(dir), is_pg)
+                    }
                     None => (None, None, false),
                 },
             };
@@ -362,12 +374,9 @@ fn build_nodes(design: &Design, module: &Module, show_pg: bool) -> (Vec<Node>, B
             ModuleKind::PrimitiveGate(_) if inst.name.starts_with('$') => inst.module_name.clone(),
             _ => [&inst.name, " : ", &inst.module_name].into_iter().collect(),
         };
-        nodes.push(Node::new(
-            NodeKind::Instance(inst.id, kind),
-            title,
-            left,
-            right,
-        ));
+        let mut node = Node::new(NodeKind::Instance(inst.id, kind), title, left, right);
+        node.seq = design.effective_seq(inst.module_id).is_some();
+        nodes.push(node);
     }
 
     for (a, (rhs, lhs)) in module.assigns.iter().zip(assigns) {
@@ -567,13 +576,7 @@ fn order_columns(nodes: &mut [Node], edges: &mut Vec<(u32, u32)>, hubs: usize) -
     // A register's outputs inside a loop are its feedback: they leave the
     // column order, so the loop reads from its inputs through the register.
     let component = components(&out_start, edges);
-    let is_dff = |u: usize| {
-        u < real
-            && matches!(
-                nodes[u].kind,
-                NodeKind::Instance(_, ModuleKind::PrimitiveGate(GateKind::Dff))
-            )
-    };
+    let is_dff = |u: usize| u < real && nodes[u].seq;
     let feedback =
         |u: u32, v: u32| is_dff(u as usize) && component[u as usize] == component[v as usize];
     // Cutting a register's edge into a hub of its loop would cut its loads

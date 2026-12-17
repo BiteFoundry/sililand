@@ -2,7 +2,11 @@
 //! names (Nangate, Sky130, IHP, ASAP7, Synopsys), for leaf cells that
 //! neither Liberty nor LEF describe (`--infer-pins`).
 
-use crate::ir::{PinHint, PortDir, SeqKind};
+use std::collections::BTreeMap;
+
+use smol_str::SmolStr;
+
+use crate::ir::{Design, Module, PinHint, PortDir, SeqKind};
 use crate::name;
 
 /// What a cell's name and pins say about it, which some pin names depend
@@ -115,6 +119,31 @@ impl CellContext {
             None
         }
     }
+}
+
+/// The leaf modules hints may apply to (not built-in gates), by cell name.
+pub fn leaf_cells(design: &Design) -> BTreeMap<&SmolStr, Vec<&Module>> {
+    let mut cells: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for m in &design.modules {
+        if m.kind.is_leaf() && !m.is_builtin_gate() {
+            cells.entry(&m.name).or_default().push(m);
+        }
+    }
+    cells
+}
+
+/// The context of one leaf cell from the pins of all its `modules` (one
+/// per pin signature) and the kind of state Liberty gives it.
+pub fn cell_context(design: &Design, modules: &[&Module]) -> CellContext {
+    let Some(first) = modules.first() else {
+        return CellContext::default();
+    };
+    let seq = design.cell_meta(first.id).and_then(|c| c.seq);
+    let names = modules
+        .iter()
+        .flat_map(|m| &m.ports)
+        .map(|p| p.name.as_str());
+    CellContext::from_cell(&first.name, seq, names)
 }
 
 /// `name` as the tables spell it: without escapes or a trailing bit or
