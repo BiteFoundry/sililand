@@ -2358,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "sililand"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "flate2",
  "smol_str",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-liberty"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "memchr",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-netlist"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-phys"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2443,11 +2443,11 @@ dependencies = [
 
 [[package]]
 name = "sililand-playground"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "sililand-scene"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "sililand-core",
  "smol_str",
@@ -2455,7 +2455,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-spef"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "foldhash",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-timing"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "foldhash",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "sililand-vcd"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "foldhash",
