@@ -277,11 +277,13 @@ fn draw(
     }
 
     let resolved = (dom.sinks.iter().zip(found).enumerate())
-        .map(|(i, (s, (key, kind, _)))| ResolvedPoint {
+        .map(|(i, (s, (key, kind, mark)))| ResolvedPoint {
             stage_index: i,
             raw_point: s.pin.clone(),
             design_ref: *key,
             match_kind: *kind,
+            detail: super::overlay::ResolveDetail::of_kind(*kind),
+            undrawn: key.is_some() && mark.is_none(),
         })
         .collect();
     (out, resolved)

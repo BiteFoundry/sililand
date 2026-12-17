@@ -5,6 +5,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use std::fmt::Display;
 use std::iter::once;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
@@ -33,8 +34,9 @@ use sililand::scene::Point;
 use sililand::schematic;
 use sililand::sim::SimMetadata;
 use sililand::sta::{
-    StaBundle, TimingReport, apply_clocks_to_schematic, apply_sta_to_layout_clean,
-    apply_timing_to_schematic,
+    OverlaySummary, StaBundle, Target, TimingReport, VerifyOptions, apply_clocks_to_schematic,
+    apply_sta_to_layout_clean, apply_timing_to_schematic, load_timing_with_audit,
+    verify_report_parity,
 };
 use sililand::tui::{self, LoadConfig, LoadOutcome, ViewerOptions, parse_define};
 use sililand::vcd::{
@@ -155,6 +157,84 @@ enum Command {
         #[arg(long, value_name = "X0,Y0,X1,Y1", allow_hyphen_values = true, value_parser = parse_cut_line)]
         cross_section: Option<(Point, Point)>,
     },
+    /// Check a timing report: its sums and slacks, its names in RTL, a netlist or a DEF, and its rows against a reference report; exits 1 on a mismatch
+    Verify(VerifyArgs),
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    /// PrimeTime / DC / ICC2 `report_timing` or OpenSTA `report_checks -format full` file to check
+    #[arg(long, value_name = "FILE")]
+    timing: PathBuf,
+
+    /// RTL or netlist the report's names resolve in: Verilog files or directories, or one Yosys JSON netlist
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
+
+    /// Include search directories for the Verilog
+    #[arg(short = 'I', value_name = "DIR")]
+    include_dirs: Vec<PathBuf>,
+
+    /// Preprocessor macro definitions for the Verilog (NAME or NAME=VALUE)
+    #[arg(short = 'D', value_name = "DEFINE", value_parser = parse_define)]
+    defines: Vec<(String, Option<String>)>,
+
+    /// Top module of the RTL or netlist
+    #[arg(long, value_name = "MOD")]
+    top: Option<String>,
+
+    /// Standard-cell Liberty (`.lib`) library files (repeatable)
+    #[arg(long, value_name = "FILE")]
+    lib: Vec<PathBuf>,
+
+    /// Synthesize the Verilog with the installed `yosys`
+    #[arg(long)]
+    yosys: bool,
+
+    /// DEF layout the report's names resolve in
+    #[arg(long, value_name = "DEF")]
+    layout: Option<PathBuf>,
+
+    /// LEF libraries for --layout
+    #[arg(long, value_name = "FILE", num_args = 1.., requires = "layout")]
+    lef: Vec<PathBuf>,
+
+    /// Reference report whose paths and rows the report must match
+    #[arg(long = "ref", value_name = "FILE")]
+    reference: Option<PathBuf>,
+
+    /// Path to check: `all` or its 1-based number in the report
+    #[arg(long, value_name = "SPEC", default_value = "all")]
+    path: String,
+
+    /// Tolerance in ns of every sum, instead of half a printed digit per value
+    #[arg(long, value_name = "NS", allow_hyphen_values = true, value_parser = parse_tol)]
+    tol: Option<f64>,
+
+    /// Output: a readable list, or one JSON document
+    #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+    format: FormatArg,
+
+    /// Count projected, unmatched and library-differing rows as mismatches
+    #[arg(long)]
+    strict: bool,
+
+    /// Also resolve the launch and capture clock rows, counted apart
+    #[arg(long)]
+    include_clock: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FormatArg {
+    Text,
+    Json,
+}
+
+fn parse_tol(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+        _ => Err(format!("expected a tolerance of 0 ns or more, got {s}")),
+    }
 }
 
 #[derive(Debug, Args)]
@@ -495,9 +575,10 @@ enum ThemeArg {
     Plotter,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Verify(args)) => return Ok(run_verify(&args)),
         Some(Command::Export {
             load,
             output,
@@ -613,7 +694,7 @@ fn main() -> Result<()> {
                     section.stack.len(),
                     section.length_um
                 );
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let (scene, routed) = if let Some(file) = layout {
                 // Export walks every shape, so it skips the viewport spatial indices.
@@ -627,19 +708,20 @@ fn main() -> Result<()> {
                 if let Some(spef) = &spef_summary {
                     apply_layout_rc_overlay_clean(&mut scene, &phys, None, spef);
                 }
-                if let Some(sta) = &sta_bundle {
-                    apply_sta_to_layout_clean(
+                if let Some(bundle) = &sta_bundle {
+                    let summary = apply_sta_to_layout_clean(
                         &mut scene,
                         &phys,
                         None,
-                        sta.sdc.as_ref(),
-                        sta.timing.as_ref(),
-                        worst_path(sta.timing.as_ref()),
-                        sta.sdf.as_ref().map(|s| (s, None)),
+                        bundle.sdc.as_ref(),
+                        bundle.timing.as_ref(),
+                        worst_path(bundle.timing.as_ref()),
+                        bundle.sdf.as_ref().map(|s| (s, None)),
                         None,
                         true,
                         true,
                     );
+                    warn_unmapped_stages(&sta, &summary);
                 }
                 if let Some(map) = &activity_map {
                     let painted = apply_layout_activity_overlay_clean(
@@ -683,19 +765,20 @@ fn main() -> Result<()> {
                                 &mut scene, &design, top, &root, vcd, time, true,
                             );
                         }
-                        if let Some(sta) = &sta_bundle
-                            && (sta.timing.is_some() || sta.sdf.is_some())
+                        if let Some(bundle) = &sta_bundle
+                            && (bundle.timing.is_some() || bundle.sdf.is_some())
                         {
-                            apply_timing_to_schematic(
+                            let summary = apply_timing_to_schematic(
                                 &mut scene,
                                 &design,
                                 top,
                                 &HierarchyPath::default(),
-                                sta.timing.as_ref(),
-                                worst_path(sta.timing.as_ref()),
-                                sta.sdf.as_ref(),
+                                bundle.timing.as_ref(),
+                                worst_path(bundle.timing.as_ref()),
+                                bundle.sdf.as_ref(),
                                 true,
                             );
+                            warn_unmapped_stages(&sta, &summary);
                         }
                         if let Some(map) = &activity_map {
                             let painted = apply_schematic_activity_overlay(
@@ -729,7 +812,7 @@ fn main() -> Result<()> {
                                 output.display(),
                                 netlist.cells.len()
                             );
-                            return Ok(());
+                            return Ok(ExitCode::SUCCESS);
                         }
                         (pnr::frame_to_scene(&netlist, &floorplan, &done), routed)
                     }
@@ -764,7 +847,83 @@ fn main() -> Result<()> {
             tui::run_pnr(design, surface_arg(args.surface), args.seed, args.animate)
         }
         None => open(cli.view),
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `sililand verify`: 0 when the report matches, 1 on a confirmed mismatch,
+/// 2 when it cannot be read.
+fn run_verify(args: &VerifyArgs) -> ExitCode {
+    match verify(args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::from(2)
+        }
     }
+}
+
+/// Prints the parity of `args.timing`; `true` when nothing mismatches.
+fn verify(args: &VerifyArgs) -> Result<bool> {
+    let (report, _, audit) = load_timing_with_audit(&args.timing)?;
+    let n = report.paths.len();
+    let only = match args.path.as_str() {
+        "all" => None,
+        spec => Some(
+            (spec.parse::<usize>().ok())
+                .filter(|i| (1..=n).contains(i))
+                .with_context(|| format!("--path {spec}: expected `all` or 1 to {n}"))?,
+        ),
+    };
+    let design = (!args.paths.is_empty())
+        .then(|| {
+            load_design(&LoadConfig {
+                paths: args.paths.clone(),
+                top: args.top.clone(),
+                include_dirs: args.include_dirs.clone(),
+                defines: args.defines.clone(),
+                yosys: args.yosys,
+                lib: args.lib.clone(),
+            })
+        })
+        .transpose()?;
+    let pdk = PdkArgs {
+        lef: args.lef.clone(),
+        ..PdkArgs::default()
+    };
+    let phys = (args.layout.as_deref())
+        .map(|f| load_layout(f, &pdk, None, false))
+        .transpose()?;
+    let reference = (args.reference.as_deref())
+        .map(load_timing_with_audit)
+        .transpose()?;
+    let names = (
+        args.paths.first().map(|p| display_name(p)),
+        args.layout.as_deref().map(display_name),
+    );
+    let mut targets = Vec::new();
+    if let (Some(design), Some(name)) = (&design, &names.0) {
+        let top = design
+            .primary_top()
+            .context("the design has no top module")?;
+        targets.push(Target::Design { name, design, top });
+    }
+    if let (Some(phys), Some(name)) = (&phys, &names.1) {
+        targets.push(Target::Layout { name, phys });
+    }
+    let opts = VerifyOptions {
+        tol_ns: args.tol,
+        strict: args.strict,
+        include_clock: args.include_clock,
+    };
+    let reference = reference.as_ref().map(|(r, _, a)| (r, Some(a)));
+    let parity = verify_report_parity(&report, Some(&audit), &targets, reference, opts, only);
+    match args.format {
+        FormatArg::Text => print!("{parity}"),
+        FormatArg::Json => println!("{}", serde_json::to_string_pretty(&parity)?),
+    }
+    Ok(parity.errors == 0)
 }
 
 /// `sililand lab`: the lesson list, one lesson, or Lesson 1 under the picker.
@@ -1330,6 +1489,28 @@ fn worst_path(timing: Option<&TimingReport>) -> usize {
     (paths.iter().enumerate())
         .min_by(|a, b| a.1.slack_ns.total_cmp(&b.1.slack_ns))
         .map_or(0, |(i, _)| i)
+}
+
+/// A file's name for findings: its last component.
+fn display_name(p: &Path) -> std::borrow::Cow<'_, str> {
+    p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()
+}
+
+/// Says once when the exported worst path has stages naming nothing drawn.
+fn warn_unmapped_stages(sta: &StaArgs, s: &OverlaySummary) {
+    let Some(path) = sta
+        .timing
+        .as_deref()
+        .filter(|_| s.matched_stages < s.total_stages)
+    else {
+        return;
+    };
+    eprintln!(
+        "warning: {}: {} of {} stages of the worst path match nothing in the design",
+        path.display(),
+        s.total_stages - s.matched_stages,
+        s.total_stages
+    );
 }
 
 /// Says once why a `--power` report painted no instance.

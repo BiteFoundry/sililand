@@ -378,7 +378,7 @@ fn probe_child() {
     if std::env::var_os(PROBE_CHILD).is_none() {
         return;
     }
-    let in_tmux = std::env::var_os("TMUX").is_some();
+    let in_tmux = sililand::render::TerminalEnv::from_env().in_mux;
     use SurfaceArg::{Auto, Braille, HalfBlock, Kitty, Sixel};
     for arg in [Auto, SurfaceArg::Box, Braille, HalfBlock, Kitty, Sixel] {
         let caps = TerminalCaps::for_surface(arg);

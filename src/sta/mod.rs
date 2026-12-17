@@ -4,6 +4,7 @@
 
 mod cts_overlay;
 pub mod overlay;
+mod verify;
 
 pub mod cts {
     //! Clock tree latency and skew, with their schematic and layout overlays.
@@ -20,9 +21,9 @@ pub use cts::{
 };
 pub(crate) use cts_overlay::apply_cts_to_schematic_clean;
 pub use overlay::{
-    MatchKind, OverlaySummary, ResolvedPoint, apply_clocks_to_layout, apply_clocks_to_schematic,
-    apply_sta_to_layout_clean, apply_timing_to_layout, apply_timing_to_schematic,
-    strip_sta_overlays,
+    MatchKind, OverlaySummary, ResolveDetail, ResolvedPoint, apply_clocks_to_layout,
+    apply_clocks_to_schematic, apply_sta_to_layout_clean, apply_timing_to_layout,
+    apply_timing_to_schematic, strip_sta_overlays,
 };
 pub use sdc::{
     ClockDef, GeneratedClockDef, IoDelay, IoDelayKind, SdcConstraints, SdcTarget, TimingException,
@@ -32,6 +33,9 @@ pub use sdf::{
     DelayTriplet, SdfCell, SdfData, SdfIndex, SdfInterconnect, SdfIoPath, load_sdf, parse_sdf,
 };
 pub use timing::{
-    EdgeDir, PathType, SlackStatus, TimingPath, TimingPoint, TimingReport, load_timing,
-    load_timing_with_cts, parse_timing, parse_timing_with_cts,
+    AnomalyKind, DelayMarkers, EdgeDir, ParseAnomaly, PathAudit, PathType, PointAudit, PortTag,
+    SlackStatus, TimingAudit, TimingPath, TimingPoint, TimingReport, load_timing,
+    load_timing_with_audit, load_timing_with_cts, parse_timing, parse_timing_with_audit,
+    parse_timing_with_cts, time_unit_scale_ns,
 };
+pub use verify::*;
