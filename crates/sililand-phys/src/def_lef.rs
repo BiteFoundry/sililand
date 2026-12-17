@@ -319,7 +319,7 @@ fn parse_def(
         boundary_layer: None,
         pdk,
         used: UsedLayers::default(),
-        top: PhysCellDef::empty(stem, 1.0 / 1000.0),
+        top: PhysCellDef::empty_def(stem, 1000.0),
         cells: Vec::new(),
         macro_cells: FastMap::new(),
         components: Vec::new(),
@@ -333,6 +333,7 @@ fn parse_def(
         via_defs: Vec::new(),
         rows: Vec::new(),
         next_port_id: 0,
+        packs_dbu: true,
     };
     let mut title = SmolStr::new(stem);
     let (mut divider_char, mut bus_bit_chars) = ('/', ('[', ']'));
@@ -366,8 +367,9 @@ fn parse_def(
                 b.dbu = dbu;
                 // Shapes before `UNITS` stay at the scale they were packed at.
                 if b.top.shape_count() == 0 && b.top.ref_count() == 0 {
-                    b.top.um_per_dbu = 1.0 / dbu;
+                    (b.top.um_per_dbu, b.top.dbu_per_um) = (1.0 / dbu, dbu);
                 }
+                b.packs_dbu = dbu.fract() == 0.0 && b.top.dbu_per_um == dbu;
             }
             "DIEAREA" => b.die_area(Lexer::new(s.rest()?).stmt())?,
             "COMPONENTS" => section(&mut s, &mut b, "COMPONENTS", |b, st| b.component(st))?,
@@ -396,6 +398,7 @@ fn parse_def(
     let mut cells = b.cells;
     let mut top = b.top;
     top.name = title.clone();
+    top.spilled.shrink_to_fit();
     top.settle(|c| (cells[c].has_geometry == Some(true)).then_some(cells[c].local_bbox));
     cells.push(top);
     let top_cell = cells.len() - 1;
@@ -613,14 +616,20 @@ struct DefBuilder<'l> {
     rows: Vec<Row>,
     /// Id of the next pin port drawn, which its name labels share.
     next_port_id: u32,
+    /// Whether `top` reads a unit as `1 / dbu` μm, `dbu` whole, so a
+    /// rectangle in whole database units packs as it is.
+    packs_dbu: bool,
 }
 
 type Row = (Point, (f64, f64), Option<(f64, f64)>, Option<(f64, f64)>);
 
 /// A `VIAS` definition: its shapes about the via origin, by layer name and
 /// the layer in `pdk` once a via places it, so an unknown layer takes its id
-/// in drawing order.
-type ViaDef = Vec<(SmolStr, Option<LayerId>, PhysGeom)>;
+/// in drawing order, each rectangle also in whole database units when it is.
+type ViaDef = Vec<(SmolStr, Option<LayerId>, PhysGeom, Option<DbuRect>)>;
+
+/// A rectangle in whole database units: `[min_x, min_y, max_x, max_y]`.
+type DbuRect = [i64; 4];
 
 /// The hash of a component or net name, for `long_insts` and `net_ids`.
 fn name_hash(hasher: &RandomState, name: &str) -> u64 {
@@ -641,12 +650,25 @@ impl<'l> DefBuilder<'l> {
 
     /// `push` on a layer already resolved.
     fn push_id(&mut self, layer: LayerId, ref_id: Option<PhysRef>, geom: PhysGeom) -> Result<()> {
+        self.push_dbu(layer, ref_id, geom, None).map(drop)
+    }
+
+    /// `push_id` of `geom`, packed as `rect`, its rectangle in whole database
+    /// units, when `top` packs at those: the box it added.
+    fn push_dbu(
+        &mut self,
+        layer: LayerId,
+        ref_id: Option<PhysRef>,
+        geom: PhysGeom,
+        rect: Option<DbuRect>,
+    ) -> Result<Aabb> {
         let shape = PhysShape {
             layer,
             ref_id,
             geom,
         };
-        put(&mut self.top, &mut self.nets, &mut self.used, shape)
+        let rect = rect.filter(|_| self.packs_dbu);
+        put(&mut self.top, &mut self.nets, &mut self.used, shape, rect)
     }
 
     /// Room for the `n` entries the header of DEF section `name` declares; a
@@ -728,14 +750,14 @@ impl<'l> DefBuilder<'l> {
 
     /// Draws a guide shape that selects nothing on layer `(name, z, color)`,
     /// unless the stack already has a layer of that name.
-    fn guide(&mut self, (name, z, color): (&str, i32, Rgba), geom: PhysGeom) -> Result<()> {
+    fn guide(
+        &mut self,
+        (name, z, color): (&str, i32, Rgba),
+        geom: PhysGeom,
+        rect: Option<DbuRect>,
+    ) -> Result<()> {
         let layer = self.pdk.resolve_def_with_default(name, z, color);
-        self.used.insert(layer);
-        self.top.add_shape(PhysShape {
-            layer,
-            ref_id: None,
-            geom,
-        })
+        self.push_dbu(layer, None, geom, rect).map(drop)
     }
 
     /// A new net that no later entry joins by name.
@@ -750,58 +772,69 @@ impl<'l> DefBuilder<'l> {
         id
     }
 
-    /// Reads `x y [ext] )` after an opening `(`; `*` repeats the coordinate of
-    /// `prev`, never its extension.
-    fn point(&self, s: &mut Stmt, prev: Point) -> Result<(Point, Option<f64>)> {
-        let coord = |w: &str, prev: f64| {
-            if w == "*" {
-                Ok(prev)
-            } else {
-                num(w).map(|v| v / self.dbu)
-            }
-        };
-        let p = Point::new(coord(s.word()?, prev.x)?, coord(s.word()?, prev.y)?);
+    /// Reads `x y [ext] )` after an opening `(`, in database units; `*`
+    /// repeats the coordinate of `prev`, never its extension.
+    fn point(&self, s: &mut Stmt, prev: [f64; 2]) -> Result<([f64; 2], Option<f64>)> {
+        let coord = |w: &str, prev: f64| if w == "*" { Ok(prev) } else { num(w) };
+        let p = [coord(s.word()?, prev[0])?, coord(s.word()?, prev[1])?];
         let ext = match s.word()? {
             ")" => None,
             w => {
                 while s.word()? != ")" {}
-                Some(num(w)? / self.dbu)
+                Some(num(w)?)
             }
         };
         Ok((p, ext))
     }
 
-    /// Reads the `( x y )` points that follow.
-    fn points(&self, s: &mut Stmt) -> Result<Vec<Point>> {
-        let mut pts: Vec<Point> = Vec::new();
+    /// Point `p` in database units, in μm.
+    fn um(&self, p: [f64; 2]) -> Point {
+        Point::new(p[0] / self.dbu, p[1] / self.dbu)
+    }
+
+    /// Reads the `( x y )` points that follow, in database units.
+    fn points(&self, s: &mut Stmt) -> Result<Vec<[f64; 2]>> {
+        let mut pts: Vec<[f64; 2]> = Vec::new();
         while s.peek() == Some("(") {
             s.next();
-            pts.push(self.point(s, pts.last().copied().unwrap_or(ORIGIN))?.0);
+            pts.push(self.point(s, pts.last().copied().unwrap_or_default())?.0);
         }
         Ok(pts)
     }
 
+    /// `outline` of `pts`, in database units, and the rectangle two of them
+    /// make in whole database units when they are.
+    fn outline(&self, pts: &[[f64; 2]]) -> Result<(PhysGeom, Option<DbuRect>)> {
+        let rect = match *pts {
+            [a, b] => corners_dbu(a, b),
+            _ => None,
+        };
+        Ok((outline(pts.iter().map(|&p| self.um(p)).collect())?, rect))
+    }
+
     /// Reads `layer [MASK n | SPACING d | DESIGNRULEWIDTH w] pt pt ...` after
     /// `LAYER`, `RECT` or `POLYGON`.
-    fn shape<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<(&'a str, PhysGeom)> {
+    fn shape<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<(&'a str, PhysGeom, Option<DbuRect>)> {
         let layer = s.word()?;
         while s.peek().is_some_and(|w| w != "(") {
             s.next();
         }
-        Ok((layer, outline(self.points(s)?)?))
+        let (geom, rect) = self.outline(&self.points(s)?)?;
+        Ok((layer, geom, rect))
     }
 
-    /// Reads `( x y ) orient` after `PLACED` / `FIXED` / `COVER`.
-    fn placement<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<(Point, &'a str)> {
+    /// Reads `( x y ) orient` after `PLACED` / `FIXED` / `COVER`, the point
+    /// in database units.
+    fn placement<'a>(&self, s: &mut Stmt<'_, 'a>) -> Result<([f64; 2], &'a str)> {
         s.word()?; // (
-        let (p, _) = self.point(s, ORIGIN)?;
+        let (p, _) = self.point(s, [0.0; 2])?;
         Ok((p, s.word()?))
     }
 
     fn die_area(&mut self, mut s: Stmt) -> Result<()> {
-        let geom = outline(self.points(&mut s)?)?;
+        let (geom, rect) = self.outline(&self.points(&mut s)?)?;
         let boundary = self.boundary();
-        self.push_id(boundary, None, geom)
+        self.push_dbu(boundary, None, geom, rect).map(drop)
     }
 
     /// `BOUNDARY_LAYER`, taken from `pdk` at its first use like any other layer.
@@ -816,7 +849,8 @@ impl<'l> DefBuilder<'l> {
         if !s.any(|w| matches!(w, "PLACED" | "FIXED" | "COVER")) {
             return Ok(());
         }
-        let (origin, orient) = self.placement(&mut s)?;
+        let (at, orient) = self.placement(&mut s)?;
+        let origin = self.um(at);
         let (rot, angle_deg, reflect_x) = orientation(orient)?;
         let id = u32::try_from(self.components.len())
             .map_err(|_| anyhow!("more than 2^32 components"))?;
@@ -916,28 +950,31 @@ impl<'l> DefBuilder<'l> {
         &mut self,
         pin: &str,
         net: &str,
-        shapes: &mut Vec<(&str, PhysGeom)>,
-        at: Option<(Point, &str)>,
+        shapes: &mut Vec<(&str, PhysGeom, Option<DbuRect>)>,
+        at: Option<([f64; 2], &str)>,
     ) -> Result<()> {
         let Some((at, orient)) = at else {
             shapes.clear();
             return Ok(());
         };
+        let rot = orientation(orient)?.0;
+        let p = self.um(at);
         let xf = Affine2d {
-            tx: at.x,
-            ty: at.y,
-            ..orientation(orient)?.0
+            tx: p.x,
+            ty: p.y,
+            ..rot
         };
+        let to = pt(at);
         let r = Some(PhysRef::Net(self.net_id(net)));
         let (mut bbox, mut layers): (Option<Aabb>, Vec<&str>) = (None, Vec::new());
-        for (layer, geom) in shapes.drain(..) {
-            let geom = placed(geom, xf);
-            let b = geom.bbox();
+        for (layer, geom, rect) in shapes.drain(..) {
+            let rect = rect.zip(to).map(|(rect, to)| placed_dbu(rect, rot, to));
+            let id = self.pdk.resolve_def(layer);
+            let b = self.push_dbu(id, r, placed(geom, xf), rect)?;
             bbox = Some(bbox.map_or(b, |u| u.union(b)));
             if !layers.contains(&layer) {
                 layers.push(layer);
             }
-            self.push(layer, r, geom)?;
         }
         if let Some(bbox) = bbox {
             // One name per port: the view draws the copy on the first visible layer.
@@ -966,15 +1003,17 @@ impl<'l> DefBuilder<'l> {
         // `layer` resolved at its first shape.
         let mut layer_id = None;
         let mut width = DEFAULT_WIRE_WIDTH_UM;
-        // The last point of the wire and its extension.
-        let mut last: Option<(Point, Option<f64>)> = None;
+        // Half of `width` in whole database units, when it is.
+        let mut half = None;
+        // The last point of the wire and its extension, in database units.
+        let mut last: Option<([f64; 2], Option<f64>)> = None;
         while let Some(w) = s.next() {
             match w {
                 "+" => match s.word()? {
                     // `+ ROUTED + RECT ...` starts no wire of its own.
                     "ROUTED" | "FIXED" | "COVER" | "NOSHIELD" if s.peek() != Some("+") => {
-                        let (l, w) = self.wire(&mut s, special)?;
-                        (layer, layer_id, width, last) = (Some(l), None, w, None);
+                        let (l, w, h) = self.wire(&mut s, special)?;
+                        (layer, layer_id, width, half, last) = (Some(l), None, w, h, None);
                     }
                     // `+ SHAPE`, `+ STYLE` and `+ MASK` belong to the wire.
                     "SHAPE" | "STYLE" | "MASK" => {
@@ -982,16 +1021,17 @@ impl<'l> DefBuilder<'l> {
                     }
                     // Special-net shapes, in absolute coordinates.
                     "RECT" | "POLYGON" => {
-                        let (l, geom) = self.shape(&mut s)?;
-                        self.push(l, r, geom)?;
+                        let (l, geom, rect) = self.shape(&mut s)?;
+                        let l = self.pdk.resolve_def(l);
+                        self.push_dbu(l, r, geom, rect)?;
                         layer = None;
                     }
                     // Any other option ends the wire.
                     _ => layer = None,
                 },
                 "NEW" => {
-                    let (l, w) = self.wire(&mut s, special)?;
-                    (layer, layer_id, width, last) = (Some(l), None, w, None);
+                    let (l, w, h) = self.wire(&mut s, special)?;
+                    (layer, layer_id, width, half, last) = (Some(l), None, w, h, None);
                 }
                 "TAPERRULE" | "STYLE" | "MASK" => {
                     s.next();
@@ -1002,28 +1042,35 @@ impl<'l> DefBuilder<'l> {
                     s.word()?; // (
                     let mut d = [0.0; 4];
                     for v in &mut d {
-                        *v = s.num()? / self.dbu;
+                        *v = s.num()?;
                     }
                     s.word()?; // )
                     if let (Some(l), Some((p, _))) = (layer, last) {
+                        let rect =
+                            corners_dbu([p[0] + d[0], p[1] + d[1]], [p[0] + d[2], p[1] + d[3]]);
+                        let (p, d) = (self.um(p), d.map(|v| v / self.dbu));
                         let a = Point::new(p.x + d[0], p.y + d[1]);
                         let b = Point::new(p.x + d[2], p.y + d[3]);
                         let l = *layer_id.get_or_insert_with(|| self.pdk.resolve_def(l));
-                        self.push_id(l, r, PhysGeom::Rect(corners(a, b)))?;
+                        self.push_dbu(l, r, PhysGeom::Rect(corners(a, b)), rect)?;
                     }
                 }
                 // The wire goes on from here without a segment to it.
                 "VIRTUAL" => {
                     s.word()?; // (
-                    last = Some(self.point(&mut s, last.map_or(ORIGIN, |(p, _)| p))?);
+                    last = Some(self.point(&mut s, last.map_or([0.0; 2], |(p, _)| p))?);
                 }
                 "(" => match layer {
                     Some(l) => {
-                        let (p, ext) = self.point(&mut s, last.map_or(ORIGIN, |(p, _)| p))?;
+                        let (p, ext) = self.point(&mut s, last.map_or([0.0; 2], |(p, _)| p))?;
                         // A width-0 wire only places the vias on its points.
                         if let Some((a, a_ext)) = last
                             && width > 0.0
                         {
+                            let dbu = half.and_then(|h| wire_dbu((a, a_ext), (p, ext), h, special));
+                            let (a, p) = (self.um(a), self.um(p));
+                            let (a_ext, ext) =
+                                (a_ext.map(|e| e / self.dbu), ext.map(|e| e / self.dbu));
                             let rect = match (a_ext, ext) {
                                 (None, None) => corners(a, p).expand(width / 2.0),
                                 // DEF 5.8: special wiring stops at a point given no extension.
@@ -1035,7 +1082,7 @@ impl<'l> DefBuilder<'l> {
                                 }
                             };
                             let l = *layer_id.get_or_insert_with(|| self.pdk.resolve_def(l));
-                            self.push_id(l, r, PhysGeom::Rect(rect))?;
+                            self.push_dbu(l, r, PhysGeom::Rect(rect), dbu)?;
                         }
                         last = Some((p, ext));
                     }
@@ -1062,15 +1109,17 @@ impl<'l> DefBuilder<'l> {
         Ok(())
     }
 
-    /// Reads `layer [width]` starting a wire; only special nets give the width.
-    fn wire<'a>(&self, s: &mut Stmt<'_, 'a>, special: bool) -> Result<(&'a str, f64)> {
+    /// Reads `layer [width]` starting a wire; only special nets give the
+    /// width. Gives it in μm, and half of it in whole database units when it is.
+    fn wire<'a>(&self, s: &mut Stmt<'_, 'a>, special: bool) -> Result<(&'a str, f64, Option<i64>)> {
         let layer = s.word()?;
-        let width = if special {
-            s.num()? / self.dbu
+        let (width, units) = if special {
+            let w = s.num()?;
+            (w / self.dbu, w)
         } else {
-            DEFAULT_WIRE_WIDTH_UM
+            (DEFAULT_WIRE_WIDTH_UM, DEFAULT_WIRE_WIDTH_UM * self.dbu)
         };
-        Ok((layer, width))
+        Ok((layer, width, whole(units / 2.0)))
     }
 
     /// Places via `name` at `at`, with the orientation or `DO nx BY ny STEP sx sy`
@@ -1081,7 +1130,7 @@ impl<'l> DefBuilder<'l> {
         s: &mut Stmt,
         name: &str,
         r: Option<PhysRef>,
-        at: Option<Point>,
+        at: Option<[f64; 2]>,
     ) -> Result<()> {
         let orient = match s.peek() {
             Some(o @ ("N" | "S" | "E" | "W" | "FN" | "FS" | "FE" | "FW")) => {
@@ -1101,8 +1150,11 @@ impl<'l> DefBuilder<'l> {
         };
         let rot = orientation(orient)?.0;
         let def = self.via_ids.get(name).copied();
-        for (dx, dy) in offsets(n, (sx / self.dbu, sy / self.dbu)) {
-            let at = Point::new(p.x + dx, p.y + dy);
+        let (um, packs) = (self.um(p), self.packs_dbu);
+        let steps = offsets(n, (sx / self.dbu, sy / self.dbu)).zip(offsets(n, (sx, sy)));
+        for ((dx, dy), (ux, uy)) in steps {
+            let at = Point::new(um.x + dx, um.y + dy);
+            let to = pt([p[0] + ux, p[1] + uy]).filter(|_| packs);
             match def {
                 Some(i) => {
                     let xf = Affine2d {
@@ -1111,14 +1163,15 @@ impl<'l> DefBuilder<'l> {
                         ..rot
                     };
                     // The definition is read while the output fields grow.
-                    for (layer_name, layer, geom) in &mut self.via_defs[i] {
+                    for (layer_name, layer, geom, rect) in &mut self.via_defs[i] {
                         let layer = *layer.get_or_insert_with(|| self.pdk.resolve_def(layer_name));
                         let shape = PhysShape {
                             layer,
                             ref_id: r,
                             geom: placed(geom.clone(), xf),
                         };
-                        put(&mut self.top, &mut self.nets, &mut self.used, shape)?;
+                        let rect = rect.zip(to).map(|(rect, to)| placed_dbu(rect, rot, to));
+                        put(&mut self.top, &mut self.nets, &mut self.used, shape, rect)?;
                     }
                 }
                 None => self.push(name, r, PhysGeom::Via(at))?,
@@ -1133,15 +1186,16 @@ impl<'l> DefBuilder<'l> {
     fn via_def(&mut self, mut s: Stmt) -> Result<()> {
         let name = SmolStr::new(s.word()?);
         let mut shapes = Vec::new();
+        // In database units.
         let (mut cut, mut space, mut enc) = ((0.0, 0.0), (0.0, 0.0), [0.0; 4]);
-        let (mut rows, mut cols, mut origin, mut layers) = (1.0, 1.0, ORIGIN, None);
+        let (mut rows, mut cols, mut origin, mut layers) = (1.0, 1.0, [0.0; 2], None);
         let dbu = self.dbu;
-        let pair = |s: &mut Stmt| -> Result<(f64, f64)> { Ok((s.num()? / dbu, s.num()? / dbu)) };
+        let pair = |s: &mut Stmt| -> Result<(f64, f64)> { Ok((s.num()?, s.num()?)) };
         while let Some(w) = s.next() {
             match w {
                 "RECT" | "POLYGON" => {
-                    let (layer, geom) = self.shape(&mut s)?;
-                    shapes.push((SmolStr::new(layer), geom));
+                    let (layer, geom, rect) = self.shape(&mut s)?;
+                    shapes.push((SmolStr::new(layer), geom, rect));
                 }
                 "CUTSIZE" => cut = pair(&mut s)?,
                 "CUTSPACING" => space = pair(&mut s)?,
@@ -1150,38 +1204,40 @@ impl<'l> DefBuilder<'l> {
                     enc = [bx, by, tx, ty];
                 }
                 "ROWCOL" => (rows, cols) = (s.num()?, s.num()?),
-                "ORIGIN" => origin = pair(&mut s).map(|(x, y)| Point::new(x, y))?,
+                "ORIGIN" => origin = pair(&mut s).map(|(x, y)| [x, y])?,
                 "LAYERS" => layers = Some([s.word()?, s.word()?, s.word()?].map(SmolStr::new)),
                 _ => {}
             }
         }
         if let Some([bottom, cut_layer, top]) = layers {
-            let (w, h) = (
-                cols * cut.0 + (cols - 1.0) * space.0,
-                rows * cut.1 + (rows - 1.0) * space.1,
-            );
-            let (x0, y0) = (-w / 2.0, -h / 2.0);
-            for i in 0..cols as u32 {
-                for j in 0..rows as u32 {
-                    let x = x0 + f64::from(i) * (cut.0 + space.0);
-                    let y = y0 + f64::from(j) * (cut.1 + space.1);
-                    let rect = Aabb::new(x, y, x + cut.0, y + cut.1);
-                    shapes.push((cut_layer.clone(), PhysGeom::Rect(rect)));
-                }
+            let um = |(x, y): (f64, f64)| (x / dbu, y / dbu);
+            let boxes = via_rule(um(cut), um(space), enc.map(|v| v / dbu), (rows, cols));
+            let units = via_rule(cut, space, enc, (rows, cols));
+            let n = boxes.len();
+            for (k, (b, u)) in boxes.into_iter().zip(units).enumerate() {
+                let layer = match n - k {
+                    2 => &bottom,
+                    1 => &top,
+                    _ => &cut_layer,
+                };
+                let rect = corners_dbu([u.min_x, u.min_y], [u.max_x, u.max_y]);
+                shapes.push((layer.clone(), PhysGeom::Rect(b), rect));
             }
-            let around =
-                |ex: f64, ey: f64| PhysGeom::Rect(Aabb::new(x0 - ex, y0 - ey, ex - x0, ey - y0));
-            shapes.push((bottom, around(enc[0], enc[1])));
-            shapes.push((top, around(enc[2], enc[3])));
         }
+        let p = self.um(origin);
         let shift = Affine2d {
-            tx: origin.x,
-            ty: origin.y,
+            tx: p.x,
+            ty: p.y,
             ..Affine2d::IDENTITY
         };
-        let shapes = shapes
-            .into_iter()
-            .map(|(l, g)| (l, None, placed(g, shift)))
+        let to = pt(origin);
+        let shapes = (shapes.into_iter())
+            .map(|(l, g, rect)| {
+                let rect = rect
+                    .zip(to)
+                    .map(|(r, to)| placed_dbu(r, Affine2d::IDENTITY, to));
+                (l, None, placed(g, shift), rect)
+            })
             .collect();
         match self.via_ids.get(&name) {
             Some(&i) => self.via_defs[i] = shapes,
@@ -1202,8 +1258,8 @@ impl<'l> DefBuilder<'l> {
         };
         while let Some(w) = s.next() {
             if matches!(w, "RECT" | "POLYGON") {
-                let geom = outline(self.points(&mut s)?)?;
-                self.guide(kind, geom)?;
+                let (geom, rect) = self.outline(&self.points(&mut s)?)?;
+                self.guide(kind, geom, rect)?;
             }
         }
         Ok(())
@@ -1245,7 +1301,7 @@ impl<'l> DefBuilder<'l> {
             let (w, h) = size.unwrap_or((0.0, pitch));
             let (sx, sy) = step.unwrap_or((w, h));
             let end = Point::new(o.x + (nx - 1.0) * sx + w, o.y + (ny - 1.0) * sy + h);
-            self.guide(ROWS, PhysGeom::Rect(corners(o, end)))?;
+            self.guide(ROWS, PhysGeom::Rect(corners(o, end)), None)?;
         }
         Ok(())
     }
@@ -1278,24 +1334,125 @@ fn orientation(o: &str) -> Result<(Affine2d, f64, bool)> {
     Ok((matrix, angle, reflect))
 }
 
-/// Adds `shape` to `top`, growing the bbox of the net it belongs to.
+/// Adds `shape` to `top`, growing the bbox of the net it belongs to: packed
+/// as `rect`, its rectangle in whole database units, when that fits. Gives
+/// the box it added.
 fn put(
     top: &mut PhysCellDef,
     nets: &mut [PhysNetMeta],
     used: &mut UsedLayers,
     shape: PhysShape,
-) -> Result<()> {
+    rect: Option<DbuRect>,
+) -> Result<Aabb> {
+    let packed = rect.and_then(|r| top.add_rect_dbu(shape.layer, shape.ref_id, r));
+    let bbox = packed.unwrap_or_else(|| shape.geom.bbox());
     if let Some(PhysRef::Net(id)) = shape.ref_id {
-        let world = chip_aabb_to_world(shape.geom.bbox());
+        let world = chip_aabb_to_world(bbox);
         let meta = &mut nets[id as usize];
         meta.bbox = Some(meta.bbox.map_or(world, |b| b.union(world)));
     }
     used.insert(shape.layer);
-    top.add_shape(shape)
+    if packed.is_none() {
+        top.add_shape(shape)?;
+    }
+    Ok(bbox)
 }
 
 fn corners(a: Point, b: Point) -> Aabb {
     Aabb::new(a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y))
+}
+
+/// `v` database units as a whole number, when it is one that `i32` holds.
+fn whole(v: f64) -> Option<i64> {
+    // `as` saturates; the round trip turns down what it changed.
+    let n = v as i32;
+    (f64::from(n) == v).then_some(i64::from(n))
+}
+
+/// Point `p` in whole database units, when it is.
+fn pt(p: [f64; 2]) -> Option<[i64; 2]> {
+    Some([whole(p[0])?, whole(p[1])?])
+}
+
+/// The rectangle with corners `a` and `b`.
+fn span(a: [i64; 2], b: [i64; 2]) -> DbuRect {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+    ]
+}
+
+/// `corners` of points in database units, in whole ones when they are.
+fn corners_dbu(a: [f64; 2], b: [f64; 2]) -> Option<DbuRect> {
+    Some(span(pt(a)?, pt(b)?))
+}
+
+/// The rectangle `net` draws for wire `a` -> `b`, points and extensions in
+/// database units and `h` half its width, in whole database units: `None`
+/// when they are not whole, or for a diagonal wire with an extension.
+fn wire_dbu(
+    (a, a_ext): ([f64; 2], Option<f64>),
+    (b, b_ext): ([f64; 2], Option<f64>),
+    h: i64,
+    special: bool,
+) -> Option<DbuRect> {
+    let (a, b) = (pt(a)?, pt(b)?);
+    if a_ext.is_none() && b_ext.is_none() {
+        let [x0, y0, x1, y1] = span(a, b);
+        return Some([x0 - h, y0 - h, x1 + h, y1 + h]);
+    }
+    let omitted = if special { 0 } else { h };
+    let ext = |e: Option<f64>| e.map_or(Some(omitted), whole);
+    let (ea, eb) = (ext(a_ext)?, ext(b_ext)?);
+    // As `segment` draws it.
+    let (ux, uy) = ((b[0] - a[0]).signum(), (b[1] - a[1]).signum());
+    if ux != 0 && uy != 0 {
+        return None;
+    }
+    let ends = span(
+        [a[0] - ux * ea, a[1] - uy * ea],
+        [b[0] + ux * eb, b[1] + uy * eb],
+    );
+    let (hx, hy) = (h * i64::from(ux == 0), h * i64::from(uy == 0));
+    Some([ends[0] - hx, ends[1] - hy, ends[2] + hx, ends[3] + hy])
+}
+
+/// Rectangle `r` under the right-angle turn of `xf`, as `orientation`
+/// gives one, then moved by `to`.
+fn placed_dbu(r: DbuRect, xf: Affine2d, to: [i64; 2]) -> DbuRect {
+    let [a, b, c, d] = [xf.a, xf.b, xf.c, xf.d].map(|v| v as i64);
+    let at = |x: i64, y: i64| [a * x + b * y + to[0], c * x + d * y + to[1]];
+    span(at(r[0], r[1]), at(r[2], r[3]))
+}
+
+/// The boxes of a `VIARULE` via about its origin, in the unit of its sizes:
+/// `cols` by `rows` cuts `space` apart, centred on it, then the metal below
+/// and above them, `enc` past the cuts.
+fn via_rule(
+    cut: (f64, f64),
+    space: (f64, f64),
+    enc: [f64; 4],
+    (rows, cols): (f64, f64),
+) -> Vec<Aabb> {
+    let (w, h) = (
+        cols * cut.0 + (cols - 1.0) * space.0,
+        rows * cut.1 + (rows - 1.0) * space.1,
+    );
+    let (x0, y0) = (-w / 2.0, -h / 2.0);
+    let mut boxes = Vec::new();
+    for i in 0..cols as u32 {
+        for j in 0..rows as u32 {
+            let x = x0 + f64::from(i) * (cut.0 + space.0);
+            let y = y0 + f64::from(j) * (cut.1 + space.1);
+            boxes.push(Aabb::new(x, y, x + cut.0, y + cut.1));
+        }
+    }
+    let around = |ex: f64, ey: f64| Aabb::new(x0 - ex, y0 - ey, ex - x0, ey - y0);
+    boxes.push(around(enc[0], enc[1]));
+    boxes.push(around(enc[2], enc[3]));
+    boxes
 }
 
 /// Wire `a` -> `b` of width `w`: each end goes past its point by its own
@@ -1578,6 +1735,62 @@ mod tests {
         - net#2 blk + PLACED ( 5 5 ) S ; END COMPONENTS PINS 0 ; END PINS\n\
         NETS 1 ; - n\\\"1 ( u\\;1 a ) + ROUTED met1 ( 0 0 ) ( 10 * ) ; END NETS # done ; \"\n\
         END DESIGN";
+
+    #[test]
+    fn routing_packs_in_whole_database_units() {
+        let lef = parse_lef_str(SKY130_LEF).unwrap();
+        let sky130 = include_str!("../../../fixtures/layout/alu_sky130.def");
+        for text in [ICC2_DEF, sky130] {
+            let layout = parse(text.as_bytes(), Some(&lef)).unwrap();
+            let top = &layout.cells[layout.top_cell];
+            let spilled = (top.spilled.iter())
+                .filter(|s| matches!(s.1.geom, PhysGeom::Rect(_)))
+                .count();
+            let packed = top.rects.len();
+            assert!(
+                spilled * 20 <= packed + spilled,
+                "{packed} packed, {spilled} spilled"
+            );
+            assert_eq!(top.spilled.capacity(), top.spilled.len());
+        }
+    }
+
+    #[test]
+    fn wires_in_whole_units_match_the_um_ones() {
+        let pts = [[0.0, 0.0], [1000.0, 0.0], [0.0, -700.0], [1000.0, 300.0]];
+        let exts = [None, Some(0.0), Some(50.0)];
+        let um = |p: [f64; 2]| Point::new(p[0] / 1000.0, p[1] / 1000.0);
+        let (w, h) = (DEFAULT_WIRE_WIDTH_UM, 100);
+        for special in [false, true] {
+            for (a, b) in pts.iter().flat_map(|&a| pts.iter().map(move |&b| (a, b))) {
+                for (ea, eb) in exts
+                    .iter()
+                    .flat_map(|&ea| exts.iter().map(move |&eb| (ea, eb)))
+                {
+                    let Some(r) = wire_dbu((a, ea), (b, eb), h, special) else {
+                        // Only a diagonal wire with an extension stays in μm.
+                        assert!(a[0] != b[0] && a[1] != b[1] && (ea, eb) != (None, None));
+                        continue;
+                    };
+                    let want = match (ea, eb) {
+                        (None, None) => corners(um(a), um(b)).expand(w / 2.0),
+                        _ => {
+                            let omitted = if special { 0.0 } else { w / 2.0 };
+                            let ext = |e: Option<f64>| e.map_or(omitted, |e| e / 1000.0);
+                            segment(um(a), ext(ea), um(b), ext(eb), w)
+                        }
+                    };
+                    let want = [want.min_x, want.min_y, want.max_x, want.max_y];
+                    for (got, want) in r.iter().zip(want) {
+                        assert!(
+                            (*got as f64 / 1000.0 - want).abs() < 1e-12,
+                            "{a:?} {b:?} {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// `text` handed out `chunk` bytes per `fill_buf`.
     fn stream(text: &[u8], chunk: usize) -> DefStream<BufReader<&[u8]>> {

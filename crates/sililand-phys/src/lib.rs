@@ -419,6 +419,9 @@ pub struct PhysCellDef {
     /// μm per database unit of `rects` and `packed_refs`; 0 for a cell
     /// built from shapes and references in μm, which packs none.
     pub(crate) um_per_dbu: f64,
+    /// Database units per μm of a cell whose unit `n` reads as `n / dbu_per_um`
+    /// μm, as DEF writes it; 0 when it reads as `n * um_per_dbu`.
+    pub(crate) dbu_per_um: f64,
     /// References by box, built only past `REF_TREE_MIN` references.
     pub(crate) ref_tree: FlatBvh,
     /// Whether this cell or any descendant draws geometry. Bottom-up loaders
@@ -477,8 +480,17 @@ impl PhysCellDef {
             ref_extras: Vec::new(),
             comp_ids: CompIds::None,
             um_per_dbu,
+            dbu_per_um: 0.0,
             ref_tree: FlatBvh::default(),
             has_geometry: None,
+        }
+    }
+
+    /// `empty` at `dbu` database units per μm, unit `n` read as `n / dbu` μm.
+    pub(crate) fn empty_def(name: impl Into<SmolStr>, dbu: f64) -> Self {
+        Self {
+            dbu_per_um: dbu,
+            ..Self::empty(name, 1.0 / dbu)
         }
     }
 
@@ -549,6 +561,32 @@ impl PhysCellDef {
         self.rects.push(rect);
     }
 
+    /// Packs rectangle `r`, `[min_x, min_y, max_x, max_y]` in database units,
+    /// as `add_shape` packs one in μm, and gives its box in μm; `None`, the
+    /// cell as it was, past `i32` units, for an id a code cannot hold, or in
+    /// a cell in μm.
+    pub(crate) fn add_rect_dbu(
+        &mut self,
+        layer: LayerId,
+        ref_id: Option<PhysRef>,
+        r: [i64; 4],
+    ) -> Option<Aabb> {
+        let [Ok(min_x), Ok(min_y), Ok(max_x), Ok(max_y)] = r.map(i32::try_from) else {
+            return None;
+        };
+        let code = ref_code(ref_id).filter(|_| self.um_per_dbu > 0.0)?;
+        let rect = PackedRect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            layer: layer.0,
+        };
+        self.push_rect(rect, code);
+        let um = |v| self.um(v);
+        Some(Aabb::new(um(min_x), um(min_y), um(max_x), um(max_y)))
+    }
+
     /// Adds reference `r`, packed when it is an unscaled right-angle
     /// placement at a whole database unit; `keep_bbox` keeps its `parent_bbox`
     /// as given rather than worked out from its child.
@@ -607,11 +645,15 @@ impl PhysCellDef {
         }
         // `as` saturates; the round trip turns down what it changed.
         let n = (v / u).round() as i32;
-        ((f64::from(n) * u).to_bits() == v.to_bits()).then_some(n)
+        (self.um(n).to_bits() == v.to_bits()).then_some(n)
     }
 
     fn um(&self, v: i32) -> f64 {
-        f64::from(v) * self.um_per_dbu
+        if self.dbu_per_um > 0.0 {
+            f64::from(v) / self.dbu_per_um
+        } else {
+            f64::from(v) * self.um_per_dbu
+        }
     }
 
     /// Sets `local_bbox` and `has_geometry` from the shapes and the references
@@ -668,6 +710,41 @@ impl PhysCellDef {
                 }
             },
         )
+    }
+
+    /// Calls `f` with the net id and the shape of each shape owned by a net
+    /// `wanted` takes, in insertion order. It unpacks no other rectangle, and
+    /// looks at none when no rectangle has an owner.
+    pub fn for_each_net_shape(
+        &self,
+        mut wanted: impl FnMut(u32) -> bool,
+        mut f: impl FnMut(u32, &PhysShape),
+    ) {
+        let mut codes = match &self.rect_refs {
+            RectRefs::Packed(codes) => Some(codes.iter().enumerate()),
+            RectRefs::Empty => None,
+        };
+        let mut passed = 0;
+        // Spilled shape `j`, at `at` among them all, follows `at - j` rectangles.
+        let spilled =
+            (self.spilled.iter().enumerate()).map(|(j, (at, s))| (*at as usize - j, Some(s)));
+        for (end, s) in spilled.chain([(self.rects.len(), None)]) {
+            if let Some(codes) = &mut codes {
+                for (k, &code) in codes.take(end - passed) {
+                    let id = code & !NET_BIT;
+                    if code != NO_REF && code & NET_BIT != 0 && wanted(id) {
+                        f(id, &self.rect_shape(k));
+                    }
+                }
+            }
+            passed = end;
+            if let Some(s) = s
+                && let Some(PhysRef::Net(id)) = s.ref_id
+                && wanted(id)
+            {
+                f(id, s);
+            }
+        }
     }
 
     /// Packed rectangle `k` in μm.
@@ -1601,6 +1678,56 @@ mod tests {
                 "shape {i}"
             );
         }
+    }
+
+    #[test]
+    fn net_shapes_come_in_order_unpacking_only_the_wanted() {
+        let net = |id| Some(PhysRef::Net(id));
+        let label = |id| PhysShape {
+            layer: LayerId(2),
+            ref_id: net(id),
+            geom: PhysGeom::label(Point::new(0.5, 0.5), "n", Anchor::Left),
+        };
+        let shapes = vec![
+            rect_shape(1, net(1), [0.0, 0.0, 1.0, 1.0]),
+            label(2),
+            rect_shape(1, Some(PhysRef::Component(1)), [0.0, 0.0, 2.0, 2.0]),
+            rect_shape(1, net(2), [0.0, 0.0, 3.0, 3.0]),
+            // Off the grid, so spilled.
+            rect_shape(1, net(2), [0.0005, 0.0, 3.0, 3.0]),
+            rect_shape(1, None, [0.0, 0.0, 4.0, 4.0]),
+            label(1),
+            rect_shape(1, net(1), [0.0, 0.0, 5.0, 5.0]),
+        ];
+        let mut cell = PhysCellDef::empty("c", 0.001);
+        for s in &shapes {
+            cell.add_shape(s.clone()).unwrap();
+        }
+        for want in [&[1][..], &[2], &[1, 2], &[]] {
+            let mut got = Vec::new();
+            cell.for_each_net_shape(|id| want.contains(&id), |id, s| got.push((id, s.clone())));
+            let expect: Vec<(u32, PhysShape)> = (shapes.iter())
+                .filter_map(|s| match s.ref_id {
+                    Some(PhysRef::Net(id)) if want.contains(&id) => Some((id, s.clone())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(format!("{got:?}"), format!("{expect:?}"), "{want:?}");
+        }
+        // Without an owned rectangle, only the spilled shapes are looked at.
+        let mut cell = PhysCellDef::empty("c", 1.0);
+        cell.add_shape(rect_shape(1, None, [0.0, 0.0, 1.0, 1.0]))
+            .unwrap();
+        cell.add_shape(label(7)).unwrap();
+        let mut asked = Vec::new();
+        cell.for_each_net_shape(
+            |id| {
+                asked.push(id);
+                true
+            },
+            |_, _| {},
+        );
+        assert_eq!(asked, [7]);
     }
 
     #[test]

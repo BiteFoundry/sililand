@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use foldhash::fast::RandomState;
@@ -1341,24 +1341,30 @@ impl<'a> Phys<'a> {
         if out.is_empty() {
             return WireMap::default();
         }
-        let top = self.phys.cells.get(self.phys.top_cell);
-        for s in top.iter().flat_map(|c| c.shapes()) {
-            let Some(lines) = s.ref_id.and_then(net).and_then(|id| out.get_mut(&id)) else {
-                continue;
-            };
-            lines.push(match &s.geom {
-                PhysGeom::Rect(b) => outline(chip_aabb_to_world(*b), VIOLATED, false),
-                PhysGeom::Polygon(pts) => {
-                    let points = pts.iter().map(|&p| chip_to_world(p)).collect();
-                    Primitive::Polygon {
-                        points,
-                        fill: None,
-                        stroke: VIOLATED,
-                    }
-                }
-                // A repetition is OASIS geometry, which names no net.
-                PhysGeom::Via(_) | PhysGeom::Label(_) | PhysGeom::Repeated(_) => continue,
-            });
+        // Only the listed nets' shapes are unpacked.
+        let wanted: HashSet<u32, RandomState> = out.keys().copied().collect();
+        if let Some(top) = self.phys.cells.get(self.phys.top_cell) {
+            top.for_each_net_shape(
+                |id| wanted.contains(&id),
+                |id, s| {
+                    let Some(lines) = out.get_mut(&id) else {
+                        return;
+                    };
+                    lines.push(match &s.geom {
+                        PhysGeom::Rect(b) => outline(chip_aabb_to_world(*b), VIOLATED, false),
+                        PhysGeom::Polygon(pts) => {
+                            let points = pts.iter().map(|&p| chip_to_world(p)).collect();
+                            Primitive::Polygon {
+                                points,
+                                fill: None,
+                                stroke: VIOLATED,
+                            }
+                        }
+                        // A repetition is OASIS geometry, which names no net.
+                        PhysGeom::Via(_) | PhysGeom::Label(_) | PhysGeom::Repeated(_) => return,
+                    });
+                },
+            );
         }
         let drawn = out.into_iter().filter(|(_, w)| !w.is_empty());
         drawn.map(|(id, w)| (id, Mark::Wires(w))).collect()
