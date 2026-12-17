@@ -53,6 +53,7 @@ pub use playground::PlaygroundApp;
 pub use pnr_session::{PnrSession, SPEEDS_MS};
 pub use ruler::Ruler;
 pub use search::{Search, SearchHit};
+pub(crate) use search::{find_design_path, search_design};
 pub use sidecar::SidecarPlan;
 pub use sta_state::StaState;
 pub use waveform::{VCD_PLAY_MS, VcdState, col_to_time, time_to_col};
@@ -1390,7 +1391,7 @@ fn watch_dirs(config: &LoadConfig) -> BTreeMap<&Path, RecursiveMode> {
 }
 
 /// Whether a watch event should reload: a change to any file but the `.svg`
-/// (and `.svg.gz`) files `e` and `export` write next to the sources, notes (`.md`), and editor swap,
+/// (and `.svg.gz`, `.png`) files `e` and `export` write next to the sources, notes (`.md`), and editor swap,
 /// backup and temporary files. Either name of a rename counts, so a file
 /// saved by renaming a temporary one over it reloads. Opening a file is not a
 /// change, and the reload itself opens every input.

@@ -3,13 +3,14 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::fmt::Display;
+use std::io::Write as _;
 use std::iter::once;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::error::ErrorKind;
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use sililand::export::PageFit;
 use sililand::export::cross_section::write_cross_section_svg_with_fit;
 use sililand::export::png::{self, DEFAULT_DPI};
@@ -32,6 +33,7 @@ use sililand::power::{
     ActivityMap, apply_schematic_activity_overlay, load_report_power, load_saif,
     overlay::apply_layout_activity_overlay_clean,
 };
+use sililand::query::{self, Query, QueryError};
 use sililand::render::{SurfaceArg, resolve_surface_arg};
 use sililand::scene::Point;
 use sililand::schematic::{self, ConeDir, ConeOptions};
@@ -183,6 +185,43 @@ enum Command {
     },
     /// Check a timing report: its sums and slacks, its names in RTL, a netlist or a DEF, and its rows against a reference report; exits 1 on a mismatch
     Verify(VerifyArgs),
+    /// Answer one question about a design without the viewer: a logic cone, Search's matches, the top module's counts or one object's details; exits 1 when the --cone or --info object is not there, 2 on a usage or read error
+    Query(QueryArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(
+    group(ArgGroup::new("mode").required(true).multiple(false).args(["cone", "search", "stats", "info"])),
+    after_help = "Example: sililand query top.v --search 'u_*' --format json"
+)]
+struct QueryArgs {
+    #[command(flatten)]
+    load: LoadConfig,
+    /// LEF libraries giving the leaf-cell pin directions of a netlist (repeatable)
+    #[arg(long, value_name = "FILE")]
+    lef: Vec<PathBuf>,
+    /// The logic cone of a top-module instance, port, net or pin (u1/A)
+    #[arg(long, value_name = "REF")]
+    cone: Option<String>,
+    #[command(flatten)]
+    cone_filter: ConeFilterArgs,
+    /// Search's matches of a name, glob (u_*), /regex/ or report path (u_rf/U_REG_0/Q)
+    #[arg(long, value_name = "PATTERN")]
+    search: Option<String>,
+    /// Most matches --search lists; 0 lists them all
+    // `requires` alone lets `--stats --limit 3` through: clap excuses a
+    // missing argument that conflicts with one given, as `mode` makes them.
+    #[arg(long, value_name = "N", default_value_t = 200, requires = "search", conflicts_with_all = ["cone", "stats", "info"])]
+    limit: usize,
+    /// Counts of the top module: instances, nets, pins, registers and child modules
+    #[arg(long)]
+    stats: bool,
+    /// Details of one instance, port, net or pin by its path from the top (u_alu/u_add/A)
+    #[arg(long, value_name = "PATH")]
+    info: Option<String>,
+    /// Readable text, or one JSON document
+    #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+    format: FormatArg,
 }
 
 #[derive(Debug, Args)]
@@ -630,13 +669,14 @@ enum ConeDirArg {
     Both,
 }
 
-/// The logic cone `--scope cone` keeps around its `--select` object.
+/// The logic cone `export --scope cone` keeps around its `--select` object,
+/// or `query --cone` lists.
 #[derive(Debug, Clone, Default, Args)]
 struct ConeFilterArgs {
-    /// Direction of the logic cone for --scope cone [default: both]
+    /// Direction of the logic cone of --scope cone or query --cone [default: both]
     #[arg(long, value_enum, value_name = "DIR")]
     cone_dir: Option<ConeDirArg>,
-    /// Cells this many from the --select object end the cone
+    /// Cells this many from the cone's seed (--select, query --cone) end the cone
     #[arg(long, value_name = "N")]
     max_depth: Option<usize>,
     /// Leave clock pins out of the cone
@@ -688,6 +728,7 @@ fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Verify(args)) => return Ok(run_verify(&args)),
+        Some(Command::Query(args)) => return Ok(run_query(args)),
         Some(Command::Export {
             load,
             output,
@@ -1799,6 +1840,46 @@ fn warn_unpainted_power(activity: &ActivityArgs, map: &ActivityMap, painted: usi
         ),
         _ => eprintln!("warning: {path}: 0 visible instances matched the report's rows"),
     }
+}
+
+/// `sililand query`: exit 1 when its `--cone` or `--info` object is not
+/// there, 2 on any other error; each said on stderr.
+fn run_query(args: QueryArgs) -> ExitCode {
+    match query_design(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            let missing = matches!(err.downcast_ref(), Some(QueryError::NotFound(_)));
+            ExitCode::from(if missing { 1 } else { 2 })
+        }
+    }
+}
+
+/// Reads the design without a spinner, so stdout holds the answer alone.
+fn query_design(args: QueryArgs) -> Result<()> {
+    if args.cone.is_none() {
+        reject(args.cone_filter.given(), "without --cone")?;
+    }
+    if args.load.paths.iter().any(|p| is_layout(p)) {
+        bail!("query reads RTL or a netlist, not a GDSII, DEF or OASIS layout");
+    }
+    let query = match (&args.cone, &args.search, &args.info) {
+        (Some(name), ..) => Query::Cone(name, args.cone_filter.dir(), args.cone_filter.options()),
+        (_, Some(pattern), _) => Query::Search(pattern, (args.limit > 0).then_some(args.limit)),
+        (.., Some(name)) => Query::Info(name),
+        _ => Query::Stats,
+    };
+    let load = LoadConfig {
+        lef: args.lef,
+        ..args.load
+    };
+    let design = load_design(&load)?;
+    let top = design
+        .primary_top()
+        .context("the design has no module to query")?;
+    let answer = query::run(&design, top, query, matches!(args.format, FormatArg::Json))?;
+    let mut out = std::io::stdout().lock();
+    (out.write_all(answer.as_bytes()).and_then(|()| out.flush())).context("cannot write to stdout")
 }
 
 fn load_design(config: &LoadConfig) -> Result<Design> {

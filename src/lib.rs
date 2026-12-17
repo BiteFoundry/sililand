@@ -3,6 +3,7 @@ pub mod lab;
 pub mod phys;
 pub mod pnr;
 pub mod power;
+pub mod query;
 pub mod render;
 pub mod schematic;
 pub mod sim;

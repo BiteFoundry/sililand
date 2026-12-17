@@ -18,9 +18,9 @@ use smol_str::SmolStr;
 
 use super::app::{App, ViewMode};
 use super::modals::Modal;
-use crate::ir::{DesignRef, HierarchyPath, Instance, InstanceId, ModuleId, ModuleKind};
+use crate::ir::{Design, DesignRef, HierarchyPath, Instance, InstanceId, ModuleId, ModuleKind};
 use crate::name::{cuts, hier_name, hier_name_into, plain, strip_bus_bit, unescape_def};
-use crate::phys::{PhysRef, PhysicalLayout};
+use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHit {
@@ -155,6 +155,28 @@ pub(super) struct SearchCursor {
 }
 
 impl SearchCursor {
+    /// A walk of `query` from the top, due at `due`, moving to row `target`
+    /// once found; a query that lists nothing ends at once.
+    fn new(generation: u64, query: Query, due: Instant, target: Option<usize>) -> Self {
+        let at = match query {
+            Query::Nothing => At::End,
+            _ => At::Top,
+        };
+        Self {
+            generation,
+            query,
+            due,
+            at,
+            frames: Vec::new(),
+            path: Vec::new(),
+            hier: String::new(),
+            marks: Vec::new(),
+            label: String::new(),
+            pending: None,
+            target,
+        }
+    }
+
     /// Whether the page and the match after it, or the end, are found.
     fn done(&self) -> bool {
         self.pending.is_some() || matches!(self.at, At::End)
@@ -357,23 +379,8 @@ impl App {
         let query = Query::parse(&search.query, phys);
         search.error = query.as_ref().err().cloned();
         let query = query.unwrap_or(Query::Nothing);
-        let at = match query {
-            Query::Nothing => At::End,
-            _ => At::Top,
-        };
-        let cur = SearchCursor {
-            generation: self.search_gen,
-            query,
-            due: Instant::now() + delay,
-            at,
-            frames: Vec::new(),
-            path: Vec::new(),
-            hier: String::new(),
-            marks: Vec::new(),
-            label: String::new(),
-            pending: None,
-            target: Some(std::mem::take(&mut search.cursor)),
-        };
+        let target = Some(std::mem::take(&mut search.cursor));
+        let cur = SearchCursor::new(self.search_gen, query, Instant::now() + delay, target);
         self.put_search(cur, search);
     }
 
@@ -418,6 +425,7 @@ impl App {
     /// and the match after it is kept back, or the list ends; every
     /// [`SLICE_VISITS`] entries, `more` says whether to go on.
     fn advance(&self, cur: &mut SearchCursor, search: &mut Search, mut more: impl FnMut() -> bool) {
+        let walk = self.walk();
         let mut visits = 0;
         while !cur.done() {
             if visits == SLICE_VISITS {
@@ -427,7 +435,7 @@ impl App {
                 visits = 0;
             }
             visits += 1;
-            if let Some(hit) = self.visit(cur) {
+            if let Some(hit) = walk.visit(cur) {
                 if search.hits.len() < search.limit {
                     search.hits.push(hit);
                 } else {
@@ -437,10 +445,37 @@ impl App {
             }
         }
     }
+}
+
+/// What a Search walks: the RTL design below `top`, then the cells and nets
+/// of a layout on screen, read against `xprobe`; the viewer's, or a design
+/// alone for [`search_design`].
+#[derive(Clone, Copy)]
+struct Walk<'a> {
+    design: Option<&'a Design>,
+    top: ModuleId,
+    phys: Option<&'a PhysicalLayout>,
+    xprobe: Option<&'a CrossProbeMap>,
+}
+
+impl<'a> Walk<'a> {
+    /// `design` alone, without a layout.
+    fn design(design: &'a Design, top: ModuleId) -> Self {
+        Self {
+            design: Some(design),
+            top,
+            phys: None,
+            xprobe: None,
+        }
+    }
+
+    fn rtl(&self) -> &'a Design {
+        self.design.expect("RTL rows have a design")
+    }
 
     /// Steps `cur` past the next entry and offers it, `None` when it does
     /// not match or the list ended: the top, then for each path of
-    /// [`Self::hierarchy`] in its order, its instance and the ports and nets
+    /// [`App::hierarchy`] in its order, its instance and the ports and nets
     /// of a module it opens, unless a leaf; then the cells and nets of a
     /// layout on screen that have no RTL match, as the others are found by
     /// RTL name. A report path is looked up from the top instead, and the
@@ -535,8 +570,7 @@ impl App {
                     return hit;
                 }
                 At::Phys(i) => {
-                    let Some(phys) = (self.layout.phys.as_ref()).filter(|_| self.layout_shown())
-                    else {
+                    let Some(phys) = self.phys else {
                         *at = At::End;
                         continue;
                     };
@@ -578,7 +612,7 @@ impl App {
                         hier.clear();
                         pin
                     } else {
-                        let unmatched = self.layout.xprobe.as_ref().is_none_or(|x| {
+                        let unmatched = self.xprobe.is_none_or(|x| {
                             matches!(
                                 x.resolve(item),
                                 DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
@@ -693,6 +727,47 @@ impl App {
             .flatten())
         .find(listed)
         .map(SmolStr::from)
+    }
+}
+
+/// Search's matches of `query` below `top` without a viewer, its walk run
+/// to the end: the first `limit` (all for `None`), and whether more match.
+/// The error is the one Search shows for a `/pattern/` that does not compile.
+pub(crate) fn search_design(
+    design: &Design,
+    top: ModuleId,
+    query: &str,
+    limit: Option<usize>,
+) -> Result<(Vec<SearchHit>, bool), String> {
+    let walk = Walk::design(design, top);
+    let mut cur = SearchCursor::new(0, Query::parse(query, None)?, Instant::now(), None);
+    let mut hits = Vec::new();
+    while !matches!(cur.at, At::End) {
+        if let Some(hit) = walk.visit(&mut cur) {
+            if limit == Some(hits.len()) {
+                return Ok((hits, true));
+            }
+            hits.push(hit);
+        }
+    }
+    Ok((hits, false))
+}
+
+/// The object a report path names exactly below `top`, as Search reads it
+/// (`u_alu/n1`, `u_rf/U_REG_0/Q`): never a substring match or an owner.
+pub(crate) fn find_design_path(design: &Design, top: ModuleId, path: &str) -> Option<SearchHit> {
+    Walk::design(design, top).find_path(path)
+}
+
+impl App {
+    /// The viewer's walk: its RTL, and its layout while a pane shows it.
+    fn walk(&self) -> Walk<'_> {
+        Walk {
+            design: self.design.as_ref(),
+            top: self.top,
+            phys: self.layout.phys.as_ref().filter(|_| self.layout_shown()),
+            xprobe: self.layout.xprobe.as_ref(),
+        }
     }
 
     /// A flow stage replaced the layout under an open Search: list the new
@@ -936,11 +1011,11 @@ mod tests {
                 DesignRef::PhysicalCell(_) | DesignRef::PhysicalNet(_)
             );
             mapped += usize::from(!own);
-            assert_eq!(app.visit(&mut cur).is_some(), own, "item {i}");
+            assert_eq!(app.walk().visit(&mut cur).is_some(), own, "item {i}");
             assert!(matches!(cur.at, At::Phys(j) if j == i + 1));
         }
         assert!(mapped > 0);
-        assert!(app.visit(&mut cur).is_none() && matches!(cur.at, At::End));
+        assert!(app.walk().visit(&mut cur).is_none() && matches!(cur.at, At::End));
     }
 
     #[test]
@@ -1070,5 +1145,54 @@ mod tests {
             app.search_wait(Instant::now()).is_some(),
             "the new lesson's Search is sliced"
         );
+    }
+
+    #[test]
+    fn search_design_lists_what_search_does_without_a_viewer() {
+        let src = "module leaf (input wire a, output wire y);\n  assign y = a;\nendmodule\n\
+            module mid (input wire a, output wire y);\n  wire n0;\n\
+            leaf u_l0 (.a(a), .y(n0));\n  leaf \\u_l1/x  (.a(n0), .y(y));\nendmodule\n\
+            module top (input wire a, output wire y);\n  wire [3:0] bus;\n  wire \\esc/net ;\n\
+            mid u_m (.a(a), .y(y));\n  mid u_n (.a(a), .y());\nendmodule\n";
+        let queries = [
+            "u_",
+            "u_*",
+            "*",
+            "u_m/*",
+            "/u_.*l/",
+            "u_m/u_l0/y",
+            "top/u_m/n0",
+            "u_m/u_l1\\/x/a",
+            "bus[2]",
+            "esc/net",
+            "/[x/",
+            "/open",
+            "zz",
+        ];
+        for q in queries {
+            let mut app = App::new(parse_verilog_str(src, "q.v", None).unwrap());
+            keys(&mut app, "/");
+            keys(&mut app, q);
+            let s = search(&app);
+            match search_design(app.rtl(), app.top, q, Some(SEARCH_PAGE)) {
+                Ok((hits, truncated)) => {
+                    assert_eq!(s.matches(), hits.iter().collect::<Vec<_>>(), "{q}");
+                    assert_eq!(s.truncated(), truncated, "{q}");
+                }
+                Err(e) => assert_eq!((s.error.as_ref(), s.hits.len()), (Some(&e), 0), "{q}"),
+            }
+        }
+        // A page is the first 200 of every match, the 201st marking it cut.
+        let mut app = page(250, 3, 0);
+        keys(&mut app, "/m");
+        let (page, cut) = search_design(app.rtl(), app.top, "m", Some(SEARCH_PAGE)).unwrap();
+        let (all, whole) = search_design(app.rtl(), app.top, "m", None).unwrap();
+        assert_eq!(search(&app).matches(), page.iter().collect::<Vec<_>>());
+        assert!(cut && search(&app).truncated() && !whole);
+        assert_eq!((page.len(), all.len()), (SEARCH_PAGE, 250));
+        assert_eq!(page[..], all[..SEARCH_PAGE]);
+        let pin = find_design_path(app.rtl(), app.top, "a").unwrap();
+        assert_eq!((pin.kind, pin.target.is_some()), ("port", true));
+        assert!(find_design_path(app.rtl(), app.top, "m").is_none());
     }
 }
