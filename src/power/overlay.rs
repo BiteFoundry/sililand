@@ -9,7 +9,7 @@ use foldhash::fast::RandomState;
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{BitRange, Design, DesignRef, ModuleId};
-use crate::name::{hier_name, strip_bus_bit};
+use crate::name::{hier_name, hier_name_into, strip_bus_bit};
 use crate::phys::{CrossProbeMap, PhysRef, PhysicalLayout};
 use crate::scene::{
     Anchor, Layer, LayerId, Point, Primitive, Rgba, Scene, SceneItem, rc_heat_color,
@@ -70,11 +70,20 @@ pub(crate) fn apply_schematic_activity_overlay_clean(
             format!("{scope}/{n}")
         }
     };
-    let nets: Vec<String> = m.nets.iter().map(|n| rel(&n.name)).collect();
-    let wrap = wrapper(map.net_toggles.keys(), &nets);
-    for (n, key) in m.nets.iter().zip(&nets) {
-        if let Some(tc) = toggles(map, &format!("{wrap}{key}"), n.range.as_ref()) {
-            values.insert(DesignRef::Net(module, n.id), tc as f64);
+    if !map.net_toggles.is_empty() {
+        let nets: Vec<String> = m.nets.iter().map(|n| rel(&n.name)).collect();
+        let wrap = wrapper(map.net_toggles.keys(), &nets);
+        for (n, key) in m.nets.iter().zip(&nets) {
+            let wrapped;
+            let key = if wrap.is_empty() {
+                key
+            } else {
+                wrapped = format!("{wrap}{key}");
+                &wrapped
+            };
+            if let Some(tc) = toggles(map, key, n.range.as_ref()) {
+                values.insert(DesignRef::Net(module, n.id), tc as f64);
+            }
         }
     }
     for p in &m.ports {
@@ -109,7 +118,7 @@ pub fn apply_layout_activity_overlay(
 }
 
 /// [`apply_layout_activity_overlay`] on a `scene` already without an activity layer.
-pub(crate) fn apply_layout_activity_overlay_clean(
+pub fn apply_layout_activity_overlay_clean(
     scene: &mut Scene,
     map: Option<&ActivityMap>,
     layout: &PhysicalLayout,
@@ -122,16 +131,32 @@ pub(crate) fn apply_layout_activity_overlay_clean(
     let rtl = vcd_values(map, link);
     let div = layout.divider_char;
     let cells = Power::new(&map.cell_power_w);
-    let nets: Vec<String> = (layout.nets.iter())
-        .map(|n| hier_name(&n.net_name, div))
-        .collect();
-    let wrap = wrapper(map.net_toggles.keys(), &nets);
+    let wrap = if map.net_toggles.is_empty() {
+        String::new()
+    } else {
+        let nets: Vec<String> = (layout.nets.iter())
+            .map(|n| hier_name(&n.net_name, div))
+            .collect();
+        wrapper(map.net_toggles.keys(), &nets)
+    };
     // Only what the scene shows is looked up, once per reference (`paint`).
-    let phys = |p: PhysRef| match p {
-        PhysRef::Component(id) => cells.get(&hier_name(&layout.component(id)?.inst_name, div)),
-        PhysRef::Net(id) => {
-            let key = format!("{wrap}{}", hier_name(&layout.net(id)?.net_name, div));
-            map.net_toggles.get(key.as_str()).map(|&tc| tc as f64)
+    let phys = |p: PhysRef| {
+        let mut buf = String::new();
+        match p {
+            PhysRef::Component(id) => cells.get(hier_name_into(
+                &layout.component(id)?.inst_name,
+                div,
+                &mut buf,
+            )),
+            PhysRef::Net(id) => {
+                let name = hier_name_into(&layout.net(id)?.net_name, div, &mut buf);
+                let tc = if wrap.is_empty() {
+                    map.net_toggles.get(name)
+                } else {
+                    map.net_toggles.get(format!("{wrap}{name}").as_str())
+                };
+                tc.map(|&tc| tc as f64)
+            }
         }
     };
     let of = |p: PhysRef| phys(p).or_else(|| rtl.get(&xprobe?.resolve(p)).copied());
@@ -170,8 +195,9 @@ fn vcd_values(map: &ActivityMap, link: Option<&VcdDesignLink>) -> HashMap<Design
 /// The prefix (`tb/dut/`) under which most of `names` (bus bits included)
 /// appear among `keys`; ties go to the deeper prefix.
 fn wrapper<'a>(keys: impl Iterator<Item = &'a SmolStr>, names: &[String]) -> String {
-    let names: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    let mut count: HashMap<&str, usize> = HashMap::new();
+    let names: std::collections::HashSet<&str, RandomState> =
+        names.iter().map(String::as_str).collect();
+    let mut count = HashMap::<&str, usize, RandomState>::default();
     for k in keys {
         let starts = std::iter::once(0).chain(k.match_indices('/').map(|(i, _)| i + 1));
         for at in starts {

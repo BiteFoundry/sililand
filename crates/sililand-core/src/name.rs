@@ -61,3 +61,71 @@ pub fn hier_name(name: &str, divider: char) -> String {
     }
     out
 }
+
+/// [`plain`] into `buf`: borrowed from `name` when it has no `\`.
+pub fn plain_into<'a>(name: &'a str, buf: &'a mut String) -> &'a str {
+    let trimmed = name.trim();
+    if !trimmed.contains('\\') {
+        return trimmed;
+    }
+    buf.clear();
+    buf.extend(trimmed.split('\\'));
+    buf
+}
+
+/// [`hier_name`] into `buf`: borrowed from `name` when it has no `\` and
+/// `divider` is `/`.
+pub fn hier_name_into<'a>(name: &'a str, divider: char, buf: &'a mut String) -> &'a str {
+    let name = name.trim();
+    if divider == '/' && !name.contains('\\') {
+        return name;
+    }
+    buf.clear();
+    let mut start = 0;
+    for cut in cuts(name, divider).chain([name.len()]) {
+        if start > 0 {
+            buf.push('/');
+        }
+        buf.push_str(&unescape_def(&name[start..cut]));
+        start = cut + divider.len_utf8();
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_variants_match_the_owned_ones_and_borrow_plain_names() {
+        let names = [
+            "u_alu/U5",
+            "  u_alu/U5 ",
+            r"\u_alu",
+            r"alu_result\[0\]",
+            r"u_dec\/x/Y",
+            r"a\\b/c",
+            "/lead",
+            "",
+            "a.b.c",
+            r"a\.b.c",
+        ];
+        let mut buf = String::new();
+        for name in names {
+            assert_eq!(plain_into(name, &mut buf), plain(name), "{name}");
+            for d in ['/', '.'] {
+                assert_eq!(
+                    hier_name_into(name, d, &mut buf),
+                    hier_name(name, d),
+                    "{name} {d}"
+                );
+            }
+        }
+        let name = " u_alu/U5 ";
+        assert!(std::ptr::eq(plain_into(name, &mut buf), name.trim()));
+        assert!(std::ptr::eq(
+            hier_name_into(name, '/', &mut buf),
+            name.trim()
+        ));
+    }
+}

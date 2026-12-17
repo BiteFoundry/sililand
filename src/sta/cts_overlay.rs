@@ -1,6 +1,7 @@
 //! Dual-domain overlay of a [`CtsReport`] cohort on [`LayerId::CLOCK_SKEW`]:
 //! sink latency dots and range labels, plus tree arcs between resolved pins.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -11,7 +12,9 @@ use crate::phys::{CrossProbeMap, PhysicalLayout};
 use crate::scene::{Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem};
 
 use super::cts::{ClockDomainSkew, ClockSink, CtsReport};
-use super::overlay::{Mark, MatchKind, Phys, ResolvedPoint, Sch, WireMap, sch_marks};
+use super::overlay::{
+    Mark, MatchKind, Phys, ResolvedPoint, Sch, Sta, WireMap, layout_sta, sch_marks,
+};
 use super::timing::{EdgeDir, PathType};
 
 /// Early, middle and late ends of the latency ramp.
@@ -85,21 +88,35 @@ pub(crate) fn apply_cts_to_layout_clean(
     active_path: usize,
     visible: bool,
 ) -> Vec<ResolvedPoint> {
-    let Some(cts) = cts else { return Vec::new() };
-    let ph = Phys::new(phys, rtl_ctx);
+    let sta = Sta {
+        cts,
+        active_path,
+        visible: [false, false, visible],
+        ..Sta::default()
+    };
+    layout_sta(scene, phys, rtl_ctx, sta).1
+}
+
+/// The CTS layer of [`apply_cts_to_layout_clean`], its `sinks` (as [`pins`]
+/// lists them) resolved in `ph`. A sink that resolves to a net marks nothing.
+pub(super) fn layout(
+    scene: &mut Scene,
+    ph: &Phys<'_>,
+    cts: &CtsReport,
+    active_path: usize,
+    sinks: HashSet<&str, RandomState>,
+    visible: bool,
+) -> Vec<ResolvedPoint> {
     let no_wires = WireMap::default();
-    let table = (pins(cts, active_path).into_iter())
+    let table = (sinks.into_iter())
         .map(|name| {
             let (r, kind) = ph.find(name);
-            let found = (
-                r.map(|r| ph.key(r)),
-                kind,
-                r.and_then(|r| ph.mark(r, &no_wires)),
-            );
-            (name, found)
+            let mark = r.and_then(|r| ph.mark(r, &no_wires)).map(Cow::into_owned);
+            (name, (r.map(|r| ph.key(r)), kind, mark))
         })
         .collect();
-    let corner = Point::new(phys.bounds.min_x, phys.bounds.max_y + 2.0 * ph.unit);
+    let bounds = ph.phys.bounds;
+    let corner = Point::new(bounds.min_x, bounds.max_y + 2.0 * ph.unit);
     let (prims, resolved) = draw(cts, active_path, &table, ph.unit, corner);
     let z = scene.max_base_z().saturating_add(25);
     push(scene, z, visible, prims);
@@ -129,7 +146,7 @@ type Found = (Option<DesignRef>, Option<MatchKind>, Option<Mark>);
 type Table<'c> = HashMap<&'c str, Found, RandomState>;
 
 /// Every sink and tree pin name of the cohort `draw` shows, once.
-fn pins(cts: &CtsReport, active: usize) -> HashSet<&str, RandomState> {
+pub(super) fn pins(cts: &CtsReport, active: usize) -> HashSet<&str, RandomState> {
     let dom = cts.domain_for(active).into_iter();
     dom.flat_map(|d| {
         let ends = d

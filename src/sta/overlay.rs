@@ -13,17 +13,18 @@ use foldhash::fast::RandomState;
 use smol_str::SmolStr;
 
 use crate::ir::{
-    Design, DesignRef, HierarchyPath, Instance, InstanceId, ModuleId, NetId, PortConn,
+    Design, DesignRef, HierarchyPath, Instance, InstanceId, ModuleId, NetId, PortConn, PortDir,
 };
-use crate::name::{cuts, plain, strip_bus_bit};
+use crate::name::{cuts, plain, plain_into, strip_bus_bit};
 use crate::phys::{
-    CrossProbeMap, PhysGeom, PhysNetMeta, PhysRef, PhysicalLayout, chip_aabb_to_world,
-    chip_to_world,
+    CrossProbeMap, PhysGeom, PhysRef, PhysicalLayout, chip_aabb_to_world, chip_to_world,
 };
 use crate::scene::{
     Aabb, Anchor, Layer, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem,
 };
 
+use super::cts::CtsReport;
+use super::cts_overlay;
 use super::sdc::{IoDelay, IoDelayKind, SdcConstraints, SdcTarget};
 use super::sdf::{SdfData, SdfIndex, SdfInterconnect, SdfIoPath};
 use super::timing::{TimingPath, TimingReport};
@@ -141,7 +142,7 @@ pub(crate) fn apply_timing_to_schematic_clean(
         let hits: Vec<_> = found
             .iter()
             .enumerate()
-            .filter_map(|(i, f)| Some((i, f.0?, marks.get(&f.0?)?.clone())))
+            .filter_map(|(i, f)| Some((i, f.0?, Cow::Borrowed(marks.get(&f.0?)?))))
             .collect();
         prims = path_prims(tp, &hits, sdf, 1.0, corner);
         summary = summary_of(tp, &found);
@@ -182,34 +183,14 @@ pub(crate) fn apply_timing_to_layout_clean(
     sdf: Option<(&SdfData, &SdfIndex)>,
     visible: bool,
 ) -> OverlaySummary {
-    if report.is_none() && sdf.is_none() {
-        return OverlaySummary::default();
-    }
-    let ph = Phys::new(phys, rtl_ctx);
-    let corner = Point::new(phys.bounds.min_x, phys.bounds.min_y - ph.unit);
-    let (mut prims, mut summary) = (Vec::new(), OverlaySummary::default());
-    if let Some(tp) = report.and_then(|r| r.paths.get(active_path)) {
-        let found: Vec<_> = tp.data_points.iter().map(|p| ph.find(&p.point)).collect();
-        let wires = ph.wires(found.iter().filter_map(|f| f.0));
-        let hits: Vec<_> = found
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| Some((i, ph.key(f.0?), ph.mark(f.0?, &wires)?)))
-            .collect();
-        prims = path_prims(tp, &hits, sdf, ph.unit, corner);
-        let keyed: Vec<_> = found
-            .iter()
-            .map(|f| (f.0.map(|r| ph.key(r)), f.1))
-            .collect();
-        summary = summary_of(tp, &keyed);
-    } else if let Some((sdf, index)) = sdf
-        && report.is_none()
-    {
-        prims = ph.sdf_prims(sdf, index);
-    }
-    let z = 950i32.max(scene.max_base_z().saturating_add(30));
-    push_layer(scene, Layer::timing_path(visible), z, prims);
-    summary
+    let sta = Sta {
+        report,
+        sdf,
+        active_path,
+        visible: [false, visible, false],
+        ..Sta::default()
+    };
+    layout_sta(scene, phys, rtl_ctx, sta).0
 }
 
 /// Applies SDC clock domain and I/O delay annotations onto a schematic `Scene`.
@@ -243,7 +224,8 @@ pub(crate) fn apply_clocks_to_schematic_clean(
         // Every badge in order first, then each object's outline from one pass.
         let mut adds = Vec::new();
         let mut add = |key: DesignRef, ink: Rgba, text: Option<String>| adds.push((key, ink, text));
-        for (ci, (name, period, targets)) in clocks(sdc).into_iter().enumerate() {
+        let clocks = clocks(sdc);
+        for (ci, &(name, period, targets)) in clocks.iter().enumerate() {
             let ink = CLOCK_INKS[ci % CLOCK_INKS.len()];
             for (key, net) in targets.iter().flat_map(|t| sch.roots(t)) {
                 add(key, ink, Some(clock_text(name, period)));
@@ -257,7 +239,7 @@ pub(crate) fn apply_clocks_to_schematic_clean(
         }
         let m = design.module(module_id);
         for d in &sdc.io_delays {
-            let ink = clock_ink(sdc, &d.clock);
+            let ink = clock_ink(&clocks, &d.clock);
             for p in m.ports.iter().filter(|p| {
                 d.targets
                     .iter()
@@ -297,46 +279,159 @@ pub(crate) fn apply_clocks_to_layout_clean(
     sdc: &SdcConstraints,
     visible: bool,
 ) {
-    if !sdc.has_clock_overlay() {
-        return;
-    }
-    let ph = Phys::new(phys, rtl_ctx);
-    let clocks = clocks(sdc);
+    let sta = Sta {
+        sdc: Some(sdc),
+        visible: [visible, false, false],
+        ..Sta::default()
+    };
+    layout_sta(scene, phys, rtl_ctx, sta);
+}
+
+/// Applies the SDC clocks, the active timing path or standalone SDF delays,
+/// and the CTS cohort of `active_path` onto a physical layout `Scene` already
+/// without those layers, each as its own `apply_*` function draws it, from one
+/// name resolution and one wire scan. The SDF index is built here when not
+/// given; the CTS layer shows whenever `cts` is given.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_sta_to_layout_clean(
+    scene: &mut Scene,
+    phys: &PhysicalLayout,
+    rtl_ctx: Option<(&Design, ModuleId, &CrossProbeMap)>,
+    sdc: Option<&SdcConstraints>,
+    report: Option<&TimingReport>,
+    active_path: usize,
+    sdf: Option<(&SdfData, Option<&SdfIndex>)>,
+    cts: Option<&CtsReport>,
+    show_clocks: bool,
+    show_timing: bool,
+) -> OverlaySummary {
+    let built = sdf.filter(|s| s.1.is_none()).map(|s| SdfIndex::new(s.0));
+    let sdf = sdf.and_then(|(f, index)| Some((f, index.or(built.as_ref())?)));
+    let visible = [show_clocks, show_timing, true];
+    let sta = Sta {
+        sdc,
+        report,
+        sdf,
+        cts,
+        active_path,
+        visible,
+    };
+    layout_sta(scene, phys, rtl_ctx, sta).0
+}
+
+/// The STA layers one layout pass draws, each left out when `None`.
+#[derive(Default)]
+pub(super) struct Sta<'s> {
+    pub(super) sdc: Option<&'s SdcConstraints>,
+    pub(super) report: Option<&'s TimingReport>,
+    pub(super) sdf: Option<(&'s SdfData, &'s SdfIndex)>,
+    pub(super) cts: Option<&'s CtsReport>,
+    pub(super) active_path: usize,
+    /// Whether the clock, timing and CTS layers show.
+    pub(super) visible: [bool; 3],
+}
+
+/// Draws `sta` onto a layout `scene` without its layers, every name it needs
+/// resolved together; returns the timing summary and the CTS sinks.
+pub(super) fn layout_sta(
+    scene: &mut Scene,
+    phys: &PhysicalLayout,
+    rtl_ctx: Option<(&Design, ModuleId, &CrossProbeMap)>,
+    sta: Sta<'_>,
+) -> (OverlaySummary, Vec<ResolvedPoint>) {
+    let sdc = sta.sdc.filter(|s| s.has_clock_overlay());
+    let clocks = sdc.map(clocks).unwrap_or_default();
+    let io_delays = sdc.map_or(&[][..], |s| &s.io_delays[..]);
+    let path = sta.report.and_then(|r| r.paths.get(sta.active_path));
+    let points = path.map_or(&[][..], |p| &p.data_points[..]);
+    let lone_sdf = sta.sdf.filter(|_| sta.report.is_none());
+    let sinks = (sta.cts)
+        .map(|c| cts_overlay::pins(c, sta.active_path))
+        .unwrap_or_default();
+    let ask = Ask {
+        finds: (points.iter().map(|p| p.point.as_str()))
+            .chain(sinks.iter().copied())
+            .collect(),
+        clocks: clocks.iter().flat_map(|c| c.2).collect(),
+        ports: io_delays.iter().flat_map(|d| &d.targets).collect(),
+        comps: (lone_sdf.iter().flat_map(|(f, _)| &f.cells))
+            .map(|c| c.instance.as_str())
+            .collect(),
+    };
+    let ph = Phys::resolve(phys, rtl_ctx, &ask);
     let roots: Vec<Vec<PhysRef>> = clocks
         .iter()
         .map(|c| c.2.iter().flat_map(|t| ph.roots(t)).collect())
         .collect();
-    let io: Vec<Vec<PhysRef>> = sdc
-        .io_delays
+    let io: Vec<Vec<PhysRef>> = io_delays
         .iter()
         .map(|d| d.targets.iter().flat_map(|t| ph.port_nets(t)).collect())
         .collect();
-    let wires = ph.wires(roots.iter().chain(&io).flatten().copied());
-    let mut badges = Badges::default();
-    let mut add = |r: PhysRef, ink: Rgba, text: Option<String>| {
-        if let Some(mark) = ph.mark(r, &wires) {
-            badges.add(ph.key(r), Cow::Owned(mark), ink, text);
-        }
-    };
-    for (ci, ((name, period, _), refs)) in clocks.iter().zip(&roots).enumerate() {
-        let ink = CLOCK_INKS[ci % CLOCK_INKS.len()];
-        for &r in refs {
-            add(r, ink, Some(clock_text(name, *period)));
-            if let PhysRef::Net(id) = r {
-                for cell in ph.clocked(id) {
-                    add(cell, ink, None);
+    let found: Vec<_> = points.iter().map(|p| ph.find(&p.point)).collect();
+    let nets = roots.iter().chain(&io).flatten().copied();
+    let wires = ph.wires(nets.chain(found.iter().filter_map(|f| f.0)));
+
+    if sdc.is_some() {
+        let mut badges = Badges::default();
+        let mut add = |r: PhysRef, ink: Rgba, text: Option<String>| {
+            if let Some(mark) = ph.mark(r, &wires) {
+                badges.add(ph.key(r), mark, ink, text);
+            }
+        };
+        for (ci, ((name, period, _), refs)) in clocks.iter().zip(&roots).enumerate() {
+            let ink = CLOCK_INKS[ci % CLOCK_INKS.len()];
+            for &r in refs {
+                add(r, ink, Some(clock_text(name, *period)));
+                if let PhysRef::Net(id) = r {
+                    for cell in ph.clocked(id) {
+                        add(cell, ink, None);
+                    }
                 }
             }
         }
-    }
-    for (d, refs) in sdc.io_delays.iter().zip(&io) {
-        let ink = clock_ink(sdc, &d.clock);
-        for &r in refs {
-            add(r, ink, Some(io_text(d)));
+        for (d, refs) in io_delays.iter().zip(&io) {
+            let ink = clock_ink(&clocks, &d.clock);
+            for &r in refs {
+                add(r, ink, Some(io_text(d)));
+            }
         }
+        let z = 900i32.max(scene.max_base_z().saturating_add(20));
+        push_layer(
+            scene,
+            Layer::clock_tree(sta.visible[0]),
+            z,
+            badges.draw(ph.unit),
+        );
     }
-    let z = 900i32.max(scene.max_base_z().saturating_add(20));
-    push_layer(scene, Layer::clock_tree(visible), z, badges.draw(ph.unit));
+
+    let mut summary = OverlaySummary::default();
+    if sta.report.is_some() || sta.sdf.is_some() {
+        let corner = Point::new(phys.bounds.min_x, phys.bounds.min_y - ph.unit);
+        let mut prims = Vec::new();
+        if let Some(tp) = path {
+            let hits: Vec<_> = found
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| Some((i, ph.key(f.0?), ph.mark(f.0?, &wires)?)))
+                .collect();
+            prims = path_prims(tp, &hits, sta.sdf, ph.unit, corner);
+            let keyed: Vec<_> = found
+                .iter()
+                .map(|f| (f.0.map(|r| ph.key(r)), f.1))
+                .collect();
+            summary = summary_of(tp, &keyed);
+        } else if let Some((sdf, index)) = lone_sdf {
+            prims = ph.sdf_prims(sdf, index);
+        }
+        let z = 950i32.max(scene.max_base_z().saturating_add(30));
+        push_layer(scene, Layer::timing_path(sta.visible[1]), z, prims);
+    }
+
+    let resolved = match sta.cts {
+        Some(cts) => cts_overlay::layout(scene, &ph, cts, sta.active_path, sinks, sta.visible[2]),
+        None => Vec::new(),
+    };
+    (summary, resolved)
 }
 
 /// How a resolved name shows on the scene.
@@ -485,7 +580,7 @@ fn flight(a: Point, b: Point, ink: Rgba, unit: f64, out: &mut Vec<Primitive>) {
 /// drawable stages, in order.
 fn path_prims(
     path: &TimingPath,
-    hits: &[(usize, DesignRef, Mark)],
+    hits: &[(usize, DesignRef, Cow<'_, Mark>)],
     sdf: Option<(&SdfData, &SdfIndex)>,
     unit: f64,
     corner: Point,
@@ -507,9 +602,9 @@ fn path_prims(
         let visits: Vec<_> = hits.iter().filter(|h| h.1 == *key).collect();
         let starred = visits.iter().any(|h| Some(h.0) == max);
         let ink = if starred { MAX_INCR } else { ink };
-        let mark = visits[1..]
-            .iter()
-            .fold(visits[0].2.clone(), |m, h| m.merge(&h.2));
+        let mark = visits[1..].iter().fold(visits[0].2.clone(), |m, h| {
+            Cow::Owned(m.into_owned().merge(&h.2))
+        });
         let text: Vec<_> = visits
             .iter()
             .map(|h| stage_text(path, h.0, max, sdf))
@@ -599,8 +694,8 @@ fn clocks(sdc: &SdcConstraints) -> Vec<Clock<'_>> {
         .collect()
 }
 
-fn clock_ink(sdc: &SdcConstraints, name: &str) -> Rgba {
-    let i = clocks(sdc).iter().position(|c| c.0 == name).unwrap_or(0);
+fn clock_ink(clocks: &[Clock<'_>], name: &str) -> Rgba {
+    let i = clocks.iter().position(|c| c.0 == name).unwrap_or(0);
     CLOCK_INKS[i % CLOCK_INKS.len()]
 }
 
@@ -955,94 +1050,247 @@ fn scoped<'n>(name: &'n str, prefix: &str) -> Option<&'n str> {
 }
 
 /// A physical layout, its names matched by the cross-probe rules of
-/// [`crate::phys::cross_probe`], and the RTL context of a Split view.
+/// [`crate::phys::cross_probe`], and the RTL context of a Split view. Only the
+/// names [`Phys::resolve`] was asked for are found.
 pub(crate) struct Phys<'a> {
-    phys: &'a PhysicalLayout,
+    pub(crate) phys: &'a PhysicalLayout,
     rtl: Option<(&'a Design, ModuleId, &'a CrossProbeMap)>,
     /// Outline margin and label height: a hundredth of the chip.
     pub(crate) unit: f64,
-    comps: OnceCell<Index<'a, u32>>,
-    nets: OnceCell<PhysNames<'a>>,
+    /// Component and net ids by the plain names asked for, each the first in
+    /// layout order.
+    comps: Index<'a, Option<u32>>,
+    nets: Index<'a, Option<u32>>,
+    /// By the port names asked for.
+    ports: HashMap<&'a str, PortNets, RandomState>,
+    /// The RTL ports' directions, the first of equal names.
+    dirs: HashMap<&'a str, PortDir, RandomState>,
+    /// By pin, then component read plainly: every net, in layout order, with
+    /// that `(component, pin)` connection.
+    pins: HashMap<&'a str, Wired<'a>, RandomState>,
 }
 
-/// Net ids by name, each the first net in layout order.
+/// Components read plainly, each with its nets on one pin.
+type Wired<'a> = Vec<(Cow<'a, str>, Vec<u32>)>;
+
+/// A port name's nets, each the first in layout order: the net of that name,
+/// the one wired to `( PIN port )`, the one cross-probing pairs with the RTL
+/// port.
 #[derive(Default)]
-struct PhysNames<'a> {
-    plain: Index<'a, u32>,
-    exact: HashMap<&'a str, u32, RandomState>,
-    /// By the port of a `( PIN port )` connection.
-    ports: HashMap<&'a str, u32, RandomState>,
-    /// Every net, in layout order, with a `(component, pin)` connection, the
-    /// component read plainly.
-    pins: HashMap<(Cow<'a, str>, &'a str), Vec<u32>, RandomState>,
+struct PortNets {
+    exact: Option<u32>,
+    pin: Option<u32>,
+    paired: Option<u32>,
 }
 
-/// Each listed net's outlines, by net id.
-pub(crate) type WireMap = HashMap<u32, Vec<Primitive>, RandomState>;
+/// What a set of layout overlays looks up.
+#[derive(Default)]
+struct Ask<'a> {
+    /// Report names, matched as [`Phys::find`] does.
+    finds: Vec<&'a str>,
+    /// SDC clock targets: their roots and the cells they clock.
+    clocks: Vec<&'a SdcTarget>,
+    /// SDC I/O delay targets: their port nets.
+    ports: Vec<&'a SdcTarget>,
+    /// Component names.
+    comps: Vec<&'a str>,
+}
+
+/// Each listed net's outlines, by net id; none for a net without any.
+pub(crate) type WireMap = HashMap<u32, Mark, RandomState>;
+
+/// `name`, then `name` without each trailing numeric bus bit in turn.
+fn bus_prefixes(name: &str, bus: (char, char)) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), move |n| strip_bus_bit(n, bus))
+}
+
+/// The port names an SDC `Port` or `Bare` target `s` can match.
+fn port_names(s: &str) -> impl Iterator<Item = &str> {
+    let base = s.split_once('[').map(|(b, _)| b);
+    let inst = s.rsplit_once('/').map(|(i, _)| i);
+    [Some(s), base, inst].into_iter().flatten()
+}
 
 impl<'a> Phys<'a> {
-    pub(crate) fn new(
+    /// Resolves the names `ask` lists in one pass over the nets, then, with
+    /// the clock nets known, one pass over the components.
+    fn resolve(
         phys: &'a PhysicalLayout,
         rtl: Option<(&'a Design, ModuleId, &'a CrossProbeMap)>,
+        ask: &Ask<'a>,
     ) -> Self {
         let span = phys.bounds.width().max(phys.bounds.height());
         let unit = if span > 0.0 { span / 100.0 } else { 1.0 };
-        Self {
+        let mut ph = Self {
             phys,
             rtl,
             unit,
-            comps: OnceCell::new(),
-            nets: OnceCell::new(),
+            comps: Index::default(),
+            nets: Index::default(),
+            ports: HashMap::default(),
+            dirs: HashMap::default(),
+            pins: HashMap::default(),
+        };
+        if let Some((design, m, _)) = rtl {
+            for p in &design.module(m).ports {
+                ph.dirs.entry(p.name.as_str()).or_insert(p.dir);
+            }
+        }
+        for &name in &ask.finds {
+            ph.ask_find(name);
+        }
+        for &t in ask.clocks.iter().chain(&ask.ports) {
+            ph.ask_target(t);
+        }
+        for &name in &ask.comps {
+            ph.ask_comp(name);
+        }
+        ph.scan_nets();
+        if rtl.is_some_and(|(d, _, _)| d.cell_lib.is_some()) {
+            // `clocked` reads the components on each clock net.
+            let roots: Vec<_> = ask.clocks.iter().flat_map(|t| ph.roots(t)).collect();
+            for r in roots {
+                let PhysRef::Net(id) = r else { continue };
+                for (c, _) in phys.net(id).into_iter().flat_map(|n| &n.pins) {
+                    ph.ask_comp(c);
+                }
+            }
+        }
+        ph.scan_comps();
+        ph
+    }
+
+    fn ask_comp(&mut self, name: &'a str) {
+        self.comps.entry(plain(name)).or_default();
+    }
+
+    fn ask_net(&mut self, name: &'a str) {
+        let bus = self.phys.bus_bit_chars;
+        match plain(name) {
+            Cow::Borrowed(s) => {
+                for n in bus_prefixes(s, bus) {
+                    self.nets.entry(Cow::Borrowed(n)).or_default();
+                }
+            }
+            Cow::Owned(s) => {
+                for n in bus_prefixes(&s, bus) {
+                    self.nets.entry(Cow::Owned(n.to_owned())).or_default();
+                }
+            }
+        }
+    }
+
+    fn ask_find(&mut self, name: &'a str) {
+        let d = self.phys.divider_char;
+        self.ask_comp(name);
+        self.ask_net(name);
+        for cut in [cuts(name, d).next(), cuts(name, d).last()]
+            .into_iter()
+            .flatten()
+        {
+            self.ask_comp(&name[..cut]);
+        }
+    }
+
+    fn ask_target(&mut self, t: &'a SdcTarget) {
+        match t {
+            SdcTarget::Pin(s) => {
+                self.ask_find(s);
+                if let Some((comp, pin)) = s.rsplit_once(self.phys.divider_char) {
+                    let comp = plain(comp);
+                    let on = self.pins.entry(pin).or_default();
+                    if !on.iter().any(|(c, _)| *c == comp) {
+                        on.push((comp, Vec::new()));
+                    }
+                }
+            }
+            SdcTarget::Net(s) => self.ask_net(s),
+            SdcTarget::Cell(s) => self.ask_comp(s),
+            SdcTarget::Port(s) | SdcTarget::Bare(s) => {
+                for n in port_names(s) {
+                    self.ports.entry(n).or_default();
+                }
+            }
+            SdcTarget::AllInputs | SdcTarget::AllOutputs => {
+                for (&n, &dir) in &self.dirs {
+                    if t.matches_port(n, Some(dir)) {
+                        self.ports.entry(n).or_default();
+                    }
+                }
+            }
+            SdcTarget::Clock(_) => {}
+        }
+    }
+
+    /// Finds the asked net names and, when ports or pins are asked, their
+    /// nets, in one pass over the nets.
+    fn scan_nets(&mut self) {
+        let (phys, ports) = (self.phys, !self.ports.is_empty());
+        let wired = ports || !self.pins.is_empty();
+        if self.nets.is_empty() && !wired {
+            return;
+        }
+        let paired = self.rtl.filter(|_| ports);
+        let mut buf = String::new();
+        for n in &phys.nets {
+            if let Some(id) = self.nets.get_mut(plain_into(&n.net_name, &mut buf)) {
+                id.get_or_insert(n.id);
+            }
+            if !wired {
+                continue;
+            }
+            if let Some(port) = self.ports.get_mut(n.net_name.as_str()) {
+                port.exact.get_or_insert(n.id);
+            }
+            if let Some((design, m, xprobe)) = paired
+                && let Some(DesignRef::Port(pm, p)) =
+                    xprobe.port_for(xprobe.resolve(PhysRef::Net(n.id)))
+                && pm == m
+                && let Some(port) = self.ports.get_mut(design.module(m).port(p).name.as_str())
+            {
+                port.paired.get_or_insert(n.id);
+            }
+            for (c, pin) in &n.pins {
+                if c == "PIN"
+                    && let Some(port) = self.ports.get_mut(pin.as_str())
+                {
+                    port.pin.get_or_insert(n.id);
+                }
+                if let Some(on) = self.pins.get_mut(pin.as_str()) {
+                    let c = plain_into(c, &mut buf);
+                    if let Some((_, ids)) = on.iter_mut().find(|(k, _)| k == c)
+                        && ids.last() != Some(&n.id)
+                    {
+                        ids.push(n.id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds the asked component names in one pass over the components.
+    fn scan_comps(&mut self) {
+        if self.comps.is_empty() {
+            return;
+        }
+        let mut buf = String::new();
+        for c in &self.phys.components {
+            if let Some(id) = self.comps.get_mut(plain_into(&c.inst_name, &mut buf)) {
+                id.get_or_insert(c.id);
+            }
         }
     }
 
     fn comp(&self, name: &str) -> Option<PhysRef> {
-        let comps = self.comps.get_or_init(|| {
-            index(
-                self.phys
-                    .components
-                    .iter()
-                    .map(|c| (c.inst_name.as_str(), c.id)),
-            )
-        });
-        Some(PhysRef::Component(*comps.get(&*plain(name))?))
-    }
-
-    fn names(&self) -> &PhysNames<'a> {
-        self.nets.get_or_init(|| {
-            let nets = &self.phys.nets;
-            let mut names = PhysNames {
-                plain: index(nets.iter().map(|n| (n.net_name.as_str(), n.id))),
-                ..PhysNames::default()
-            };
-            for n in nets {
-                names.exact.entry(&n.net_name).or_insert(n.id);
-                for (c, p) in &n.pins {
-                    if c == "PIN" {
-                        names.ports.entry(p).or_insert(n.id);
-                    }
-                    let on = names.pins.entry((plain(c), p)).or_default();
-                    if on.last() != Some(&n.id) {
-                        on.push(n.id);
-                    }
-                }
-            }
-            names
-        })
+        Some(PhysRef::Component((*self.comps.get(&*plain(name))?)?))
     }
 
     /// The net named `name`, or `name` without its trailing numeric bits; never
     /// another bit of the bus (`alu_result[31]` is not `alu_result[0]`).
     fn net(&self, name: &str) -> Option<PhysRef> {
-        let nets = &self.names().plain;
         let full = plain(name);
-        let mut name: &str = &full;
-        loop {
-            if let Some(&id) = nets.get(name) {
-                return Some(PhysRef::Net(id));
-            }
-            name = strip_bus_bit(name, self.phys.bus_bit_chars)?;
-        }
+        let mut names = bus_prefixes(&full, self.phys.bus_bit_chars);
+        Some(PhysRef::Net(names.find_map(|n| *self.nets.get(n)?)?))
     }
 
     /// As [`Sch::find`], over DEF components and nets.
@@ -1065,19 +1313,19 @@ impl<'a> Phys<'a> {
         }
     }
 
-    pub(crate) fn mark(&self, r: PhysRef, wires: &WireMap) -> Option<Mark> {
+    /// A component's outline or placement point, or a net's outlines borrowed
+    /// from `wires`.
+    pub(crate) fn mark<'w>(&self, r: PhysRef, wires: &'w WireMap) -> Option<Cow<'w, Mark>> {
         match r {
             PhysRef::Component(id) => {
                 let c = self.phys.component(id)?;
-                Some(if c.has_lef_size {
+                Some(Cow::Owned(if c.has_lef_size {
                     Mark::Area(c.bbox)
                 } else {
                     Mark::Origin(chip_to_world(c.origin_um))
-                })
+                }))
             }
-            PhysRef::Net(id) => Some(Mark::Wires(
-                wires.get(&id).filter(|w| !w.is_empty())?.clone(),
-            )),
+            PhysRef::Net(id) => wires.get(&id).map(Cow::Borrowed),
         }
     }
 
@@ -1088,9 +1336,10 @@ impl<'a> Phys<'a> {
             PhysRef::Net(id) => Some(id),
             PhysRef::Component(_) => None,
         };
-        let mut out: WireMap = refs.filter_map(net).map(|id| (id, Vec::new())).collect();
+        let mut out: HashMap<u32, Vec<Primitive>, RandomState> =
+            refs.filter_map(net).map(|id| (id, Vec::new())).collect();
         if out.is_empty() {
-            return out;
+            return WireMap::default();
         }
         let top = self.phys.cells.get(self.phys.top_cell);
         for s in top.iter().flat_map(|c| &c.shapes) {
@@ -1111,7 +1360,8 @@ impl<'a> Phys<'a> {
                 PhysGeom::Via(_) | PhysGeom::Label(_) | PhysGeom::Repeated(_) => continue,
             });
         }
-        out
+        let drawn = out.into_iter().filter(|(_, w)| !w.is_empty());
+        drawn.map(|(id, w)| (id, Mark::Wires(w))).collect()
     }
 
     /// What an SDC target names; a pin brings the nets wired to it.
@@ -1120,8 +1370,10 @@ impl<'a> Phys<'a> {
             SdcTarget::Pin(s) => {
                 let mut out: Vec<_> = self.find(s).0.into_iter().collect();
                 if let Some((comp, pin)) = s.rsplit_once(self.phys.divider_char) {
-                    let wired = self.names().pins.get(&(plain(comp), pin));
-                    out.extend(wired.into_iter().flatten().map(|&id| PhysRef::Net(id)));
+                    let comp = plain(comp);
+                    let on = self.pins.get(pin).into_iter().flatten();
+                    let wired = on.filter(|(c, _)| *c == comp).flat_map(|(_, ids)| ids);
+                    out.extend(wired.map(|&id| PhysRef::Net(id)));
                 }
                 out
             }
@@ -1133,24 +1385,20 @@ impl<'a> Phys<'a> {
     }
 
     /// One net per top-level port `t` names, over the RTL ports of a Split
-    /// view and the DEF pins. `AllInputs`/`AllOutputs` need the RTL directions.
+    /// view and the DEF pins, never a net that only shares a port's name.
+    /// `AllInputs`/`AllOutputs` need the RTL directions.
     fn port_nets(&self, t: &SdcTarget) -> Vec<PhysRef> {
-        let rtl = self.rtl.map_or(&[][..], |(d, m, _)| &d.module(m).ports[..]);
-        let mut dirs = HashMap::<&str, _, RandomState>::default();
-        for p in rtl {
-            dirs.entry(p.name.as_str()).or_insert(p.dir);
-        }
-        let dir = |name: &str| dirs.get(name).copied();
-        let pins = self
-            .phys
-            .nets
-            .iter()
-            .flat_map(|n| &n.pins)
-            .filter(|(c, _)| c == "PIN");
-        let mut names: Vec<&str> = rtl.iter().map(|p| p.name.as_str()).collect();
-        names.extend(pins.map(|(_, p)| p.as_str()));
+        let mut names: Vec<&str> = match t {
+            SdcTarget::Port(s) | SdcTarget::Bare(s) => port_names(s).collect(),
+            _ => self.dirs.keys().copied().collect(),
+        };
+        let is_port = |n: &&str| {
+            self.dirs.contains_key(n) || self.ports.get(n).is_some_and(|p| p.pin.is_some())
+        };
+        names.retain(is_port);
         names.sort_unstable();
         names.dedup();
+        let dir = |name: &str| self.dirs.get(name).copied();
         let hit = names.into_iter().filter(|n| t.matches_port(n, dir(n)));
         hit.filter_map(|n| self.port_net(n)).collect()
     }
@@ -1158,21 +1406,8 @@ impl<'a> Phys<'a> {
     /// The DEF net named `port`, else the one wired to `( PIN port )`, else
     /// in Split the net cross-probing pairs with that RTL port.
     fn port_net(&self, port: &str) -> Option<PhysRef> {
-        let nets = &self.phys.nets;
-        let names = self.names();
-        let paired = |n: &&PhysNetMeta| {
-            self.rtl.is_some_and(|(design, m, xprobe)| {
-                matches!(xprobe.port_for(xprobe.resolve(PhysRef::Net(n.id))),
-                    Some(DesignRef::Port(pm, p)) if pm == m && design.module(m).port(p).name == port)
-            })
-        };
-        let id = (names
-            .exact
-            .get(port)
-            .or_else(|| names.ports.get(port))
-            .copied())
-        .or_else(|| Some(nets.iter().find(paired)?.id))?;
-        Some(PhysRef::Net(id))
+        let p = self.ports.get(port)?;
+        Some(PhysRef::Net(p.exact.or(p.pin).or(p.paired)?))
     }
 
     /// Components whose Liberty clock pin is on net `id`, by the DEF pins of the

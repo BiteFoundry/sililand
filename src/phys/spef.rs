@@ -104,7 +104,7 @@ pub fn apply_layout_rc_overlay(
 }
 
 /// [`apply_layout_rc_overlay`] on a `scene` already without an RC layer.
-pub(crate) fn apply_layout_rc_overlay_clean(
+pub fn apply_layout_rc_overlay_clean(
     scene: &mut Scene,
     phys: &PhysicalLayout,
     xprobe: Option<&CrossProbeMap>,
@@ -138,7 +138,14 @@ pub(crate) fn apply_layout_rc_overlay_clean(
         .items
         .iter()
         .filter_map(|it| {
-            let color = (*memo.entry(it.design_ref?).or_insert_with_key(|&r| heat(r)))?;
+            // Only nets and ports take heat: cell shapes never enter `memo`.
+            let r = it.design_ref.filter(|r| {
+                matches!(
+                    r,
+                    DesignRef::Net(..) | DesignRef::Port(..) | DesignRef::PhysicalNet(_)
+                )
+            })?;
+            let color = (*memo.entry(r).or_insert_with_key(|&r| heat(r)))?;
             let fill = Some(color.with_opacity(RC_FILL_ALPHA));
             Some(match &it.primitive {
                 Primitive::Rect { min, max, .. } => Primitive::Rect {
