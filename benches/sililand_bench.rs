@@ -203,6 +203,7 @@ fn synthetic_netlist(cells: usize, all_clocked: bool) -> (Design, ModuleId) {
             modules: vec![dff_mod, and_mod, top],
             diagnostics: Vec::new(),
             cell_lib: None,
+            pin_hints: None,
         },
         top_id,
     )

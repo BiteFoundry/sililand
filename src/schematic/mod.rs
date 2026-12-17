@@ -1480,6 +1480,7 @@ mod tests {
             modules: vec![top, child],
             diagnostics: vec![],
             cell_lib: None,
+            pin_hints: None,
         }
     }
 

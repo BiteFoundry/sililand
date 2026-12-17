@@ -33,8 +33,8 @@ pub use cross_section::{
     CrossSection, CrossSpan, StackLayer, StackRole, VIA_HALF_UM, classify_stack,
 };
 pub use def_lef::{
-    LefLibrary, load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack,
-    load_lef, parse_def_with_stack, parse_lef_str,
+    LefLibrary, LefPinMeta, load_def, load_def_unindexed, load_def_unindexed_with_stack,
+    load_def_with_stack, load_lef, parse_def_with_stack, parse_lef_str,
 };
 pub use die_map::{DIE_MAP_MAX_DIM, DieMap, DieTile, build_die_map};
 pub use drc::{DrcGeom, DrcReport, DrcRule, DrcViolation, load_drc, parse_drc};

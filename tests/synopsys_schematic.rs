@@ -28,6 +28,8 @@ fn cell(name: &str, gate_kind: GateKind, pins: &[(&str, PortDir)]) -> CellMeta {
         dir,
         is_pg,
         is_clock: name == "CK",
+        is_reset: false,
+        is_scan: false,
         function: None,
         capacitance_pf: None,
     };
@@ -168,6 +170,7 @@ fn design(top: Module, children: Vec<Module>, lib: bool) -> Design {
         modules: [top].into_iter().chain(children).collect(),
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     };
     if lib {
         design.apply_cell_library(Arc::new(library()));

@@ -1069,3 +1069,124 @@ fn vcd_flags_help_placement_refusals_and_export() {
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn lef_and_infer_pins_help_counts_refusals_and_matrix() {
+    for (args, lef, infer) in [
+        (&["--help"][..], 1usize, 1usize),
+        (&["schematic", "--help"], 1, 1),
+        (&["pnr", "--help"], 0, 1),
+        (&["layout", "--help"], 1, 1),
+        (&["flow", "--help"], 1, 1),
+        (&["export", "--help"], 1, 1),
+    ] {
+        let out = sililand(args, None);
+        let help = String::from_utf8_lossy(&out.stdout);
+        let count = |flag: &str| {
+            let lines = help.lines().map(str::trim_start);
+            lines.filter(|l| l.starts_with(flag)).count()
+        };
+        assert_eq!(
+            (count("--lef "), count("--infer-pins")),
+            (lef, infer),
+            "{args:?}: {help}"
+        );
+    }
+
+    let dir = tmp("lef_infer");
+    let tcl = dir.join("chip.tcl");
+    fs::write(&tcl, "exit\n").unwrap();
+    for (args, flag, why) in [
+        (vec![GDS, "--lef", LEF], "--lef", "only a DEF reads LEF"),
+        (vec![GDS, "--infer-pins"], "--infer-pins", "to the layout"),
+        (
+            vec!["pnr", DEF, "--infer-pins"],
+            "--infer-pins",
+            "to the layout",
+        ),
+        (
+            vec!["layout", DEF, "--infer-pins"],
+            "--infer-pins",
+            "without --rtl",
+        ),
+        (
+            vec!["flow", s(&tcl), "--infer-pins"],
+            "--infer-pins",
+            "without --rtl",
+        ),
+    ] {
+        let err = refused(&args, Some(&dir));
+        assert!(err.contains(flag) && err.contains(why), "{args:?}: {err}");
+    }
+    for (args, name, why) in [
+        (
+            vec![ALU_VG, "--mode", "pnr", "--infer-pins"],
+            "pnr_infer",
+            "with --mode pnr",
+        ),
+        (vec![GDS, "--infer-pins"], "gds_infer", "GDSII/DEF"),
+    ] {
+        let err = export_refused(&args, &dir, name);
+        assert!(
+            err.contains("--infer-pins does not apply") && err.contains(why),
+            "{err}"
+        );
+    }
+
+    // Repeatable single-value `--lef` before the netlist, with --watch reloading through it.
+    let alu_lef = [
+        "--lef",
+        LEF,
+        "--lef",
+        LEF,
+        ALU_VG,
+        "--lib",
+        MINI_LIB,
+        "--infer-pins",
+    ];
+    reaches_the_viewer(&alu_lef, None);
+    reaches_the_viewer(&[&alu_lef[..], &["--watch"]].concat(), None);
+    reaches_the_viewer(&["schematic", ALU_VG, "--infer-pins"], None);
+    reaches_the_viewer(&[DEF, "--lef", LEF], None);
+    for layout in [DEF, GDS] {
+        let rtl = ["--rtl", ALU_VG, "--lib", MINI_LIB, "--infer-pins"];
+        reaches_the_viewer(
+            &[&["layout", layout, "--lef", LEF][..], &rtl].concat(),
+            None,
+        );
+    }
+    reaches_the_viewer(&["pnr", ALU_VG, "--lib", MINI_LIB, "--infer-pins"], None);
+    let run = dir.join("run");
+    let args = [
+        "flow",
+        s(&tcl),
+        "--rtl",
+        ALU,
+        "--infer-pins",
+        "--run-dir",
+        s(&run),
+    ];
+    let err = refused(&args, Some(&dir));
+    assert!(err.contains("`openroad` was not found on PATH"), "{err}");
+
+    // `export` reads `--lef` for a schematic.
+    let svg = dir.join("alu.svg");
+    let args = [
+        ALU_VG,
+        "--lib",
+        MINI_LIB,
+        "--lef",
+        LEF,
+        "--infer-pins",
+        "-o",
+        s(&svg),
+    ];
+    let out = sililand(&[&["export"][..], &args].concat(), None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fs::read_to_string(&svg).unwrap().starts_with("<svg"));
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -17,11 +17,11 @@ use sililand::ir::{Design, HierarchyPath, ModuleId};
 use sililand::lab;
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
-    CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, chip_to_world,
-    load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc,
-    load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
-    load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
-    load_spef,
+    CrossProbeMap, FlowConfig, FlowTool, LefLibrary, PdkPreset, PdkStack, PhysicalLayout,
+    chip_to_world, load_def, load_def_unindexed, load_def_unindexed_with_stack,
+    load_def_with_stack, load_drc, load_gds, load_gds_unindexed, load_gds_unindexed_with_stack,
+    load_gds_with_stack, load_lef, load_oasis, load_oasis_unindexed,
+    load_oasis_unindexed_with_stack, load_oasis_with_stack, load_spef,
     spef::{apply_layout_rc_overlay_clean, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
@@ -65,6 +65,10 @@ struct Cli {
 struct ViewArgs {
     #[command(flatten)]
     load: LoadConfig,
+
+    /// LEF libraries: a DEF layout's cells, or the leaf-cell pin directions of a netlist (repeatable)
+    #[arg(long, value_name = "FILE")]
+    lef: Vec<PathBuf>,
 
     /// Canvas drawing surface [default: $SILILAND_SURFACE, else auto]
     #[arg(long, value_enum)]
@@ -365,11 +369,15 @@ struct RtlArgs {
     /// Show standard-cell power/ground (pg_pin) pins and wires in the Split view's Schematic
     #[arg(long)]
     show_pg: bool,
+
+    /// Guess the Split view's pin directions no library gives from common pin and cell names
+    #[arg(long)]
+    infer_pins: bool,
 }
 
 impl RtlArgs {
     /// The options that only the RTL reads, and whether each was given.
-    fn given(&self) -> [(&'static str, bool); 6] {
+    fn given(&self) -> [(&'static str, bool); 7] {
         [
             ("-I", !self.include_dirs.is_empty()),
             ("-D", !self.defines.is_empty()),
@@ -377,6 +385,7 @@ impl RtlArgs {
             ("--rtl-top", self.rtl_top.is_some()),
             ("--lib", !self.lib.is_empty()),
             ("--show-pg", self.show_pg),
+            ("--infer-pins", self.infer_pins),
         ]
     }
 
@@ -393,6 +402,8 @@ impl RtlArgs {
             defines: self.defines.clone(),
             yosys: self.yosys,
             lib: self.lib.clone(),
+            infer_pins: self.infer_pins,
+            lef: Vec::new(),
         }
     }
 }
@@ -635,7 +646,7 @@ fn main() -> Result<ExitCode> {
                     reject(
                         [
                             ("--layers", !layers.is_empty()),
-                            ("--lef", !pdk.lef.is_empty()),
+                            ("--lef", !pdk.lef.is_empty() && matches!(mode, ModeArg::Pnr)),
                             ("--layer-map", pdk.layer_map.is_some()),
                             ("--drc", drc.is_some()),
                             ("--cross-section", cross_section.is_some()),
@@ -656,9 +667,8 @@ fn main() -> Result<ExitCode> {
                         } else {
                             reject(analysis, "with --mode pnr")?;
                         }
-                        if show_pg {
-                            reject([("--show-pg", true)], "with --mode pnr")?;
-                        }
+                        let shown = [("--show-pg", show_pg), ("--infer-pins", load.infer_pins)];
+                        reject(shown, "with --mode pnr")?;
                     }
                 }
             }
@@ -738,6 +748,11 @@ fn main() -> Result<ExitCode> {
                 }
                 (scene, String::new())
             } else {
+                // `--lef` gives the schematic its leaf-cell pins.
+                let load = LoadConfig {
+                    lef: pdk.lef.clone(),
+                    ..load.clone()
+                };
                 let design = load_design(&load)?;
                 let top = design
                     .primary_top()
@@ -885,6 +900,8 @@ fn verify(args: &VerifyArgs) -> Result<bool> {
                 defines: args.defines.clone(),
                 yosys: args.yosys,
                 lib: args.lib.clone(),
+                infer_pins: false,
+                lef: Vec::new(),
             })
         })
         .transpose()?;
@@ -974,6 +991,7 @@ fn open_play(args: PlayArgs) -> Result<()> {
 }
 
 fn open(mut view: ViewArgs) -> Result<()> {
+    view.load.lef = std::mem::take(&mut view.lef);
     if let Some(file) = layout_file(&view.load) {
         reject(
             verilog_options(&view.load).into_iter().chain([
@@ -985,8 +1003,13 @@ fn open(mut view: ViewArgs) -> Result<()> {
             ]),
             not_verilog(file),
         )?;
+        if !is_def(file) {
+            let why = format_args!("to the layout {}: only a DEF reads LEF", file.display());
+            reject([("--lef", !view.load.lef.is_empty())], why)?;
+        }
         let file = file.to_path_buf();
-        let bytes = input_bytes(once(file.as_path()));
+        let files = once(file.as_path()).chain(view.load.lef.iter().map(PathBuf::as_path));
+        let bytes = input_bytes(files);
         let ViewArgs {
             load,
             surface,
@@ -996,8 +1019,12 @@ fn open(mut view: ViewArgs) -> Result<()> {
             ..
         } = view;
         let sidecars = sidecar_plan(sta, spef, None, None, activity);
+        let pdk = PdkArgs {
+            lef: load.lef,
+            ..PdkArgs::default()
+        };
         let loaded = load_for_viewer(bytes, bytes, surface_arg(surface), true, move || {
-            load_layout(&file, &PdkArgs::default(), load.top.as_deref(), true)
+            load_layout(&file, &pdk, load.top.as_deref(), true)
         })?;
         let Some((phys, screen)) = loaded else {
             return Ok(());
@@ -1087,7 +1114,8 @@ fn load_for_viewer<T: Send + 'static>(
 fn rtl_bytes(view: &ViewArgs) -> Option<u64> {
     let rtl = (view.load.paths.iter())
         .chain(&view.compare)
-        .chain(&view.load.lib);
+        .chain(&view.load.lib)
+        .chain(&view.load.lef);
     input_bytes(rtl.filter(|_| !view.load.yosys).map(PathBuf::as_path))
 }
 
@@ -1133,10 +1161,14 @@ fn input_bytes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<u64> {
 type Rtl = (Design, SimMetadata, Option<(Design, ModuleId, SimMetadata)>);
 
 fn load_rtl(view: &ViewArgs) -> Result<Rtl> {
-    let (design, meta) = view.load.load_with_sim_meta()?;
+    // One read of `--lef` serves the RTL and the `--compare` netlist.
+    let lef = (!view.load.lef.is_empty())
+        .then(|| load_lef(&view.load.lef))
+        .transpose()?;
+    let (design, meta) = view.load.load_with_sim_meta_and_lef(lef.as_ref())?;
     let compare = match view.compare.is_empty() {
         true => None,
-        false => Some(load_compare(view, &design, &meta)?),
+        false => Some(load_compare(view, &design, &meta, lef.as_ref())?),
     };
     Ok((design, meta, compare))
 }
@@ -1149,6 +1181,7 @@ fn load_compare(
     view: &ViewArgs,
     rtl: &Design,
     rtl_meta: &SimMetadata,
+    lef: Option<&LefLibrary>,
 ) -> Result<(Design, ModuleId, SimMetadata)> {
     let mut meta = SimMetadata {
         seq_cells: rtl_meta.seq_cells.clone(),
@@ -1157,7 +1190,7 @@ fn load_compare(
     let lib = rtl.cell_lib.clone();
     let top = view.compare_top.as_deref();
     let json = |p: &Path| effective_extension(p).is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let gate = match view.compare.as_slice() {
+    let mut gate = match view.compare.as_slice() {
         [path] if json(path) => {
             let mut gate = parse_yosys_json_with_sim_meta(path, top, &mut meta)?;
             if let Some(lib) = lib {
@@ -1175,6 +1208,7 @@ fn load_compare(
             parse_verilog_with_sim_meta(&opts, lib, &mut meta)?
         }
     };
+    tui::apply_pin_hints(&mut gate, lef, view.load.infer_pins);
     if let Some(d) = gate.diagnostics.first() {
         bail!(
             "--compare netlist has {} parse diagnostics: {}",
@@ -1220,27 +1254,41 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     }
     let show_pg = rtl.show_pg;
     let config = (!rtl.rtl.is_empty()).then(|| rtl.config(rtl.rtl.clone(), rtl.rtl_top.clone()));
+    // A DEF reads `--lef` for its cells, the RTL for its pins: read once.
+    let def = is_def(&file);
+    let reads_lef = !pdk.lef.is_empty() && (def || config.is_some());
     // `yosys` (whose own output shows) runs before the spinner, which counts
     // only the files sililand reads.
-    let early = (config.as_ref())
-        .filter(|c| c.yosys)
-        .map(LoadConfig::load)
-        .transpose()?;
+    let early = match config.as_ref().filter(|c| c.yosys) {
+        Some(c) => {
+            let lef = reads_lef.then(|| load_lef(&pdk.lef)).transpose()?;
+            Some((c.load_with_lef(lef.as_ref())?, lef))
+        }
+        None => None,
+    };
     let files = [Some(&file), pdk.layer_map.as_ref()];
     let files =
         (files.into_iter().flatten()).chain(rtl.rtl.iter().chain(&rtl.lib).filter(|_| !rtl.yosys));
     let bytes = input_bytes(files.map(PathBuf::as_path));
-    // Only a DEF reads `--lef`.
     let lef = input_bytes(pdk.lef.iter().map(PathBuf::as_path));
     let all = bytes.zip(lef).and_then(|(b, l)| b.checked_add(l));
-    let def = effective_extension(&file).is_some_and(|e| e.eq_ignore_ascii_case("def"));
-    let expected = if def { all } else { bytes };
+    let expected = if reads_lef && early.is_none() {
+        all
+    } else {
+        bytes
+    };
     let sidecars = sidecar_plan(sta, spef, drc, vcd, activity);
     let loaded = load_for_viewer(all, expected, surface_arg(surface), true, move || {
-        let phys = load_layout(&file, &pdk, top.as_deref(), true)?;
+        let (early, lef) = match early {
+            Some((design, lef)) => (Some(design), lef),
+            None => (None, reads_lef.then(|| load_lef(&pdk.lef)).transpose()?),
+        };
+        let phys = load_layout_with(&file, &pdk, lef.as_ref(), top.as_deref(), true)?;
         let design = match early {
             Some(design) => Some(design),
-            None => config.as_ref().map(LoadConfig::load).transpose()?,
+            None => (config.as_ref())
+                .map(|c| c.load_with_lef(lef.as_ref()))
+                .transpose()?,
         };
         let rtl = match design {
             Some(design) => {
@@ -1407,12 +1455,13 @@ fn reject<'a>(options: impl IntoIterator<Item = (&'a str, bool)>, why: impl Disp
 }
 
 /// The options of `load` that only Verilog reads, and whether each was given.
-fn verilog_options(load: &LoadConfig) -> [(&'static str, bool); 4] {
+fn verilog_options(load: &LoadConfig) -> [(&'static str, bool); 5] {
     [
         ("-I", !load.include_dirs.is_empty()),
         ("-D", !load.defines.is_empty()),
         ("--yosys", load.yosys),
         ("--lib", !load.lib.is_empty()),
+        ("--infer-pins", load.infer_pins),
     ]
 }
 
@@ -1433,6 +1482,10 @@ fn is_layout(path: &Path) -> bool {
     })
 }
 
+fn is_def(path: &Path) -> bool {
+    effective_extension(path).is_some_and(|e| e.eq_ignore_ascii_case("def"))
+}
+
 /// The single GDSII, OASIS or DEF input, opened as a physical layout.
 fn layout_file(load: &LoadConfig) -> Option<&Path> {
     match load.paths.as_slice() {
@@ -1449,21 +1502,29 @@ fn load_layout(
     top: Option<&str>,
     index: bool,
 ) -> Result<PhysicalLayout> {
+    let lef = (is_def(file) && !pdk.lef.is_empty())
+        .then(|| load_lef(&pdk.lef))
+        .transpose()?;
+    load_layout_with(file, pdk, lef.as_ref(), top, index)
+}
+
+/// [`load_layout`] with the LEF of `pdk` already read as `lib`.
+fn load_layout_with(
+    file: &Path,
+    pdk: &PdkArgs,
+    lib: Option<&LefLibrary>,
+    top: Option<&str>,
+    index: bool,
+) -> Result<PhysicalLayout> {
     let stack = pdk.layer_stack()?;
-    let lef = &pdk.lef;
     let pdk = pdk.preset();
     let ext = effective_extension(file);
-    if ext.is_some_and(|e| e.eq_ignore_ascii_case("def")) {
-        let lib = if lef.is_empty() {
-            None
-        } else {
-            Some(load_lef(lef)?)
-        };
+    if is_def(file) {
         match (stack.as_ref(), index) {
-            (Some(s), true) => load_def_with_stack(file, lib.as_ref(), s),
-            (Some(s), false) => load_def_unindexed_with_stack(file, lib.as_ref(), s),
-            (None, true) => load_def(file, lib.as_ref(), pdk),
-            (None, false) => load_def_unindexed(file, lib.as_ref(), pdk),
+            (Some(s), true) => load_def_with_stack(file, lib, s),
+            (Some(s), false) => load_def_unindexed_with_stack(file, lib, s),
+            (None, true) => load_def(file, lib, pdk),
+            (None, false) => load_def_unindexed(file, lib, pdk),
         }
     } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("oas") || e.eq_ignore_ascii_case("oasis"))
     {
@@ -1573,6 +1634,11 @@ fn warnings_for(design: &Design, screen: &tui::Screen) -> Vec<String> {
 mod tests {
     use super::*;
     use sililand::vcd::SignalSeriesId;
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
 
     #[test]
     fn export_vcd_reads_only_the_top_s_changes_and_draws_the_same_values() {

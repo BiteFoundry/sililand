@@ -79,6 +79,8 @@ fn mini_lib() -> CellLibrary {
         dir,
         is_pg,
         is_clock,
+        is_reset: false,
+        is_scan: false,
         function: None,
         capacitance_pf: None,
     };

@@ -1,8 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use smol_str::{SmolStr, format_smolstr};
+
+use crate::{name, pin_infer};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -153,9 +155,16 @@ pub struct CellPinMeta {
     pub dir: PortDir,
     pub is_pg: bool,
     pub is_clock: bool,
+    /// Named by an `ff`/`latch` `clear` or `preset`.
+    pub is_reset: bool,
+    /// `signal_type : test_scan_*`.
+    pub is_scan: bool,
     pub function: Option<SmolStr>,
     pub capacitance_pf: Option<f64>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<CellPinMeta>() == 72);
 
 impl PartialEq for CellPinMeta {
     fn eq(&self, other: &Self) -> bool {
@@ -163,12 +172,61 @@ impl PartialEq for CellPinMeta {
             && self.dir == other.dir
             && self.is_pg == other.is_pg
             && self.is_clock == other.is_clock
+            && self.is_reset == other.is_reset
+            && self.is_scan == other.is_scan
             && self.function == other.function
             && self.capacitance_pf.map(f64::to_bits) == other.capacitance_pf.map(f64::to_bits)
     }
 }
 
 impl Eq for CellPinMeta {}
+
+/// Where an effective pin direction, role or sequential kind comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinSource {
+    /// The netlist's own port, a user module or a built-in gate.
+    Declared,
+    Liberty,
+    Lef,
+    /// Guessed from the pin and cell names (`--infer-pins`).
+    Inferred,
+}
+
+/// One LEF or inferred pin; `dir` is `None` when LEF gives no `DIRECTION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinHint {
+    pub dir: Option<PortDir>,
+    pub is_pg: bool,
+    pub is_clock: bool,
+    pub is_reset: bool,
+    pub is_scan: bool,
+}
+
+/// The LEF or inferred pins of one cell type.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CellPinHints {
+    pub seq: Option<SeqKind>,
+    /// LEF `BUSBITCHARS`; `None` is `[]`.
+    pub bus_bit_chars: Option<(char, char)>,
+    pub pins: BTreeMap<SmolStr, PinHint>,
+}
+
+/// Pin hints beside `Design::cell_lib`, by leaf cell name, one layer per
+/// source; read through the `Design::effective_*` helpers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PinHintLibrary {
+    pub lef: BTreeMap<SmolStr, CellPinHints>,
+    pub inferred: BTreeMap<SmolStr, CellPinHints>,
+}
+
+/// The source of each role a pin has, `None` for a role it lacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PinRoleSources {
+    pub pg: Option<PinSource>,
+    pub clock: Option<PinSource>,
+    pub reset: Option<PinSource>,
+    pub scan: Option<PinSource>,
+}
 
 #[derive(Debug, Clone)]
 pub struct CellMeta {
@@ -325,6 +383,17 @@ impl Module {
         self.ports.iter().find(|p| p.name == name).map(|p| p.id)
     }
 
+    /// A built-in Verilog gate (`and` ... `buf`) or a `$` Yosys cell: its
+    /// own ports win over any Liberty, LEF or inferred pin.
+    pub fn is_builtin_gate(&self) -> bool {
+        matches!(self.kind, ModuleKind::PrimitiveGate(_))
+            && (self.name.starts_with('$')
+                || matches!(
+                    self.name.as_str(),
+                    "and" | "or" | "xor" | "not" | "nand" | "nor" | "xnor" | "buf"
+                ))
+    }
+
     pub fn find_net(&self, name: &str) -> Option<NetId> {
         self.nets.iter().find(|n| n.name == name).map(|n| n.id)
     }
@@ -359,6 +428,8 @@ pub struct Design {
     pub modules: Vec<Module>,
     pub diagnostics: Vec<Diagnostic>,
     pub cell_lib: Option<Arc<CellLibrary>>,
+    /// LEF and inferred pins of the leaf cells, kept apart from `cell_lib`.
+    pub pin_hints: Option<Arc<PinHintLibrary>>,
 }
 
 impl Design {
@@ -394,6 +465,157 @@ impl Design {
             .is_some_and(|pin| pin.is_pg)
     }
 
+    /// The direction port `port_name` of leaf `child_id` works in, and where
+    /// it comes from: the port's own for user modules, built-in gates and
+    /// declared directions, else Liberty, LEF and inferred pins in that
+    /// order; `(InOut, None)` when none of them says.
+    pub fn effective_pin_dir(
+        &self,
+        child_id: ModuleId,
+        port_name: &str,
+        port_dir: PortDir,
+    ) -> (PortDir, Option<PinSource>) {
+        let module = self.module(child_id);
+        if module.kind == ModuleKind::UserModule || module.is_builtin_gate() {
+            return (port_dir, Some(PinSource::Declared));
+        }
+        if matches!(module.kind, ModuleKind::PrimitiveGate(_))
+            && let Some(pin) = self.cell_meta(child_id).and_then(|c| c.find_pin(port_name))
+        {
+            return (pin.dir, Some(PinSource::Liberty));
+        }
+        if port_dir != PortDir::InOut {
+            return (port_dir, Some(PinSource::Declared));
+        }
+        if let Some(dir) = self.lef_hint(&module.name, port_name).and_then(|h| h.dir) {
+            return (dir, Some(PinSource::Lef));
+        }
+        if let Some(dir) = self
+            .inferred_hint(&module.name, port_name)
+            .and_then(|h| h.dir)
+        {
+            return (dir, Some(PinSource::Inferred));
+        }
+        (PortDir::InOut, None)
+    }
+
+    /// The source of each role of port `port_name` on leaf `child_id`:
+    /// Liberty, then LEF (power and clock), then inferred pins. User modules
+    /// and built-in gates keep their own: a built-in register's `C`/`CK`/`CLK`.
+    pub fn effective_pin_roles(&self, child_id: ModuleId, port_name: &str) -> PinRoleSources {
+        let module = self.module(child_id);
+        let mut roles = PinRoleSources::default();
+        let fixed = module.kind == ModuleKind::UserModule || module.is_builtin_gate();
+        let meta = if fixed {
+            None
+        } else {
+            self.cell_meta(child_id)
+        };
+        if meta.is_none()
+            && module.kind == ModuleKind::PrimitiveGate(GateKind::Dff)
+            && ["C", "CK", "CLK"]
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(port_name))
+        {
+            roles.clock = Some(PinSource::Declared);
+        }
+        if fixed {
+            return roles;
+        }
+        if let Some(p) = meta.and_then(|c| c.find_pin(port_name)) {
+            let flags = [p.is_pg, p.is_clock, p.is_reset, p.is_scan];
+            roles.adopt(flags, PinSource::Liberty);
+        }
+        if let Some(h) = self.lef_hint(&module.name, port_name) {
+            roles.adopt([h.is_pg, h.is_clock, false, false], PinSource::Lef);
+        }
+        if let Some(h) = self.inferred_hint(&module.name, port_name) {
+            let flags = [h.is_pg, h.is_clock, h.is_reset, h.is_scan];
+            roles.adopt(flags, PinSource::Inferred);
+        }
+        roles
+    }
+
+    /// Where port `port_name` of leaf `child_id` is said to be a power pin.
+    pub fn is_effective_pg_pin(&self, child_id: ModuleId, port_name: &str) -> Option<PinSource> {
+        self.effective_pin_roles(child_id, port_name).pg
+    }
+
+    /// Whether `child_id` holds state: a built-in register (`Declared`), a
+    /// Liberty `ff`/`latch` cell, or an inferred one. LEF never says.
+    pub fn effective_seq(&self, child_id: ModuleId) -> Option<(SeqKind, PinSource)> {
+        let module = self.module(child_id);
+        if module.kind == ModuleKind::UserModule {
+            return None;
+        }
+        let builtin = module.is_builtin_gate();
+        if !builtin && let Some(kind) = self.cell_meta(child_id).and_then(|c| c.seq) {
+            return Some((kind, PinSource::Liberty));
+        }
+        if module.kind == ModuleKind::PrimitiveGate(GateKind::Dff) {
+            let latch = module.name.contains("dlatch") || module.name.contains("DLATCH");
+            let kind = if latch {
+                SeqKind::Latch
+            } else {
+                SeqKind::FlipFlop
+            };
+            return Some((kind, PinSource::Declared));
+        }
+        if builtin {
+            return None;
+        }
+        let hints = self.pin_hints.as_deref()?.inferred.get(&module.name)?;
+        hints.seq.map(|kind| (kind, PinSource::Inferred))
+    }
+
+    /// How many leaf cell types take at least one direction, role or
+    /// sequential kind from LEF, and from inferred pins.
+    pub fn pin_hint_counts(&self) -> (usize, usize) {
+        if self.pin_hints.is_none() {
+            return (0, 0);
+        }
+        let (mut lef, mut inferred) = (HashSet::new(), HashSet::new());
+        for module in self.modules.iter().filter(|m| m.kind.is_leaf()) {
+            let mut sources = vec![self.effective_seq(module.id).map(|s| s.1)];
+            for port in &module.ports {
+                let r = self.effective_pin_roles(module.id, &port.name);
+                let dir = self.effective_pin_dir(module.id, &port.name, port.dir).1;
+                sources.extend([dir, r.pg, r.clock, r.reset, r.scan]);
+            }
+            if sources.contains(&Some(PinSource::Lef)) {
+                lef.insert(module.name.as_str());
+            }
+            if sources.contains(&Some(PinSource::Inferred)) {
+                inferred.insert(module.name.as_str());
+            }
+        }
+        (lef.len(), inferred.len())
+    }
+
+    /// The LEF pin `pin` of `cell`, also across bus-bit spellings
+    /// (`A[0]` is `A<0>` under `BUSBITCHARS "<>"`), bit for bit.
+    fn lef_hint(&self, cell: &str, pin: &str) -> Option<&PinHint> {
+        let hints = self.pin_hints.as_deref()?.lef.get(cell)?;
+        if let Some(hint) = hints.pins.get(pin) {
+            return Some(hint);
+        }
+        let (open, close) = hints.bus_bit_chars.unwrap_or(('[', ']'));
+        [('[', ']'), ('<', '>'), (open, close)]
+            .into_iter()
+            .find_map(|(o, c)| {
+                let base = name::strip_bus_bit(pin, (o, c))?;
+                let bit = &pin[base.len() + o.len_utf8()..pin.len() - c.len_utf8()];
+                hints.pins.get(format!("{base}{open}{bit}{close}").as_str())
+            })
+    }
+
+    /// The inferred pin `pin` of `cell`, or of its name without a bit index.
+    fn inferred_hint(&self, cell: &str, pin: &str) -> Option<&PinHint> {
+        let pins = &self.pin_hints.as_deref()?.inferred.get(cell)?.pins;
+        pins.get(pin)
+            .or_else(|| pins.get(pin_infer::strip_index(pin)))
+    }
+
     /// Attaches `lib` to the design and promotes undefined `BlackBox` leaf
     /// modules that match `lib` to `PrimitiveGate` with updated port
     /// directions, preserving existing bit ranges, extra pins, and all
@@ -414,6 +636,24 @@ impl Design {
             }
         }
         self.cell_lib = Some(lib);
+    }
+}
+
+impl PinRoleSources {
+    /// Takes each of `[pg, clock, reset, scan]` set in `flags` from `source`
+    /// unless an earlier source gave it.
+    fn adopt(&mut self, flags: [bool; 4], source: PinSource) {
+        let slots = [
+            &mut self.pg,
+            &mut self.clock,
+            &mut self.reset,
+            &mut self.scan,
+        ];
+        for (slot, set) in slots.into_iter().zip(flags) {
+            if set && slot.is_none() {
+                *slot = Some(source);
+            }
+        }
     }
 }
 
@@ -486,6 +726,8 @@ mod tests {
                         dir: PortDir::Input,
                         is_pg: false,
                         is_clock: false,
+                        is_reset: false,
+                        is_scan: false,
                         function: None,
                         capacitance_pf: Some(0.002),
                     },
@@ -494,6 +736,8 @@ mod tests {
                         dir: PortDir::Output,
                         is_pg: false,
                         is_clock: false,
+                        is_reset: false,
+                        is_scan: false,
                         function: Some(SmolStr::new_static("!A")),
                         capacitance_pf: None,
                     },
@@ -502,6 +746,8 @@ mod tests {
                         dir: PortDir::InOut,
                         is_pg: true,
                         is_clock: false,
+                        is_reset: false,
+                        is_scan: false,
                         function: None,
                         capacitance_pf: None,
                     },
@@ -553,6 +799,7 @@ mod tests {
             modules: vec![bb, user_same_name],
             diagnostics: vec![],
             cell_lib: None,
+            pin_hints: None,
         };
         design.apply_cell_library(Arc::clone(&lib));
 

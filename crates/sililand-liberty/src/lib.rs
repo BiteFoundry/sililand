@@ -533,7 +533,8 @@ impl<R: BufRead> Parser<'_, R> {
     }
 
     fn cell(&mut self, name: String) -> Result<(CellMeta, Option<SeqMeta>)> {
-        let (mut pins, mut pg, mut clocks) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut pins, mut pg, mut clocks, mut resets) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut area, mut seq, mut meta) = (None, None, None);
         let want = [
             "area",
@@ -554,6 +555,8 @@ impl<R: BufRead> Parser<'_, R> {
                         dir: PortDir::InOut,
                         is_pg: n == "pg_pin",
                         is_clock: false,
+                        is_reset: false,
+                        is_scan: false,
                         function: None,
                         capacitance_pf: None,
                     };
@@ -575,7 +578,7 @@ impl<R: BufRead> Parser<'_, R> {
                         SeqKind::Latch
                     };
                     seq = Some(kind);
-                    let m = self.seq(&mut clocks, kind, args)?;
+                    let m = self.seq(&mut clocks, &mut resets, kind, args)?;
                     // Banks drive bus outputs the simulator does not model.
                     meta = m.filter(|_| !n.ends_with("_bank"));
                 }
@@ -586,6 +589,7 @@ impl<R: BufRead> Parser<'_, R> {
         }
         for pin in &mut pins {
             pin.is_clock |= clocks.iter().any(|c| pin.name == c.as_str());
+            pin.is_reset |= resets.iter().any(|c| pin.name == c.as_str());
         }
         pins.append(&mut pg);
         let cell = CellMeta {
@@ -604,7 +608,15 @@ impl<R: BufRead> Parser<'_, R> {
     fn pin(&mut self, pin: &mut CellPinMeta, members: &mut Vec<CellPinMeta>) -> Result<bool> {
         let mut internal = false;
         loop {
-            match self.stmt(&["direction", "clock", "function", "capacitance", "pin"])? {
+            let want = [
+                "direction",
+                "clock",
+                "function",
+                "capacitance",
+                "pin",
+                "signal_type",
+            ];
+            match self.stmt(&want)? {
                 Stmt::Attr(n, v) => match n.as_str() {
                     "direction" => match v.as_str() {
                         "input" => pin.dir = PortDir::Input,
@@ -617,7 +629,11 @@ impl<R: BufRead> Parser<'_, R> {
                             );
                         }
                     },
-                    "clock" => pin.is_clock = v == "true",
+                    "clock" => pin.is_clock |= v == "true",
+                    "signal_type" if v.starts_with("test_scan_") => {
+                        pin.is_scan = true;
+                        pin.is_clock |= v == "test_scan_clock";
+                    }
                     "function" => pin.function = Some(v.into()),
                     "capacitance" => pin.capacitance_pf = Some(self.num(&v)?),
                     _ => {}
@@ -629,7 +645,14 @@ impl<R: BufRead> Parser<'_, R> {
                     }
                 }
                 Stmt::Group(..) => self.skip()?,
-                Stmt::End | Stmt::Eof => return Ok(internal),
+                Stmt::End | Stmt::Eof => {
+                    // A `bus` role read after its member `pin`s holds for them too.
+                    for member in members {
+                        member.is_clock |= pin.is_clock;
+                        member.is_scan |= pin.is_scan;
+                    }
+                    return Ok(internal);
+                }
                 Stmt::Complex(..) => {}
             }
         }
@@ -637,10 +660,12 @@ impl<R: BufRead> Parser<'_, R> {
 
     /// Reads an `ff`/`latch` body (`args` are its `(IQ, IQN)` state variables)
     /// into [`SeqMeta`] when `want_seq`, always collecting the names its
-    /// `clocked_on` and `enable` expressions use as clock pins.
+    /// `clocked_on` and `enable` expressions use as clock pins and its
+    /// `clear` and `preset` ones as reset pins.
     fn seq(
         &mut self,
         clocks: &mut Vec<String>,
+        resets: &mut Vec<String>,
         kind: SeqKind,
         args: Vec<String>,
     ) -> Result<Option<SeqMeta>> {
@@ -660,24 +685,29 @@ impl<R: BufRead> Parser<'_, R> {
         let attrs = [
             "clocked_on",
             "enable",
-            "next_state",
-            "data_in",
             "clear",
             "preset",
+            "next_state",
+            "data_in",
             "clear_preset_var1",
             "clear_preset_var2",
         ];
         let want = if self.want_seq {
             &attrs[..]
         } else {
-            &attrs[..2]
+            &attrs[..4]
         };
         loop {
             match self.stmt(want)? {
                 Stmt::Attr(n, v) => {
-                    if n == "clocked_on" || n == "enable" {
+                    let pins = match n.as_str() {
+                        "clocked_on" | "enable" => Some(&mut *clocks),
+                        "clear" | "preset" => Some(&mut *resets),
+                        _ => None,
+                    };
+                    if let Some(pins) = pins {
                         let names = v.split(|c: char| !(c.is_ascii() && is_ident(c as u8)));
-                        clocks.extend(names.filter(|s| !s.is_empty()).map(String::from));
+                        pins.extend(names.filter(|s| !s.is_empty()).map(String::from));
                     }
                     let Some(m) = m.as_mut() else { continue };
                     let slot = match n.as_str() {

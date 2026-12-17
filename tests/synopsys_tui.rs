@@ -21,6 +21,8 @@ use sililand::tui::{App, LoadConfig, ViewMode};
 
 fn pin(name: &str, dir: PortDir, cap: Option<f64>) -> CellPinMeta {
     CellPinMeta {
+        is_reset: false,
+        is_scan: false,
         name: name.into(),
         dir,
         is_pg: false,

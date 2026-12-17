@@ -1,6 +1,7 @@
 pub mod io;
 pub mod ir;
 pub mod name;
+pub mod pin_infer;
 
 /// Threads one parallel load or encode may use, its caller included: one
 /// fewer than the cores, at least 1 (serial on one or two cores) and at

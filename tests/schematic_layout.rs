@@ -203,6 +203,7 @@ fn alu_design(decoder_blackbox: bool) -> Design {
         modules: vec![top, dec, rf, alu],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     }
 }
 
@@ -220,6 +221,7 @@ fn ports_only_design(with_assign: bool) -> Design {
         modules: vec![m],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     }
 }
 
@@ -300,6 +302,7 @@ fn register_loop(bufs: usize) -> Design {
         modules: vec![top, dff, xor, buf],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     }
 }
 
@@ -811,6 +814,7 @@ fn long_assign_title_is_cut_with_ascii_dots() {
         modules: vec![m],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     };
     let scene = layout_module(&design, ModuleId(0));
     let title = format!("y = {}...", "~".repeat(25));
@@ -846,6 +850,7 @@ fn gate_symbol_clears_asymmetric_pin_labels() {
         modules: vec![top, nand],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     };
     let scene = layout_module(&design, ModuleId(0));
     let gate = instance_boxes(&scene, 1)[0];
@@ -892,6 +897,7 @@ fn series_black_boxes_and_inout_ports_take_sides_from_drivers() {
         modules: vec![top, bb],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     };
     let scene = layout_module(&design, ModuleId(0));
     let top = design.module(ModuleId(0));
@@ -994,6 +1000,7 @@ fn fifty_thousand_column_chain_lays_out() {
         modules: vec![top, buf],
         diagnostics: vec![],
         cell_lib: None,
+        pin_hints: None,
     };
 
     let scene = layout_module(&design, ModuleId(0));

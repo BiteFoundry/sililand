@@ -133,6 +133,7 @@ impl Build {
             modules: self.0,
             diagnostics: vec![],
             cell_lib: None,
+            pin_hints: None,
         }
     }
 }

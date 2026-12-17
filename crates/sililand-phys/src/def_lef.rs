@@ -19,6 +19,7 @@ use crate::{
     PhysNetMeta, PhysRef, PhysShape, PhysicalLayout, chip_aabb_to_world,
 };
 use sililand_core::io::{open_buf_tracked, read_to_string_maybe_gz, strip_gz};
+use sililand_core::ir::PortDir;
 use sililand_core::name::unescape_def;
 use sililand_scene::{Aabb, Anchor, LayerId, Point, Rgba};
 
@@ -43,6 +44,19 @@ pub struct LefMacro {
     pub saw_size: bool,
     pub pins: Vec<(SmolStr, SmolStr, Aabb)>,
     pub obs: Vec<(SmolStr, Aabb)>,
+    /// One per `PIN` block, by its unescaped name; a repeated name keeps the last.
+    pub pin_meta: Vec<LefPinMeta>,
+    /// File `BUSBITCHARS`; `None` is `[]`.
+    pub bus_bit_chars: Option<(char, char)>,
+}
+
+/// A LEF `PIN`'s `DIRECTION` (`None` when omitted) and `USE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LefPinMeta {
+    pub name: SmolStr,
+    pub dir: Option<PortDir>,
+    pub is_clock: bool,
+    pub is_pg: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,11 +87,19 @@ pub fn parse_lef_str(text: &str) -> Result<LefLibrary> {
 
 fn parse_lef(text: &str, lib: &mut LefLibrary) -> Result<()> {
     let mut t = Lexer::new(text);
+    let mut bus_bit_chars = None;
     while let Some(tok) = t.next() {
         match tok {
             "MACRO" => {
-                let m = parse_macro(&mut t)?;
+                let mut m = parse_macro(&mut t)?;
+                m.bus_bit_chars = bus_bit_chars;
                 lib.macros.insert(m.name.clone(), m);
+            }
+            "BUSBITCHARS" => {
+                let mut c = t.stmt().word()?.trim_matches('"').chars();
+                if let (Some(open), Some(close)) = (c.next(), c.next()) {
+                    bus_bit_chars = Some((open, close));
+                }
             }
             "SITE" => {
                 let name = t.word()?;
@@ -135,6 +157,12 @@ fn parse_macro(t: &mut Lexer) -> Result<LefMacro> {
             }
             "PIN" => {
                 let pin = SmolStr::new(t.word()?);
+                let mut meta = LefPinMeta {
+                    name: unescape_def(&pin).into(),
+                    dir: None,
+                    is_clock: false,
+                    is_pg: false,
+                };
                 loop {
                     match t.word()? {
                         "PORT" => {
@@ -146,10 +174,31 @@ fn parse_macro(t: &mut Lexer) -> Result<LefMacro> {
                             t.next();
                             break;
                         }
+                        w if w.eq_ignore_ascii_case("DIRECTION") => {
+                            let w = t.stmt().word()?;
+                            let is = |k: &str| w.eq_ignore_ascii_case(k);
+                            meta.dir = match () {
+                                _ if is("INPUT") => Some(PortDir::Input),
+                                _ if is("OUTPUT") => Some(PortDir::Output),
+                                _ if is("INOUT") || is("FEEDTHRU") => Some(PortDir::InOut),
+                                _ => None,
+                            };
+                        }
+                        w if w.eq_ignore_ascii_case("USE") => {
+                            let w = t.stmt().word()?;
+                            meta.is_clock = w.eq_ignore_ascii_case("CLOCK");
+                            meta.is_pg = ["POWER", "GROUND"]
+                                .iter()
+                                .any(|k| w.eq_ignore_ascii_case(k));
+                        }
                         _ => {
                             t.stmt();
                         }
                     }
+                }
+                match m.pin_meta.iter_mut().find(|p| p.name == meta.name) {
+                    Some(old) => *old = meta,
+                    None => m.pin_meta.push(meta),
                 }
             }
             "OBS" => m.obs.extend(lef_geometry(t)?),

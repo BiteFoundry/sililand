@@ -57,9 +57,11 @@ pub use sidecar::SidecarPlan;
 pub use sta_state::StaState;
 pub use waveform::{VCD_PLAY_MS, VcdState, col_to_time, time_to_col};
 
-use crate::ir::{Design, Diagnostic, ModuleId};
+use crate::ir::{CellPinHints, Design, Diagnostic, Module, ModuleId, PinHint, PinHintLibrary};
 use crate::lab::LoadedLesson;
-use crate::phys::{CrossProbeMap, DrcReport, FlowConfig, FlowRun, PhysicalLayout, SpefSummary};
+use crate::phys::{
+    CrossProbeMap, DrcReport, FlowConfig, FlowRun, LefLibrary, PhysicalLayout, SpefSummary,
+};
 use crate::render::{
     HalfBlockSurface, RenderSurface, SurfaceArg, SurfaceKind, TerminalCaps, TerminalEnv,
     resolve_surface,
@@ -69,6 +71,8 @@ use crate::sta::StaBundle;
 use crate::vcd::VcdData;
 use crate::verilog::ParseOptions;
 use crate::yosys;
+use sililand_core::pin_infer::CellContext;
+use smol_str::SmolStr;
 
 /// Input selection shared by the viewer, `schematic` and `export`, kept by
 /// `--watch` to load the same design again.
@@ -97,6 +101,14 @@ pub struct LoadConfig {
     /// Standard-cell Liberty (`.lib`) library files (repeatable)
     #[arg(long, value_name = "FILE")]
     pub lib: Vec<PathBuf>,
+
+    /// Guess the pin directions no library gives from common pin and cell names
+    #[arg(long)]
+    pub infer_pins: bool,
+
+    /// LEF files whose `PIN`s give leaf-cell pin directions (from `--lef`)
+    #[arg(skip)]
+    pub lef: Vec<PathBuf>,
 }
 
 /// Viewer display options shared across TUI entry points.
@@ -129,9 +141,34 @@ impl LoadConfig {
         self.load_inner(true)
     }
 
-    /// The design, and its [`SimMetadata`] only `with_sim`: without, the
-    /// loaders skip collecting it and it stays empty.
+    /// [`Self::load`] with `lef`, already read, in place of `self.lef`.
+    pub fn load_with_lef(&self, lef: Option<&LefLibrary>) -> Result<Design> {
+        self.load_inner_with_lef(false, lef)
+            .map(|(design, _)| design)
+    }
+
+    /// [`Self::load_with_sim_meta`] with `lef` in place of `self.lef`.
+    pub fn load_with_sim_meta_and_lef(
+        &self,
+        lef: Option<&LefLibrary>,
+    ) -> Result<(Design, SimMetadata)> {
+        self.load_inner_with_lef(true, lef)
+    }
+
     fn load_inner(&self, with_sim: bool) -> Result<(Design, SimMetadata)> {
+        let lef = (!self.lef.is_empty())
+            .then(|| crate::phys::load_lef(&self.lef))
+            .transpose()?;
+        self.load_inner_with_lef(with_sim, lef.as_ref())
+    }
+
+    /// The design with its pin hints, and its [`SimMetadata`] only
+    /// `with_sim`: without, the loaders skip collecting it and it stays empty.
+    fn load_inner_with_lef(
+        &self,
+        with_sim: bool,
+        lef: Option<&LefLibrary>,
+    ) -> Result<(Design, SimMetadata)> {
         let mut meta = SimMetadata::default();
         let lib = if self.lib.is_empty() {
             None
@@ -148,6 +185,10 @@ impl LoadConfig {
             }
             design
         };
+        let hinted = |mut design: Design| {
+            apply_pin_hints(&mut design, lef, self.infer_pins);
+            design
+        };
         if let [path] = self.paths.as_slice()
             && !self.yosys
             && crate::io::effective_extension(path).is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -158,7 +199,7 @@ impl LoadConfig {
             } else {
                 yosys::parse_yosys_json(path, top)?
             };
-            return Ok((with_lib(design), meta));
+            return Ok((hinted(with_lib(design)), meta));
         }
         let opts = ParseOptions {
             paths: self.paths.clone(),
@@ -172,8 +213,88 @@ impl LoadConfig {
             (false, true) => crate::verilog::parse_verilog_with_sim_meta(&opts, lib, &mut meta)?,
             (false, false) => crate::verilog::parse_verilog_with_lib(&opts, lib)?,
         };
-        Ok((design, meta))
+        Ok((hinted(design), meta))
     }
+}
+
+/// Fills `design.pin_hints` for the leaf cells it uses: the `PIN`s of
+/// `lef` and, with `infer_pins`, guesses from pin and cell names. Ports
+/// and `cell_lib` stay as loaded; [`Design::effective_pin_dir`] reads both.
+pub fn apply_pin_hints(design: &mut Design, lef: Option<&LefLibrary>, infer_pins: bool) {
+    let inferred = if infer_pins {
+        inferred_pin_hints(design)
+    } else {
+        BTreeMap::new()
+    };
+    set_pin_hints(design, lef, inferred);
+}
+
+/// Sets the LEF layer of `design.pin_hints` from `lef` beside `inferred`.
+fn set_pin_hints(
+    design: &mut Design,
+    lef: Option<&LefLibrary>,
+    inferred: BTreeMap<SmolStr, CellPinHints>,
+) {
+    let lef = (leaf_cells(design).into_keys())
+        .filter_map(|name| {
+            let mac = lef?.macros.get(name).filter(|m| !m.pin_meta.is_empty())?;
+            let pins = (mac.pin_meta.iter()).map(|p| {
+                let hint = PinHint {
+                    dir: p.dir,
+                    is_pg: p.is_pg,
+                    is_clock: p.is_clock,
+                    is_reset: false,
+                    is_scan: false,
+                };
+                (p.name.clone(), hint)
+            });
+            let hints = CellPinHints {
+                seq: None,
+                bus_bit_chars: mac.bus_bit_chars,
+                pins: pins.collect(),
+            };
+            Some((name.clone(), hints))
+        })
+        .collect();
+    let hints = PinHintLibrary { lef, inferred };
+    design.pin_hints = (hints != PinHintLibrary::default()).then(|| Arc::new(hints));
+}
+
+/// Guessed pins of each leaf cell type, from the ports of all its modules;
+/// a Liberty cell only for the pins Liberty lacks.
+fn inferred_pin_hints(design: &Design) -> BTreeMap<SmolStr, CellPinHints> {
+    let mut inferred = BTreeMap::new();
+    for (name, modules) in leaf_cells(design) {
+        let meta = design.cell_meta(modules[0].id);
+        let ports = || modules.iter().flat_map(|m| &m.ports);
+        let names = ports().map(|p| p.name.as_str());
+        let ctx = CellContext::from_cell(name, meta.and_then(|c| c.seq), names);
+        let pins: BTreeMap<SmolStr, PinHint> = ports()
+            .filter(|p| meta.is_none_or(|c| c.find_pin(&p.name).is_none()))
+            .filter_map(|p| Some((p.name.clone(), ctx.classify_pin(&p.name)?)))
+            .collect();
+        let seq = ctx.seq.filter(|_| meta.is_none());
+        if seq.is_some() || !pins.is_empty() {
+            let hints = CellPinHints {
+                seq,
+                bus_bit_chars: None,
+                pins,
+            };
+            inferred.insert(name.clone(), hints);
+        }
+    }
+    inferred
+}
+
+/// The leaf modules hints may apply to (not built-in gates), by cell name.
+fn leaf_cells(design: &Design) -> BTreeMap<&SmolStr, Vec<&Module>> {
+    let mut cells: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for m in &design.modules {
+        if m.kind.is_leaf() && !m.is_builtin_gate() {
+            cells.entry(&m.name).or_default().push(m);
+        }
+    }
+    cells
 }
 
 /// `-D` values: `NAME` or `NAME=VALUE`.
@@ -440,6 +561,12 @@ pub fn run_flow_with_options(
     opts: ViewerOptions,
 ) -> Result<()> {
     let run = FlowRun::start(config)?;
+    // The RTL takes the run's LEF pins, keeping any inferred ones.
+    let rtl = rtl.map(|mut rtl| {
+        let inferred = rtl.pin_hints.as_ref().map(|h| h.inferred.clone());
+        set_pin_hints(&mut rtl, run.lef.as_deref(), inferred.unwrap_or_default());
+        rtl
+    });
     let env = TerminalEnv::from_env();
     let caps = TerminalCaps::for_surface_with_env(surface, &env);
     let surface = resolve_pnr_surface_with_env(surface, &caps, &env)?;
