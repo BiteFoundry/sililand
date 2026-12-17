@@ -221,7 +221,7 @@ pub(super) fn render_help(frame: &mut Frame, scroll: &mut Scroll, lab_mode: bool
 pub(super) fn render_lab_picker(frame: &mut Frame, cursor: usize, active_id: Option<u8>) {
     let area = centered(frame.area(), 74, LAB_LESSONS.len() as u16 + 7);
     let block = Block::bordered()
-        .title(" ASIC Learning Lab ")
+        .title(" ASIC Learning Lab [DEMO] ")
         .title_bottom(" 1-9, 0 / j k Enter: Open  Esc: Close ")
         .border_style(Style::new().fg(ACCENT));
     let inner = block.inner(area);

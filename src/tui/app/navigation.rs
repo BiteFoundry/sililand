@@ -423,6 +423,7 @@ impl App {
         if level {
             self.snap_displays();
             self.requery();
+            self.invalidate_timing_views();
         }
     }
 
@@ -448,6 +449,8 @@ impl App {
     pub(in crate::tui) fn set_view(&mut self, mode: ViewMode) {
         if self.view_mode == ViewMode::Split && mode != ViewMode::Split {
             self.right.surface.clear_graphics();
+            // An image the pane leaves behind is wiped with the terminal.
+            self.needs_terminal_clear |= graphic(self.right.surface.kind());
         }
         self.view_mode = mode;
         self.ruler = None;
@@ -472,6 +475,7 @@ impl App {
         self.center_pane_on(false, &targets);
         self.snap_displays();
         self.requery();
+        self.invalidate_timing_views();
     }
 
     /// Builds the current module's scenes in the current view; the layout is
@@ -548,6 +552,9 @@ impl App {
             Ok((left, right)) => {
                 self.left.surface.clear_graphics();
                 self.right.surface.clear_graphics();
+                // Images a text surface would draw around are wiped first.
+                self.needs_terminal_clear |=
+                    graphic(self.left.surface.kind()) && !graphic(kinds[next]);
                 self.left.surface = left;
                 self.right.surface = right;
                 self.status = format!("Surface: {}", kinds[next].label());
@@ -712,4 +719,9 @@ impl App {
             too_large(design.module(module))
         }
     }
+}
+
+/// Kitty and Sixel draw images the terminal keeps until it is cleared.
+fn graphic(kind: SurfaceKind) -> bool {
+    matches!(kind, SurfaceKind::Kitty | SurfaceKind::Sixel)
 }

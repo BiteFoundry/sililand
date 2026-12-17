@@ -371,13 +371,13 @@ fn standard_cells_show_area_function_seq_and_pin_badges() {
 fn modules_sum_known_cell_area_and_nets_their_input_load() {
     let mut h = Harness::new(design(library()));
     let module = h.inspector(None);
-    assert!(module.contains("Cell Area 5.054"), "{module}");
+    assert!(module.contains("Cell Area 5.054 ("), "{module}");
 
     // Known input pins only: the driver's output and the PG pins add nothing.
     for (name, load) in [
-        ("n1", "Load Cap 0.15 pF"),
-        ("a", "Load Cap 1.5 fF"),
-        ("clk", "Load Cap 0.9 fF"),
+        ("n1", "Pin Load 0.15 pF"),
+        ("a", "Pin Load 1.5 fF"),
+        ("clk", "Pin Load 0.9 fF"),
     ] {
         let lines = h.inspector(net_ref(name));
         assert!(lines.contains(load), "{name}: {lines}");
@@ -390,10 +390,10 @@ fn modules_sum_known_cell_area_and_nets_their_input_load() {
     ] {
         let lines = h.inspector(net_ref(name));
         assert!(lines.contains(kind), "{name}: {lines}");
-        assert!(!lines.contains("Load Cap"), "{name}: {lines}");
+        assert!(!lines.contains("Pin Load"), "{name}: {lines}");
     }
     let q = h.inspector(net_ref("q"));
-    assert!(!q.contains("Load Cap") && !q.contains("0.0 fF"), "{q}");
+    assert!(!q.contains("Pin Load") && !q.contains("0.0 fF"), "{q}");
 
     // Without any known area there is no total.
     let mut lib = library();

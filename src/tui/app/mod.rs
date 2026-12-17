@@ -21,7 +21,7 @@ use super::analysis::{
 use super::cross_section::{BottomDock, CrossSectionState, CutOverlay};
 use super::flow_session::FlowSession;
 use super::input::Drag;
-use super::inspector::InspectorCache;
+use super::inspector::{InspectorCache, Preview};
 use super::modals::Modal;
 use super::pnr_session::PnrSession;
 use super::ruler::Ruler;
@@ -275,6 +275,10 @@ pub struct App {
     pub(super) help_scroll: Scroll,
     /// The Inspector's item lines and what they were made for.
     pub(super) inspector_cache: Option<InspectorCache>,
+    /// The stage `Enter` opens in the Inspector, as last drawn.
+    pub(super) inspector_stage: Option<usize>,
+    /// The raw report lines of a stage, open in the Inspector.
+    pub(super) preview: Option<Preview>,
     /// Generation shared across STA / SPEF / DRC overlays to invalidate layout
     /// viewport queries and Inspector caches cleanly without separate counters.
     pub(super) overlay_gen: u64,
@@ -524,6 +528,8 @@ impl App {
             inspector_scroll: Scroll::default(),
             help_scroll: Scroll::default(),
             inspector_cache: None,
+            inspector_stage: None,
+            preview: None,
             overlay_gen: 0,
             sta: None,
             spef: None,
@@ -590,8 +596,9 @@ impl App {
         let meta = crate::lab::lesson_sim_metadata(loaded.lesson.guide.id);
         app.set_compare_sim_metadata(meta.clone());
         app.set_sim_metadata(meta);
-        if let Some(cts) = crate::lab::lesson_cts_report(loaded.lesson.guide.id) {
+        if let Some((cts, audit)) = crate::lab::lesson_timing_audit(loaded.lesson.guide.id) {
             app.set_cts_report(cts);
+            app.set_timing_audit(audit);
         }
         match loaded.lesson.guide.id {
             // The sandbox from the teaching seed (Q0, Q1) = (1, 0), its
@@ -936,6 +943,7 @@ impl App {
         self.relayout();
         self.snap_displays();
         self.requery();
+        self.invalidate_timing_views();
         self.status = if found.is_some() {
             "Reloaded".to_string()
         } else {

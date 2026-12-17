@@ -627,11 +627,15 @@ impl App {
             }
             None => text += "oxide",
         }
-        if let Some(p) = self.xsec_rc(&under) {
-            text += &format!(
-                " | R {:.1}Ω C {:.1}fF {:.1}ps",
-                p.total_res_ohm, p.total_cap_ff, p.elmore_ps
-            );
+        if let Some((p, res)) = self.xsec_rc(&under) {
+            let (r, t) = match res {
+                true => (
+                    format!("{:.1}Ω", p.total_res_ohm),
+                    format!("~{:.1}ps", p.elmore_ps),
+                ),
+                false => ("-".into(), "-".into()),
+            };
+            text += &format!(" | ΣR {r} C {:.1}fF {t} (0.5ΣRC)", p.total_cap_ff);
         }
         if self.vcd.is_some() && self.design.is_some() {
             text += " [X: Cross-Section | W: Waveform]";
@@ -640,16 +644,18 @@ impl App {
         Line::from(text)
     }
 
-    /// The SPEF parasitics of the topmost net under the cursor with `w` on.
-    fn xsec_rc(&self, under: &[(usize, CrossSpan)]) -> Option<&crate::phys::NetParasitics> {
+    /// The SPEF parasitics of the topmost net under the cursor with `w` on,
+    /// and whether the SPEF gave it resistance.
+    fn xsec_rc(&self, under: &[(usize, CrossSpan)]) -> Option<(&crate::phys::NetParasitics, bool)> {
         let (spef, phys) = (self.spef.as_ref()?, self.layout.phys.as_ref()?);
         if !self.show_rc_heatmap {
             return None;
         }
-        under.iter().find_map(|(_, s)| match s.ref_id {
-            Some(PhysRef::Net(id)) => spef.lookup(&phys.net(id)?.net_name),
+        let i = under.iter().find_map(|(_, s)| match s.ref_id {
+            Some(PhysRef::Net(id)) => spef.lookup_index(&phys.net(id)?.net_name),
             _ => None,
-        })
+        })?;
+        Some((&spef.nets[i], spef.net_has_res(i)))
     }
 
     /// Inspector lines for the cursor: every span it crosses, with the
@@ -674,14 +680,15 @@ impl App {
                 format!("{}  {width:.3} µm", span_name(phys, s)),
             ));
         }
-        if let Some(p) = self.xsec_rc(&under) {
-            out.push(field(
-                "RC",
-                format!(
-                    "{:.1} Ω  {:.1} fF  {:.1} ps",
-                    p.total_res_ohm, p.total_cap_ff, p.elmore_ps
+        if let Some((p, res)) = self.xsec_rc(&under) {
+            let (r, t) = match res {
+                true => (
+                    format!("{:.1} Ω", p.total_res_ohm),
+                    format!("{:.1} ps", p.elmore_ps),
                 ),
-            ));
+                false => ("-".into(), "-".into()),
+            };
+            out.push(field("RC", format!("{r}  {:.1} fF  {t}", p.total_cap_ff)));
         }
         out
     }

@@ -173,13 +173,14 @@ impl VcdState {
     }
 
     /// Draws the panel in `area`, keeping it and its tracks for the mouse.
-    /// `side` names the design in a Compare.
+    /// `side` names the design in a Compare; `sim`: the sandbox writes it.
     pub(super) fn render(
         &mut self,
         frame: &mut Frame,
         area: Rect,
         focused: bool,
         side: Option<&str>,
+        sim: bool,
     ) {
         let inner = Block::bordered().inner(area);
         let (lo, hi) = NAME_COLUMNS;
@@ -193,7 +194,8 @@ impl VcdState {
         // Time and playback first, so a narrow panel still shows them.
         let per_col = (self.view_end - self.view_start) / u64::from(track.width.max(2) - 1);
         let title = format!(
-            " Wave {} {}{} / {} [{}/div] ",
+            " {}Wave {} {}{} / {} [{}/div] ",
+            if sim { "Sim " } else { "" },
             self.data.format_time(self.cursor_time()),
             if self.playing { "▶" } else { "‖" },
             side.map_or_else(String::new, |s| format!(" [{s}]")),

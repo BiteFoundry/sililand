@@ -101,7 +101,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(1, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 1/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 1/10 DEMO]"), "{}", r80[0]);
         assert!(
             s80.contains("Lab 1/10") && s80.contains("M     Switch lesson"),
             "{s80}"
@@ -133,7 +133,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(2, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 2/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 2/10 DEMO]"), "{}", r80[0]);
         assert!(
             s80.contains("Lab 2/10") && s80.contains("M     Switch lesson"),
             "{s80}"
@@ -166,7 +166,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(3, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 3/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 3/10 DEMO]"), "{}", r80[0]);
         assert!(
             r80[0].contains("[STA: 1/3 slack -0.420 ns VIOLATED]"),
             "{}",
@@ -215,7 +215,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(4, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 4/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 4/10 DEMO]"), "{}", r80[0]);
         assert!(r80[0].contains("[RC: ON]"), "{}", r80[0]);
         assert!(
             s80.contains("Lab 4/10") && s80.contains("M     Switch lesson"),
@@ -247,7 +247,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(5, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 5/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 5/10 DEMO]"), "{}", r80[0]);
         assert!(r80[0].contains("DRC: 1/4"), "{}", r80[0]);
         assert!(
             s80.contains("Lab 5/10") && s80.contains("M     Switch lesson"),
@@ -284,7 +284,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
             let mut harness = LabHarness::open(6, w, h);
             let rows = harness.draw();
             let screen = rows.join("\n");
-            assert!(rows[0].contains("[Lab 6/10]"), "{w}x{h}: {}", rows[0]);
+            assert!(rows[0].contains("[Lab 6/10 DEMO]"), "{w}x{h}: {}", rows[0]);
             assert!(
                 screen.contains("Lab 6/10") && screen.contains("M     Switch lesson"),
                 "{w}x{h}:\n{screen}"
@@ -335,12 +335,15 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(7, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 7/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 7/10 DEMO]"), "{}", r80[0]);
         assert!(
             s80.contains("Lab 7/10 [0/4]") && s80.contains("M     Switch lesson"),
             "{s80}"
         );
-        assert!(s80.contains("┌ Sandbox") && s80.contains("┌ Wave"), "{s80}");
+        assert!(
+            s80.contains("┌ Sandbox") && s80.contains("┌ Sim Wave"),
+            "{s80}"
+        );
         assert!(
             r80[23].contains("M:Lab") && r80[23].contains("W:Wave"),
             "{}",
@@ -362,7 +365,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let r80 = h80.draw();
         let s80 = r80.join("\n");
         assert!(
-            r80[0].contains("[Lab 8/10]") && r80[0].contains("[RC: ON]"),
+            r80[0].contains("[Lab 8/10 DEMO]") && r80[0].contains("[RC: ON]"),
             "{}",
             r80[0]
         );
@@ -394,7 +397,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h80 = LabHarness::open(9, 80, 24);
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 9/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 9/10 DEMO]"), "{}", r80[0]);
         assert!(
             s80.contains("Lab 9/10 [0/4]") && card_m_shown(&r80),
             "{s80}"
@@ -458,7 +461,7 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         }
         let r80 = h80.draw();
         let s80 = r80.join("\n");
-        assert!(r80[0].contains("[Lab 10/10]"), "{}", r80[0]);
+        assert!(r80[0].contains("[Lab 10/10 DEMO]"), "{}", r80[0]);
         assert!(
             s80.contains(" P&R HUD ") && s80.contains("28/28 (100%)"),
             "{s80}"

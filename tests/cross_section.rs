@@ -1140,12 +1140,15 @@ fn cross_section_tui_interaction_and_inspector_keys_select_rc_and_cache() {
     h.app
         .set_spef(SpefSummary::from_nets("alu_top", '/', ('[', ']'), nets));
     let screen = h.draw();
-    assert!(screen.contains("R 310.0Ω C 42.0fF 6.5ps"), "{screen}");
+    assert!(
+        screen.contains("ΣR 310.0Ω C 42.0fF ~6.5ps (0.5ΣRC)"),
+        "{screen}"
+    );
     assert!(screen.contains("310.0 Ω  42.0 fF  6.5 ps"), "{screen}");
     assert!(h.press('w'));
     let screen = h.draw();
     assert!(
-        !screen.contains("R 310.0Ω") && !screen.contains("310.0 Ω  42.0 fF"),
+        !screen.contains("ΣR 310.0Ω") && !screen.contains("310.0 Ω  42.0 fF"),
         "{screen}"
     );
 

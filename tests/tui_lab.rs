@@ -293,7 +293,7 @@ fn the_picker_moves_clamps_and_takes_every_key() {
     lab.press('k');
     assert_eq!(lab.picker(), Some(7));
     let rows = lab.rows().join("\n");
-    assert!(rows.contains(" ASIC Learning Lab "), "{rows}");
+    assert!(rows.contains(" ASIC Learning Lab [DEMO] "), "{rows}");
     assert!(rows.contains(" 1-9, 0 / j k Enter"), "{rows}");
     assert!(rows.contains("[1] rtl-sim") && rows.contains("◀"), "{rows}");
     for id in ["[8] xsec", "[9] rv32i", "[10] pnr"] {
@@ -364,7 +364,7 @@ fn picker_keys_open_lessons_and_the_lesson_shown_only_closes_it() {
     assert!(lab.press('3'));
     assert_eq!((lab.picker(), lab.lesson_id()), (None, 3));
     assert!(lab.app.status.is_empty(), "{}", lab.app.status);
-    assert!(lab.rows()[0].contains("[Lab 3/10]"));
+    assert!(lab.rows()[0].contains("[Lab 3/10 DEMO]"));
     lab.press('M');
     assert_eq!(lab.picker(), Some(2));
     lab.press('j');
@@ -375,7 +375,7 @@ fn picker_keys_open_lessons_and_the_lesson_shown_only_closes_it() {
         let key = if id == 10 { '0' } else { char::from(b'0' + id) };
         assert!(lab.press(key));
         assert_eq!((lab.picker(), lab.lesson_id()), (None, id));
-        assert!(lab.rows()[0].contains(&format!("[Lab {id}/10]")));
+        assert!(lab.rows()[0].contains(&format!("[Lab {id}/10 DEMO]")));
     }
 }
 
@@ -415,7 +415,7 @@ fn every_lab_guide_card_shows_whole_on_80x24() {
         let rows = lab.rows();
         let screen = rows.join("\n");
         assert!(
-            rows[0].contains(&format!("[Lab {}/10]", g.id)),
+            rows[0].contains(&format!("[Lab {}/10 DEMO]", g.id)),
             "{}",
             rows[0]
         );

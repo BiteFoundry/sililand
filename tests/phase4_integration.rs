@@ -180,7 +180,7 @@ fn gds_opens_alone_with_depth_opacity_ruler_and_fit() {
     assert!(screen.contains("[Layout] top_chip"), "{screen}");
     assert!(screen.contains("Depth: All"));
     assert!(
-        screen.contains(" Chip ") && screen.contains("Die       9.620 × 7.620 μm"),
+        screen.contains(" Chip ") && screen.contains("Bounds    9.620 × 7.620 μm"),
         "{screen}"
     );
     assert!(

@@ -11,9 +11,8 @@ use super::inspector::log_tail;
 use super::modals::{Modal, render_help, render_lab_picker};
 use super::pnr_session::{PnrSession, SPEEDS_MS};
 use super::ruler::draw_ruler;
-use super::sta_state::verdict;
 use crate::ir::{DesignRef, InstanceId};
-use crate::phys::{die_area_bounds, die_blend};
+use crate::phys::{PhysicalLayout, die_area_bounds_with_kind, die_blend};
 use crate::render::{FrameContext, LabelMode};
 use crate::scene::{Aabb, Layer};
 use crate::schematic::ConeDir;
@@ -57,6 +56,7 @@ impl App {
         self.area = frame.area();
         self.layout_canvases();
         self.refresh_search();
+        self.ensure_parity();
         let Regions {
             top,
             side,
@@ -148,10 +148,10 @@ impl App {
         match self.active_dock().filter(|_| !dock.is_empty()) {
             Some(BottomDock::Waveform) => {
                 let focused = self.focus == Focus::Waveform;
-                let compare = self.compare.is_some();
+                let (compare, sim) = (self.compare.is_some(), self.sandbox.is_some());
                 if let Some(vcd) = &mut self.vcd {
                     let side = compare.then_some(if vcd.active_is_gate { "Gate" } else { "RTL" });
-                    vcd.render(frame, dock, focused, side);
+                    vcd.render(frame, dock, focused, side, sim);
                 }
             }
             Some(BottomDock::CrossSection) => self.render_cross_section(frame, dock),
@@ -160,13 +160,11 @@ impl App {
         if !sandbox_bar.is_empty() {
             self.render_sandbox(frame, sandbox_bar);
         }
-        frame.render_widget(Paragraph::new(self.top_line()), top);
         if !side.is_empty() {
             self.render_sidebar(frame, side);
         }
-        if !info.is_empty() {
-            self.render_info(frame, info);
-        }
+        let hud = !info.is_empty() && self.render_info(frame, info);
+        frame.render_widget(Paragraph::new(self.top_line(hud)), top);
         frame.render_widget(Paragraph::new(self.footer_lines(bottom.width)), bottom);
         match &self.modal {
             Some(Modal::Help) => {
@@ -335,7 +333,7 @@ impl App {
 
     /// P&R HUD, minimap and Inspector; the HUD and minimap make room while
     /// the Inspector has focus.
-    fn render_info(&mut self, frame: &mut Frame, mut info: Rect) {
+    fn render_info(&mut self, frame: &mut Frame, mut info: Rect) -> bool {
         let reading = self.focus == Focus::Inspector;
         let card = self.lab_card_rows(info.width.saturating_sub(2));
         // In the lab the HUD shrinks to its stats and a sparkline row so the
@@ -346,6 +344,7 @@ impl App {
         } else {
             HUD_HEIGHT
         };
+        let mut hud_shown = false;
         if !reading
             && hud_h > 0
             && let Some(s) = self.pnr.as_ref().filter(|_| self.pnr_shown())
@@ -354,6 +353,7 @@ impl App {
                 Layout::vertical([Constraint::Length(hud_h), Constraint::Min(0)]).areas(info);
             render_hud(frame, hud, s);
             info = rest;
+            hud_shown = true;
         }
         // In the lab the minimap only shows below the whole lesson card.
         let room = MINIMAP_MIN_COLUMN.max(MINIMAP_HEIGHT + card + 2);
@@ -394,6 +394,7 @@ impl App {
             );
         }
         self.render_inspector(frame, info);
+        hud_shown
     }
 
     pub(super) fn pane_block<'a>(&self, focus: Focus, title: impl Into<Line<'a>>) -> Block<'a> {
@@ -430,7 +431,9 @@ impl App {
         }
     }
 
-    fn top_line(&self) -> Line<'static> {
+    /// The mode, badges and name; `hud`: the P&R HUD, which says
+    /// `[MODEL]` itself, shows.
+    fn top_line(&self, hud: bool) -> Line<'static> {
         let solo_gate = (self.compare.as_ref()).filter(|_| self.is_gate_pane(false));
         let name = match (&self.layout.phys, &self.flow, solo_gate) {
             (Some(phys), _, _) if self.view_mode == ViewMode::Layout => phys.title.to_string(),
@@ -455,25 +458,26 @@ impl App {
         if let Some(sta) = &self.sta
             && let Some(path) = sta.active_timing_path()
         {
-            let color = if path.is_violated() {
-                Color::Red
-            } else {
-                Color::Green
-            };
+            let (label, color) = sta.verdict(path);
             // Before the name, which can be a long breadcrumb.
             spans.insert(
                 2,
                 Span::styled(
                     format!(
-                        "[STA: {}/{} slack {:.3} ns {}] ",
+                        "[STA: {}/{} slack {:.3} ns {label}] ",
                         sta.active_path + 1,
                         sta.path_count(),
                         path.slack_ns,
-                        verdict(path)
                     ),
                     Style::new().fg(color).bold(),
                 ),
             );
+            // Confirmed errors only; a clean path keeps the badge alone.
+            let n = sta.parity.as_ref().map_or(0, |p| p.errors.len());
+            if n > 0 {
+                let badge = Span::styled(format!("[PT !{n}] "), Style::new().fg(Color::Red).bold());
+                spans.insert(3, badge);
+            }
         }
         if self.spef.is_some() {
             let (badge, color) = if self.show_rc_heatmap {
@@ -487,14 +491,22 @@ impl App {
         }
         if let Some(vcd) = &self.vcd {
             // Right after the mode tag, so 80 columns show it beside STA and RC.
-            let badge = format!("[VCD: {}] ", vcd.data.format_time(vcd.cursor_time()));
+            let kind = if self.sandbox.is_some() { "SIM" } else { "VCD" };
+            let badge = format!("[{kind}: {}] ", vcd.data.format_time(vcd.cursor_time()));
             spans.insert(2, Span::styled(badge, Style::new().fg(Color::Cyan).bold()));
         }
         if let Some(g) = self.lab_guide {
-            let badge = format!("[Lab {}/{}] ", g.id, crate::lab::LAB_LESSONS.len());
+            let badge = format!("[Lab {}/{} DEMO] ", g.id, crate::lab::LAB_LESSONS.len());
             spans.insert(
                 2,
                 Span::styled(badge, Style::new().fg(Color::Yellow).bold()),
+            );
+        }
+        // A synthetic placer's figures, when its HUD does not say so.
+        if self.pnr_shown() && !hud {
+            spans.insert(
+                2,
+                Span::styled("[MODEL] ", Style::new().fg(Color::Yellow).bold()),
             );
         }
         // First after the mode tag: the analysis files failed and still read.
@@ -608,11 +620,8 @@ impl App {
 
         match (&self.design, &self.layout.phys) {
             (None, Some(phys)) => frame.render_widget(
-                Paragraph::new(vec![
-                    heading("Top", &phys.title),
-                    field("Die", um_size(die_area_bounds(phys))),
-                ])
-                .block(self.pane_block(Focus::Hierarchy, " Chip ")),
+                Paragraph::new(vec![heading("Top", &phys.title), die_field(phys)])
+                    .block(self.pane_block(Focus::Hierarchy, " Chip ")),
                 tree_area,
             ),
             (None, None) => frame.render_widget(
@@ -842,7 +851,10 @@ fn render_hud(frame: &mut Frame, area: Rect, s: &PnrSession) {
                 SPEEDS_MS[s.speed]
             ),
         ),
-        field("HPWL", format!("{:.0} (best {best:.0})", f.placement.hpwl)),
+        field(
+            "HPWL",
+            format!("{:.0} grid (best {best:.0})", f.placement.hpwl),
+        ),
     ];
     match &f.routing {
         Some(r) => {
@@ -853,7 +865,7 @@ fn render_hud(frame: &mut Frame, area: Rect, s: &PnrSession) {
                 "Routed",
                 format!("{}/{} ({pct}%)", r.routed_nets, r.total_nets),
             ));
-            lines.push(field("WL", r.wirelength.to_string()));
+            lines.push(field("WL", format!("{} grid", r.wirelength)));
             lines.push(field("Vias", r.vias.len().to_string()));
         }
         None => {
@@ -865,7 +877,7 @@ fn render_hud(frame: &mut Frame, area: Rect, s: &PnrSession) {
     lines.push(field("Seed", s.seed.to_string()));
 
     let block = Block::bordered()
-        .title(" P&R HUD ")
+        .title(" P&R HUD [MODEL] ")
         .border_style(Style::new().fg(MUTED));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -912,6 +924,12 @@ fn waiting_lines(flow: &FlowSession, height: u16) -> Vec<Line<'static>> {
 
 pub(super) fn um_size(b: Aabb) -> String {
     format!("{:.3} × {:.3} μm", b.width(), b.height())
+}
+
+/// The die's size, or the extent of the shapes of a layout without one.
+pub(super) fn die_field(phys: &PhysicalLayout) -> Line<'static> {
+    let (bounds, die) = die_area_bounds_with_kind(phys);
+    field(if die { "Die" } else { "Bounds" }, um_size(bounds))
 }
 
 pub(super) fn heading(kind: &str, name: &str) -> Line<'static> {

@@ -348,7 +348,7 @@ fn lab_7_and_8_initial_state_and_direct_vs_picker() {
             screen.contains("┌ Sandbox") && screen.contains("▸clk=0"),
             "{how}\n{screen}"
         );
-        assert!(screen.contains("┌ Wave"), "{how}\n{screen}");
+        assert!(screen.contains("┌ Sim Wave"), "{how}\n{screen}");
         assert!(screen.contains("Live sim (Q0,Q1)=(1,0)"), "{how}\n{screen}");
         assert!(h.app.status.contains("r restores it"), "{how}");
         assert_eq!(h.regs(), seed, "{how}: the teaching seed");
@@ -424,7 +424,7 @@ fn lab_7_and_8_initial_state_and_direct_vs_picker() {
 
         // The dock reads alu_result[0] on met3 with its SPEF RC.
         assert!(
-            screen.contains(r"met3 (alu_result\[0\]) | R 1120.0Ω C 185.0fF"),
+            screen.contains(r"met3 (alu_result\[0\]) | ΣR 1120.0Ω C 185.0fF"),
             "{how}\n{screen}"
         );
         assert!(screen.contains("!DRC"), "{how}\n{screen}");

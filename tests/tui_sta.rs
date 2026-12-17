@@ -112,7 +112,12 @@ fn path(index: usize, check: &str, slack: f64) -> TimingPath {
             point("u_rf/wdata", Some("regfile"), Some(0.04), Some(1.37)),
         ],
         data_arrival_ns: 1.37,
-        data_required_ns: 1.37 + slack,
+        // Setup slack is required - arrival; hold slack is arrival - required.
+        data_required_ns: if check == "hold" {
+            1.37 - slack
+        } else {
+            1.37 + slack
+        },
         slack_ns: slack,
         status: if slack < 0.0 {
             SlackStatus::Violated

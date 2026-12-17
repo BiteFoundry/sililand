@@ -18,7 +18,8 @@ use crate::io::install_read_counter;
 use crate::phys::{DrcReport, SpefSummary, load_drc, load_spef};
 use crate::power::{ActivityMap, load_report_power, load_saif};
 use crate::sta::{
-    CtsReport, SdcConstraints, SdfData, TimingReport, load_sdc, load_sdf, load_timing_with_cts,
+    CtsReport, SdcConstraints, SdfData, TimingAudit, TimingReport, load_sdc, load_sdf,
+    load_timing_with_audit,
 };
 use crate::vcd::{VcdData, load_vcd};
 
@@ -40,7 +41,7 @@ pub struct SidecarPlan {
 /// What one file holds. Names only: the viewer binds it to the design it
 /// shows when it comes in.
 enum Sidecar {
-    Timing(TimingReport, CtsReport),
+    Timing(TimingReport, CtsReport, TimingAudit),
     Sdc(SdcConstraints),
     Sdf(SdfData),
     Spef(SpefSummary),
@@ -71,8 +72,8 @@ impl SidecarPlan {
         } = self;
         let all: [(&'static str, Option<PathBuf>, Load); 8] = [
             ("--timing", timing, |p| {
-                let (timing, cts) = load_timing_with_cts(p)?;
-                Ok(Sidecar::Timing(timing, cts))
+                let (timing, cts, audit) = load_timing_with_audit(p)?;
+                Ok(Sidecar::Timing(timing, cts, audit))
             }),
             ("--sdc", sdc, |p| {
                 load_sdc(p).map(Sidecar::Sdc).map_err(|err| {
@@ -206,7 +207,7 @@ impl App {
 
     fn apply_sidecar(&mut self, sidecar: Sidecar) {
         match sidecar {
-            Sidecar::Timing(timing, cts) => self.merge_timing_with_cts(timing, cts),
+            Sidecar::Timing(timing, cts, audit) => self.merge_timing_with_audit(timing, cts, audit),
             Sidecar::Sdc(sdc) => self.merge_sdc(sdc),
             Sidecar::Sdf(sdf) => self.merge_sdf(sdf),
             Sidecar::Spef(spef) => self.set_spef(spef),

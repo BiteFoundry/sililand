@@ -307,7 +307,7 @@ fn domain_text(d: &ClockDomainSkew) -> String {
         ),
         Some(k) => write!(
             s,
-            "{} sinks {lo:.2}-{hi:.2}ns, skew {k:.2}ns",
+            "{} sinks {lo:.2}-{hi:.2}ns, skew {k:.2}ns observed",
             d.sinks.len()
         ),
         None => write!(s, "{} sink(s), no skew range", d.sinks.len()),

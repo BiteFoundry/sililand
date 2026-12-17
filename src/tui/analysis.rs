@@ -161,7 +161,7 @@ impl App {
         self.status = match (self.show_congestion, self.congestion()) {
             (false, _) => "Congestion: OFF".into(),
             (true, Some(m)) => format!(
-                "Congestion: ON (max {}%, {} GCells above median)",
+                "Congestion: ON (max {}% rel. density, {} GCells above median)",
                 m.max_util_pct, m.above_median_cells
             ),
             (true, None) => "Congestion: ON (no visible routing metal)".into(),
@@ -183,15 +183,20 @@ impl App {
         self.activity_mode = next;
         self.ensure_vcd_activity();
         self.refresh_slot(LayerId::ACTIVITY_POWER);
-        let label = next.label();
+        let label = match next {
+            ActivityMode::Vcd if self.sandbox.is_some() => "Sim",
+            _ => next.label(),
+        };
         self.status = match self.activity() {
             None => format!("Activity: {label}"),
-            Some(map) => match map.summary.total_w {
-                Some(w) if next == ActivityMode::Power => {
-                    format!("Activity: {label} ({})", watts(w))
+            Some(map) if next == ActivityMode::Power => match map.summary.total_w {
+                Some(w) if map.summary.total_derived => {
+                    format!("Activity: {label} ({} derived)", watts(w))
                 }
-                _ => format!("Activity: {label} (max {} toggles)", map.max_toggles),
+                Some(w) => format!("Activity: {label} ({})", watts(w)),
+                None => format!("Activity: {label} (no total in the report)"),
             },
+            Some(map) => format!("Activity: {label} (max {} toggles)", map.max_toggles),
         };
     }
 
@@ -209,7 +214,7 @@ impl App {
             (true, None) => "CTS skew: ON (no clock in the report)".into(),
             (true, Some(d)) if d.is_ideal => format!("CTS skew: ON ({} ideal clock)", d.clock),
             (true, Some(d)) => match d.observed_skew_ns {
-                Some(s) => format!("CTS skew: ON ({} skew {s:.3} ns)", d.clock),
+                Some(s) => format!("CTS skew: ON ({} skew {s:.3} ns observed)", d.clock),
                 None => format!("CTS skew: ON ({})", d.clock),
             },
         };
@@ -375,6 +380,7 @@ impl App {
         let source = match map.source {
             Some(ActivitySource::ReportPower) => "report_power",
             Some(ActivitySource::Saif) => "SAIF",
+            Some(ActivitySource::Vcd) | None if self.sandbox.is_some() => "Sandbox VCD (ideal)",
             Some(ActivitySource::Vcd) | None => "VCD",
         };
         let mut out = vec![Line::default(), heading("Activity", source)];
@@ -390,7 +396,12 @@ impl App {
                 ("Total", s.total_w),
             ];
             for (name, w) in parts {
-                out.extend(w.map(|w| field(name, watts(w))));
+                let derived = name == "Total" && s.total_derived;
+                let note = if derived { " (derived)" } else { "" };
+                out.extend(w.map(|w| field(name, format!("{}{note}", watts(w)))));
+            }
+            if map.derived_cell_totals {
+                out.push(Line::from("Cell totals: Int+Sw+Leak sums").fg(MUTED));
             }
         } else {
             out.push(field("Max TC", map.max_toggles.to_string()));
@@ -433,7 +444,12 @@ impl App {
             None => out.push(Line::from(format!("{name}: no toggles recorded")).fg(MUTED)),
         }
         if let Some(duty) = lookup(&map.net_duty, &name) {
-            out.push(field("Duty", format!("{:.1}% high", duty * 100.0)));
+            let of = if map.source == Some(ActivitySource::Saif) {
+                " (T0+T1+TX)"
+            } else {
+                ""
+            };
+            out.push(field("Duty", format!("{:.1}% high{of}", duty * 100.0)));
         }
         if let Some(ig) = lookup(&map.net_ig, &name) {
             out.push(field("IG", ig.to_string()));

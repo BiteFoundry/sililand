@@ -8,7 +8,7 @@
 //! external `fixtures/` directory.
 
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
 
@@ -20,7 +20,9 @@ use crate::phys::{
     parse_oasis_with_stack, parse_spef,
 };
 use crate::sim::SimMetadata;
-use crate::sta::{CtsReport, StaBundle, parse_sdc, parse_sdf, parse_timing, parse_timing_with_cts};
+use crate::sta::{
+    CtsReport, StaBundle, TimingAudit, TimingReport, parse_sdc, parse_sdf, parse_timing_with_audit,
+};
 use crate::tui::ViewerOptions;
 use crate::vcd::{VcdData, parse_vcd};
 use crate::verilog::{
@@ -32,7 +34,7 @@ const ALU_RTL_V: &str = include_str!("../fixtures/verilog/02_alu_hier.v");
 const ALU_SYN_VG: &str = include_str!("../fixtures/synopsys/alu_syn.vg");
 const MINI_STDCELL_LIB: &str = include_str!("../fixtures/synopsys/mini_stdcell.lib");
 const ALU_SIM_VCD: &str = include_str!("../fixtures/synopsys/alu_sim.vcd");
-const ALU_TIMING_RPT: &str = include_str!("../fixtures/synopsys/alu_timing.rpt");
+pub(crate) const ALU_TIMING_RPT: &str = include_str!("../fixtures/synopsys/alu_timing.rpt");
 const ALU_SDC: &str = include_str!("../fixtures/synopsys/alu.sdc");
 const ALU_SDF: &str = include_str!("../fixtures/synopsys/alu.sdf");
 const ALU_SPEF: &str = include_str!("../fixtures/synopsys/alu.spef");
@@ -573,18 +575,25 @@ fn compare_top(rtl: &Design, gate: &Design) -> Result<ModuleId> {
         .context("alu_syn.vg has no module")
 }
 
-/// The clock latencies of the timing report of lessons 3 and 6, for `Y`.
-pub fn lesson_cts_report(id: u8) -> Option<CtsReport> {
-    if !matches!(id, 3 | 6) {
-        return None;
-    }
-    let parsed = parse_timing_with_cts(ALU_TIMING_RPT, "alu_timing.rpt");
-    parsed.ok().map(|(_, cts)| cts)
+/// The clock latencies and parse audit of the timing report of lessons 3
+/// and 6, for `Y` and the Inspector.
+pub fn lesson_timing_audit(id: u8) -> Option<(CtsReport, TimingAudit)> {
+    let (_, cts, audit) = alu_timing().filter(|_| matches!(id, 3 | 6))?;
+    Some((cts.clone(), audit.clone()))
+}
+
+/// The lab's timing report, parsed once with its clock latencies and audit.
+fn alu_timing() -> Option<&'static (TimingReport, CtsReport, TimingAudit)> {
+    static PARSED: OnceLock<Option<(TimingReport, CtsReport, TimingAudit)>> = OnceLock::new();
+    PARSED
+        .get_or_init(|| parse_timing_with_audit(ALU_TIMING_RPT, "alu_timing.rpt").ok())
+        .as_ref()
 }
 
 fn alu_sta() -> Result<StaBundle> {
+    let timing = alu_timing().context("alu_timing.rpt does not parse")?;
     Ok(StaBundle {
-        timing: Some(parse_timing(ALU_TIMING_RPT, "alu_timing.rpt")?),
+        timing: Some(timing.0.clone()),
         sdc: Some(parse_sdc(ALU_SDC, "alu.sdc")?),
         sdf: Some(parse_sdf(ALU_SDF, "alu.sdf")?),
     })

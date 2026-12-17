@@ -184,11 +184,16 @@ sililand layout fixtures/synopsys/alu_icc2.def --lef fixtures/layout/alu_sky130.
   --layer-map fixtures/synopsys/mini_pdk.tf --power fixtures/synopsys/alu_power.rpt
 sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
   --saif fixtures/synopsys/alu.saif --power fixtures/synopsys/alu_power.rpt -o alu_power.svg
+
+# 9. Check a timing report: its sums and slacks, its names in a netlist, and (--ref) its rows against another report; exits 1 on a mismatch
+sililand verify --timing fixtures/synopsys/alu_timing.rpt fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib
 ```
 
 Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--saif`/`--power`/`--vcd`/`--show-pg` on `export --mode pnr`, `--cross-section` on RTL/Yosys JSON input or with `--timing`/`--sdc`/`--sdf`/`--saif`/`--power`/`--spef`, a cut line that is not four finite numbers or whose two points coincide, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.saif`/`.rve` auxiliary files.
 
 `--saif` and `--power` apply to the schematic, Compare and layout viewers and to `export`; when both are given, `export` draws `--power` (the viewer cycles them with `A`). Every input also reads gzip-compressed files by their inner extension (`.v.gz`, `.vg.gz`, `.json.gz` as Yosys JSON without `--yosys`, `.def.gz`, `.gds.gz`, `.vcd.gz`, `.rpt.gz`, `.saif.gz`, …); `--compare` still takes a single Yosys JSON file. `export` output is gzip-compressed (one gzip member, read back by every input above) when `-o` ends in `.gz`: `-o out.svg.gz` for any SVG, `--mode pnr -o out.def.gz` for the P&R DEF, and `--cross-section ... -o out.svg.gz`. Viewer inputs of 4 MiB or more in total load behind a spinner card showing the bytes read so far against an estimate of what loading reads (`3.0 / 6.0 MiB (50%)` and a bar); because files can be re-opened and directories or includes add to it, the estimate can reach 100% while parsing and indexing go on, with the elapsed time and spinner still moving (`Esc` / `q` / `Ctrl+C` cancels).
+
+In the viewer, the Inspector shows the same check for the active timing path (`PT Parity`, `[PT !n]` in the top bar when it finds `n` errors), marks each stage `✓` exact / `~` projected / `?` unmatched / `✗` error, and gives the report line of every value; `Enter` on the Inspector shows a stage's raw report lines. Lessons, the sandbox and the mini P&R are labelled `[DEMO]`, `[SIM: …]` and `[MODEL]`. `SILILAND_SURFACE=braille` (or `box`, `halfblock`, …) sets the default `--surface` for every command.
 
 ### ASIC Learning Lab (`fixtures/synopsys/`)
 

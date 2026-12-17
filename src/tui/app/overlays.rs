@@ -87,6 +87,7 @@ impl App {
         // Clock latencies belong to the timing report they came with.
         self.cts = None;
         self.refresh_overlays();
+        self.bump_inspector_overlay();
     }
 
     /// Attaches a DRC report (`--drc`) to the layout and shows its markers
@@ -330,12 +331,12 @@ impl App {
     }
 
     /// Shows a schematic in a pane with its RC, clock, VCD, timing, cone, then
-    /// activity and clock skew overlays; the main pane's timing summary is
-    /// the one kept. The summary card of a module too large to lay out takes none.
+    /// activity and clock skew overlays, keeping the pane's timing summary.
+    /// The summary card of a module too large to lay out takes none.
     pub(super) fn put_schematic(&mut self, right: bool, mut scene: Scene) {
         self.ensure_vcd_activity();
-        if !right && let Some(sta) = &mut self.sta {
-            sta.schematic_summary = None;
+        if let Some(sta) = &mut self.sta {
+            *sta.summary_mut(right) = None;
         }
         if !self.pane_too_large(right) {
             for id in OVERLAY_SLOTS {
@@ -353,8 +354,8 @@ impl App {
             LayerId::WAVEFORM => self.schematic_vcd(scene, right),
             LayerId::TIMING_PATH => {
                 let summary = self.schematic_timing(scene, right);
-                if !right && let Some(sta) = &mut self.sta {
-                    sta.schematic_summary = summary;
+                if let Some(sta) = &mut self.sta {
+                    *sta.summary_mut(right) = summary;
                 }
             }
             LayerId::LOGIC_CONE => self.cone_overlay(right, scene),

@@ -549,7 +549,7 @@ fn layout_tree_draws_exact_edges_diverging_colours_and_extremes() {
     assert_eq!(lines(&scene), [(vec![buf, a], early), (vec![buf, b], late)]);
     let t = texts(&scene);
     for want in [
-        "CTS clk max rise: 2 sinks 0.08-0.15ns, skew 0.07ns",
+        "CTS clk max rise: 2 sinks 0.08-0.15ns, skew 0.07ns observed",
         "path skew +0.07ns = capture 0.15 - launch 0.08 (helps setup, hurts hold)",
         "MIN 0.08ns",
         "MAX 0.15ns",
@@ -652,7 +652,9 @@ fn schematic_shows_leaf_sinks_apart_and_projected_ones_together() {
     // The hold path shows its own cohort.
     apply_cts_to_schematic(&mut sch, &d, t, &root, Some(&c), 1, true);
     let labels = texts(&sch);
-    assert!(labels.contains(&"CTS clk min rise: 2 sinks 0.09-0.11ns, skew 0.02ns".to_string()));
+    assert!(
+        labels.contains(&"CTS clk min rise: 2 sinks 0.09-0.11ns, skew 0.02ns observed".to_string())
+    );
     assert!(labels.iter().any(|l| l.starts_with("path skew -0.02ns")));
 
     // RTL hierarchy: both project onto u_rf, one label.

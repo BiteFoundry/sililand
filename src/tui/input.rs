@@ -154,8 +154,13 @@ impl App {
             self.open_palette();
             return true;
         }
-        if self.focus == Focus::Inspector && self.inspector_scroll.key(key.code) {
-            return true;
+        if self.focus == Focus::Inspector {
+            if key.code == KeyCode::Enter && self.toggle_preview() {
+                return true;
+            }
+            if self.inspector_scroll.key(key.code) {
+                return true;
+            }
         }
         if self.focus == Focus::Hierarchy && self.tree_key(key.code) {
             return true;

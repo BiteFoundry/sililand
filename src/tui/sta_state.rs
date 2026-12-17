@@ -8,7 +8,9 @@ use crate::scene::LayerId;
 use crate::sta::sdc::SdcIndex;
 use crate::sta::sdf::SdfIndex;
 use crate::sta::{
-    CtsReport, OverlaySummary, SdcConstraints, SdfData, StaBundle, TimingPath, TimingReport,
+    AnomalyKind, Category, CtsReport, Finding, OverlaySummary, PathAudit, Projection,
+    SdcConstraints, SdfData, Severity, StaBundle, Target, TimingAudit, TimingPath, TimingReport,
+    VerifyOptions, verify_path_parity,
 };
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,14 @@ pub struct StaState {
     /// What the overlays matched on the last schematic and layout scenes.
     pub schematic_summary: Option<OverlaySummary>,
     pub layout_summary: Option<OverlaySummary>,
+    /// What the timing overlay matched on Compare's Gate pane.
+    pub right_summary: Option<OverlaySummary>,
+    /// The report's parse audit, its paths in `path_order`; `None` for a
+    /// report read without one.
+    pub audit: Option<TimingAudit>,
+    /// The active path checked against the designs on screen, until either
+    /// changes.
+    pub parity: Option<Parity>,
     /// The SDC exceptions by the names they target, for the Inspector.
     pub(in crate::tui) sdc_index: Option<SdcIndex>,
     /// The SDF delays by instance and pin, for the overlays and the Inspector.
@@ -50,6 +60,34 @@ impl StaState {
             active_path: 0,
             schematic_summary: None,
             layout_summary: None,
+            right_summary: None,
+            audit: None,
+            parity: None,
+        }
+    }
+
+    /// What the timing overlay matched on a pane's schematic.
+    pub(in crate::tui) fn summary_mut(&mut self, right: bool) -> &mut Option<OverlaySummary> {
+        if right {
+            &mut self.right_summary
+        } else {
+            &mut self.schematic_summary
+        }
+    }
+
+    /// The audit of the active path.
+    pub fn active_audit(&self) -> Option<&PathAudit> {
+        self.audit.as_ref()?.paths.get(self.active_path)
+    }
+
+    /// The active path's verdict and its colour: a slack label the parser
+    /// did not know shows as printed, in yellow.
+    pub fn verdict(&self, p: &TimingPath) -> (String, ratatui::style::Color) {
+        use ratatui::style::Color;
+        match self.active_audit().and_then(|a| a.raw_slack_label.as_ref()) {
+            Some(label) => (label.to_string(), Color::Yellow),
+            None if p.is_violated() => (verdict(p).to_string(), Color::Red),
+            None => (verdict(p).to_string(), Color::Green),
         }
     }
 
@@ -88,12 +126,59 @@ impl StaState {
     }
 }
 
+/// The active path checked against itself and the designs on screen.
+#[derive(Debug, Clone)]
+pub struct Parity {
+    /// How its rows resolved in each design.
+    pub projections: Vec<Projection>,
+    /// Its confirmed errors, each once, then the report's own parse losses.
+    pub errors: Vec<Finding>,
+}
+
+impl Parity {
+    /// The errors of each category: parse, math, projection, connectivity
+    /// and status.
+    pub fn by_category(&self) -> [usize; 5] {
+        let mut n = [0; 5];
+        for f in &self.errors {
+            let k = match f.category {
+                Category::Parse => 0,
+                Category::Math => 1,
+                Category::Projection | Category::Reference => 2,
+                Category::Connectivity => 3,
+                Category::Status => 4,
+            };
+            n[k] += 1;
+        }
+        n
+    }
+}
+
 impl App {
     /// Attaches a timing report read after the viewer showed, with the clock
     /// latencies read with it, keeping the SDC and SDF here: the paths and
     /// their skew are drawn in one generation. The paths show unless `t`
     /// hid the SDF delays here.
-    pub fn merge_timing_with_cts(&mut self, mut timing: TimingReport, cts: CtsReport) {
+    pub fn merge_timing_with_cts(&mut self, timing: TimingReport, cts: CtsReport) {
+        self.merge_timing(timing, cts, None);
+    }
+
+    /// [`Self::merge_timing_with_cts`] with the parse audit read with them.
+    pub fn merge_timing_with_audit(
+        &mut self,
+        timing: TimingReport,
+        cts: CtsReport,
+        audit: TimingAudit,
+    ) {
+        self.merge_timing(timing, cts, Some(audit));
+    }
+
+    fn merge_timing(
+        &mut self,
+        mut timing: TimingReport,
+        cts: CtsReport,
+        audit: Option<TimingAudit>,
+    ) {
         let sta = self.sta_entry();
         if !sta.has_timing() {
             sta.show_timing = true;
@@ -101,6 +186,8 @@ impl App {
         sta.path_order = worst_first(&mut timing);
         sta.active_path = 0;
         sta.bundle.timing = Some(timing);
+        sta.audit = audit.map(|a| sorted_audit(a, &sta.path_order));
+        self.invalidate_timing_views();
         self.redraw_slot(LayerId::TIMING_PATH);
         self.set_cts_report(cts);
         if !self.show_cts_skew {
@@ -131,6 +218,107 @@ impl App {
         sta.sdf_index = Some(SdfIndex::new(&sdf));
         sta.bundle.sdf = Some(sdf);
         self.refresh_slot(LayerId::TIMING_PATH);
+    }
+
+    /// The parse audit of the report loaded, its paths in report order.
+    pub fn set_timing_audit(&mut self, audit: TimingAudit) {
+        if let Some(sta) = &mut self.sta {
+            sta.audit = Some(sorted_audit(audit, &sta.path_order));
+        }
+        self.invalidate_timing_views();
+    }
+
+    /// After the view, path, level or report changed: what the timing
+    /// overlay matched on panes no longer shown, and the parity, are stale.
+    pub(in crate::tui) fn invalidate_timing_views(&mut self) {
+        let shown = [
+            self.schematic_shown(false),
+            self.layout_shown(),
+            self.schematic_shown(true) && self.is_gate_pane(true),
+        ];
+        let Some(sta) = &mut self.sta else { return };
+        for (on, summary) in shown.into_iter().zip([
+            &mut sta.schematic_summary,
+            &mut sta.layout_summary,
+            &mut sta.right_summary,
+        ]) {
+            if !on {
+                *summary = None;
+            }
+        }
+        sta.parity = None;
+        self.preview = None;
+        self.bump_inspector_overlay();
+    }
+
+    /// The active path's [`Parity`], checked now when the cache is empty.
+    pub(in crate::tui) fn ensure_parity(&mut self) {
+        let Some(sta) = self.sta.as_ref().filter(|s| s.parity.is_none()) else {
+            return;
+        };
+        let Some(path) = sta.active_timing_path() else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for right in [false, true] {
+            if self.schematic_shown(right) {
+                let (design, top) = match &self.compare {
+                    Some(c) if self.is_gate_pane(right) => (&c.design, c.top),
+                    _ => (self.rtl(), self.top),
+                };
+                // Named for the pane, as the Inspector's `Matched` rows are.
+                let name = if right { "gate" } else { "schematic" };
+                targets.push(Target::Design { name, design, top });
+            }
+        }
+        if let Some(phys) = self.layout.phys.as_ref().filter(|_| self.layout_shown()) {
+            targets.push(Target::Layout {
+                name: "layout",
+                phys,
+            });
+        }
+        let audit = sta.active_audit();
+        let checked = verify_path_parity(path, audit, &targets, VerifyOptions::default());
+        let mut errors: Vec<Finding> = Vec::new();
+        let same = |a: &Finding, b: &Finding| {
+            (a.category, a.line, &a.point, &a.message) == (b.category, b.line, &b.point, &b.message)
+        };
+        for f in checked.findings {
+            if f.severity == Severity::Error && !errors.iter().any(|e| same(e, &f)) {
+                errors.push(f);
+            }
+        }
+        // Parse losses of this path's block or of none, once each.
+        let block = audit.map(|a| a.source_block_index);
+        for a in sta.audit.iter().flat_map(|a| &a.anomalies) {
+            let message = match a.kind {
+                AnomalyKind::DroppedBlock => {
+                    "a Startpoint block without its slack, arrival or required row was dropped"
+                }
+                AnomalyKind::MissingEndpoint => "a path without its Endpoint",
+                AnomalyKind::UnknownTimeUnit => "the report's time unit is unknown",
+                _ => continue,
+            };
+            if a.source_block_index.is_none() || a.source_block_index == block {
+                errors.push(Finding {
+                    severity: Severity::Error,
+                    category: Category::Parse,
+                    path: None,
+                    line: a.line,
+                    target: "report".to_string(),
+                    point: None,
+                    detail: None,
+                    message: message.to_string(),
+                });
+            }
+        }
+        let parity = Parity {
+            projections: checked.projections,
+            errors,
+        };
+        if let Some(sta) = &mut self.sta {
+            sta.parity = Some(parity);
+        }
     }
 
     /// The STA state, empty until its first file comes in.
@@ -173,16 +361,29 @@ impl App {
                 p.startpoint,
                 p.endpoint,
                 p.slack_ns,
-                verdict(p)
+                sta.verdict(p).0
             );
             self.mark_mission(MissionGoal::StepStaPath);
         }
         // The path drawn and the skew along it.
+        self.invalidate_timing_views();
         self.bump_overlay();
         self.redraw_slot(LayerId::TIMING_PATH);
         self.redraw_slot(LayerId::CLOCK_SKEW);
         self.requery();
     }
+}
+
+/// `audit` with its paths in `order`, as [`worst_first`] sorted the report's.
+fn sorted_audit(mut audit: TimingAudit, order: &[usize]) -> TimingAudit {
+    let mut paths: Vec<Option<PathAudit>> = std::mem::take(&mut audit.paths)
+        .into_iter()
+        .map(Some)
+        .collect();
+    audit.paths = (order.iter())
+        .map(|&i| paths.get_mut(i).and_then(Option::take).unwrap_or_default())
+        .collect();
+    audit
 }
 
 /// Sorts `timing`'s paths by slack, the worst first and ties in file order;
@@ -198,7 +399,7 @@ fn worst_first(timing: &mut TimingReport) -> Vec<usize> {
     order
 }
 
-pub(super) fn verdict(path: &TimingPath) -> &'static str {
+fn verdict(path: &TimingPath) -> &'static str {
     if path.is_violated() {
         "VIOLATED"
     } else {

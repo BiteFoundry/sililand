@@ -2,7 +2,10 @@
 //! and a flow run's stages and log.
 
 use std::collections::HashSet;
+use std::io::BufRead;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -15,21 +18,22 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{App, Focus};
 use super::flow_session::FlowSession;
-use super::sta_state::{StaState, verdict};
-use super::view::{ACCENT, MUTED, field, heading, um_size};
+use super::sta_state::StaState;
+use super::view::{ACCENT, MUTED, die_field, field, heading, um_size};
 use super::waveform::VcdState;
 use crate::ir::{
     BitRange, CellPinMeta, Design, DesignRef, HierarchyPath, Instance, Module, ModuleId,
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
 use crate::lab::{LAB_LESSONS, LabGuide};
-use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary, die_area_bounds};
+use crate::phys::{DrcGeom, PhysicalLayout, SpefSummary};
 use crate::schematic::CompareSummary;
 use crate::sim::{BitSrc, conn_bits};
 use crate::sta::sdc::SdcIndex;
 use crate::sta::sdf::SdfIndex;
 use crate::sta::{
-    EdgeDir, IoDelayKind, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind, TimingPath,
+    EdgeDir, IoDelayKind, OverlaySummary, SdcConstraints, SdcTarget, SdfData, TimingExceptionKind,
+    TimingPath, TimingReport,
 };
 use crate::vcd::{LogicVal, logic_color};
 
@@ -60,13 +64,115 @@ pub(in crate::tui) struct InspectorCache {
     width: u16,
     item: Vec<Line<'static>>,
     rest: Vec<Line<'static>>,
+    /// The row in `rest` of each stage of the active timing path.
+    stages: Vec<usize>,
+}
+
+/// A stage's raw report lines, opened with `Enter` in the Inspector and
+/// read off the UI thread; `rx` until the read ends.
+pub(in crate::tui) struct Preview {
+    path: usize,
+    stage: usize,
+    first: u32,
+    read: Read,
+    rx: Option<Receiver<Read>>,
+}
+
+/// Numbered raw lines, or why there are none.
+type Read = Result<Vec<(u32, String)>, String>;
+
+impl Preview {
+    /// Reads lines `want` of the report: a file on a thread, the lab's
+    /// report from memory; a report given as a string has none to read.
+    fn open(report: &TimingReport, lab: bool, path: usize, stage: usize, want: Vec<u32>) -> Self {
+        let first = want.first().copied().unwrap_or(0);
+        let mut v = Preview {
+            path,
+            stage,
+            first,
+            read: Err("No report line for this stage".into()),
+            rx: None,
+        };
+        if want.is_empty() {
+            return v;
+        }
+        match &report.source_path {
+            Some(file) => {
+                let (tx, rx) = mpsc::channel();
+                let file = Arc::clone(file);
+                std::thread::spawn(move || {
+                    let read = crate::io::open_buf_maybe_gz(&file)
+                        .and_then(|r| pick_lines(r, &want))
+                        .map_err(|e| format!("{}: {e}", base(&file)));
+                    let _ = tx.send(read);
+                });
+                v.rx = Some(rx);
+            }
+            None if lab => {
+                v.read = pick_lines(crate::lab::ALU_TIMING_RPT.as_bytes(), &want)
+                    .map_err(|e| e.to_string());
+            }
+            None => {
+                let name = base(Path::new(report.source.as_str()));
+                v.read = Err(format!("{name}:{first} (in-memory source)"));
+            }
+        }
+        v
+    }
+
+    fn lines(&self) -> Vec<Line<'static>> {
+        if self.rx.is_some() {
+            return vec![Line::from(format!("   Loading line {}...", self.first)).fg(MUTED)];
+        }
+        match &self.read {
+            Ok(rows) => (rows.iter())
+                .map(|(n, text)| Line::from(format!("   {n:>5}│ {text}")).fg(ACCENT))
+                .collect(),
+            Err(e) => vec![Line::from(format!("   {e}")).fg(Color::Red)],
+        }
+    }
+}
+
+/// Lines `want` (1-based, ascending) of `reader`, read no further than the
+/// last, with tabs as spaces and other control characters escaped.
+fn pick_lines(reader: impl BufRead, want: &[u32]) -> std::io::Result<Vec<(u32, String)>> {
+    let last = want.last().copied().unwrap_or(0);
+    let mut out = Vec::new();
+    for (n, row) in (1..=last).zip(reader.split(b'\n')) {
+        let row = row?;
+        if want.contains(&n) {
+            out.push((n, printable(&String::from_utf8_lossy(&row))));
+        }
+    }
+    if out.len() < want.len() {
+        return Err(std::io::Error::other(format!("no line {last}")));
+    }
+    Ok(out)
+}
+
+fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            '\r' | '\n' => {}
+            c if c.is_control() => out.extend(c.escape_default()),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 impl App {
     /// The Inspector in `area`, wrapped to its width and scrolled: only the
     /// rows on screen are handed on.
     pub(super) fn render_inspector(&mut self, frame: &mut Frame, area: Rect) {
-        let block = self.pane_block(Focus::Inspector, " Inspector ");
+        let title = if self.lab_guide.is_some() {
+            " Inspector [DEMO] "
+        } else {
+            " Inspector "
+        };
+        let block = self.pane_block(Focus::Inspector, title);
         let rows = block.inner(area);
         self.refresh_inspector(rows.width);
         // The cross-section follows its cursor, the flow its log, every frame.
@@ -79,10 +185,25 @@ impl App {
         let total = cache.item.len() + cache.rest.len() + live.len();
         self.inspector_scroll.fit(total, rows.height);
         let shown = self.inspector_scroll.shown(total);
+        // In focus, the first stage on screen is the one `Enter` opens.
+        let top = cache.item.len();
+        self.inspector_stage = (self.focus == Focus::Inspector)
+            .then(|| {
+                cache
+                    .stages
+                    .iter()
+                    .position(|&r| shown.contains(&(top + r)))
+            })
+            .flatten();
+        let marked = self.inspector_stage.map(|s| top + cache.stages[s]);
         let lines: Vec<Line<'static>> = (cache.item.iter().chain(&cache.rest).chain(&live))
+            .enumerate()
             .skip(shown.start)
             .take(shown.len())
-            .cloned()
+            .map(|(row, line)| match marked == Some(row) {
+                true => line.clone().reversed(),
+                false => line.clone(),
+            })
             .collect();
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
@@ -117,16 +238,18 @@ impl App {
         let done = self.lab_missions_done;
         let mut item = (self.lab_guide).map_or_else(Vec::new, |g| lab_guide_lines(g, done));
         item.extend(self.item_lines());
-        let rest = match rest {
-            Some(c) => c.rest,
+        let (rest, stages) = match rest {
+            Some(c) => (c.rest, c.stages),
             None => {
                 let mut lines = self.cone_lines();
                 lines.extend(self.compare_lines());
                 lines.extend(self.rc_lines());
-                lines.extend(self.sta_lines());
+                let (at, mut stages) = (lines.len(), Vec::new());
+                lines.extend(self.sta_lines(&mut stages));
+                stages.iter_mut().for_each(|r| *r += at);
                 lines.extend(self.drc_lines());
                 lines.extend(self.analysis_lines());
-                wrap(lines, width)
+                wrap_marked(lines, width, &stages)
             }
         };
         self.inspector_cache = Some(InspectorCache {
@@ -134,7 +257,59 @@ impl App {
             width,
             item: wrap(item, width),
             rest,
+            stages,
         });
+    }
+
+    /// Opens the raw report lines of the stage marked in the Inspector, or
+    /// closes them when open; false when no stage is marked.
+    pub(super) fn toggle_preview(&mut self) -> bool {
+        let (Some(stage), Some(sta)) = (self.inspector_stage, &self.sta) else {
+            return false;
+        };
+        let (Some(report), Some(p)) = (&sta.bundle.timing, sta.active_timing_path()) else {
+            return false;
+        };
+        let Some(pt) = p.data_points.get(stage) else {
+            return false;
+        };
+        let path = sta.active_path;
+        let open = self.preview.as_ref().map(|v| (v.path, v.stage));
+        self.preview = if open == Some((path, stage)) {
+            None
+        } else {
+            let value = (sta.active_audit())
+                .and_then(|a| a.data_points.get(stage))
+                .map_or(0, |q| q.value_line);
+            let mut want: Vec<u32> = [pt.line, value].into_iter().filter(|&l| l > 0).collect();
+            want.dedup();
+            let lab = self.lab_guide.is_some();
+            Some(Preview::open(report, lab, path, stage, want))
+        };
+        self.bump_inspector_overlay();
+        true
+    }
+
+    /// Takes a raw-line read that has ended; true when it did.
+    pub fn poll_preview(&mut self) -> bool {
+        let Some(v) = &mut self.preview else {
+            return false;
+        };
+        let Some(rx) = &v.rx else {
+            return false;
+        };
+        v.read = match rx.try_recv() {
+            Ok(read) => read,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Err("The read stopped".into()),
+        };
+        v.rx = None;
+        self.bump_inspector_overlay();
+        true
+    }
+
+    pub(in crate::tui) fn preview_pending(&self) -> bool {
+        self.preview.as_ref().is_some_and(|v| v.rx.is_some())
     }
 
     /// The selected item, the current module, or the chip of a lone layout.
@@ -230,19 +405,27 @@ impl App {
                 if let Some(kind) = kind {
                     out.push(field("Kind", kind.to_string()));
                 }
-                // Liberty input capacitance of the pins this net drives.
-                let load = module
-                    .instances
-                    .iter()
+                // Liberty input capacitance of the pins this net drives, and
+                // how many of them the library gives one.
+                let caps: Vec<Option<f64>> = (module.instances.iter())
                     .flat_map(|inst| {
                         let conns = inst.connections.iter().filter(|c| c.net_ids.contains(&id));
                         conns.filter_map(|c| cell_pin(design, inst, c))
                     })
                     .filter(|p| p.dir == PortDir::Input)
-                    .filter_map(|p| p.capacitance_pf)
-                    .reduce(|a, b| a + b);
-                if let Some(pf) = load {
-                    out.push(field("Load Cap", cap(pf)));
+                    .map(|p| p.capacitance_pf)
+                    .collect();
+                let known: Vec<f64> = caps.iter().flatten().copied().collect();
+                if !known.is_empty() {
+                    let part = if known.len() < caps.len() {
+                        format!(" ({}/{})", known.len(), caps.len())
+                    } else {
+                        String::new()
+                    };
+                    out.push(field(
+                        "Pin Load",
+                        format!("{}{part}", cap(known.iter().sum())),
+                    ));
                 }
                 let port = net.is_port.then(|| format!("port {}", net.name));
                 let pins = (module.instances.iter()).flat_map(|inst| {
@@ -294,19 +477,30 @@ impl App {
                     ),
                 ));
                 out.push(field("Instances", module.instances.len().to_string()));
-                let area = module
-                    .instances
-                    .iter()
+                let areas: Vec<f64> = (module.instances.iter())
                     .filter_map(|i| design.cell_meta(i.module_id)?.area)
-                    .reduce(|a, b| a + b);
-                if let Some(area) = area {
-                    out.push(field("Cell Area", format!("{area:.3}")));
+                    .collect();
+                if !areas.is_empty() {
+                    out.push(field(
+                        "Cell Area",
+                        format!(
+                            "{:.3} ({}/{} cells)",
+                            areas.iter().sum::<f64>(),
+                            areas.len(),
+                            module.instances.len()
+                        ),
+                    ));
                 }
                 out.push(field("Nets", module.nets.len().to_string()));
                 out.push(field("Assigns", module.assigns.len().to_string()));
                 if let Some(vcd) = &self.vcd {
                     let link = vcd.link(self.inspect_gate());
-                    out.push(Line::from("VCD").bold());
+                    let title = if self.sandbox.is_some() {
+                        "Sandbox VCD (ideal)"
+                    } else {
+                        "VCD"
+                    };
+                    out.push(Line::from(title).bold());
                     out.push(field("Time", vcd.data.format_time(vcd.cursor_time())));
                     out.push(field("Matched", format!("{} signals", link.matched.len())));
                 }
@@ -439,26 +633,39 @@ impl App {
                 let Some(n) = self.layout.phys.as_ref().and_then(|p| p.net(id)) else {
                     return Vec::new();
                 };
-                (n.net_name.to_string(), spef.lookup(&n.net_name))
+                (n.net_name.to_string(), spef.lookup_index(&n.net_name))
             }
             Some(DesignRef::Module(_)) | None => return rc_overview(spef),
             Some(DesignRef::Instance(..) | DesignRef::PhysicalCell(_)) => return Vec::new(),
         };
-        let mut out = vec![Line::default(), heading("SPEF RC", &name)];
-        let Some(p) = hit else {
+        let title = format!("{name}{}", spef_notes(spef));
+        let mut out = vec![Line::default(), heading("SPEF RC", &title)];
+        let Some(i) = hit else {
             out.push(Line::from("Not in the SPEF").fg(MUTED));
             return out;
         };
+        let p = &spef.nets[i];
         if p.net_name != name {
             out.push(field("Matched", p.net_name.to_string()));
         }
+        // Read from its *D_NET: the net and C; ΣR, the estimate and the
+        // rank are derived, and without *RES there is no R to derive from.
+        if p.line > 0 {
+            let at = (spef.source_path()).map_or_else(
+                || format!("line {}", p.line),
+                |f| format!("{}:{}", base(f), p.line),
+            );
+            out.push(field("*D_NET", at));
+        }
+        let res = spef.net_has_res(i);
+        let derived = |text: String| if res { text } else { "-".to_string() };
         out.push(field("Cap", format!("{:.1} fF", p.total_cap_ff)));
-        out.push(field("ΣR", format!("{:.1} Ω", p.total_res_ohm)));
+        out.push(field("ΣR", derived(format!("{:.1} Ω", p.total_res_ohm))));
         out.push(field(
-            "배선 0.5ΣR·C 근사 ",
-            format!("{:.1} ps", p.elmore_ps),
+            "0.5ΣR·C est",
+            derived(format!("{:.1} ps", p.elmore_ps)),
         ));
-        out.push(field("Rank", format!("{:.0}%", p.rank_pct)));
+        out.push(field("Rank", derived(format!("{:.0}%", p.rank_pct))));
         out
     }
 
@@ -516,28 +723,23 @@ impl App {
 
     /// Net `name` of module `m` by its SPEF name under the instance path on
     /// screen, else as given.
-    fn rc_net<'s>(
-        &self,
-        spef: &'s SpefSummary,
-        m: ModuleId,
-        name: &str,
-    ) -> (String, Option<&'s NetParasitics>) {
+    fn rc_net(&self, spef: &SpefSummary, m: ModuleId, name: &str) -> (String, Option<usize>) {
         let div = spef.divider;
         let full = (self.hier_prefix_by(m, div))
             .map_or_else(|| name.to_string(), |p| format!("{p}{div}{name}"));
-        let hit = spef.lookup(&full).or_else(|| spef.lookup(name));
+        let hit = spef.lookup_index(&full).or_else(|| spef.lookup_index(name));
         (full, hit)
     }
 
     /// The active timing path, then the SDC constraints and SDF delays of
     /// the selected item, after any item lines, early returns included.
-    fn sta_lines(&self) -> Vec<Line<'static>> {
+    fn sta_lines(&self, stages: &mut Vec<usize>) -> Vec<Line<'static>> {
         let Some(sta) = &self.sta else {
             return Vec::new();
         };
         let mut out = Vec::new();
-        if let Some(path) = sta.active_timing_path() {
-            out.extend(path_lines(sta, path));
+        if let (Some(report), Some(path)) = (&sta.bundle.timing, sta.active_timing_path()) {
+            out.extend(self.path_lines(sta, report, path, stages));
         }
         let target = self.sta_target();
         if let (Some(sdc), Some(index)) = (&sta.bundle.sdc, &sta.sdc_index) {
@@ -805,85 +1007,280 @@ fn ref_name(design: &Design, r: DesignRef) -> Option<String> {
     Some(name.to_string())
 }
 
-/// The active path: its ends, check and slack, the stage with the largest
-/// delay increment, and every data stage.
-fn path_lines(sta: &StaState, p: &TimingPath) -> Vec<Line<'static>> {
-    let check = match p.check_kind.to_ascii_lowercase().as_str() {
-        "setup" => "Setup".to_string(),
-        "hold" => "Hold".to_string(),
-        _ => p.check_kind.to_string(),
-    };
-    let color = if p.is_violated() {
-        Color::Red
-    } else {
-        Color::Green
-    };
-    let n = format!("{}/{}", sta.active_path + 1, sta.path_count());
-    let mut out = vec![
-        Line::default(),
-        heading("Timing Path", &n),
-        Line::from(format!("{} → {}", p.startpoint, p.endpoint)),
-        field("Group", p.path_group.as_deref().unwrap_or("-").to_string()),
-        field("Check", format!("{check} ({:?})", p.path_type)),
-        Line::from(vec![
-            Span::styled(format!("{:<10}", "Slack"), Style::new().fg(MUTED)),
-            Span::styled(
-                format!("{:.3} ns {}", p.slack_ns, verdict(p)),
-                Style::new().fg(color).bold(),
+impl App {
+    /// The active path: where the report is and which path of it, its ends,
+    /// check, slack and the lines they were read from, what each pane
+    /// matched, the parity, then every data stage marked by how it resolved
+    /// with its raw line when opened (`Enter`), and the mismatches. The
+    /// stage rows' indices go to `stages`.
+    fn path_lines(
+        &self,
+        sta: &StaState,
+        report: &TimingReport,
+        p: &TimingPath,
+        stages: &mut Vec<usize>,
+    ) -> Vec<Line<'static>> {
+        // The heading names the report; the rest give its line numbers.
+        let src = report.source.as_str();
+        let at = |line: u32| {
+            if line > 0 {
+                format!("  :{line}")
+            } else {
+                String::new()
+            }
+        };
+        let muted = |text: String| Span::styled(text, Style::new().fg(MUTED));
+        let check = match p.check_kind.to_ascii_lowercase().as_str() {
+            "setup" => "Setup".to_string(),
+            "hold" => "Hold".to_string(),
+            _ => p.check_kind.to_string(),
+        };
+        let (label, color) = sta.verdict(p);
+        let n = format!(
+            "{}/{} (#{}) {}",
+            sta.active_path + 1,
+            sta.path_count(),
+            p.index + 1,
+            base(Path::new(src))
+        );
+        let mut out = vec![
+            Line::default(),
+            heading("Timing Path", &n),
+            Line::from(vec![
+                Span::raw(format!("{} → {}", p.startpoint, p.endpoint)),
+                muted(at(p.line)),
+            ]),
+            field("Group", p.path_group.as_deref().unwrap_or("-").to_string()),
+            field("Check", format!("{check} ({:?})", p.path_type)),
+            Line::from(vec![
+                Span::styled(format!("{:<10}", "Slack"), Style::new().fg(MUTED)),
+                Span::styled(
+                    format!("{:.3} ns {label}", p.slack_ns),
+                    Style::new().fg(color).bold(),
+                ),
+                muted(at(p.slack_line)),
+            ]),
+            field(
+                "Arrival",
+                format!("{:.3} ns{}", p.data_arrival_ns, at(p.arrival_line)),
             ),
-        ]),
-        field("Arrival", format!("{:.3} ns", p.data_arrival_ns)),
-        field("Required", format!("{:.3} ns", p.data_required_ns)),
-    ];
-    let star = p.max_incr_stage();
-    if let Some((_, pt)) = star {
-        out.push(Line::from(vec![
-            Span::styled("★ Max Incr ", Style::new().fg(Color::Yellow)),
-            Span::raw(format!("{} ns at {}", ns(pt.incr_ns), pt.point)),
-        ]));
+            field(
+                "Required",
+                format!("{:.3} ns{}", p.data_required_ns, at(p.required_line)),
+            ),
+        ];
+        match report.time_unit.as_deref() {
+            None => out.push(Line::from("(unit assumed ns)").fg(MUTED)),
+            unit => {
+                let note = unit_note(unit);
+                if !note.is_empty() {
+                    out.push(Line::from(format!("ns{note}")).fg(MUTED));
+                }
+            }
+        }
+        let star = p.max_incr_stage();
+        if let Some((_, pt)) = star {
+            out.push(Line::from(vec![
+                Span::styled("★ Max Incr ", Style::new().fg(Color::Yellow)),
+                Span::raw(format!("{} ns at {}", ns(pt.incr_ns), pt.point)),
+            ]));
+        }
+        if let Some((cell, net)) = p.cell_vs_net_totals() {
+            out.push(field("Cell/Net", format!("{cell:.3} / {net:.3} ns")));
+        }
+        let drawn = [
+            ("schematic", &sta.schematic_summary),
+            ("gate", &sta.right_summary),
+            ("layout", &sta.layout_summary),
+        ];
+        for (pane, s) in drawn {
+            let Some(s) = s else { continue };
+            let undrawn = if s.undrawn > 0 {
+                format!(" / undrawn {}", s.undrawn)
+            } else {
+                String::new()
+            };
+            out.push(field(
+                "Matched",
+                format!(
+                    "{pane} {}/{}: exact {} / projected {} / miss {}{undrawn}",
+                    s.matched_stages, s.total_stages, s.exact, s.projected, s.missing
+                ),
+            ));
+        }
+        out.extend(self.parity_lines(sta, &drawn));
+        let marks = self.stage_marks(sta, p);
+        let audit = sta.active_audit();
+        let preview = self.preview.as_ref().filter(|v| v.path == sta.active_path);
+        out.push(Line::from(format!("Stages ({})", p.data_points.len())).bold());
+        out.push(Line::from("     Incr    Path  Point").fg(MUTED));
+        for (i, pt) in p.data_points.iter().enumerate() {
+            let mark = if star.is_some_and(|(s, _)| s == i) {
+                "★"
+            } else {
+                " "
+            };
+            let what = match (&pt.cell_type, pt.is_net) {
+                (_, true) => " (net)".to_string(),
+                (Some(cell), false) => format!(" ({cell})"),
+                (None, false) => String::new(),
+            };
+            let edge = match pt.edge {
+                Some(EdgeDir::Rise) => " r",
+                Some(EdgeDir::Fall) => " f",
+                None => "",
+            };
+            // Where the row was read, through the line its values are on.
+            let value = audit
+                .and_then(|a| a.data_points.get(i))
+                .map_or(0, |q| q.value_line);
+            let read = match at(pt.line) {
+                l if l.is_empty() || value == 0 || value == pt.line => l,
+                l => format!("{l}..{value}"),
+            };
+            let (res, res_color) = marks[i];
+            stages.push(out.len());
+            out.push(Line::from(vec![
+                Span::styled(res.to_string(), Style::new().fg(res_color).bold()),
+                Span::raw(format!(
+                    "{mark}{:>7} {:>7}  {}{what}{edge}",
+                    ns(pt.incr_ns),
+                    ns(pt.path_ns),
+                    pt.point
+                )),
+                muted(read),
+            ]));
+            if let Some(v) = preview.filter(|v| v.stage == i) {
+                out.extend(v.lines());
+            }
+        }
+        if let Some(par) = sta.parity.as_ref().filter(|par| !par.errors.is_empty()) {
+            out.push(
+                Line::from(format!("Mismatches ({})", par.errors.len()))
+                    .fg(Color::Red)
+                    .bold(),
+            );
+            for f in par.errors.iter().take(LIST_ROWS) {
+                let stage = (p.data_points.iter())
+                    .position(|pt| f.point.as_deref() == Some(&*pt.point) && f.line == pt.line)
+                    .map_or_else(String::new, |i| format!("#{} ", i + 1));
+                let line = if f.line > 0 {
+                    format!(":{} ", f.line)
+                } else {
+                    String::new()
+                };
+                out.push(Line::from(format!(
+                    " {line}{stage}{:?}: {}",
+                    f.category, f.message
+                )));
+            }
+            out.extend(more(par.errors.len()));
+        }
+        out
     }
-    if let Some((cell, net)) = p.cell_vs_net_totals() {
-        out.push(field("Cell/Net", format!("{cell:.3} / {net:.3} ns")));
-    }
-    let matched: Vec<String> = [
-        ("schematic", &sta.schematic_summary),
-        ("layout", &sta.layout_summary),
-    ]
-    .into_iter()
-    .filter_map(|(pane, s)| {
-        let s = s.as_ref()?;
-        Some(format!("{pane} {}/{}", s.matched_stages, s.total_stages))
-    })
-    .collect();
-    if !matched.is_empty() {
-        out.push(field("Matched", matched.join(", ")));
-    }
-    out.push(Line::from(format!("Stages ({})", p.data_points.len())).bold());
-    out.push(Line::from("    Incr    Path  Point").fg(MUTED));
-    for (i, pt) in p.data_points.iter().enumerate() {
-        let mark = if star.is_some_and(|(s, _)| s == i) {
-            "★"
+
+    /// The parity of the active path: the designs it was checked against
+    /// without a scene of their own, then its verdict.
+    fn parity_lines(
+        &self,
+        sta: &StaState,
+        drawn: &[(&str, &Option<OverlaySummary>)],
+    ) -> Vec<Line<'static>> {
+        let Some(par) = &sta.parity else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // A module too large to lay out still resolves its names.
+        for pr in &par.projections {
+            if drawn
+                .iter()
+                .any(|(pane, s)| *pane == pr.target && s.is_some())
+            {
+                continue;
+            }
+            out.push(field(
+                "Matched",
+                format!(
+                    "{} (no scene): exact {} / projected {} / miss {}",
+                    pr.target, pr.exact, pr.projected, pr.missing
+                ),
+            ));
+        }
+        let scope: Vec<&str> = par.projections.iter().map(|p| p.target.as_str()).collect();
+        let scope = if scope.is_empty() {
+            " vs report".to_string()
         } else {
-            " "
+            format!(" vs {}", scope.join("+"))
         };
-        let what = match (&pt.cell_type, pt.is_net) {
-            (_, true) => " (net)".to_string(),
-            (Some(cell), false) => format!(" ({cell})"),
-            (None, false) => String::new(),
+        let unaudited = if sta.audit.is_none() {
+            " (parse audit unavailable)"
+        } else {
+            ""
         };
-        let edge = match pt.edge {
-            Some(EdgeDir::Rise) => " r",
-            Some(EdgeDir::Fall) => " f",
-            None => "",
+        let (text, color) = match par.errors.len() {
+            0 => (format!("match (0 errors){unaudited}{scope}"), Color::Green),
+            n => {
+                let [a, b, c, d, e] = par.by_category();
+                let text = format!(
+                    "{n} errors (parse {a}, math {b}, proj {c}, conn {d}, status {e}){unaudited}{scope}"
+                );
+                (text, Color::Red)
+            }
         };
-        out.push(Line::from(format!(
-            "{mark}{:>7} {:>7}  {}{what}{edge}",
-            ns(pt.incr_ns),
-            ns(pt.path_ns),
-            pt.point
-        )));
+        out.push(Line::from(vec![
+            Span::styled(format!("{:<10}", "PT Parity"), Style::new().fg(MUTED)),
+            Span::styled(text, Style::new().fg(color)),
+        ]));
+        out
     }
-    out
+
+    /// Each data stage's mark: `✓` exact, `~` projected, `?` unmatched,
+    /// `✗` a missing pin or an error at it, from the pane in focus, else
+    /// any pane drawn, else the first design checked.
+    fn stage_marks(&self, sta: &StaState, p: &TimingPath) -> Vec<(char, Color)> {
+        use crate::sta::ResolveDetail::*;
+        let right = self.right_active();
+        let focused = match (self.schematic_shown(right), right) {
+            (true, true) => &sta.right_summary,
+            (true, false) => &sta.schematic_summary,
+            (false, _) => &sta.layout_summary,
+        };
+        let summary = (focused.as_ref())
+            .or(sta.schematic_summary.as_ref())
+            .or(sta.right_summary.as_ref())
+            .or(sta.layout_summary.as_ref());
+        let par = sta.parity.as_ref();
+        let rows = par
+            .and_then(|par| par.projections.first())
+            .map(|pr| &pr.rows);
+        let errors = par.map_or(&[][..], |par| &par.errors[..]);
+        (p.data_points.iter().enumerate())
+            .map(|(i, pt)| {
+                let at =
+                    |point: Option<&str>, line: u32| point == Some(&*pt.point) && line == pt.line;
+                if errors.iter().any(|f| at(f.point.as_deref(), f.line)) {
+                    return ('✗', Color::Red);
+                }
+                let detail = match summary {
+                    Some(s) => s
+                        .resolved
+                        .iter()
+                        .find(|r| r.stage_index == i)
+                        .map(|r| r.detail),
+                    None => (rows.into_iter().flatten())
+                        .find(|r| !r.clock && at(Some(&r.point), r.line))
+                        .map(|r| r.detail),
+                };
+                match detail {
+                    Some(ExactPin | ExactNet | ExactPort) => ('✓', Color::Green),
+                    Some(MissingPin) => ('✗', Color::Red),
+                    Some(Unmatched) => ('?', Color::Yellow),
+                    Some(NonDesignRow) | None => (' ', MUTED),
+                    Some(_) => ('~', ACCENT),
+                }
+            })
+            .collect()
+    }
 }
 
 /// The SDC clocks, I/O delays and exceptions naming the selected item, or a
@@ -894,13 +1291,15 @@ fn sdc_lines(
     target: Option<&StaTarget>,
 ) -> Vec<Line<'static>> {
     let mut out = vec![Line::default()];
+    // Each constraint's `file:line`, where the file says.
+    let at = |line: u32| at_line(&sdc.source, line).map_or_else(String::new, |l| format!("  {l}"));
+    let unit = unit_note(sdc.time_unit.as_deref());
     let Some(t) = target else {
-        out.push(heading("SDC", &sdc.source));
-        out.extend(
-            sdc.clocks
-                .iter()
-                .map(|c| field("Clock", format!("{} {:.3} ns", c.name, c.period_ns))),
-        );
+        out.push(heading("SDC", &format!("{}{unit}", sdc.source)));
+        out.extend(sdc.clocks.iter().map(|c| {
+            let text = format!("{} {:.3} ns{}", c.name, c.period_ns, at(c.line));
+            field("Clock", text)
+        }));
         out.push(field("I/O Delays", sdc.io_delays.len().to_string()));
         out.push(field("Exceptions", sdc.exceptions.len().to_string()));
         if sdc.ignored_commands > 0 {
@@ -911,10 +1310,11 @@ fn sdc_lines(
         }
         return out;
     };
-    out.push(heading("SDC", &t.name));
+    out.push(heading("SDC", &format!("{}{unit}", t.name)));
     let hits = |x: &SdcTarget| x.matches_port(&t.name, t.dir) || x.matches_name(&t.name);
     for c in sdc.clocks.iter().filter(|c| c.targets.iter().any(hits)) {
-        out.push(field("Clock", format!("{} {:.3} ns", c.name, c.period_ns)));
+        let text = format!("{} {:.3} ns{}", c.name, c.period_ns, at(c.line));
+        out.push(field("Clock", text));
     }
     for g in &sdc.generated_clocks {
         if g.targets.iter().chain(&g.source).any(hits) {
@@ -923,7 +1323,12 @@ fn sdc_lines(
                 .map_or_else(String::new, |p| format!(" {p:.3} ns"));
             out.push(field(
                 "Gen Clock",
-                format!("{} from {}{period}", g.name, targets(&g.source)),
+                format!(
+                    "{} from {}{period}{}",
+                    g.name,
+                    targets(&g.source),
+                    at(g.line)
+                ),
             ));
         }
     }
@@ -939,7 +1344,7 @@ fn sdc_lines(
         };
         out.push(field(
             kind,
-            format!("{:.3} ns @{}{bound}", d.delay_ns, d.clock),
+            format!("{:.3} ns @{}{bound}{}", d.delay_ns, d.clock, at(d.line)),
         ));
     }
     for e in index.exceptions_for(sdc, &t.name) {
@@ -965,7 +1370,12 @@ fn sdc_lines(
         };
         out.push(field(
             &kind,
-            format!("{} → {}{through}", targets(&e.from), targets(&e.to)),
+            format!(
+                "{} → {}{through}{}",
+                targets(&e.from),
+                targets(&e.to),
+                at(e.line)
+            ),
         ));
     }
     if out.len() == 2 {
@@ -978,17 +1388,33 @@ fn sdc_lines(
 /// delays at its pins, or a net's INTERCONNECTs.
 fn sdf_lines(sdf: &SdfData, index: &SdfIndex, t: &StaTarget) -> Vec<Line<'static>> {
     let mut out = vec![Line::default(), heading("SDF", &t.name)];
+    // The triplet value every delay shows: typ, else max, else min.
+    let corner = (sdf.cells.iter().flat_map(|c| &c.iopaths))
+        .find_map(|io| io.rise.corner_label())
+        .unwrap_or("-");
+    let mut any = false;
     if t.cell {
         let (cell, wire) = index.cell_vs_wire_ns(sdf, &t.name);
-        out.push(field("Cell", format!("{} ns", ns(cell))));
-        out.push(field("Wire", format!("{} ns", ns(wire))));
-        for io in index.cell_delays_for(sdf, &t.name) {
+        let arcs = index.cell_delays_for(sdf, &t.name);
+        any = cell.is_some() || wire.is_some() || !arcs.is_empty();
+        if any {
+            out.push(field(
+                &format!("Cell max ({corner})"),
+                format!("{} ns", ns(cell)),
+            ));
+            out.push(field(
+                &format!("Wire max ({corner})"),
+                format!("{} ns", ns(wire)),
+            ));
+        }
+        for io in arcs {
             let cond = io
                 .cond
                 .as_ref()
                 .map_or_else(String::new, |c| format!(" if {c}"));
+            let at = at_line(&sdf.source, io.line).map_or_else(String::new, |l| format!("  {l}"));
             out.push(Line::from(format!(
-                " {} → {}  rise {} fall {}{cond}",
+                " {} → {}  rise {} fall {}{cond}{at}",
                 io.from_pin,
                 io.to_pin,
                 ns(io.rise.representative()),
@@ -997,6 +1423,7 @@ fn sdf_lines(sdf: &SdfData, index: &SdfIndex, t: &StaTarget) -> Vec<Line<'static
         }
     } else {
         for ic in index.interconnects_matching_pins(sdf, &t.pins) {
+            any = true;
             out.push(Line::from(format!(
                 " {} → {}  {} ns",
                 ic.from_pin,
@@ -1005,7 +1432,7 @@ fn sdf_lines(sdf: &SdfData, index: &SdfIndex, t: &StaTarget) -> Vec<Line<'static
             )));
         }
     }
-    if out.len() == 2 {
+    if !any {
         out.push(Line::from("No SDF delays on it").fg(MUTED));
     }
     out
@@ -1077,31 +1504,41 @@ pub(super) fn log_tail(flow: &FlowSession, n: usize) -> Vec<Line<'static>> {
 fn rc_overview(spef: &SpefSummary) -> Vec<Line<'static>> {
     let mut out = vec![
         Line::default(),
-        heading("SPEF", &spef.design),
+        heading("SPEF", &format!("{}{}", spef.design, spef_notes(spef))),
         field("Nets", format!("{} extracted", spef.nets.len())),
-        Line::from("Hottest").bold(),
+        Line::from("Hottest (0.5ΣRC est)").bold(),
     ];
-    for p in spef.top_nets(3) {
-        out.push(Line::from(format!(
-            " {}  {:.1} ps",
-            p.net_name, p.elmore_ps
-        )));
-        out.push(
-            Line::from(format!(
-                "   {:.1} fF  {:.1} Ω",
-                p.total_cap_ff, p.total_res_ohm
-            ))
-            .fg(MUTED),
-        );
+    for (i, p) in spef.top_nets(3).iter().enumerate() {
+        let (ps, ohm) = if spef.net_has_res(i) {
+            (
+                format!("{:.1} ps", p.elmore_ps),
+                format!("{:.1} Ω", p.total_res_ohm),
+            )
+        } else {
+            ("-".to_string(), "-".to_string())
+        };
+        out.push(Line::from(format!(" {}  {ps}", p.net_name)));
+        out.push(Line::from(format!("   {:.1} fF  {ohm}", p.total_cap_ff)).fg(MUTED));
     }
     out
+}
+
+/// What the SPEF's figures rest on: `typ` of triplets, units it assumed.
+fn spef_notes(spef: &SpefSummary) -> &'static str {
+    let (c, r) = spef.defaulted_units();
+    match (spef.used_triplet_typ(), c || r) {
+        (true, true) => " (typ) (default unit)",
+        (true, false) => " (typ)",
+        (false, true) => " (default unit)",
+        (false, false) => "",
+    }
 }
 
 /// Die size and counts of a layout opened without RTL.
 fn chip_lines(phys: &PhysicalLayout) -> Vec<Line<'static>> {
     vec![
         heading("Chip", &phys.title),
-        field("Die", um_size(die_area_bounds(phys))),
+        die_field(phys),
         field("Cells", phys.cells.len().to_string()),
         field("Components", phys.component_count().to_string()),
         field("Nets", phys.nets.len().to_string()),
@@ -1111,8 +1548,14 @@ fn chip_lines(phys: &PhysicalLayout) -> Vec<Line<'static>> {
 
 fn phys_cell_lines(phys: &PhysicalLayout, id: u32) -> Vec<Line<'static>> {
     let c = phys.component(id).expect("selected from this layout");
+    // A GDS / OASIS placement has no instance name: one is made from its ref.
+    let made = if phys.synthetic_components {
+        " (ref)"
+    } else {
+        ""
+    };
     vec![
-        heading("Cell", &c.inst_name),
+        heading("Cell", &format!("{}{made}", c.inst_name)),
         field("Macro", c.macro_name.to_string()),
         field(
             "Origin",
@@ -1193,6 +1636,23 @@ impl App {
 
 /// `lines` broken into rows of `width` columns, after a space where one
 /// fits, so a scrolled panel knows its height.
+/// [`wrap`], with the rows that lines `marks` (ascending) start on.
+fn wrap_marked(
+    lines: Vec<Line<'static>>,
+    width: u16,
+    marks: &[usize],
+) -> (Vec<Line<'static>>, Vec<usize>) {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut rows = Vec::with_capacity(marks.len());
+    for (i, line) in lines.into_iter().enumerate() {
+        if marks.binary_search(&i).is_ok() {
+            rows.push(out.len());
+        }
+        out.extend(wrap(vec![line], width));
+    }
+    (out, rows)
+}
+
 fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let mut out = Vec::with_capacity(lines.len());
@@ -1238,6 +1698,27 @@ fn wrap(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
 /// `… N more` under a list of `total` entries cut at [`LIST_ROWS`].
 fn more(total: usize) -> Option<Line<'static>> {
     (total > LIST_ROWS).then(|| Line::from(format!(" … {} more", total - LIST_ROWS)).fg(MUTED))
+}
+
+/// A file's name without its directories.
+fn base(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |f| f.to_string_lossy().into_owned(),
+    )
+}
+
+/// `file:line` of line `line` of the file `name`; `None` for an unknown line.
+fn at_line(name: &str, line: u32) -> Option<String> {
+    (line > 0).then(|| format!("{}:{line}", base(Path::new(name))))
+}
+
+/// The source's time unit when it is not ns; values show in ns either way.
+fn unit_note(unit: Option<&str>) -> String {
+    match unit {
+        Some(u) if crate::sta::time_unit_scale_ns(u) != Some(1.0) => format!(" (src: {u})"),
+        _ => String::new(),
+    }
 }
 
 fn source(span: Option<&SourceSpan>) -> String {

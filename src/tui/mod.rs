@@ -844,9 +844,9 @@ fn run_app_on(
 /// How often the event loop looks for analysis files read.
 const SIDECAR_POLL: Duration = Duration::from_millis(50);
 
-/// The wait for the next analysis file, while any is still being read.
+/// The wait for the next analysis file or raw report line, while one is read.
 fn sidecar_wait(app: &App) -> Option<Duration> {
-    app.sidecars_pending().then_some(SIDECAR_POLL)
+    (app.sidecars_pending() || app.preview_pending()).then_some(SIDECAR_POLL)
 }
 
 type WatchEvents = Receiver<notify::Result<notify::Event>>;
@@ -998,6 +998,7 @@ fn event_loop<W: Write>(
         }
         // After the reload, so each file binds to the design now shown.
         redraw |= app.take_sidecars(fresh);
+        redraw |= app.poll_preview();
         // A slice of an open Search, once typing paused.
         redraw |= app.tick_search(Instant::now());
         // A replay or resume shows its first frame for a whole interval; due
