@@ -1432,8 +1432,8 @@ impl Scan {
         if self.comment || self.quoted || self.escaped {
             return 0;
         }
-        let hit = memchr::memchr3(b'"', b'\\', b'#', bytes).unwrap_or(bytes.len());
-        memchr::memchr(b';', &bytes[..hit]).unwrap_or(hit)
+        let hit = memchr::memchr(b';', bytes).unwrap_or(bytes.len());
+        memchr::memchr3(b'"', b'\\', b'#', &bytes[..hit]).unwrap_or(hit)
     }
 }
 

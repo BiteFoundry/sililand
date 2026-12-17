@@ -76,7 +76,7 @@ pub fn apply_cts_to_layout(
     visible: bool,
 ) -> Vec<ResolvedPoint> {
     strip(scene);
-    super::apply_cts_to_layout_clean(scene, phys, rtl_ctx, cts, active_path, visible)
+    apply_cts_to_layout_clean(scene, phys, rtl_ctx, cts, active_path, visible)
 }
 
 /// [`apply_cts_to_layout`] on a `scene` already without a CTS layer.

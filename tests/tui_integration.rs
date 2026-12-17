@@ -405,14 +405,16 @@ fn rv32i_mini_phase1_dod() {
     assert!(!screen.contains("Drill into selected instance"));
 
     let dir = tmp("dod_export");
+    let saved = dir.join("rv32i_top.svg");
+    let _ = fs::remove_file(&saved);
     h.app.export_dir = dir.clone();
     let screen = h.key(KeyCode::Char('e'));
-    let saved = dir.join("rv32i_top.svg");
     assert!(
         screen.contains(&format!("Saved {}", saved.display())),
         "{screen}"
     );
     let svg = fs::read_to_string(&saved).unwrap();
+    let _ = fs::remove_file(&saved);
     assert!(svg.starts_with("<svg") && svg.contains("u_core : cpu_core"));
 
     // Hierarchy focus: move to u_core and open it from the tree.
