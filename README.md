@@ -113,11 +113,15 @@ sililand lab pnr     # Lesson 10: watch the built-in mini P&R place (SA) and rou
 Separate from the `lab` lessons: step through a built-in `[MODEL]` timing scenario (ps / fF / Ω) one trace event at a time, rewind, ask why each number is what it is, and edit its inputs — no files needed:
 
 ```bash
-sililand play --list  # List the built-in scenarios (merge)
-sililand play merge   # GBA vs PBA at one merge pin: GBA's 160 ps pairs A's arrival with B's slew, a path no real input takes (default scenario)
+sililand play --list      # List the built-in scenarios (merge, prop-dag, nldm)
+sililand play merge       # GBA vs PBA at one merge pin: GBA's 160 ps pairs A's arrival with B's slew, a path no real input takes (default scenario)
+sililand play prop-dag    # Kahn order: arrival forward, required backward; setup picks S→C→D, hold picks S→A→B→D
+sililand play nldm        # NLDM bilinear lookup on a 3×4 table, one stage or two chained against a fixed 50 ps arc
 ```
 
-Keys: `n`/`p` step, `r` rewind, `R` reset inputs, `m` cycle GBA / PBA all / PBA worst-arrival, `w` Why? (jump to the operand's step), `1`/`2` arrival/slew source, `y` Why not?, `e` edit `R(out)` / `B.arrival` / `B.slew`, `[`/`]` Candidates / Compare / Trace, `c` Compare, `Tab` focus, `q` quit.
+Keys: `n`/`p` step, `r` rewind, `R` reset inputs, `m` cycle modes (GBA / PBA all / PBA worst-arrival; setup / hold; single / delay-only / chained), `w` Why? (jump to the operand's step), `1`/`2` arrival/slew source, `y` Why not?, `e` edit the scenario's inputs (`R(D)` also takes `off`; `Del` restores the default), `[`/`]` Candidates / Compare / Trace / A↔B Diff, `c` Compare, `Tab` focus, `q` quit.
+
+Compare two runs: `a` pins the active run as A, then change an input or the mode; `b` opens the A↔B Diff (facts in causal order) and `d` jumps to B's step of the First Divergence. `g` then `1`–`4` runs to the next merge, first violation, selected pin's next update, or next A/B divergence after the cursor. `P` hides the latest step's result as `???` until you predict it and press `P` again.
 
 ### Working with Local Files & Bundled `fixtures/`
 

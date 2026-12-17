@@ -13,18 +13,14 @@ pub const A_SLEW_PS: f64 = 20.0;
 
 /// The scenario's value of `key` when no override sets it.
 pub fn default_value(key: OverrideKey) -> f64 {
-    match key {
-        OverrideKey::RequiredPs => 155.0,
-        OverrideKey::BArrivalPs => 90.0,
-        OverrideKey::BSlewPs => 80.0,
-    }
+    key.default_value(0)
 }
 
 /// The value of `key`: its override, or its default.
 pub fn input_value(overrides: &Overrides, key: OverrideKey) -> f64 {
     match overrides.get(&key) {
         Some(&Override::Value(v)) => v,
-        None => default_value(key),
+        _ => default_value(key),
     }
 }
 
@@ -428,7 +424,8 @@ mod tests {
 
     #[test]
     fn scenario_registry() {
-        assert_eq!(SCENARIOS.len(), 1);
+        let ids: Vec<_> = SCENARIOS.iter().map(|s| s.id).collect();
+        assert_eq!(ids, ["merge", "prop-dag", "nldm"]);
         assert_eq!(find_scenario(" MERGE ").map(|s| s.id), Some("merge"));
         assert!(find_scenario("nope").is_none());
     }

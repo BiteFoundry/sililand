@@ -782,7 +782,7 @@ fn open_lab(args: LabArgs) -> Result<()> {
 
 /// `sililand play`: the scenario list, or one scenario (`merge` by default).
 fn open_play(args: PlayArgs) -> Result<()> {
-    use sililand_playground::{SCENARIOS, find_scenario};
+    use sililand_playground::SCENARIOS;
     if args.list {
         println!("Built-in STA playground scenarios:\n");
         for s in SCENARIOS {
@@ -792,7 +792,7 @@ fn open_play(args: PlayArgs) -> Result<()> {
         return Ok(());
     }
     let id = args.scenario.as_deref().unwrap_or("merge");
-    let Some(scenario) = find_scenario(id) else {
+    let Some(app) = tui::PlaygroundApp::for_scenario(id) else {
         let ids: Vec<&str> = SCENARIOS.iter().map(|s| s.id).collect();
         let msg = format!(
             "unknown playground scenario `{id}`: choose one of {} (run `sililand play --list`)",
@@ -800,7 +800,7 @@ fn open_play(args: PlayArgs) -> Result<()> {
         );
         Cli::command().error(ErrorKind::InvalidValue, msg).exit();
     };
-    tui::run_playground(tui::PlaygroundApp::new(scenario))
+    tui::run_playground(app)
 }
 
 fn open(mut view: ViewArgs) -> Result<()> {
