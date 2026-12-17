@@ -301,26 +301,32 @@ impl App {
         ))
     }
 
-    /// The SDC clock overlay, then the timing overlay, on a layout scene.
+    /// The SDC clock overlay, the timing overlay and, while `Y` shows it,
+    /// the clock skew on a layout scene, from one name resolution; what the
+    /// timing overlay matched while STA is loaded.
     pub(super) fn layout_overlays(&self, scene: &mut Scene) -> Option<OverlaySummary> {
-        let (Some(sta), Some(phys)) = (&self.sta, &self.layout.phys) else {
+        let phys = self.layout.phys.as_ref()?;
+        let cts = self.cts.as_ref().filter(|_| self.show_cts_skew);
+        let sta = self.sta.as_ref();
+        if sta.is_none() && cts.is_none() {
             return None;
-        };
+        }
         let rtl = (self.design.as_ref())
             .zip(self.layout.xprobe.as_ref())
             .map(|(design, xprobe)| (design, self.top, xprobe));
-        if let Some(sdc) = &sta.bundle.sdc {
-            apply_clocks_to_layout_clean(scene, phys, rtl, sdc, sta.show_clocks);
-        }
-        Some(apply_timing_to_layout_clean(
+        let summary = apply_sta_to_layout_clean(
             scene,
             phys,
             rtl,
-            sta.bundle.timing.as_ref(),
-            sta.active_path,
-            sta.sdf(),
-            sta.show_timing,
-        ))
+            sta.and_then(|s| s.bundle.sdc.as_ref()),
+            sta.and_then(|s| s.bundle.timing.as_ref()),
+            sta.map_or(0, |s| s.active_path),
+            sta.and_then(|s| s.sdf()).map(|(f, index)| (f, Some(index))),
+            cts,
+            sta.is_some_and(|s| s.show_clocks),
+            sta.is_some_and(|s| s.show_timing),
+        );
+        sta.is_some().then_some(summary)
     }
 
     /// Shows a schematic in a pane with its RC, clock, VCD, timing, cone, then

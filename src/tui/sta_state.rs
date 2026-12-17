@@ -13,7 +13,10 @@ use crate::sta::{
 
 #[derive(Debug, Clone)]
 pub struct StaState {
+    /// The paths of its timing report sorted worst slack first.
     pub bundle: StaBundle,
+    /// The file index of each path of `bundle`'s report, in its sorted order.
+    pub path_order: Vec<usize>,
     /// Index of the timing path drawn and inspected (`{` / `}`).
     pub active_path: usize,
     /// Timing path / SDF overlay shown (`t`).
@@ -30,9 +33,12 @@ pub struct StaState {
 }
 
 impl StaState {
-    /// Both overlays start shown when there is something to draw.
-    pub fn from_bundle(bundle: StaBundle) -> Self {
+    /// Both overlays start shown when there is something to draw; the worst
+    /// path comes first.
+    pub fn from_bundle(mut bundle: StaBundle) -> Self {
+        let path_order = bundle.timing.as_mut().map(worst_first).unwrap_or_default();
         Self {
+            path_order,
             show_timing: bundle.timing.is_some() || bundle.sdf.is_some(),
             show_clocks: bundle
                 .sdc
@@ -87,17 +93,20 @@ impl App {
     /// latencies read with it, keeping the SDC and SDF here: the paths and
     /// their skew are drawn in one generation. The paths show unless `t`
     /// hid the SDF delays here.
-    pub fn merge_timing_with_cts(&mut self, timing: TimingReport, cts: CtsReport) {
+    pub fn merge_timing_with_cts(&mut self, mut timing: TimingReport, cts: CtsReport) {
         let sta = self.sta_entry();
         if !sta.has_timing() {
             sta.show_timing = true;
         }
+        sta.path_order = worst_first(&mut timing);
+        sta.active_path = 0;
         sta.bundle.timing = Some(timing);
-        self.cts = Some(cts);
-        self.bump_overlay();
         self.redraw_slot(LayerId::TIMING_PATH);
-        self.redraw_slot(LayerId::CLOCK_SKEW);
-        self.requery();
+        self.set_cts_report(cts);
+        if !self.show_cts_skew {
+            self.bump_overlay();
+            self.requery();
+        }
     }
 
     /// Attaches SDC constraints read after the viewer showed, keeping the
@@ -174,6 +183,19 @@ impl App {
         self.redraw_slot(LayerId::CLOCK_SKEW);
         self.requery();
     }
+}
+
+/// Sorts `timing`'s paths by slack, the worst first and ties in file order;
+/// returns the file index of each.
+fn worst_first(timing: &mut TimingReport) -> Vec<usize> {
+    let mut paths: Vec<(usize, TimingPath)> = std::mem::take(&mut timing.paths)
+        .into_iter()
+        .enumerate()
+        .collect();
+    paths.sort_by(|a, b| a.1.slack_ns.total_cmp(&b.1.slack_ns));
+    let order;
+    (order, timing.paths) = paths.into_iter().unzip();
+    order
 }
 
 pub(super) fn verdict(path: &TimingPath) -> &'static str {

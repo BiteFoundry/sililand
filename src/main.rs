@@ -16,23 +16,25 @@ use sililand::lab;
 use sililand::phys::flow::FlowInput;
 use sililand::phys::{
     CrossProbeMap, FlowConfig, FlowTool, PdkPreset, PdkStack, PhysicalLayout, chip_to_world,
+    gds::load_gds_without_components_with_stack,
     load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc,
     load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
     load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
     load_spef,
-    spef::{apply_layout_rc_overlay, apply_schematic_rc_overlay},
+    oasis::load_oasis_without_components_with_stack,
+    spef::{apply_layout_rc_overlay_clean, apply_schematic_rc_overlay},
 };
 use sililand::pnr::{self, PnrConfig};
 use sililand::power::{
-    ActivityMap, apply_layout_activity_overlay, apply_schematic_activity_overlay,
-    load_report_power, load_saif,
+    ActivityMap, apply_schematic_activity_overlay, load_report_power, load_saif,
+    overlay::apply_layout_activity_overlay_clean,
 };
 use sililand::render::SurfaceArg;
 use sililand::scene::Point;
 use sililand::schematic;
 use sililand::sim::SimMetadata;
 use sililand::sta::{
-    StaBundle, apply_clocks_to_layout, apply_clocks_to_schematic, apply_timing_to_layout,
+    StaBundle, TimingReport, apply_clocks_to_schematic, apply_sta_to_layout_clean,
     apply_timing_to_schematic,
 };
 use sililand::tui::{self, LoadConfig, LoadOutcome, ViewerOptions, parse_define};
@@ -336,7 +338,16 @@ impl StaArgs {
             self.sdc.as_deref(),
             self.sdf.as_deref(),
         );
-        let bundle = StaBundle::load(timing, sdc, sdf)?;
+        let bundle = StaBundle::load(timing, sdc, sdf).map_err(|err| {
+            let msg = format!("{err:#}");
+            if msg.contains("no supported SDC constraints found") {
+                anyhow::anyhow!(
+                    "{msg}\nhint: sililand reads expanded static SDC (e.g. write_sdc / 6_final.sdc), not Tcl-variable SDC"
+                )
+            } else {
+                err
+            }
+        })?;
         Ok((!bundle.is_empty()).then_some(bundle))
     }
 }
@@ -572,7 +583,7 @@ fn main() -> Result<()> {
             };
             let writing = || format!("writing {}", output.display());
             if let (Some(file), Some((a, b))) = (layout, cross_section) {
-                let mut phys = load_layout(file, &pdk, load.top.as_deref(), false)?;
+                let mut phys = load_section_layout(file, &pdk, load.top.as_deref())?;
                 if !layers.is_empty() {
                     phys.layers = phys.filter_layers(&layers)?;
                 }
@@ -602,25 +613,32 @@ fn main() -> Result<()> {
                 let filter = (!layers.is_empty()).then_some(layers.as_slice());
                 let mut scene = phys.export_scene(filter)?;
                 if let Some(spef) = &spef_summary {
-                    apply_layout_rc_overlay(&mut scene, &phys, None, spef);
+                    apply_layout_rc_overlay_clean(&mut scene, &phys, None, spef);
                 }
                 if let Some(sta) = &sta_bundle {
-                    if let Some(sdc) = &sta.sdc {
-                        apply_clocks_to_layout(&mut scene, &phys, None, sdc, true);
-                    }
-                    if sta.timing.is_some() || sta.sdf.is_some() {
-                        apply_timing_to_layout(
-                            &mut scene,
-                            &phys,
-                            None,
-                            sta.timing.as_ref(),
-                            0,
-                            sta.sdf.as_ref(),
-                            true,
-                        );
-                    }
+                    apply_sta_to_layout_clean(
+                        &mut scene,
+                        &phys,
+                        None,
+                        sta.sdc.as_ref(),
+                        sta.timing.as_ref(),
+                        worst_path(sta.timing.as_ref()),
+                        sta.sdf.as_ref().map(|s| (s, None)),
+                        None,
+                        true,
+                        true,
+                    );
                 }
-                apply_layout_activity_overlay(&mut scene, activity_map.as_ref(), &phys, None, None);
+                if let Some(map) = &activity_map {
+                    let painted = apply_layout_activity_overlay_clean(
+                        &mut scene,
+                        Some(map),
+                        &phys,
+                        None,
+                        None,
+                    );
+                    warn_unpainted_power(&activity, map, painted);
+                }
                 if let Some(drc) = &drc_report {
                     drc.append_to_scene(&mut scene, None, None);
                 }
@@ -662,13 +680,22 @@ fn main() -> Result<()> {
                                 top,
                                 &HierarchyPath::default(),
                                 sta.timing.as_ref(),
-                                0,
+                                worst_path(sta.timing.as_ref()),
                                 sta.sdf.as_ref(),
                                 true,
                             );
                         }
-                        let map = activity_map.as_ref();
-                        apply_schematic_activity_overlay(&mut scene, map, &design, top, "", None);
+                        if let Some(map) = &activity_map {
+                            let painted = apply_schematic_activity_overlay(
+                                &mut scene,
+                                Some(map),
+                                &design,
+                                top,
+                                "",
+                                None,
+                            );
+                            warn_unpainted_power(&activity, map, painted);
+                        }
                         (scene, String::new())
                     }
                     ModeArg::Pnr => {
@@ -1247,6 +1274,44 @@ fn load_layout(
             (None, true) => load_gds(file, top, pdk),
             (None, false) => load_gds_unindexed(file, top, pdk),
         }
+    }
+}
+
+/// [`load_layout`] for a cross-section, which needs no components: a GDSII
+/// or OASIS file is read without them.
+fn load_section_layout(file: &Path, pdk: &PdkArgs, top: Option<&str>) -> Result<PhysicalLayout> {
+    let ext = effective_extension(file);
+    let is = |exts: &[&str]| ext.is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)));
+    if is(&["def"]) {
+        return load_layout(file, pdk, top, false);
+    }
+    let stack = (pdk.layer_stack()?).unwrap_or_else(|| PdkStack::from_preset(pdk.preset()));
+    if is(&["oas", "oasis"]) {
+        load_oasis_without_components_with_stack(file, top, &stack)
+    } else {
+        load_gds_without_components_with_stack(file, top, &stack)
+    }
+}
+
+/// The first of the paths with the worst slack, which the viewer shows first.
+fn worst_path(timing: Option<&TimingReport>) -> usize {
+    let paths = timing.map_or(&[][..], |t| &t.paths[..]);
+    (paths.iter().enumerate())
+        .min_by(|a, b| a.1.slack_ns.total_cmp(&b.1.slack_ns))
+        .map_or(0, |(i, _)| i)
+}
+
+/// Says once why a `--power` report painted no instance.
+fn warn_unpainted_power(activity: &ActivityArgs, map: &ActivityMap, painted: usize) {
+    let Some(path) = activity.power.as_deref().filter(|_| painted == 0) else {
+        return;
+    };
+    let path = path.display();
+    match map.summary.total_w {
+        Some(w) if map.cell_power_w.is_empty() => eprintln!(
+            "warning: {path}: design total {w:e} W only (an OpenSTA group summary?); no per-instance rows to paint"
+        ),
+        _ => eprintln!("warning: {path}: 0 visible instances matched the report's rows"),
     }
 }
 

@@ -23,7 +23,7 @@ use crate::ir::{
     ModuleKind, NetId, NetKind, PortConn, PortDir, SourceSpan,
 };
 use crate::lab::{LAB_LESSONS, LabGuide};
-use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
+use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary, die_area_bounds};
 use crate::schematic::CompareSummary;
 use crate::sim::{BitSrc, conn_bits};
 use crate::sta::sdc::SdcIndex;
@@ -1101,7 +1101,7 @@ fn rc_overview(spef: &SpefSummary) -> Vec<Line<'static>> {
 fn chip_lines(phys: &PhysicalLayout) -> Vec<Line<'static>> {
     vec![
         heading("Chip", &phys.title),
-        field("Die", um_size(phys.bounds)),
+        field("Die", um_size(die_area_bounds(phys))),
         field("Cells", phys.cells.len().to_string()),
         field("Components", phys.components.len().to_string()),
         field("Nets", phys.nets.len().to_string()),

@@ -52,11 +52,8 @@ use crate::schematic::{
     layout_module_with_pg, summary_scene,
 };
 use crate::sim::{Bit4, SimMetadata};
-use crate::sta::overlay::{
-    apply_clocks_to_layout_clean, apply_clocks_to_schematic_clean, apply_timing_to_layout_clean,
-    apply_timing_to_schematic_clean,
-};
-use crate::sta::{CtsReport, OverlaySummary, StaBundle};
+use crate::sta::overlay::{apply_clocks_to_schematic_clean, apply_timing_to_schematic_clean};
+use crate::sta::{CtsReport, OverlaySummary, StaBundle, apply_sta_to_layout_clean};
 
 pub use pane::PaneState;
 
@@ -472,8 +469,8 @@ impl App {
                 Some(ActivitySource::Vcd) | None => {}
             }
         }
-        if cts.is_some() {
-            self.cts = cts;
+        if let Some(cts) = cts {
+            self.set_cts_report(cts);
         }
         if let Some(vcd) = vcd {
             self.vcd = Some(VcdState::new(vcd));

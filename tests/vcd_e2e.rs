@@ -485,11 +485,18 @@ fn layout_split_vcd_e2e_separates_left_schematic_and_right_physical_overlays() {
     while h.app.focus != Focus::RightCanvas {
         h.key(KeyCode::Tab);
     }
+    // The same title: the second export takes the next name.
     assert!(h.press('e'));
-    let phys_svg = fs::read_to_string(out_dir.join("alu_top.svg")).unwrap();
+    let phys_svg = fs::read_to_string(out_dir.join("alu_top_1.svg")).unwrap();
     assert!(phys_svg.contains("id=\"layer-drc\""));
     assert!(!phys_svg.contains("id=\"layer-waveform\""));
+    assert_eq!(
+        fs::read_to_string(out_dir.join("alu_top.svg")).unwrap(),
+        sch_svg
+    );
 
-    let _ = fs::remove_file(out_dir.join("alu_top.svg"));
+    for name in ["alu_top.svg", "alu_top_1.svg"] {
+        let _ = fs::remove_file(out_dir.join(name));
+    }
     let _ = fs::remove_dir(&out_dir);
 }

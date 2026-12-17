@@ -74,7 +74,18 @@ impl SidecarPlan {
                 let (timing, cts) = load_timing_with_cts(p)?;
                 Ok(Sidecar::Timing(timing, cts))
             }),
-            ("--sdc", sdc, |p| load_sdc(p).map(Sidecar::Sdc)),
+            ("--sdc", sdc, |p| {
+                load_sdc(p).map(Sidecar::Sdc).map_err(|err| {
+                    let msg = format!("{err:#}");
+                    if msg.contains("no supported SDC constraints found") {
+                        anyhow::anyhow!(
+                            "{msg}; hint: sililand reads expanded static SDC (e.g. write_sdc / 6_final.sdc), not Tcl-variable SDC"
+                        )
+                    } else {
+                        err
+                    }
+                })
+            }),
             ("--sdf", sdf, |p| load_sdf(p).map(Sidecar::Sdf)),
             ("--spef", spef, |p| load_spef(p).map(Sidecar::Spef)),
             ("--drc", drc, |p| load_drc(p).map(Sidecar::Drc)),
@@ -338,6 +349,32 @@ mod tests {
         assert!(
             top.contains("[1 failed]") && !top.contains("Loading"),
             "{top}"
+        );
+    }
+
+    #[test]
+    fn a_tcl_variable_sdc_is_told_which_sdc_is_read() {
+        let dir = std::env::temp_dir().join(format!("sililand_sidecar_sdc_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sdc = dir.join("constraint.sdc");
+        let tcl =
+            "set clk_period 1.1\ncreate_clock -name clk -period $clk_period [get_ports clk]\n";
+        std::fs::write(&sdc, tcl).unwrap();
+        let mut app = alu();
+        app.sidecars = Sidecars::spawn(SidecarPlan {
+            sdc: Some(sdc),
+            ..SidecarPlan::default()
+        });
+        settle(&mut app);
+        let _ = std::fs::remove_dir_all(&dir);
+        let [failure] = app.sidecar_failures() else {
+            panic!("{:?}", app.sidecar_failures());
+        };
+        assert!(
+            failure.ends_with(
+                "no supported SDC constraints found; hint: sililand reads expanded static SDC (e.g. write_sdc / 6_final.sdc), not Tcl-variable SDC"
+            ),
+            "{failure}"
         );
     }
 

@@ -13,7 +13,7 @@ use super::pnr_session::{PnrSession, SPEEDS_MS};
 use super::ruler::draw_ruler;
 use super::sta_state::verdict;
 use crate::ir::{DesignRef, InstanceId};
-use crate::phys::die_blend;
+use crate::phys::{die_area_bounds, die_blend};
 use crate::render::{FrameContext, LabelMode};
 use crate::scene::{Aabb, Layer};
 use crate::schematic::ConeDir;
@@ -610,7 +610,7 @@ impl App {
             (None, Some(phys)) => frame.render_widget(
                 Paragraph::new(vec![
                     heading("Top", &phys.title),
-                    field("Die", um_size(phys.bounds)),
+                    field("Die", um_size(die_area_bounds(phys))),
                 ])
                 .block(self.pane_block(Focus::Hierarchy, " Chip ")),
                 tree_area,
@@ -921,9 +921,14 @@ pub(super) fn heading(kind: &str, name: &str) -> Line<'static> {
     ])
 }
 
+/// `name` padded to 10 columns, and kept apart from `value` when longer.
 pub(super) fn field(name: &str, value: String) -> Line<'static> {
+    let mut label = format!("{name:<10}");
+    if !label.ends_with(' ') {
+        label.push(' ');
+    }
     Line::from(vec![
-        Span::styled(format!("{name:<10}"), Style::new().fg(MUTED)),
+        Span::styled(label, Style::new().fg(MUTED)),
         Span::raw(value),
     ])
 }

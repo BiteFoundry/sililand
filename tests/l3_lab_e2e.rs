@@ -199,8 +199,9 @@ fn all_ten_real_embedded_lessons_render_and_respond_on_120x40_and_80x24() {
         let mut h = LabHarness::open(3, 120, 40);
         assert!(h.press('}'));
         let row0 = h.draw()[0].clone();
+        // Worst slack first: the -0.080 ns hold violation comes second.
         assert!(
-            row0.contains("2/3") && row0.contains("1.150 ns MET"),
+            row0.contains("2/3") && row0.contains("-0.080 ns VIOLATED"),
             "{row0}"
         );
         assert!(h.press('t'));

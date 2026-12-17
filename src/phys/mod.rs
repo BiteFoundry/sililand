@@ -12,11 +12,11 @@ pub use sililand_phys::{
 pub use sililand_phys::{
     CONGESTION_MAX_DIM, CongestionMap, CrossProbeMap, CrossSection, CrossSpan, DrcGeom, DrcReport,
     DrcRule, DrcViolation, GCell, LefLibrary, PdkPreset, PdkStack, StackLayer, StackRole,
-    VIA_HALF_UM, apply_congestion_overlay, classify_stack, load_def, load_def_unindexed,
-    load_def_unindexed_with_stack, load_def_with_stack, load_drc, load_gds, load_gds_unindexed,
-    load_gds_unindexed_with_stack, load_gds_with_stack, load_lef, load_oasis, load_oasis_unindexed,
-    load_oasis_unindexed_with_stack, load_oasis_with_stack, parse_def_with_stack, parse_drc,
-    parse_lef_str, parse_oasis_with_stack,
+    VIA_HALF_UM, apply_congestion_overlay, apply_congestion_overlay_clean, classify_stack,
+    load_def, load_def_unindexed, load_def_unindexed_with_stack, load_def_with_stack, load_drc,
+    load_gds, load_gds_unindexed, load_gds_unindexed_with_stack, load_gds_with_stack, load_lef,
+    load_oasis, load_oasis_unindexed, load_oasis_unindexed_with_stack, load_oasis_with_stack,
+    parse_def_with_stack, parse_drc, parse_lef_str, parse_oasis_with_stack,
 };
 pub use sililand_phys::{
     congestion, cross_probe, cross_section, def_lef, drc, gds, hier, oasis, pdk, techmap,
@@ -55,6 +55,20 @@ pub use flow::{
     SharedLog,
 };
 pub use spef::{NetParasitics, SpefSummary, load_spef, parse_spef};
+
+/// The die: the top cell's own `prBoundary` outline, as a DEF `DIEAREA`
+/// draws it, else the bounds of everything drawn.
+pub fn die_area_bounds(phys: &PhysicalLayout) -> sililand_scene::Aabb {
+    let boundary = (phys.layers.iter()).find(|l| l.name == "prBoundary");
+    let die = (phys.cells.get(phys.top_cell).zip(boundary)).and_then(|(top, layer)| {
+        top.shapes.iter().find(|s| {
+            s.layer == layer.id
+                && s.ref_id.is_none()
+                && matches!(s.geom, PhysGeom::Rect(_) | PhysGeom::Polygon(_))
+        })
+    });
+    die.map_or(phys.bounds, |s| chip_aabb_to_world(s.bbox()))
+}
 
 #[cfg(test)]
 mod budgeted_lesson_tests;

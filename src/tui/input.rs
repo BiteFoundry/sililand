@@ -624,6 +624,14 @@ impl App {
                     return true;
                 }
                 let hit = self.pane(right).scene.hit_test(world, 0.75 / camera.zoom);
+                // Zoomed out, a layout draws placements as collapsed boxes
+                // that select nothing: the component under the click is picked.
+                let hit = hit.or_else(|| {
+                    let phys = self.layout.phys.as_ref()?;
+                    (self.pane_view(right) == ViewMode::Layout)
+                        .then(|| phys.pick_component_at(world, self.layout.max_depth))?
+                        .map(DesignRef::PhysicalCell)
+                });
                 match &mut self.ruler {
                     Some(ruler) if ruler.right == right => ruler.click(world),
                     _ => self.select_ref(hit, self.is_gate_pane(right)),

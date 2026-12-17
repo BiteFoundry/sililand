@@ -12,13 +12,13 @@ use super::app::App;
 use super::view::{MUTED, field, heading};
 use crate::ir::{DesignRef, HierarchyPath};
 use crate::phys::congestion::CONGESTION_SCOPE;
-use crate::phys::{CongestionMap, apply_congestion_overlay};
+use crate::phys::{CongestionMap, apply_congestion_overlay_clean};
 use crate::power::overlay::{
     apply_layout_activity_overlay_clean, apply_schematic_activity_overlay_clean,
 };
 use crate::power::{ActivityMap, ActivitySource};
 use crate::scene::{Layer, LayerId, Scene};
-use crate::sta::{CtsReport, apply_cts_to_layout_clean, apply_cts_to_schematic_clean};
+use crate::sta::{CtsReport, apply_cts_to_schematic_clean};
 
 /// The activity source `A` draws; it cycles Off, Power, SAIF, VCD past the
 /// sources not loaded.
@@ -78,8 +78,15 @@ impl App {
     }
 
     /// Attaches the clock latencies of a timing report; `Y` draws their skew.
-    /// Hidden, only the skew layer is listed again.
-    pub fn set_cts_report(&mut self, cts: CtsReport) {
+    /// Hidden, only the skew layer is listed again. The skew of each path
+    /// follows it to its place among the STA paths sorted worst first.
+    pub fn set_cts_report(&mut self, mut cts: CtsReport) {
+        if let Some(sta) = &self.sta
+            && sta.path_order.len() == cts.path_skews.len()
+        {
+            let mut raw = std::mem::take(&mut cts.path_skews);
+            cts.path_skews = (sta.path_order.iter()).map(|&i| raw[i].take()).collect();
+        }
         self.cts = Some(cts);
         if self.show_cts_skew {
             self.refresh_slot(LayerId::CLOCK_SKEW);
@@ -315,25 +322,19 @@ impl App {
         );
     }
 
-    /// The congestion map of `C`, the activity of `A` and the clock skew of
-    /// `Y` on a layout scene, under its DRC markers.
+    /// The congestion map of `C` and the activity of `A` on a layout scene,
+    /// under its DRC markers; the clock skew of `Y` is drawn with the STA
+    /// overlays.
     pub(super) fn layout_analysis(&self, scene: &mut Scene) {
-        apply_congestion_overlay(scene, self.congestion());
+        if let Some(map) = self.congestion() {
+            apply_congestion_overlay_clean(scene, map);
+        }
         let Some(phys) = &self.layout.phys else {
             return;
         };
         let xprobe = self.layout.xprobe.as_ref();
         let link = self.vcd.as_ref().map(|v| &v.rtl_link);
         apply_layout_activity_overlay_clean(scene, self.activity(), phys, xprobe, link);
-        // Hidden, the skew is drawn when `Y` shows it and queries again.
-        if !self.show_cts_skew {
-            return;
-        }
-        let rtl = (self.design.as_ref())
-            .zip(xprobe)
-            .map(|(d, x)| (d, self.top, x));
-        let (cts, active) = (self.cts.as_ref(), self.active_path());
-        apply_cts_to_layout_clean(scene, phys, rtl, cts, active, true);
     }
 
     /// The Inspector's congestion, activity and clock skew readouts, each
@@ -471,7 +472,12 @@ impl App {
         };
         let mut out = vec![Line::default(), heading("CTS", &d.clock)];
         if d.is_ideal {
-            out.push(Line::from("ideal clock (use -path_type full_clock_expanded)").fg(MUTED));
+            out.push(
+                Line::from(
+                    "ideal clock (PrimeTime -path_type / OpenSTA -format full_clock_expanded)",
+                )
+                .fg(MUTED),
+            );
             return out;
         }
         if d.sinks.len() >= 2 {

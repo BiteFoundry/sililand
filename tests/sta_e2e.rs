@@ -236,12 +236,12 @@ fn sta_tui_headless_split_path_cycle_exception_and_export() {
         "{frame0}"
     );
 
-    // Cycle to path 2 (`MET`) via `}`.
+    // Cycle to path 2 via `}`: worst slack first, the -0.08 ns hold violation.
     app.handle_key(KeyEvent::new(KeyCode::Char('}'), KeyModifiers::SHIFT));
     term.draw(|f| app.render(f)).unwrap();
     let frame1 = buffer_text(&term);
     assert!(
-        frame1.contains("STA: 2/3") && frame1.contains("MET"),
+        frame1.contains("STA: 2/3") && frame1.contains("-0.080 ns VIOLATED"),
         "{frame1}"
     );
 

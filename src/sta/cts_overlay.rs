@@ -76,7 +76,7 @@ pub fn apply_cts_to_layout(
     visible: bool,
 ) -> Vec<ResolvedPoint> {
     strip(scene);
-    apply_cts_to_layout_clean(scene, phys, rtl_ctx, cts, active_path, visible)
+    super::apply_cts_to_layout_clean(scene, phys, rtl_ctx, cts, active_path, visible)
 }
 
 /// [`apply_cts_to_layout`] on a `scene` already without a CTS layer.
@@ -301,7 +301,7 @@ fn domain_text(d: &ClockDomainSkew) -> String {
     let _ = match d.observed_skew_ns {
         _ if d.is_ideal => write!(
             s,
-            "ideal clock, no sink latency (report_timing -path_type full_clock_expanded)"
+            "ideal clock, no sink latency (PrimeTime report_timing -path_type full_clock_expanded / OpenSTA report_checks -format full_clock_expanded)"
         ),
         Some(k) => write!(
             s,

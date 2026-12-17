@@ -369,18 +369,24 @@ fn lab7_sandbox_e_and_the_palette_save_numbered_vcds_beside_a_dump() {
         ["alu_top.vcd", "alu_top_1.vcd", "alu_top_2.vcd"]
     );
 
-    // On the canvas and the waveform, e still saves the view as SVG.
-    for focus in [Focus::Canvas, Focus::Waveform] {
-        h.focus(focus);
-        h.press('e');
-        let svg = h.saved(&dir, "alu_top.svg");
-        assert!(fs::read_to_string(&svg).unwrap().starts_with("<svg"));
-    }
+    // On the canvas and the waveform, e still saves the view as SVG, the
+    // second beside the first.
+    h.focus(Focus::Canvas);
+    h.press('e');
+    let first = h.saved(&dir, "alu_top.svg");
+    let svg = fs::read_to_string(&first).unwrap();
+    assert!(svg.starts_with("<svg"));
+    h.focus(Focus::Waveform);
+    h.press('e');
+    let second = h.saved(&dir, "alu_top_1.svg");
+    assert!(fs::read_to_string(&second).unwrap().starts_with("<svg"));
+    assert_eq!(fs::read_to_string(&first).unwrap(), svg);
     assert_eq!(
         files(&dir),
         [
             "alu_top.svg",
             "alu_top.vcd",
+            "alu_top_1.svg",
             "alu_top_1.vcd",
             "alu_top_2.vcd"
         ]

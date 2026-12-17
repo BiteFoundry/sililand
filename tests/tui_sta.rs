@@ -427,8 +427,12 @@ fn braces_wrap_through_the_paths_and_refresh_both_caches() {
     assert_eq!(shown(&app.left.scene, LayerId::TIMING_PATH), Some(true));
     assert_ne!(last(&gens), before);
     // InspectorKey: the Inspector shows the new path without a new selection.
+    // The paths come worst slack first: the hold violation is second.
     assert!(screen.contains("Timing Path 2/3"), "{screen}");
-    assert!(screen.contains("0.850 ns MET"), "{screen}");
+    assert!(
+        screen.contains("-0.050 ns VIOLATED") && screen.contains("Hold (Min)"),
+        "{screen}"
+    );
     assert!(
         screen.contains("Timing path 2/3: u_rf/rdata1 → u_rf/wdata"),
         "{screen}"
@@ -439,7 +443,7 @@ fn braces_wrap_through_the_paths_and_refresh_both_caches() {
     assert_eq!(sta(&app).active_path, 2, "wraps below the first");
     let screen = draw(&mut app, &mut t);
     assert!(
-        screen.contains("Timing Path 3/3") && screen.contains("Hold (Min)"),
+        screen.contains("Timing Path 3/3") && screen.contains("0.850 ns MET"),
         "{screen}"
     );
     press(&mut app, '}');
@@ -561,10 +565,12 @@ fn the_badge_and_key_hints_come_first_on_80_columns() {
         "{bottom}"
     );
 
-    // A met path is green; SDF alone hints t only and has no badge.
+    // A met path, last of the worst-first order, is green; SDF alone hints
+    // t only and has no badge.
+    press(&mut app, '}');
     press(&mut app, '}');
     let screen = draw(&mut app, &mut t);
-    assert!(row(&screen, 0).contains("[STA: 2/3 slack 0.850 ns MET]"));
+    assert!(row(&screen, 0).contains("[STA: 3/3 slack 0.850 ns MET]"));
     let cell = &t.backend().buffer()[(x as u16 + 1, 0)];
     assert_eq!(cell.fg, Color::Green);
     let mut app = App::new(alu());
@@ -722,10 +728,29 @@ fn a_top_selection_below_a_drilled_down_split_names_the_top_item() {
     );
 }
 
+/// A directory of this test run's own, removed with its files when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn e_saves_the_whole_layout_with_the_overlays_shown() {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tui_sta_export");
-    fs::create_dir_all(&dir).unwrap();
+    let tmp = TempDir::new("tui_sta_export");
+    let dir = &tmp.0;
     let mut app = App::new_layout(alu_def(), None);
     app.export_dir = dir.clone();
     app.set_sta(full());
@@ -743,11 +768,13 @@ fn e_saves_the_whole_layout_with_the_overlays_shown() {
     for name in ["u_dec", "u_rf", "u_alu"] {
         assert!(svg.contains(name), "{name}");
     }
+    // A second export takes the next name and leaves the first as it was.
     press(&mut app, 't');
     press(&mut app, 'e');
-    let svg = fs::read_to_string(&file).unwrap();
-    assert!(!svg.contains(r#"id="layer-timingpath""#));
-    assert!(svg.contains(r#"id="layer-clocktree""#));
+    let second = fs::read_to_string(dir.join("alu_top_1.svg")).unwrap();
+    assert!(!second.contains(r#"id="layer-timingpath""#));
+    assert!(second.contains(r#"id="layer-clocktree""#));
+    assert_eq!(fs::read_to_string(&file).unwrap(), svg);
 }
 
 #[test]

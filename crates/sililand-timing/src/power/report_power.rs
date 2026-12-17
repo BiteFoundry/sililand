@@ -1,6 +1,7 @@
 //! Synopsys `report_power` text (Design Compiler, PrimeTime PX, Fusion /
 //! ICC2): the design summary and the per-cell / per-hierarchy totals of its
-//! tables, all in watts.
+//! tables, all in watts. OpenSTA's `report_power` gives only its `Group`
+//! table, whose `Total` row under the closing rule is the design summary.
 //!
 //! A value's unit is, in order: its own suffix (`2.5 uW`), its column's unit,
 //! the report's `Dynamic` / `Leakage Power Units` header for that kind of
@@ -17,12 +18,13 @@ use super::{ActivityMap, ActivitySource, PowerSummary};
 use sililand_core::io::open_buf_tracked;
 use sililand_core::name::hier_name;
 
-const UNITS: [(&str, f64); 5] = [
+const UNITS: [(&str, f64); 6] = [
     ("pW", 1e-12),
     ("nW", 1e-9),
     ("uW", 1e-6),
     ("mW", 1e-3),
     ("W", 1.0),
+    ("Watts", 1.0),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,16 @@ enum Kind {
     Leakage,
     Total,
     Other,
+}
+
+/// What a table's rows are named by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rows {
+    Cells,
+    /// Indented, relative hierarchy names.
+    Hierarchy,
+    /// OpenSTA's power groups, none of them a cell; the unit of their values.
+    Groups(f64),
 }
 
 /// Header units: `[dynamic, leakage]` scale to watts.
@@ -80,6 +92,8 @@ fn read_report_power(mut r: impl BufRead, name: &str) -> Result<ActivityMap> {
     let mut cells = HashMap::new();
     let mut found = 0;
     let mut table: Option<Table> = None;
+    // Set by the rule closing a Group table: the unit of the `Total` row next.
+    let mut group_summary_unit: Option<f64> = None;
     // The two lines above the current one, the nearer last.
     let (mut above, mut buf) = ([String::new(), String::new()], String::new());
     loop {
@@ -90,12 +104,26 @@ fn read_report_power(mut r: impl BufRead, name: &str) -> Result<ActivityMap> {
             break;
         }
         let line = line_text(&buf);
+        if let Some(unit) = group_summary_unit.take() {
+            let mut toks = line.split_whitespace().peekable();
+            if toks.next() == Some("Total") {
+                for slot in &mut sum[..4] {
+                    *slot = value(&mut toks).map(|(v, k)| v * k.unwrap_or(unit));
+                }
+                found += 1;
+            }
+        }
         if let Some(t) = &mut table {
             if !line.trim().is_empty() && !is_rule(line) {
                 t.row(line, units, &mut cells, &mut found);
                 above.rotate_left(1);
                 std::mem::swap(&mut above[1], &mut buf);
                 continue;
+            }
+            if let Rows::Groups(unit) = t.rows
+                && is_rule(line)
+            {
+                group_summary_unit = Some(unit);
             }
             table = None;
         }
@@ -178,8 +206,9 @@ struct Col {
 
 /// Columns of the table whose header (one or two lines) ends at `above`'s
 /// end; `None` when that is no power table or a Power Group one. The first
-/// column holds hierarchy (indented, relative) names when it is `Hierarchy`.
-fn header(above: &[String; 2]) -> Option<(Vec<Col>, bool)> {
+/// column holds hierarchy (indented, relative) names when it is `Hierarchy`,
+/// and OpenSTA's power groups when it is `Group` over the four powers in one unit.
+fn header(above: &[String; 2]) -> Option<(Vec<Col>, Rows)> {
     let lines: Vec<&str> = (above.iter().rev())
         .map(|l| line_text(l))
         .take_while(|l| !l.trim().is_empty() && !is_rule(l))
@@ -188,7 +217,7 @@ fn header(above: &[String; 2]) -> Option<(Vec<Col>, bool)> {
         return None;
     }
     let mut cols: Vec<Col> = Vec::new();
-    let mut hierarchy = false;
+    let (mut hierarchy, mut group) = (false, false);
     for line in lines.iter().rev() {
         let mut rest = *line;
         if !line.starts_with(char::is_whitespace) {
@@ -199,6 +228,7 @@ fn header(above: &[String; 2]) -> Option<(Vec<Col>, bool)> {
                 return None;
             }
             hierarchy |= label == "hierarchy";
+            group |= label == "group";
             rest = &line[end..];
         }
         let words: Vec<(&str, String)> = (rest.split_whitespace())
@@ -232,16 +262,24 @@ fn header(above: &[String; 2]) -> Option<(Vec<Col>, bool)> {
             Kind::Internal | Kind::Switching | Kind::Leakage | Kind::Total
         )
     };
-    cols.iter()
-        .any(|c| power(c.kind))
-        .then_some((cols, hierarchy))
+    let kinds: Vec<Kind> = cols.iter().map(|c| c.kind).collect();
+    let rows = match cols.iter().find_map(|c| c.unit) {
+        Some(unit)
+            if group && kinds == [Kind::Internal, Kind::Switching, Kind::Leakage, Kind::Total] =>
+        {
+            Rows::Groups(unit)
+        }
+        _ if hierarchy => Rows::Hierarchy,
+        _ => Rows::Cells,
+    };
+    cols.iter().any(|c| power(c.kind)).then_some((cols, rows))
 }
 
 /// A table being read, a row at a time, into `cells` keyed by `/`-joined
 /// hierarchical name.
 struct Table {
     cols: Vec<Col>,
-    hierarchy: bool,
+    rows: Rows,
     /// Open hierarchy rows as (indent, length of `path` before its name), the
     /// design itself first.
     stack: Vec<(usize, usize)>,
@@ -252,17 +290,17 @@ struct Table {
 }
 
 impl Table {
-    fn new((cols, hierarchy): (Vec<Col>, bool)) -> Self {
+    fn new((cols, rows): (Vec<Col>, Rows)) -> Self {
         Self {
             cols,
-            hierarchy,
+            rows,
             stack: Vec::new(),
             path: String::new(),
             wrapped: None,
         }
     }
 
-    /// One row: neither blank nor a rule.
+    /// One row: neither blank nor a rule. A power group is no cell.
     fn row(
         &mut self,
         line: &str,
@@ -270,6 +308,9 @@ impl Table {
         cells: &mut HashMap<SmolStr, f64>,
         found: &mut usize,
     ) {
+        if let Rows::Groups(_) = self.rows {
+            return;
+        }
         let first = (line.split_whitespace()).position(|t| t == "N/A" || quantity(t).is_some());
         let lead = line.split_whitespace().next().unwrap_or_default();
         let indent = line.len() - line.trim_start().len();
@@ -319,7 +360,7 @@ impl Table {
             return;
         };
         *found += 1;
-        let key = if self.hierarchy {
+        let key = if self.rows == Rows::Hierarchy {
             while let Some(&(at, len)) = self.stack.last()
                 && at >= indent
             {
@@ -417,7 +458,7 @@ mod tests {
     fn table(
         lines: &[&str],
         start: usize,
-        (cols, hierarchy): &(Vec<Col>, bool),
+        (cols, rows): &(Vec<Col>, Rows),
         units: Units,
         cells: &mut HashMap<SmolStr, f64>,
     ) -> usize {
@@ -426,6 +467,9 @@ mod tests {
         let mut i = start;
         while let Some(line) = lines.get(i).filter(|l| !l.trim().is_empty() && !is_rule(l)) {
             i += 1;
+            if let Rows::Groups(_) = rows {
+                continue;
+            }
             let toks: Vec<&str> = line.split_whitespace().collect();
             let first = (toks.iter()).position(|t| *t == "N/A" || quantity(t).is_some());
             let indent = line.len() - line.trim_start().len();
@@ -464,7 +508,7 @@ mod tests {
             let Some(total) = own(Kind::Total).or(parts) else {
                 continue;
             };
-            let key = if *hierarchy {
+            let key = if *rows == Rows::Hierarchy {
                 while stack.last().is_some_and(|s| s.0 >= indent) {
                     stack.pop();
                 }

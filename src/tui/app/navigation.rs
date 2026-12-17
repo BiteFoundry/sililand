@@ -684,16 +684,19 @@ impl App {
             _ => &self.pane(right).scene,
         };
         // Compare's panes have one title, so each names its design.
-        let side = match &self.compare {
-            Some(_) if self.is_gate_pane(right) => ".gate",
-            Some(_) => ".rtl",
-            None => "",
+        let ext = match &self.compare {
+            Some(_) if self.is_gate_pane(right) => "gate.svg",
+            Some(_) => "rtl.svg",
+            None => "svg",
         };
-        let path = self
-            .export_dir
-            .join(format!("{}{side}.svg", file_stem(&scene.title)));
+        let stem = file_stem(&scene.title);
+        // A file already there is kept: the export takes the next free name.
+        let (path, file) = create_unique(&self.export_dir, &stem, ext).map_err(|err| {
+            let path = self.export_dir.join(format!("{stem}.{ext}"));
+            anyhow::anyhow!("{}: {err}", path.display())
+        })?;
         let write = || -> io::Result<()> {
-            let mut out = BufWriter::new(File::create(&path)?);
+            let mut out = BufWriter::new(file);
             write_svg(scene, SvgTheme::Dark, &mut out)?;
             out.flush()
         };
