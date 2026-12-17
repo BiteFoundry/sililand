@@ -11,6 +11,9 @@ use crate::scene::Rgba;
 
 /// Columns: stack labels, the plot (`t` from 0 to 1), a right margin.
 const LEFT_W: f64 = 88.0;
+/// Characters of a stack label that fit `LEFT_W` right of its margin at
+/// 12 px monospace; a longer layer name gives way to its short form.
+const LABEL_CHARS: usize = 10;
 const PLOT_W: f64 = 800.0;
 const RIGHT_W: f64 = 32.0;
 /// Rows: the title, one per layer, the silicon, the length axis.
@@ -93,7 +96,12 @@ pub fn write_cross_section_svg(
         .enumerate()
     {
         writeln!(w, r#"  <g id="layer-phys-{}">"#, layer.id.0)?;
-        label(&mut w, &layer.short, y_center(k), &text)?;
+        let name = if layer.name.chars().count() <= LABEL_CHARS {
+            &layer.name
+        } else {
+            &layer.short
+        };
+        label(&mut w, name, y_center(k), &text)?;
         for s in spans {
             bar(
                 &mut w,

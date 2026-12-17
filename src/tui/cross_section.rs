@@ -21,7 +21,8 @@ use crate::phys::{CrossSection, CrossSpan, PhysRef, PhysicalLayout, StackRole};
 use crate::render::SurfaceKind;
 use crate::scene::{Camera, Point, Rgba};
 
-/// Columns of the layer names left of the stack.
+/// Columns of the layer names left of the stack, the last kept for the
+/// scroll arrows.
 const LABEL_W: u16 = 6;
 const SUBSTRATE: Color = Color::Rgb(96, 84, 72);
 const OXIDE: Color = Color::Rgb(22, 26, 34);
@@ -552,7 +553,13 @@ impl App {
                 Some(k) => (section.stack[k].short.as_str(), rgb(section.stack[k].color)),
                 None => ("Si", SUBSTRATE),
             };
-            buf.set_stringn(inner.x, y, name, 5, Style::new().fg(fg).bold());
+            let width = usize::from(LABEL_W - 1);
+            let name: String = if name.chars().count() > width {
+                name.chars().take(width - 1).chain(['…']).collect()
+            } else {
+                name.to_string()
+            };
+            buf.set_stringn(inner.x, y, &name, width, Style::new().fg(fg).bold());
             for x in 0..plot.width {
                 let (top, bottom) = (grid.at(2 * row + 1, x), grid.at(2 * row, x));
                 let cell = &mut buf[(plot.x + x, y)];

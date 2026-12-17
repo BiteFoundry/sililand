@@ -24,7 +24,7 @@ pub enum StackRole {
     Well,
     /// Diffusion and poly.
     Feol,
-    /// A process mask that connects nothing (sky130 `npc`).
+    /// A process mask that connects nothing (sky130 `npc`, `hvtp`).
     Mask,
     /// A contact or via.
     Cut,
@@ -36,7 +36,8 @@ pub enum StackRole {
 pub struct StackLayer {
     pub id: LayerId,
     pub name: SmolStr,
-    /// At most five characters for the stack's axis (`M1`, `V2`, `TM1`).
+    /// At most five characters for the stack's axis (`M1`, `V2`, `TM1`),
+    /// or the whole `L{layer}/{datatype}` of an unmapped GDS layer.
     pub short: SmolStr,
     pub z_order: i32,
     pub color: Rgba,
@@ -71,28 +72,34 @@ pub struct CrossSection {
     pub drc_spans: Vec<(f64, f64)>,
 }
 
-/// The physical layers with material, bottom first by `(z_order, id)`,
-/// with their roles; each cut joins the nearest conductors of this whole
-/// stack, so hiding a metal never makes a via reach the one beyond it.
+/// The physical layers with material, bottom first: the wells, then the
+/// rest, each by `(z_order, id)`, with their roles; each cut joins the
+/// nearest conductors of this whole stack, so hiding a metal never makes a
+/// via reach the one beyond it. An unmapped GDS layer counts as a metal.
 pub fn classify_stack(layers: &[Layer]) -> Vec<StackLayer> {
     let mut stack: Vec<StackLayer> = (layers.iter())
         .filter(|l| l.id.is_physical())
         .filter_map(|l| {
-            let base = l.name.split([':', '/']).next().unwrap_or("");
-            let base = base.to_ascii_lowercase();
+            let (role, short) = if unmapped_gds(&l.name) {
+                (StackRole::Metal, l.name.clone())
+            } else {
+                let base = l.name.split([':', '/']).next().unwrap_or("");
+                let base = base.to_ascii_lowercase();
+                (role_of(&base)?, short_name(&base))
+            };
             Some(StackLayer {
                 id: l.id,
                 name: l.name.clone(),
-                short: short_name(&base),
+                short,
                 z_order: l.z_order,
                 color: l.color,
-                role: role_of(&base)?,
+                role,
                 connects_below: None,
                 connects_above: None,
             })
         })
         .collect();
-    stack.sort_by_key(|s| (s.z_order, s.id.0));
+    stack.sort_by_key(|s| (u8::from(s.role != StackRole::Well), s.z_order, s.id.0));
     let conductor = |s: &&StackLayer| matches!(s.role, StackRole::Metal | StackRole::Feol);
     for i in 0..stack.len() {
         if stack[i].role == StackRole::Cut {
@@ -103,18 +110,27 @@ pub fn classify_stack(layers: &[Layer]) -> Vec<StackLayer> {
     stack
 }
 
-/// The role of a lower-case layer name; `None` for guides with no material.
+/// `L{layer}/{datatype}`, the name a GDS pair outside the layer map gets.
+fn unmapped_gds(name: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    (name.strip_prefix('L'))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(layer, datatype)| digits(layer) && digits(datatype))
+}
+
+/// The role of a lower-case layer name; `None` for guides, markers and
+/// text with no material.
 fn role_of(name: &str) -> Option<StackRole> {
     let numbered = |prefix: &str| {
         (name.strip_prefix(prefix))
             .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
     };
     Some(match name {
-        "prboundary" | "rows" => return None,
+        "prboundary" | "rows" | "areaid" | "text" | "outline" | "poly_short" => return None,
         _ if name.ends_with("blockage") => return None,
         "nwell" | "pwell" | "nsdm" | "psdm" | "nsd" | "psd" => StackRole::Well,
         "diff" | "active" | "activ" | "tap" | "poly" | "gatpoly" => StackRole::Feol,
-        "npc" => StackRole::Mask,
+        "npc" | "hvtp" => StackRole::Mask,
         _ if ["licon", "mcon", "cont", "via", "topvia"]
             .iter()
             .any(|p| name.starts_with(p))

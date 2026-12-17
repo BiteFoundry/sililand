@@ -14,12 +14,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui_image::picker::Picker;
+use sililand::export::cross_section::export_cross_section_svg;
+use sililand::export::svg::SvgTheme;
 use sililand::ir::{Design, DesignRef};
 use sililand::phys::{
-    Affine2d, ArrayGrid, CellRef, CrossProbeMap, CrossSection, CrossSpan, DrcGeom, DrcReport,
-    DrcViolation, NetParasitics, PdkPreset, PdkStack, PhysCellDef, PhysGeom, PhysRef, PhysShape,
-    PhysicalLayout, SpefSummary, StackLayer, StackRole, chip_aabb_to_world, chip_to_world,
-    classify_stack, load_def, load_gds, load_lef,
+    Affine2d, ArrayGrid, CellRef, CongestionMap, CrossProbeMap, CrossSection, CrossSpan, DrcGeom,
+    DrcReport, DrcViolation, NetParasitics, PdkPreset, PdkStack, PhysCellDef, PhysGeom, PhysRef,
+    PhysShape, PhysicalLayout, SpefSummary, StackLayer, StackRole, chip_aabb_to_world,
+    chip_to_world, classify_stack, load_def, load_gds, load_lef,
 };
 use sililand::render::{SurfaceKind, TerminalCaps, create_surface};
 use sililand::scene::{Aabb, Layer, LayerId, Point};
@@ -590,6 +592,173 @@ fn cross_section_stack_classification_presets_and_layer_maps() {
         assert_eq!(joins(&stack, "via"), pair("met1", "met2"), "{map}");
         assert_eq!(joins(&stack, "via3"), pair("met3", "met4"), "{map}");
     }
+}
+
+#[test]
+fn cross_section_stack_classification_wells_first_and_markers_out() {
+    use StackRole::{Mask, Metal, Well};
+    // sky130: pwell under nwell and everything else, hvtp a mask no cut
+    // reaches, the markers and text left out.
+    let sky = classify_stack(&sky130());
+    let at = |n: &str| (sky.iter().position(|s| s.name == n)).unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(
+        (named(&sky, "pwell").role, named(&sky, "hvtp").role),
+        (Well, Mask)
+    );
+    for above in [
+        "nwell", "diff", "poly", "met1", "met2", "met3", "met4", "met5",
+    ] {
+        assert!(at("pwell") < at(above), "{above}");
+    }
+    let hvtp = named(&sky, "hvtp").id;
+    assert!((sky.iter()).all(|s| s.connects_below != Some(hvtp) && s.connects_above != Some(hvtp)));
+    for marker in ["areaid", "text", "outline", "poly_short"] {
+        assert!(sky.iter().all(|s| s.name != marker), "{marker}");
+    }
+    // Nor do they, or the wells, count as metal for congestion.
+    let aux = [
+        "pwell",
+        "nwell",
+        "hvtp",
+        "areaid",
+        "text",
+        "outline",
+        "poly_short",
+    ];
+    let shapes = aux.map(|n| rect(n, (0.0, 0.0), (10.0, 10.0))).to_vec();
+    let p = chip(vec![PhysCellDef::new("top", shapes, Vec::new())]);
+    assert_eq!(CongestionMap::build(&p), None);
+
+    // A DEF pwell a preset lacks lands above its top metal, yet stays with
+    // the wells, under everything that is not one.
+    for preset in [PdkPreset::Generic, PdkPreset::Sg13g2] {
+        let mut pdk = PdkStack::from_preset(preset);
+        let top_z = pdk.layers.iter().map(|l| l.z_order).max().unwrap();
+        let pwell = pdk.resolve_def("pwell");
+        let stack = classify_stack(&pdk.layers);
+        let i = stack.iter().position(|s| s.id == pwell).unwrap();
+        assert!(
+            stack[i].role == Well && stack[i].z_order > top_z,
+            "{preset:?}"
+        );
+        assert!(stack[..=i].iter().all(|s| s.role == Well), "{preset:?}");
+        assert!(stack[i + 1..].iter().all(|s| s.role != Well), "{preset:?}");
+        assert!(stack[i + 1..].iter().any(|s| s.role == Metal), "{preset:?}");
+        assert!(
+            (stack[i + 1..].windows(2)).all(|w| w[0].z_order <= w[1].z_order),
+            "{preset:?}"
+        );
+    }
+}
+
+/// The pairs `orfs-gcd` draws besides its routing, on a 10 x 2 µm strip:
+/// nwell drawing, pin and label, pwell pin and label, the hvtp implant,
+/// areaid, text, outline and poly_short, then met1 and datatypes 7 and 12
+/// of a layer 99 the preset lacks.
+fn write_aux_gds(path: &Path) {
+    use gds21::{GdsBoundary, GdsElement, GdsLibrary, GdsPoint, GdsStruct, GdsTextElem};
+    let rect = |layer, datatype, (x0, x1): (i32, i32)| {
+        let xy = GdsPoint::vec(&[(x0, 0), (x1, 0), (x1, 2_000), (x0, 2_000), (x0, 0)]);
+        GdsElement::GdsBoundary(GdsBoundary {
+            layer,
+            datatype,
+            xy,
+            ..Default::default()
+        })
+    };
+    let text = |layer, texttype| {
+        GdsElement::GdsTextElem(GdsTextElem {
+            string: "VPB".into(),
+            layer,
+            texttype,
+            xy: GdsPoint::new(500, 1_000),
+            ..Default::default()
+        })
+    };
+    let mut top = GdsStruct::new("TOP");
+    top.elems = vec![
+        rect(64, 20, (0, 4_000)),
+        rect(64, 16, (500, 1_500)),
+        text(64, 5),
+        rect(122, 16, (5_000, 6_000)),
+        text(64, 59),
+        rect(78, 44, (0, 4_000)),
+        rect(81, 4, (0, 10_000)),
+        text(83, 44),
+        rect(236, 0, (0, 10_000)),
+        rect(66, 15, (2_000, 2_500)),
+        rect(68, 20, (0, 10_000)),
+        rect(99, 7, (1_000, 2_000)),
+        rect(99, 12, (3_000, 4_000)),
+    ];
+    let mut lib = GdsLibrary::new("aux");
+    lib.structs = vec![top];
+    lib.save(path).unwrap();
+}
+
+#[test]
+fn cross_section_stack_classification_sky130_gds_aux_layers_and_datatypes() {
+    use StackRole::{Mask, Metal, Well};
+    let p = generated("aux", "gds", write_aux_gds);
+    let names: Vec<&str> = p.layers.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "areaid",
+            "text",
+            "outline",
+            "pwell",
+            "nwell",
+            "hvtp",
+            "poly_short",
+            "met1",
+            "L99/7",
+            "L99/12"
+        ]
+    );
+    // nwell's drawing, pin and label, and pwell's pin and label, each one layer.
+    let top = &p.cells[p.top_cell];
+    let count = |n: &str| (top.shapes.iter()).filter(|s| s.layer == layer(n)).count();
+    assert_eq!([count("nwell"), count("pwell")], [3, 2]);
+
+    let s = cut(&p, (-1.0, 1.0), (11.0, 1.0));
+    let stack: Vec<_> = (s.stack.iter())
+        .map(|l| (l.name.as_str(), l.short.as_str(), l.role))
+        .collect();
+    assert_eq!(
+        stack,
+        [
+            ("pwell", "PWELL", Well),
+            ("nwell", "NWELL", Well),
+            ("hvtp", "HVTP", Mask),
+            ("met1", "M1", Metal),
+            ("L99/7", "L99/7", Metal),
+            ("L99/12", "L99/12", Metal),
+        ]
+    );
+    same(&spans(&s, "pwell"), &[(6.0 / 12.0, 7.0 / 12.0)]);
+    same(&spans(&s, "nwell"), &[(1.0 / 12.0, 5.0 / 12.0)]);
+    // The unmapped metals still count for congestion; hvtp and the markers do not.
+    assert_eq!(CongestionMap::build(&p).unwrap().contributed_shapes, 3);
+
+    // The SVG labels each row with its whole name, bottom first.
+    let svg = export_cross_section_svg(&s, SvgTheme::Dark, false);
+    let at = |n: &str| (svg.find(&format!(">{n}</text>"))).unwrap_or_else(|| panic!("{n}\n{svg}"));
+    let rows = ["pwell", "nwell", "hvtp", "met1", "L99/7", "L99/12"].map(at);
+    assert!(rows.is_sorted(), "{svg}");
+    assert!(!svg.contains(">L99</text>") && !svg.contains(">L99/1</text>"));
+
+    // The dock's five columns end a longer name in an ellipsis.
+    let mut h = Harness::new(App::new_layout(p, None), 160, 60);
+    assert!(h.press('X'));
+    let plot = h.cs().plot_area;
+    let labels: Vec<String> = (plot.top()..plot.top() + 7)
+        .map(|y| h.text(Rect::new(plot.x - 6, y, 5, 1)).trim().to_string())
+        .collect();
+    assert_eq!(
+        labels,
+        ["L99/…", "L99/7", "M1", "HVTP", "NWELL", "PWELL", "Si"]
+    );
 }
 
 struct Harness {

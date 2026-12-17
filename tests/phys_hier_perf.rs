@@ -147,7 +147,7 @@ fn sky130_preset_maps_gds_pairs_and_def_aliases() {
         &mut pdk,
         &[
             ("prBoundary", &[(235, 4)]),
-            ("nwell", &[(64, 20)]),
+            ("nwell", &[(64, 20), (64, 16), (64, 5)]),
             // 65/16 is the diff pin; tap is 65/44 with its label 65/5.
             ("diff", &[(65, 20), (65, 16), (65, 6)]),
             ("poly", &drawn(66)),
@@ -167,6 +167,14 @@ fn sky130_preset_maps_gds_pairs_and_def_aliases() {
             ("nsdm", &[(93, 44)]),
             ("psdm", &[(94, 20)]),
             ("npc", &[(95, 20)]),
+            // Appended: pwell's pin and label (sky130hd draws no pwell), the
+            // hvtp implant, then markers and text with no material.
+            ("pwell", &[(122, 16), (64, 59)]),
+            ("hvtp", &[(78, 44)]),
+            ("areaid", &[(81, 4)]),
+            ("text", &[(83, 44)]),
+            ("outline", &[(236, 0)]),
+            ("poly_short", &[(66, 15)]),
         ],
     );
     // OpenROAD sky130hd via names route on the cut layers.
@@ -186,7 +194,7 @@ fn sky130_preset_maps_gds_pairs_and_def_aliases() {
             );
         }
     }
-    assert_eq!(pdk.layers.len(), 20);
+    assert_eq!(pdk.layers.len(), 26);
     for alias in ["met1", "M1", "metal1", "MET1", "Metal1"] {
         assert_eq!(
             name_of(&pdk, pdk.clone().resolve_def(alias)),
