@@ -38,6 +38,7 @@ use sililand::render::{SurfaceArg, resolve_surface_arg};
 use sililand::scene::Point;
 use sililand::schematic::{self, ConeDir, ConeOptions};
 use sililand::sim::SimMetadata;
+use sililand::spice;
 use sililand::sta::{
     OverlaySummary, StaBundle, Target, TimingReport, VerifyOptions, apply_clocks_to_schematic,
     apply_sta_to_layout_clean, apply_timing_to_schematic, load_timing_with_audit,
@@ -127,7 +128,7 @@ enum Command {
     /// Export the schematic, the P&R layout (SVG or `.def`), or a GDSII/DEF/OASIS layout or its cross-section to SVG, gzip-compressed when -o ends in .gz, or (all but the cross-section) to PNG with -o *.png
     Export {
         #[command(flatten)]
-        load: LoadConfig,
+        load: Box<LoadConfig>,
         #[arg(short = 'o', long)]
         output: PathBuf,
         #[arg(long, value_enum, default_value_t = ThemeArg::Dark)]
@@ -171,7 +172,7 @@ enum Command {
         /// PNG only: pixels per inch for a --fit page in mm; px pages and the default 4096 px long side ignore it [default: 150]
         #[arg(long, value_name = "DPI", value_parser = parse_dpi)]
         dpi: Option<f64>,
-        /// What of the schematic to keep: all, the --path stages, the --select object or its logic cone
+        /// What of the schematic to keep: all, the --path stages, the --select object or its logic cone, or the --spice deck's cells and nets
         #[arg(long, value_enum, default_value_t = ScopeArg::All)]
         scope: ScopeArg,
         /// Timing path to draw (and keep with --scope path): its 1-based number in the --timing report [default: the worst]
@@ -182,6 +183,15 @@ enum Command {
         select: Option<String>,
         #[command(flatten)]
         cone: ConeFilterArgs,
+        /// SPICE deck whose cut through the top module is drawn over the schematic (and kept with --scope spice)
+        #[arg(long, value_name = "FILE")]
+        spice: Option<PathBuf>,
+        /// Cut --scope out of the whole module's layout instead of laying it out on its own
+        #[arg(long)]
+        keep_coords: bool,
+        /// Leave out the cells beside --scope path and the SPICE deck's neighbours on its cut nets
+        #[arg(long)]
+        no_side_loads: bool,
     },
     /// Check a timing report: its sums and slacks, its names in RTL, a netlist or a DEF, and its rows against a reference report; exits 1 on a mismatch
     Verify(VerifyArgs),
@@ -660,6 +670,7 @@ enum ScopeArg {
     Path,
     Cone,
     Selection,
+    Spice,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -751,6 +762,9 @@ fn main() -> Result<ExitCode> {
             path,
             select,
             cone,
+            spice,
+            keep_coords,
+            no_side_loads,
         }) => {
             // Checked before anything is read, so a refused export leaves `output` as it was.
             if vcd_time.is_some() && vcd.is_none() {
@@ -766,7 +780,7 @@ fn main() -> Result<ExitCode> {
                 );
             }
             let canonical = |p: &Path| std::fs::canonicalize(p).ok();
-            if load.paths.iter().chain(&pdk.lef).any(|p| {
+            if load.paths.iter().chain(&pdk.lef).chain(&spice).any(|p| {
                 *p == output || canonical(p).is_some_and(|p| canonical(&output) == Some(p))
             }) {
                 bail!(
@@ -784,6 +798,7 @@ fn main() -> Result<ExitCode> {
                         ("DEF output (-o *.def)", def_out),
                         ("--vcd", vcd.is_some()),
                         ("--vcd-time", vcd_time.is_some()),
+                        ("--spice", spice.is_some()),
                     ]),
                     not_verilog(file),
                 )?,
@@ -806,6 +821,7 @@ fn main() -> Result<ExitCode> {
                             ("--spef", spef.is_some()),
                             ("--vcd", vcd.is_some()),
                             ("--vcd-time", vcd_time.is_some()),
+                            ("--spice", spice.is_some()),
                         ]);
                         if def_out {
                             reject(analysis, "to DEF output (-o *.def)")?;
@@ -871,6 +887,17 @@ fn main() -> Result<ExitCode> {
             reject(
                 cone.given().map(|(n, on)| (n, on && not_cone)),
                 "without --scope cone",
+            )?;
+            let unread = scope == ScopeArg::Spice && spice.is_none();
+            reject([("--scope spice", unread)], "without --spice")?;
+            reject(
+                [("--keep-coords", keep_coords && !scoped)],
+                "without --scope path, cone, selection or spice",
+            )?;
+            let crops = matches!(scope, ScopeArg::Path | ScopeArg::Spice);
+            reject(
+                [("--no-side-loads", no_side_loads && !crops)],
+                "without --scope path or --scope spice",
             )?;
             let theme = match theme {
                 ThemeArg::Dark => SvgTheme::Dark,
@@ -946,7 +973,7 @@ fn main() -> Result<ExitCode> {
                 // `--lef` gives the schematic its leaf-cell pins.
                 let load = LoadConfig {
                     lef: pdk.lef.clone(),
-                    ..load.clone()
+                    ..*load
                 };
                 let design = load_design(&load)?;
                 let top = design
@@ -954,36 +981,64 @@ fn main() -> Result<ExitCode> {
                     .context("the design has no module to export")?;
                 let sta_bundle = sta.bundle()?;
                 let spef_summary = spef.as_deref().map(load_spef).transpose()?;
+                let deck = spice.as_deref().map(spice::load_spice).transpose()?;
                 let vcd_data = (vcd.as_deref())
                     .map(|path| load_export_vcd(path, &design, top))
                     .transpose()?;
                 let activity_map = activity.preferred()?;
                 match mode {
                     ModeArg::Schematic => {
-                        let mut scene = schematic::layout_module_with_pg(&design, top, show_pg);
                         let timing = sta_bundle.as_ref().and_then(|b| b.timing.as_ref());
                         let index = chosen_path(path, timing)?;
-                        let subset = match (scope, select.as_deref()) {
-                            (ScopeArg::Path, _) => {
+                        let picked = (select.as_deref())
+                            .map(|name| scope::select(&design, top, name))
+                            .transpose()?;
+                        let report = deck.as_ref().map(|deck| {
+                            let spef = spef_summary.as_ref();
+                            spice::analyze_cut_with_spef(deck, &design, top, spef, 0.15)
+                        });
+                        let side_loads = !no_side_loads;
+                        let chosen = match (scope, picked, &report) {
+                            (ScopeArg::Path, ..) => {
                                 let tp = timing.and_then(|t| t.paths.get(index));
                                 let tp =
                                     tp.context("--scope path: the timing report has no path")?;
-                                Some(Subset::new(&design, top, Scope::Path(tp)))
+                                Some(Scope::Path(tp))
                             }
-                            (ScopeArg::Cone, Some(name)) => {
-                                let seed = scope::select(&design, top, name)?;
-                                let cone = Scope::Cone(seed, cone.dir(), cone.options());
-                                Some(Subset::new(&design, top, cone))
+                            (ScopeArg::Cone, Some(seed), _) => {
+                                Some(Scope::Cone(seed, cone.dir(), cone.options()))
                             }
-                            (ScopeArg::Selection, Some(name)) => {
-                                let r = scope::select(&design, top, name)?;
-                                Some(Subset::new(&design, top, Scope::Selection(r)))
-                            }
+                            (ScopeArg::Selection, Some(r), _) => Some(Scope::Selection(r)),
+                            (ScopeArg::Spice, _, Some(report)) => Some(Scope::Spice {
+                                report,
+                                show_context: side_loads,
+                            }),
                             _ => None,
                         };
-                        if let Some(subset) = &subset {
-                            subset.filter(&mut scene)?;
-                        }
+                        let (mut scene, subset) = match chosen {
+                            Some(chosen) if !keep_coords => {
+                                let (scene, subset) = scope::layout_compact(
+                                    &design,
+                                    top,
+                                    chosen,
+                                    select.as_deref(),
+                                    show_pg,
+                                    side_loads,
+                                )?;
+                                (scene, Some(subset))
+                            }
+                            Some(chosen) => {
+                                let mut scene =
+                                    schematic::layout_module_with_pg(&design, top, show_pg);
+                                let subset = Subset::new(&design, top, chosen);
+                                subset.filter(&mut scene)?;
+                                (scene, Some(subset))
+                            }
+                            None => (
+                                schematic::layout_module_with_pg(&design, top, show_pg),
+                                None,
+                            ),
+                        };
                         if let Some(spef) = &spef_summary {
                             apply_schematic_rc_overlay(&mut scene, &design, top, "", spef);
                         }
@@ -1029,6 +1084,11 @@ fn main() -> Result<ExitCode> {
                                 None,
                             );
                             warn_unpainted_power(&activity, map, painted);
+                        }
+                        if let Some(report) = &report {
+                            spice::apply_spice_cut_to_schematic_clean(
+                                &mut scene, report, side_loads, true,
+                            );
                         }
                         if let Some(subset) = &subset {
                             subset.finish(&mut scene);
