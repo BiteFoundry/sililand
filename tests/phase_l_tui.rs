@@ -526,10 +526,10 @@ fn compare_binds_the_deck_and_each_focus_to_its_own_design() {
     keys(&mut app, "B");
     app.set_schematic_focus(SchematicFocus::Cone { gate: true });
     let screen = draw(&mut app, 160, 50);
-    assert_eq!(screen.matches("[Cone View]").count(), 1, "{screen}");
+    assert_eq!(screen.matches("alu_top [Cone View]").count(), 1, "{screen}");
     keys(&mut app, "v");
     assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: true });
-    assert!(draw(&mut app, 160, 50).contains("[Cone View]"));
+    assert!(draw(&mut app, 160, 50).contains("alu_top [Cone View]"));
 }
 
 /// One RC net of `alu_syn.vg` named under `u_alu`.
@@ -551,3 +551,226 @@ const INNER_SPEF: &str = "*SPEF \"IEEE 1481-1998\"
 1 u_alu/n0:1 u_alu/U1:A 0.1
 *END
 ";
+
+/// Runs the palette's best match for `query`.
+fn run(app: &mut App, query: &str) {
+    keys(app, ":");
+    keys(app, query);
+    key(app, KeyCode::Enter);
+}
+
+/// Whether a scene draws anything on layer `id`.
+fn draws_on(scene: &Scene, id: LayerId) -> bool {
+    scene.items.iter().any(|it| it.layer == id)
+}
+
+#[test]
+fn i_isolates_the_path_the_cone_or_the_deck_and_i_or_esc_ends_it_in_one_press() {
+    // Nothing to isolate: a hint, and the whole module stays.
+    let mut app = App::new(synth());
+    keys(&mut app, "i");
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+    assert!(
+        app.status.starts_with("Nothing to isolate"),
+        "{}",
+        app.status
+    );
+
+    // The deck's cells; the top bar names the focus, and the cut in Full.
+    let top_bar = |app: &mut App| draw(app, 160, 50).lines().next().unwrap().to_string();
+    with_deck(&mut app);
+    assert!(top_bar(&mut app).contains(" ─ [SPICE]"));
+    keys(&mut app, "i");
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::SpiceDeck {
+            show_context: false
+        }
+    );
+    keys(&mut app, "i");
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+
+    // A cone comes first; Esc ends its focus and keeps it, then clears it.
+    let seed = instance(app.design.as_ref().unwrap(), "U_OBUF_0");
+    app.selected = Some(seed);
+    keys(&mut app, "Bi");
+    assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: false });
+    assert!(top_bar(&mut app).contains(" ─ [Cone View]"));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+    assert!(!app.status.starts_with("Focus:"), "{}", app.status);
+    assert_eq!(app.selected, Some(seed));
+    assert!(draws_on(&app.left.scene, LayerId::LOGIC_CONE));
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.selected, None);
+    assert!(!draws_on(&app.left.scene, LayerId::LOGIC_CONE));
+
+    // A timing path comes before both, with its side loads; `p` and
+    // `Enter` pick another path in it.
+    app.set_sta(timing());
+    keys(&mut app, "i");
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::Path { side_loads: true }
+    );
+    assert!(top_bar(&mut app).contains(" ─ [Path+Loads]"));
+    keys(&mut app, "p");
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.sta.as_ref().unwrap().active_path, 1);
+    assert!(draw(&mut app, 160, 50).contains("alu_top [Path 2/"));
+    keys(&mut app, "i");
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+
+    // A layout alone has no schematic to isolate on.
+    let mut layout = App::new_layout(alu_def(), None);
+    layout.set_sta(timing());
+    keys(&mut layout, "i");
+    assert_eq!(layout.schematic_focus, SchematicFocus::Full);
+    assert_eq!(layout.status, "Focus needs a schematic on screen");
+}
+
+#[test]
+fn a_clicked_card_shows_its_cells_and_worst_path_and_another_shows_from_the_top() {
+    let mut app = App::new(synth());
+    app.set_sta(timing());
+    app.set_schematic_focus(SchematicFocus::Cluster { gate: false });
+    click_card(&mut app, "u_dec/");
+    let screen = draw(&mut app, 200, 60);
+    for want in [
+        "Cards     4 at depth 0",
+        "Card      u_dec/",
+        "Cells     6 (0 sequential)",
+        "Worst     1.150 ns, path #3",
+        "Enter opens it",
+    ] {
+        assert!(screen.contains(want), "{want}\n{screen}");
+    }
+
+    // Scrolled down, another card shows from its top, with its own lines.
+    app.focus = Focus::Inspector;
+    for _ in 0..3 {
+        key(&mut app, KeyCode::PageDown);
+    }
+    let scrolled = draw(&mut app, 200, 60);
+    assert!(!scrolled.contains("Module alu_top"), "{scrolled}");
+    app.focus = Focus::Canvas;
+    click_card(&mut app, "u_rf/");
+    let screen = draw(&mut app, 200, 60);
+    for want in [
+        "Module alu_top",
+        "Card      u_rf/",
+        "Cells     9 (2 sequential)",
+        "Worst     -0.420 ns, path #1",
+    ] {
+        assert!(screen.contains(want), "{want}\n{screen}");
+    }
+    assert!(!screen.contains("u_dec/ "), "{screen}");
+}
+
+#[test]
+fn the_inspector_wraps_the_spice_cut_at_80x24_and_enter_previews_the_first_stage() {
+    let mut app = App::new(synth());
+    app.set_sta(timing());
+    app.set_spef(load_spef(&fixture("synopsys/alu.spef")).unwrap());
+    with_deck(&mut app);
+    app.set_schematic_focus(SchematicFocus::SpiceDeck { show_context: true });
+
+    // The focus lines come first; the stages after them still open.
+    let sta = app.sta.as_ref().unwrap();
+    let line = sta.bundle.timing.as_ref().unwrap().paths[0].data_points[0].line;
+    app.focus = Focus::Inspector;
+    let screen = draw(&mut app, 200, 100);
+    assert!(screen.contains("View      SPICE+Ctx"), "{screen}");
+    assert!(key(&mut app, KeyCode::Enter));
+    let preview = format!("alu_timing.rpt:{line} (in-memory");
+    assert!(draw(&mut app, 200, 100).contains(&preview), "{preview}");
+    key(&mut app, KeyCode::Enter);
+
+    // 80×24: each cut net and cap row wraps whole, its provenance on it.
+    let mut pages = String::new();
+    for _ in 0..80 {
+        pages.push_str(&draw(&mut app, 80, 24));
+        key(&mut app, KeyCode::PageDown);
+    }
+    for want in [
+        "op_a[0] [CUT]",
+        "Pin cap",
+        "ΔC",
+        "under",
+        "alu.spef:",
+        "alu_path.sp:",
+    ] {
+        assert!(pages.contains(want), "{want}");
+    }
+}
+
+#[test]
+fn the_palette_focus_commands_need_a_schematic_and_toggle_from_the_whole_module() {
+    let mut layout = App::new_layout(alu_def(), None);
+    layout.set_sta(timing());
+    run(&mut layout, "focus timing path");
+    assert_eq!(
+        layout.status,
+        "Focus Timing Path Sub-Schematic: needs a schematic on screen"
+    );
+
+    let mut app = App::new(synth());
+    run(&mut app, "focus timing path");
+    assert_eq!(
+        app.status,
+        "Focus Timing Path Sub-Schematic: needs timing paths (--timing)"
+    );
+    app.set_sta(timing());
+    run(&mut app, "focus timing path");
+    let path = |side_loads| SchematicFocus::Path { side_loads };
+    assert_eq!(app.schematic_focus, path(true));
+    run(&mut app, "side-load stubs");
+    assert_eq!(app.schematic_focus, path(false));
+    run(&mut app, "side-load stubs");
+    assert_eq!(app.schematic_focus, path(true));
+    run(&mut app, "cluster summary");
+    assert_eq!(app.schematic_focus, SchematicFocus::Cluster { gate: false });
+    run(&mut app, "cluster summary");
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+
+    run(&mut app, "spice cut context");
+    assert_eq!(
+        app.status,
+        "Toggle SPICE Cut Context: needs a SPICE deck (--spice)"
+    );
+    with_deck(&mut app);
+    let deck = |show_context| SchematicFocus::SpiceDeck { show_context };
+    run(&mut app, "spice cut context");
+    assert_eq!(app.schematic_focus, deck(true));
+    run(&mut app, "spice cut context");
+    assert_eq!(app.schematic_focus, deck(false));
+    run(&mut app, "isolate");
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+    run(&mut app, "focus spice deck");
+    assert_eq!(app.schematic_focus, deck(false));
+
+    run(&mut app, "focus logic cone");
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+    assert_eq!(app.status, "No logic cone to focus: B / F traces one");
+    app.selected = Some(instance(app.design.as_ref().unwrap(), "U_OBUF_0"));
+    keys(&mut app, "B");
+    run(&mut app, "focus logic cone");
+    assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: false });
+}
+
+#[test]
+fn help_lists_i_between_the_surface_and_the_minimap() {
+    let mut app = App::new(synth());
+    keys(&mut app, "?");
+    let screen = draw(&mut app, 120, 57);
+    let y = |what: &str| {
+        (screen.lines())
+            .position(|l| l.contains(what))
+            .unwrap_or_else(|| panic!("{what}\n{screen}"))
+    };
+    let i = y("Schematic: isolate path / cone / SPICE");
+    assert_eq!(y("Cycle surface"), i - 1);
+    assert_eq!(y("Toggle minimap"), i + 1);
+    assert!(screen.lines().nth(i).unwrap().contains(" i "));
+}

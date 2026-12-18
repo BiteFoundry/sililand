@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Sparkline};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::app::{App, DieViewMode, Focus, ViewMode};
+use super::app::{App, DieViewMode, Focus, SchematicFocus, ViewMode};
 use super::cross_section::BottomDock;
 use super::flow_session::FlowSession;
 use super::inspector::log_tail;
@@ -529,6 +529,11 @@ impl App {
             }
         }
         let name_at = spans.len() - 1;
+        let spice_cut = self.spice.as_ref().is_some_and(|s| s.show_cut);
+        if let Some(badge) = focus_badge(self.schematic_focus, spice_cut) {
+            let style = Style::new().fg(Color::Cyan).bold();
+            spans.push(Span::styled(format!(" ─ [{badge}]"), style));
+        }
         if let Some(flow) = &self.flow {
             let (state, color) = match (flow.running, &flow.error) {
                 (true, _) => ("Running", Color::Yellow),
@@ -989,6 +994,22 @@ fn fit_top(spans: &mut Vec<Span<'static>>, name_at: usize, detail: Option<usize>
     {
         spans.remove(at);
     }
+}
+
+/// The top bar's word for a schematic focus; in `Full`, the SPICE cut's while drawn.
+fn focus_badge(focus: SchematicFocus, spice_cut: bool) -> Option<&'static str> {
+    Some(match focus {
+        SchematicFocus::Full => return spice_cut.then_some("SPICE"),
+        SchematicFocus::Path { side_loads: false } => "Path",
+        SchematicFocus::Path { side_loads: true } => "Path+Loads",
+        SchematicFocus::Cone { .. } => "Cone View",
+        SchematicFocus::SpiceDeck {
+            show_context: false,
+        } => "SPICE",
+        SchematicFocus::SpiceDeck { show_context: true } => "SPICE+Ctx",
+        SchematicFocus::Cluster { .. } => "Clusters",
+        SchematicFocus::ClusterSubset { .. } => "Cluster",
+    })
 }
 
 /// `name` cut from its front to `width` columns, `…` in place of the rest.

@@ -8,7 +8,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Position;
 
-use super::app::{App, Focus, Scroll, ViewMode};
+use super::app::{App, Focus, SchematicFocus, Scroll, ViewMode};
 use super::cross_section::CutPick;
 use super::modals::Modal;
 use super::palette::CommandId;
@@ -297,6 +297,7 @@ impl App {
             KeyCode::Char('e') => self.export(),
             KeyCode::Char('g') => self.cycle_surface(),
             KeyCode::Char('m') => self.minimap = !self.minimap,
+            KeyCode::Char('i') => self.toggle_focus(),
             KeyCode::Char('P') if self.design.is_some() => self.toggle_pg(),
             KeyCode::Char(c @ ('B' | 'F'))
                 if self.design.is_some() && self.pane_view(right) == ViewMode::Schematic =>
@@ -309,6 +310,9 @@ impl App {
             KeyCode::Char('?') => self.open_help(),
             KeyCode::Char('M') if self.lab_guide.is_some() => self.open_lab_picker(),
             KeyCode::Esc if self.ruler.is_some() => self.ruler = None,
+            KeyCode::Esc if self.schematic_focus != SchematicFocus::Full => {
+                self.set_schematic_focus(SchematicFocus::Full);
+            }
             KeyCode::Esc => self.clear_selection_and_cones(),
             _ => return false,
         }
@@ -362,6 +366,32 @@ impl App {
             }),
             CommandId::IncreaseConeDepth => self.set_cone_options(|o| {
                 o.max_depth = Some(o.max_depth.map_or(1, |n| n.saturating_add(1)));
+            }),
+            CommandId::Isolate => self.toggle_focus(),
+            CommandId::FocusPath => {
+                self.set_schematic_focus(SchematicFocus::Path { side_loads: true })
+            }
+            CommandId::PathSideLoads => self.set_schematic_focus(SchematicFocus::Path {
+                side_loads: self.schematic_focus == SchematicFocus::Path { side_loads: false },
+            }),
+            CommandId::FocusCone => self.set_schematic_focus(SchematicFocus::Cone {
+                gate: self.is_gate_pane(right),
+            }),
+            CommandId::FocusSpice => self.set_schematic_focus(SchematicFocus::SpiceDeck {
+                show_context: false,
+            }),
+            // From any other focus, the deck with what it cuts off.
+            CommandId::SpiceContext => self.set_schematic_focus(SchematicFocus::SpiceDeck {
+                show_context: self.schematic_focus
+                    != SchematicFocus::SpiceDeck { show_context: true },
+            }),
+            CommandId::ClusterView => self.set_schematic_focus(match self.schematic_focus {
+                SchematicFocus::Cluster { .. } | SchematicFocus::ClusterSubset { .. } => {
+                    SchematicFocus::Full
+                }
+                _ => SchematicFocus::Cluster {
+                    gate: self.is_gate_pane(right),
+                },
             }),
             CommandId::Ruler => self.toggle_ruler(right),
             CommandId::Waveform => self.toggle_waveform(),

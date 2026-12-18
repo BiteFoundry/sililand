@@ -30,6 +30,7 @@ use crate::name::{cuts, plain, unescape_def};
 use crate::phys::{DrcGeom, NetParasitics, PhysicalLayout, SpefSummary};
 use crate::schematic::{CompareSummary, ConeOptions};
 use crate::sim::{BitSrc, conn_bits};
+use crate::spice::{CapStatus, DeckLine, PinRef};
 use crate::sta::sdc::SdcIndex;
 use crate::sta::sdf::SdfIndex;
 use crate::sta::{
@@ -247,7 +248,8 @@ impl App {
         let (rest, stages) = match rest {
             Some(c) => (c.rest, c.stages),
             None => {
-                let mut lines = self.cone_lines();
+                let mut lines = self.focus_lines();
+                lines.extend(self.cone_lines());
                 lines.extend(self.compare_lines());
                 lines.extend(self.rc_lines());
                 let (at, mut stages) = (lines.len(), Vec::new());
@@ -1058,6 +1060,64 @@ impl App {
         out
     }
 
+    /// The focus the inspected design's schematic shows: its boxes, or its
+    /// cluster cards with the clicked one's cells, worst path and RC.
+    fn focus_lines(&self) -> Vec<Line<'static>> {
+        let gate = self.inspect_gate();
+        let Some(meta) = [false, true]
+            .into_iter()
+            .filter(|&right| self.is_gate_pane(right) == gate)
+            .find_map(|right| self.focus_meta(right))
+        else {
+            return Vec::new();
+        };
+        let head = if meta.cards.is_empty() {
+            "Focus"
+        } else {
+            "Cluster Cards"
+        };
+        let mut out = vec![Line::default(), Line::from(head).bold()];
+        if !meta.label.is_empty() {
+            out.push(field("View", meta.label.clone()));
+        }
+        if let Some(c) = meta.compact {
+            let left_out = match c.omitted_loads {
+                0 => String::new(),
+                n => format!(", {n} side loads left out"),
+            };
+            out.push(field("Boxes", format!("{}{left_out}", c.nodes)));
+        }
+        if !meta.cards.is_empty() {
+            out.push(field(
+                "Cards",
+                format!("{} at depth {}", meta.cards.len(), meta.depth),
+            ));
+        }
+        let Some(card) = meta.selected_card.and_then(|i| meta.cards.get(i)) else {
+            return out;
+        };
+        out.push(field("Card", card.label.to_string()));
+        out.push(field(
+            "Cells",
+            format!("{} ({} sequential)", card.cell_count, card.seq_count),
+        ));
+        if let (Some(slack), Some(rank)) = (card.worst_slack_ns, card.worst_path_rank) {
+            let timing = self.sta.as_ref().and_then(|s| s.bundle.timing.as_ref());
+            let ends = (timing.and_then(|t| t.paths.get(rank))).map_or_else(String::new, |p| {
+                format!(": {} → {}", p.startpoint, p.endpoint)
+            });
+            out.push(field(
+                "Worst",
+                format!("{slack:.3} ns, path #{}{ends}", rank + 1),
+            ));
+        }
+        if let Some(rc) = card.hottest_rc_ps {
+            out.push(field("Hottest RC", format!("{rc:.1} ps")));
+        }
+        out.push(Line::from(" Enter opens it, u goes back").fg(MUTED));
+        out
+    }
+
     /// What the selection, or the whole Gate netlist, matches across `--compare`.
     fn compare_lines(&self) -> Vec<Line<'static>> {
         let Some(cmp) = &self.compare else {
@@ -1096,31 +1156,104 @@ impl App {
         out
     }
 
-    /// Loaded SPICE deck summary (`--spice`); expanded with full cut/cap details in L4.
+    /// The SPICE deck (`--spice`) on each design: its cells, the nets it
+    /// cuts with the drivers, loads and ports it leaves out, and SPEF
+    /// against deck capacitance, each at its file and line.
     fn spice_lines(&self) -> Vec<Line<'static>> {
         let Some(spice) = &self.spice else {
             return Vec::new();
         };
         let mut out = vec![Line::default(), Line::from("SPICE Deck").bold()];
-        if let Some(path) = &spice.deck.source_path
-            && let Some(name) = path.file_name()
-        {
-            out.push(field("File", name.to_string_lossy().into_owned()));
+        let file = spice.deck.source_path.as_deref().map(base);
+        if let Some(file) = &file {
+            out.push(field("File", file.clone()));
         }
         if let Some(title) = &spice.deck.title {
             out.push(field("Title", title.to_string()));
         }
-        for (label, report) in [
-            ("RTL", spice.rtl_report.as_ref()),
-            ("Gate", spice.gate_report.as_ref()),
+        let at = |file: Option<&str>, line: Option<u32>| {
+            (file.zip(line).and_then(|(f, l)| at_line(f, l))).unwrap_or_else(|| "-".to_string())
+        };
+        let ff = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |v| format!("{v:.2}"));
+        for (gate, label, report) in [
+            (false, "RTL", spice.rtl_report.as_ref()),
+            (true, "Gate", spice.gate_report.as_ref()),
         ] {
-            if let Some(r) = report {
-                let cuts = r.nets.iter().filter(|n| n.cut).count();
+            let Some(r) = report else { continue };
+            let module = self.design_of(gate).0.module(r.module);
+            let cuts: Vec<_> = r.nets.iter().filter(|n| n.cut).collect();
+            out.push(field(
+                label,
+                format!("{} inst, {} cut", r.instances.len(), cuts.len()),
+            ));
+            let (insts, nodes) = (r.unmatched_instances.len(), r.unmatched_nodes.len());
+            if insts + nodes > 0 {
+                out.push(field(" Unmatched", format!("{insts} inst, {nodes} nodes")));
+            }
+            for m in r.instances.iter().filter(|m| m.cell_mismatch) {
+                let line = at(file.as_deref(), Some(m.line));
                 out.push(field(
-                    label,
-                    format!("{} inst, {} cut", r.instances.len(), cuts),
+                    " Mismatch",
+                    format!("{} not {} at {line}", m.name, m.subckt),
                 ));
             }
+            let pins = |pins: &[PinRef]| {
+                let names = pins
+                    .iter()
+                    .map(|p| format!("{}/{}", module.instance(p.inst).name, p.pin));
+                names.collect::<Vec<_>>().join(", ")
+            };
+            for net in cuts.iter().take(LIST_ROWS) {
+                out.push(Line::from(format!(" {} [CUT]", net.name)).fg(Color::Red));
+                for (tag, list) in [
+                    ("  Drivers", &net.excluded_drivers),
+                    ("  Loads", &net.excluded_loads),
+                ] {
+                    if !list.is_empty() {
+                        out.push(field(tag, pins(list)));
+                    }
+                }
+                if !net.excluded_ports.is_empty() {
+                    let names = net
+                        .excluded_ports
+                        .iter()
+                        .map(|&p| module.port(p).name.as_str());
+                    out.push(field("  Ports", names.collect::<Vec<_>>().join(", ")));
+                }
+                if !net.excluded_loads.is_empty() {
+                    out.push(field(
+                        "  Pin cap",
+                        format!("{} fF", ff(net.missing_pin_cap_ff)),
+                    ));
+                }
+            }
+            out.extend(more(cuts.len()));
+            for cap in r.caps.iter().take(LIST_ROWS) {
+                let status = match cap.status {
+                    Some(CapStatus::MissingCap) => "no deck C",
+                    Some(CapStatus::UnderExtracted) => "under",
+                    Some(CapStatus::OverExtracted) => "over",
+                    Some(CapStatus::Ok) => "ok",
+                    None => "-",
+                };
+                let res = if cap.missing_res { ", no deck R" } else { "" };
+                let delta = ff(cap.delta_ff);
+                out.push(Line::from(format!(
+                    " {} ΔC {delta} fF ({status}{res})",
+                    cap.net
+                )));
+                let spef_at = at(Some(&cap.spef_file), Some(cap.spef_line));
+                out.push(field(
+                    "  SPEF",
+                    format!("{:.2} fF at {spef_at}", cap.spef_cap_ff),
+                ));
+                let deck_at = at(cap.deck_file.as_deref(), cap.deck_line.map(DeckLine::line));
+                out.push(field(
+                    "  Deck",
+                    format!("{} fF at {deck_at}", ff(cap.deck_cap_ff)),
+                ));
+            }
+            out.extend(more(r.caps.len()));
         }
         out
     }

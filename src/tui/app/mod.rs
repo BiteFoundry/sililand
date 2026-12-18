@@ -51,7 +51,7 @@ use crate::schematic::cluster::{
     ClusterCard, ClusterKey, ClusterSummary, cluster_members, cluster_summary_scene,
 };
 use crate::schematic::compact::{
-    CompactError, CompactLayout, CompactPathOptions, layout_subset, layout_timing_path,
+    CompactError, CompactLayout, CompactMeta, CompactPathOptions, layout_subset, layout_timing_path,
 };
 use crate::schematic::cone::{Graph, apply_cone_overlay_clean};
 use crate::schematic::{
@@ -265,6 +265,8 @@ pub(in crate::tui) struct FocusMeta {
     pub(in crate::tui) selected_card: Option<usize>,
     /// The prefix depth the cards are cut at.
     pub(in crate::tui) depth: usize,
+    /// The boxes a compact layout drew.
+    pub(in crate::tui) compact: Option<CompactMeta>,
 }
 
 /// A cluster card opened (`Enter`): its members, whose own cards are cut

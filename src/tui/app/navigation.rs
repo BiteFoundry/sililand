@@ -651,6 +651,7 @@ impl App {
                 c.scene.title = name;
                 let meta = FocusMeta {
                     label,
+                    compact: Some(c.meta),
                     ..FocusMeta::default()
                 };
                 Some((self.with_layers(c.scene), false, Some(meta)))
@@ -690,7 +691,10 @@ impl App {
 
     /// A design's pinned cone: its cells, ports and nets, the seed among them.
     fn cone_scene(&mut self, gate: bool) -> Option<Shown> {
-        let cone = self.cone_of(gate)?;
+        let Some(cone) = self.cone_of(gate) else {
+            self.status = "No logic cone to focus: B / F traces one".to_string();
+            return None;
+        };
         let (design, module) = self.design_of(gate);
         let mut insts: Vec<InstanceId> =
             (cone.fanin_instances.iter().chain(&cone.fanout_instances))
@@ -796,11 +800,39 @@ impl App {
         self.refocus();
         if let Some(label) = self.focus_label() {
             self.status = format!("Focus: {label} (Esc: whole module)");
-        } else if focus != SchematicFocus::Full && !self.any_schematic_shown() {
+        } else if focus == SchematicFocus::Full {
+            self.status.clear();
+        } else if !self.any_schematic_shown() {
             self.schematic_focus = SchematicFocus::Full;
             self.status = "Focus needs a schematic on screen".to_string();
         }
         self.requery();
+    }
+
+    /// `i`: the whole module from a focus, else the first of the active
+    /// timing path, the active pane's cone and the SPICE deck's cells.
+    pub(in crate::tui) fn toggle_focus(&mut self) {
+        let gate = self.is_gate_pane(self.right_active());
+        let matched = |r: &SpiceCutReport| !(r.instances.is_empty() && r.nets.is_empty());
+        let focus = if self.schematic_focus != SchematicFocus::Full {
+            SchematicFocus::Full
+        } else if self.sta.as_ref().is_some_and(|s| s.path_count() > 0) {
+            SchematicFocus::Path { side_loads: true }
+        } else if self.cone_of(gate).is_some() {
+            SchematicFocus::Cone { gate }
+        } else if [false, true]
+            .into_iter()
+            .any(|g| self.spice_report(g).is_some_and(matched))
+        {
+            SchematicFocus::SpiceDeck {
+                show_context: false,
+            }
+        } else {
+            self.status =
+                "Nothing to isolate: no timing path, logic cone or SPICE deck".to_string();
+            return;
+        };
+        self.set_schematic_focus(focus);
     }
 
     /// The label of the focus a pane on screen shows.
@@ -1159,8 +1191,8 @@ fn shown_cards(s: ClusterSummary, label: String) -> Shown {
     let meta = FocusMeta {
         label,
         cards: s.cards,
-        selected_card: None,
         depth: s.depth,
+        ..FocusMeta::default()
     };
     (s.scene, true, Some(meta))
 }

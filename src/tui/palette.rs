@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 
 use crossterm::event::KeyCode;
 
-use super::app::{App, DieViewMode, ViewMode};
+use super::app::{App, DieViewMode, SchematicFocus, ViewMode};
 use super::modals::Modal;
 use crate::lab::LAB_LESSONS;
 
@@ -53,6 +53,13 @@ pub(super) enum CommandId {
     ToggleConeStopFlop,
     DecreaseConeDepth,
     IncreaseConeDepth,
+    Isolate,
+    FocusPath,
+    PathSideLoads,
+    FocusCone,
+    FocusSpice,
+    SpiceContext,
+    ClusterView,
     Ruler,
     Waveform,
     SaveVcd,
@@ -81,6 +88,7 @@ enum Needs {
     Paths,
     Clocks,
     Spef,
+    Spice,
     Drc,
     CrossSection,
     Vcd,
@@ -107,6 +115,7 @@ impl Needs {
             Self::Paths => sta.is_some_and(|s| s.path_count() > 0),
             Self::Clocks => sta.is_some_and(|s| s.has_clocks()),
             Self::Spef => app.spef.is_some(),
+            Self::Spice => app.spice.is_some(),
             Self::Drc => app.layout.drc.is_some() && app.layout_shown(),
             Self::CrossSection => app.cross_section.is_some(),
             Self::Vcd => app.vcd.is_some(),
@@ -131,6 +140,7 @@ impl Needs {
             Self::Paths => "needs timing paths (--timing)",
             Self::Clocks => "needs SDC clocks (--sdc)",
             Self::Spef => "needs a SPEF (--spef)",
+            Self::Spice => "needs a SPICE deck (--spice)",
             Self::Drc => "needs a DRC report (--drc) on a layout on screen",
             Self::CrossSection => "open the cross-section (X) first",
             Self::Vcd => "needs a VCD (--vcd) or the sandbox (S)",
@@ -174,7 +184,7 @@ use CommandId as C;
 use Needs as N;
 
 #[rustfmt::skip]
-pub(super) const COMMANDS: [CommandSpec; 50] = [
+pub(super) const COMMANDS: [CommandSpec; 57] = [
     cmd(C::CycleView, "View", "Cycle View Mode", "v", "schematic split layout p&r gate rtl", N::Design),
     cmd(C::Fit, "View", "Fit to View", "f", "zoom whole reset", N::Nothing),
     cmd(C::Minimap, "View", "Toggle Minimap", "m", "overview braille", N::Nothing),
@@ -215,6 +225,13 @@ pub(super) const COMMANDS: [CommandSpec; 50] = [
     cmd(C::ToggleConeStopFlop, "Analysis", "Stop Cone at Flops", "", "register sequential through ff", N::Schematic),
     cmd(C::DecreaseConeDepth, "Analysis", "Decrease Cone Max Depth", "", "levels limit fewer", N::Schematic),
     cmd(C::IncreaseConeDepth, "Analysis", "Increase Cone Max Depth", "", "levels limit more", N::Schematic),
+    cmd(C::Isolate, "Analysis", "Isolate Path / Cone / SPICE", "i", "focus sub-schematic subset whole", N::Nothing),
+    cmd(C::FocusPath, "Analysis", "Focus Timing Path Sub-Schematic", "", "isolate sta critical slack", N::Paths),
+    cmd(C::PathSideLoads, "Analysis", "Toggle Path Side-Load Stubs", "", "focus isolate neighbours more", N::Paths),
+    cmd(C::FocusCone, "Analysis", "Focus Logic Cone Sub-Schematic", "", "isolate trace subset", N::Schematic),
+    cmd(C::FocusSpice, "Analysis", "Focus SPICE Deck Sub-Schematic", "", "isolate netlist cut boundary", N::Spice),
+    cmd(C::SpiceContext, "Analysis", "Toggle SPICE Cut Context", "", "focus excluded boundary neighbours", N::Spice),
+    cmd(C::ClusterView, "Analysis", "Toggle Cluster Summary View", "", "focus group prefix block cards", N::Schematic),
     cmd(C::Ruler, "Analysis", "Measure Distance (Ruler)", "d", "measure um length", N::Measurable),
     cmd(C::Waveform, "Simulate", "Toggle Waveform Panel", "W", "vcd wave signals dock", N::Wave),
     cmd(C::SaveVcd, "Export", "Save Waveform as VCD", "", "export vcd dump", N::Vcd),
@@ -234,14 +251,33 @@ impl App {
     }
 }
 
+impl CommandId {
+    /// The focus commands, which also need a schematic on screen.
+    fn focuses(self) -> bool {
+        matches!(
+            self,
+            C::Isolate
+                | C::FocusPath
+                | C::PathSideLoads
+                | C::FocusCone
+                | C::FocusSpice
+                | C::SpiceContext
+                | C::ClusterView
+        )
+    }
+}
+
 impl CommandSpec {
     pub(super) fn available(&self, app: &App) -> bool {
-        self.needs.met(app)
+        self.needs.met(app) && (!self.id.focuses() || app.any_schematic_shown())
     }
 
     /// Why it cannot run here.
-    pub(super) fn reason(&self) -> &'static str {
-        self.needs.reason()
+    pub(super) fn reason(&self, app: &App) -> &'static str {
+        match self.needs.met(app) {
+            true => "needs a schematic on screen",
+            false => self.needs.reason(),
+        }
     }
 
     /// `[n/a]` where it cannot run, else the state it toggles or cycles.
@@ -268,6 +304,17 @@ impl CommandSpec {
             C::ExcludeConeClock => on(app.cone_options.exclude_clock),
             C::ExcludeConeReset => on(app.cone_options.exclude_reset),
             C::ToggleConeStopFlop => on(app.cone_options.stop_at_flop),
+            C::Isolate => on(app.schematic_focus != SchematicFocus::Full),
+            C::PathSideLoads => {
+                on(app.schematic_focus == SchematicFocus::Path { side_loads: true })
+            }
+            C::SpiceContext => {
+                on(app.schematic_focus == SchematicFocus::SpiceDeck { show_context: true })
+            }
+            C::ClusterView => on(matches!(
+                app.schematic_focus,
+                SchematicFocus::Cluster { .. } | SchematicFocus::ClusterSubset { .. }
+            )),
             C::DecreaseConeDepth | C::IncreaseConeDepth => Some(match app.cone_options.max_depth {
                 None => "[All]".into(),
                 Some(n) => format!("[d≤{n}]").into(),
@@ -370,7 +417,7 @@ impl App {
                 if spec.available(self) {
                     self.execute_command(spec.id);
                 } else {
-                    self.status = format!("{}: {}", spec.title, spec.reason());
+                    self.status = format!("{}: {}", spec.title, spec.reason(self));
                 }
                 return;
             }
