@@ -23,6 +23,11 @@ pub struct PaneState {
     /// Fitted on a canvas with room and something to show.
     pub(super) fitted: bool,
     pub(super) history: CameraHistory,
+    /// Cluster cards: no overlays, no export.
+    pub(super) is_summary: bool,
+    /// A sub-schematic: timing flightlines break at stages it leaves out.
+    pub(super) is_compact: bool,
+    pub(super) focus_meta: Option<FocusMeta>,
 }
 
 /// `z` / `Z` steps of one pane as view centres and zooms, so they survive
@@ -100,6 +105,9 @@ impl PaneState {
             scene_gen,
             fitted: false,
             history: CameraHistory::default(),
+            is_summary: false,
+            is_compact: false,
+            focus_meta: None,
         }
     }
 

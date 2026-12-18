@@ -67,6 +67,7 @@ impl App {
         self.spef = Some(spef);
         self.show_rc_heatmap = true;
         self.refresh_slot(LayerId::PARASITIC_RC);
+        self.refresh_focus(false);
     }
 
     /// `w` and the ParasiticRC layer key: shows or hides the RC heatmap.
@@ -90,6 +91,7 @@ impl App {
         // Clock latencies belong to the timing report they came with.
         self.cts = None;
         self.refresh_overlays();
+        self.refresh_focus(true);
         self.bump_inspector_overlay();
     }
 
@@ -211,7 +213,7 @@ impl App {
     /// Overlay `id` of one pane's schematic drawn again, its other layers and
     /// items kept, in the order [`Self::put_schematic`] draws them.
     pub(in crate::tui) fn redraw_pane_slot(&mut self, right: bool, id: LayerId) {
-        if !self.schematic_shown(right) || self.pane_too_large(right) {
+        if !self.schematic_shown(right) || self.pane(right).is_summary {
             return;
         }
         let mut scene = std::mem::replace(&mut self.pane_mut(right).scene, Scene::empty());
@@ -291,17 +293,16 @@ impl App {
         let sta = self.sta.as_ref().filter(|_| self.design.is_some())?;
         let gate = self.is_gate_pane(right);
         let (design, module) = self.design_of(gate);
-        let top = HierarchyPath::default();
-        let path = if gate { &top } else { &self.path };
-        Some(apply_timing_to_schematic_clean(
+        Some(crate::sta::overlay::schematic_timing(
             scene,
             design,
             module,
-            path,
+            &self.hier_path(gate),
             sta.bundle.timing.as_ref(),
             sta.active_path,
             sta.sdf(),
             sta.show_timing,
+            self.pane(right).is_compact,
         ))
     }
 
@@ -335,13 +336,13 @@ impl App {
 
     /// Shows a schematic in a pane with its RC, clock, VCD, timing, cone, then
     /// activity and clock skew overlays, keeping the pane's timing summary.
-    /// The summary card of a module too large to lay out takes none.
+    /// Cluster cards take none.
     pub(super) fn put_schematic(&mut self, right: bool, mut scene: Scene) {
         self.ensure_vcd_activity();
         if let Some(sta) = &mut self.sta {
             *sta.summary_mut(right) = None;
         }
-        if !self.pane_too_large(right) {
+        if !self.pane(right).is_summary {
             for id in OVERLAY_SLOTS {
                 self.draw_slot(&mut scene, right, id);
             }
@@ -513,7 +514,7 @@ impl App {
     }
 
     /// The cone of `seed` in a pane's design, walked on the connectivity
-    /// kept for its module; none on a module too large to lay out.
+    /// kept for its module.
     pub(super) fn pane_cone(&mut self, gate: bool, seed: DesignRef, dir: ConeDir) -> ConeResult {
         let module_id = self.design_of(gate).1;
         let options = self.cone_options;
@@ -522,7 +523,7 @@ impl App {
             _ => self.design.as_ref().expect("RTL views have a design"),
         };
         let module = design.module(module_id);
-        if !dir.is_active() || !in_module(seed, module_id) || too_large(module) {
+        if !dir.is_active() || !in_module(seed, module_id) {
             return ConeResult::empty_with_options(module_id, seed, dir, options);
         }
         let slot = &mut self.cone_graphs[usize::from(gate)];
@@ -537,6 +538,13 @@ impl App {
     /// [`App::cone_options`], on the graphs already built: the layout is
     /// not queried again. A cone whose seed left the module shown ends.
     pub(in crate::tui) fn refresh_cones(&mut self) {
+        self.rewalk_cones();
+        self.cones_changed();
+    }
+
+    /// The active cones walked again from their seeds; one whose seed left
+    /// the module shown ends.
+    pub(super) fn rewalk_cones(&mut self) {
         // Without Compare, `cone_of(true)` is none: the RTL cone is not its slot.
         for gate in [false, true] {
             if let Some((seed, dir)) = self.cone_of(gate).map(|c| (c.seed, c.dir)) {
@@ -545,9 +553,19 @@ impl App {
                 *self.cone_slot(gate) = cone;
             }
         }
-        for right in [false, true] {
-            if self.schematic_shown(right) {
-                self.sync_cone_layer(right);
+    }
+
+    /// The cones changed: a Cone focus lays its cone out again, and ends
+    /// with it; otherwise the cone layers on screen are drawn again.
+    pub(in crate::tui) fn cones_changed(&mut self) {
+        if matches!(self.schematic_focus, SchematicFocus::Cone { .. }) {
+            self.refocus();
+            self.requery();
+        } else {
+            for right in [false, true] {
+                if self.schematic_shown(right) {
+                    self.sync_cone_layer(right);
+                }
             }
         }
         self.bump_inspector_overlay();
@@ -616,8 +634,7 @@ impl App {
             }
         }
         *self.cone_slot(gate) = next;
-        self.sync_cone_layer(right);
-        self.bump_inspector_overlay();
+        self.cones_changed();
     }
 }
 

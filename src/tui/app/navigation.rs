@@ -10,6 +10,10 @@ impl App {
             .map(|c| c.selected_is_gate = is_gate)
             .is_some();
         for gate in [false, true] {
+            // A Cone focus keeps its cone pinned while items in it are picked.
+            if self.schematic_focus == (SchematicFocus::Cone { gate }) {
+                continue;
+            }
             if let Some(dir) = self.cone_of(gate).map(|c| c.dir) {
                 let cone = (self.cone_seed(gate)).map(|seed| self.pane_cone(gate, seed, dir));
                 *self.cone_slot(gate) = cone;
@@ -62,6 +66,7 @@ impl App {
         if !gate && !self.path.0.is_empty() && targets.iter().any(at_top) {
             self.path = HierarchyPath::default();
             self.cone = None;
+            self.reset_focus();
             self.relayout();
         }
         if self.center_pane_on(other, &targets) {
@@ -411,6 +416,7 @@ impl App {
         }
         let level = path != self.path;
         if level {
+            self.reset_focus();
             self.path = path;
             self.reset_history();
             self.relayout();
@@ -484,6 +490,9 @@ impl App {
     /// queried by [`App::requery`].
     fn show_module(&mut self) {
         self.relink_vcd();
+        for pane in [&mut self.left, &mut self.right] {
+            (pane.is_summary, pane.is_compact, pane.focus_meta) = (false, false, None);
+        }
         match self.view_mode {
             ViewMode::Layout => {}
             ViewMode::Pnr => self.show_pnr(),
@@ -496,25 +505,254 @@ impl App {
         }
     }
 
-    /// Lays the left pane's schematic out again, and Compare's Gate pane,
+    /// Lays the schematics on screen out again for [`App::schematic_focus`],
     /// with the kept layer visibility, PG setting and overlays; the cameras stay.
     pub(in crate::tui) fn rebuild_schematic(&mut self) {
+        // A focus whose cone is gone shows the whole module.
+        if let SchematicFocus::Cone { gate } = self.schematic_focus
+            && self.cone_of(gate).is_none()
+        {
+            self.schematic_focus = SchematicFocus::Full;
+        }
         for right in [false, true] {
-            if right && !self.schematic_shown(true) {
+            if !self.schematic_shown(right) {
                 continue;
             }
-            let (design, module) = self.design_of(self.is_gate_pane(right));
-            let scene = if too_large(design.module(module)) {
-                summary_scene(design, module)
-            } else {
-                let mut scene = layout_module_with_pg(design, module, self.show_pg);
-                for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
-                    layer.visible = visible;
-                }
-                scene
+            let gate = self.is_gate_pane(right);
+            let focused = match self.schematic_focus {
+                SchematicFocus::Path { side_loads } => self.path_scene(gate, side_loads),
+                SchematicFocus::Cone { gate: g } if g == gate => self.cone_scene(gate),
+                SchematicFocus::SpiceDeck { show_context } => self.spice_scene(gate, show_context),
+                _ => None,
             };
+            let (scene, summary, meta) = focused.unwrap_or_else(|| self.full_scene(gate));
+            let pane = self.pane_mut(right);
+            pane.is_compact = !summary && meta.is_some();
+            (pane.is_summary, pane.focus_meta) = (summary, meta);
             self.put_schematic(right, scene);
         }
+    }
+
+    /// A design's whole module, or the cluster cards of one too large to lay out.
+    fn full_scene(&self, gate: bool) -> Shown {
+        let (design, module) = self.design_of(gate);
+        if too_large(design.module(module)) {
+            let timing = self.sta.as_ref().and_then(|s| s.bundle.timing.as_ref());
+            let path = self.hier_path(gate);
+            let s =
+                cluster_summary_scene(design, module, &path, None, 0, timing, self.spef.as_ref());
+            let label = String::new();
+            return (s.scene, true, Some(FocusMeta { label }));
+        }
+        let scene = layout_module_with_pg(design, module, self.show_pg);
+        (self.with_layers(scene), false, None)
+    }
+
+    /// `scene` with the schematic layers shown as the viewer shows them.
+    fn with_layers(&self, mut scene: Scene) -> Scene {
+        for (layer, &visible) in scene.layers.iter_mut().zip(&self.schematic_layers) {
+            layer.visible = visible;
+        }
+        scene
+    }
+
+    /// A compact layout titled by its module, or `None` with a notice.
+    fn compact(
+        &mut self,
+        gate: bool,
+        laid: Result<CompactLayout, CompactError>,
+        label: String,
+    ) -> Option<Shown> {
+        let (design, module) = self.design_of(gate);
+        let name = design.module(module).name.clone();
+        match laid {
+            Ok(mut c) => {
+                c.scene.title = name;
+                Some((self.with_layers(c.scene), false, Some(FocusMeta { label })))
+            }
+            Err(err) => {
+                self.status = match err {
+                    CompactError::Empty => format!("{label}: nothing of it in {name}"),
+                    CompactError::TooLarge { nodes, limit } => {
+                        format!("{label}: {nodes} boxes in {name}, over {limit}")
+                    }
+                };
+                None
+            }
+        }
+    }
+
+    /// The active timing path in a design's module, its side loads with `side_loads`.
+    fn path_scene(&mut self, gate: bool, side_loads: bool) -> Option<Shown> {
+        let sta = self.sta.as_ref()?;
+        let label = format!("Path {}/{}", sta.active_path + 1, sta.path_count());
+        let opts = CompactPathOptions {
+            show_side_loads: side_loads,
+            ..CompactPathOptions::default()
+        };
+        let (design, module) = self.design_of(gate);
+        let path = self.hier_path(gate);
+        let laid = layout_timing_path(
+            design,
+            module,
+            &path,
+            sta.active_timing_path()?,
+            self.show_pg,
+            opts,
+        );
+        self.compact(gate, laid, label)
+    }
+
+    /// A design's pinned cone: its cells, ports and nets, the seed among them.
+    fn cone_scene(&mut self, gate: bool) -> Option<Shown> {
+        let cone = self.cone_of(gate)?;
+        let (design, module) = self.design_of(gate);
+        let mut insts: Vec<InstanceId> =
+            (cone.fanin_instances.iter().chain(&cone.fanout_instances))
+                .copied()
+                .collect();
+        let mut ports: Vec<PortId> = (cone.fanin_ports.iter().chain(&cone.fanout_ports))
+            .copied()
+            .collect();
+        let mut nets: Vec<NetId> = (cone.fanin_nets.iter().chain(&cone.fanout_nets))
+            .copied()
+            .collect();
+        match cone.seed {
+            DesignRef::Instance(_, i) => insts.push(i),
+            DesignRef::Port(_, p) => ports.push(p),
+            DesignRef::Net(_, n) => nets.push(n),
+            _ => {}
+        }
+        let name = &design.module(module).name;
+        let laid = layout_subset(
+            design,
+            module,
+            &insts,
+            &ports,
+            &whole(nets),
+            self.show_pg,
+            name,
+        );
+        self.compact(gate, laid, "Cone View".to_string())
+    }
+
+    /// The cells and nets a design's SPICE deck holds, with `context` the
+    /// drivers, loads and ports it cuts off.
+    fn spice_scene(&mut self, gate: bool, context: bool) -> Option<Shown> {
+        let report = self.spice_report(gate)?;
+        let (design, module) = self.design_of(gate);
+        if report.module != module {
+            return None;
+        }
+        let mut insts: Vec<InstanceId> = report.instances.iter().map(|m| m.inst).collect();
+        let bits: Vec<BitKey> = report.nets.iter().map(|n| n.key).collect();
+        let mut ports = Vec::new();
+        for n in report.nets.iter().filter(|_| context) {
+            insts.extend(
+                n.excluded_drivers
+                    .iter()
+                    .chain(&n.excluded_loads)
+                    .map(|p| p.inst),
+            );
+            ports.extend_from_slice(&n.excluded_ports);
+        }
+        let name = &design.module(module).name;
+        let laid = layout_subset(design, module, &insts, &ports, &bits, self.show_pg, name);
+        let label = if context { "SPICE+Ctx" } else { "SPICE" };
+        self.compact(gate, laid, label.to_string())
+    }
+
+    /// The cut report of a design's SPICE deck.
+    pub(in crate::tui) fn spice_report(&self, gate: bool) -> Option<&SpiceCutReport> {
+        let spice = self.spice.as_ref()?;
+        if gate {
+            spice.gate_report.as_ref()
+        } else {
+            spice.rtl_report.as_ref()
+        }
+    }
+
+    /// The instance path to the module a design's schematic shows.
+    pub(super) fn hier_path(&self, gate: bool) -> HierarchyPath {
+        if gate {
+            HierarchyPath::default()
+        } else {
+            self.path.clone()
+        }
+    }
+
+    /// [`Self::rebuild_schematic`], each pane whose focus or summary changed
+    /// fitted afresh: its `z` steps go, its canvas size stays, and a layout
+    /// beside it keeps its camera.
+    pub(in crate::tui) fn refocus(&mut self) {
+        let was = [false, true].map(|right| self.pane(right).focus_meta.is_some());
+        self.rebuild_schematic();
+        for right in [false, true] {
+            if self.schematic_shown(right)
+                && (was[usize::from(right)] || self.pane(right).focus_meta.is_some())
+            {
+                let history = &mut self.pane_mut(right).history;
+                (history.undo, history.redo, history.panning) = (Vec::new(), Vec::new(), false);
+                self.fit_pane(right);
+                self.pane_mut(right).snap_display();
+            }
+        }
+        self.bump_inspector_overlay();
+    }
+
+    /// Shows `focus` on the schematics on screen, the SPICE deck's from the
+    /// RTL top; a focus no pane on screen can show ends at once.
+    pub fn set_schematic_focus(&mut self, focus: SchematicFocus) {
+        if matches!(focus, SchematicFocus::SpiceDeck { .. }) && !self.path.0.is_empty() {
+            self.open_level(HierarchyPath::default(), None, false);
+        }
+        self.reset_focus();
+        self.schematic_focus = focus;
+        self.refocus();
+        let shown = [false, true].into_iter().find_map(|right| {
+            let meta = self.focus_meta(right)?;
+            (!meta.label.is_empty()).then(|| meta.label.clone())
+        });
+        match shown {
+            Some(label) => self.status = format!("Focus: {label} (Esc: whole module)"),
+            None if focus != SchematicFocus::Full => {
+                self.schematic_focus = SchematicFocus::Full;
+                if !self.any_schematic_shown() {
+                    self.status = "Focus needs a schematic on screen".to_string();
+                }
+            }
+            None => {}
+        }
+        self.requery();
+    }
+
+    /// The whole module again, with no cluster opened.
+    pub(super) fn reset_focus(&mut self) {
+        self.schematic_focus = SchematicFocus::Full;
+    }
+
+    /// Timing, SPEF or a SPICE deck arrived: a Path focus (`timing`) or a
+    /// SPICE one is found again, the whole module where it no longer
+    /// applies, and cluster cards are counted again.
+    pub(in crate::tui) fn refresh_focus(&mut self, timing: bool) {
+        let focus = self.schematic_focus;
+        match focus {
+            _ if !self.any_schematic_shown() => {}
+            SchematicFocus::Path { .. } if timing => self.set_schematic_focus(focus),
+            SchematicFocus::SpiceDeck { .. } if !timing => self.set_schematic_focus(focus),
+            _ if [false, true]
+                .iter()
+                .any(|&r| self.schematic_shown(r) && self.pane(r).is_summary) =>
+            {
+                self.rebuild_schematic();
+            }
+            _ => {}
+        }
+    }
+
+    /// What a pane on screen shows of a focus, or of a module too large to lay out.
+    pub(in crate::tui) fn focus_meta(&self, right: bool) -> Option<&FocusMeta> {
+        (self.pane(right).focus_meta.as_ref()).filter(|_| self.schematic_shown(right))
     }
 
     /// Shows or hides Liberty PG pins, which cones follow. A schematic on
@@ -523,12 +761,7 @@ impl App {
     pub fn set_show_pg(&mut self, show: bool) {
         self.show_pg = show;
         self.cone_graphs = Default::default();
-        for gate in [false, true] {
-            if let Some((seed, dir)) = self.cone_of(gate).map(|c| (c.seed, c.dir)) {
-                let cone = self.pane_cone(gate, seed, dir);
-                *self.cone_slot(gate) = Some(cone);
-            }
-        }
+        self.rewalk_cones();
         if self.schematic_shown(false) {
             self.rebuild_schematic();
         }
@@ -674,11 +907,18 @@ impl App {
         self.ensure_vcd_activity();
         let whole;
         let scene = match (&self.layout.phys, self.pane_view(right)) {
-            (_, ViewMode::Schematic) if self.pane_too_large(right) => {
+            (_, ViewMode::Schematic) if self.pane(right).is_summary => {
                 let (design, module) = self.design_of(self.is_gate_pane(right));
+                let module = design.module(module);
+                if !too_large(module) {
+                    anyhow::bail!(
+                        "{} shows cluster cards: Esc returns to its schematic",
+                        module.name
+                    );
+                }
                 anyhow::bail!(
                     "{} has more than {MAX_SCHEMATIC_NODES} instances, assigns and ports to lay out",
-                    design.module(module).name
+                    module.name
                 );
             }
             (Some(phys), ViewMode::Layout) => {
@@ -698,7 +938,20 @@ impl App {
             Some(_) => "rtl.svg",
             None => "svg",
         };
-        let stem = file_stem(&scene.title);
+        // A focused pane names what it isolates.
+        let suffix = match self.schematic_focus {
+            _ if !self.pane(right).is_compact => String::new(),
+            SchematicFocus::Path { .. } => {
+                format!(
+                    "_path{}",
+                    self.sta.as_ref().map_or(1, |s| s.active_path + 1)
+                )
+            }
+            SchematicFocus::Cone { .. } => "_cone".to_string(),
+            SchematicFocus::SpiceDeck { .. } => "_spice".to_string(),
+            _ => "_cluster".to_string(),
+        };
+        let stem = file_stem(&scene.title) + &suffix;
         // A file already there is kept: the export takes the next free name.
         let (path, file) = create_unique(&self.export_dir, &stem, ext).map_err(|err| {
             let path = self.export_dir.join(format!("{stem}.{ext}"));
@@ -712,15 +965,16 @@ impl App {
         write().map_err(|err| anyhow::anyhow!("{}: {err}", path.display()))?;
         Ok(path)
     }
+}
 
-    /// Whether a pane's schematic is a module too large to lay out, shown
-    /// by its summary card.
-    pub(in crate::tui) fn pane_too_large(&self, right: bool) -> bool {
-        self.design.is_some() && self.pane_view(right) == ViewMode::Schematic && {
-            let (design, module) = self.design_of(self.is_gate_pane(right));
-            too_large(design.module(module))
-        }
-    }
+/// A pane's scene, whether it shows cluster cards, and what it focuses.
+type Shown = (Scene, bool, Option<FocusMeta>);
+
+/// Whole nets, each once, as the bits a compact layout keeps.
+fn whole(mut nets: Vec<NetId>) -> Vec<BitKey> {
+    nets.sort_unstable();
+    nets.dedup();
+    nets.into_iter().map(BitKey::Whole).collect()
 }
 
 /// Kitty and Sixel draw images the terminal keeps until it is cleared.

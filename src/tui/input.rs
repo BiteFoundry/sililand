@@ -726,8 +726,7 @@ impl App {
                 Some(LayerId::CLOCK_SKEW) => return self.toggle_cts_skew(),
                 Some(LayerId::LOGIC_CONE) => {
                     *self.cone_slot(self.is_gate_pane(right)) = None;
-                    self.sync_cone_layer(right);
-                    return self.bump_inspector_overlay();
+                    return self.cones_changed();
                 }
                 id => {
                     resync =

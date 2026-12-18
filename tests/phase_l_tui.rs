@@ -1,0 +1,272 @@
+//! Phase L4: the schematic focus modes (`i`), cluster summaries and the
+//! SPICE cut overlay of the TUI, driven headlessly.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use sililand::ir::{Design, DesignRef, ModuleId};
+use sililand::phys::{CrossProbeMap, PdkPreset, PhysicalLayout, load_def, load_lef};
+use sililand::scene::{LayerId, Scene};
+use sililand::sta::{StaBundle, parse_timing_with_audit};
+use sililand::tui::{App, Focus, LoadConfig, SchematicFocus};
+use sililand::verilog::parse_verilog_str;
+
+fn fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(rel)
+}
+
+/// The synthesized ALU, flat, on the cells of `mini_stdcell.lib`.
+fn synth() -> Design {
+    LoadConfig {
+        paths: vec![fixture("synopsys/alu_syn.vg")],
+        lib: vec![fixture("synopsys/mini_stdcell.lib")],
+        ..LoadConfig::default()
+    }
+    .load()
+    .unwrap()
+}
+
+fn timing() -> StaBundle {
+    let text = fs::read_to_string(fixture("synopsys/alu_timing.rpt")).unwrap();
+    StaBundle {
+        timing: Some(parse_timing_with_audit(&text, "alu_timing.rpt").unwrap().0),
+        ..StaBundle::default()
+    }
+}
+
+fn alu_def() -> PhysicalLayout {
+    let lef = load_lef(&[fixture("layout/alu_sky130.lef")]).unwrap();
+    load_def(
+        &fixture("layout/alu_sky130.def"),
+        Some(&lef),
+        PdkPreset::Sky130,
+    )
+    .unwrap()
+}
+
+/// `top` with `n` instances of a one-port cell, all on net `clk`.
+fn fanout(n: usize) -> Design {
+    let mut src = String::from("module leaf (input wire a);\nendmodule\n\n");
+    src.push_str("module top (input wire clk);\n");
+    for i in 0..n {
+        writeln!(src, "    leaf u{i} (.a(clk));").unwrap();
+    }
+    src.push_str("endmodule\n");
+    parse_verilog_str(&src, "fanout.v", None).unwrap()
+}
+
+fn key(app: &mut App, code: KeyCode) -> bool {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        key(app, KeyCode::Char(c));
+    }
+}
+
+fn draw(app: &mut App, w: u16, h: u16) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.render(f)).unwrap();
+    let buf = term.backend().buffer();
+    let rows = (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>());
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+fn has(scene: &Scene, id: LayerId) -> bool {
+    scene.layers.iter().any(|l| l.id == id)
+}
+
+fn instance(design: &Design, name: &str) -> DesignRef {
+    let top = design.primary_top().unwrap();
+    let inst = design.module(top).instances.iter().find(|i| i.name == name);
+    DesignRef::Instance(top, inst.unwrap().id)
+}
+
+/// A directory of this test's own, removed with its files when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("phase_l_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn files(&self) -> Vec<String> {
+        let mut names: Vec<String> = (fs::read_dir(&self.0).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn path_focus_steps_paths_with_timing_on_and_keeps_the_split_layout_camera() {
+    let design = synth();
+    let top = design.primary_top().unwrap();
+    let phys = alu_def();
+    let xprobe = CrossProbeMap::build(&design, top, &phys);
+    let mut app = App::new_layout(phys, Some((design, xprobe)));
+    app.set_sta(timing());
+    app.minimap = false;
+    draw(&mut app, 160, 50);
+    let whole = app.left.scene.items.len();
+    // The layout pane zoomed in, its step kept.
+    app.focus = Focus::RightCanvas;
+    keys(&mut app, "++");
+    let layout_camera = app.right.camera;
+    app.focus = Focus::Canvas;
+    keys(&mut app, "t");
+    assert!(!app.sta.as_ref().unwrap().show_timing);
+
+    app.set_schematic_focus(SchematicFocus::Path { side_loads: true });
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::Path { side_loads: true }
+    );
+    assert_eq!(app.left.scene.title, "alu_top");
+    assert!(app.left.scene.items.len() < whole);
+    let screen = draw(&mut app, 160, 50);
+    assert!(screen.contains("alu_top [Path 1/"), "{screen}");
+
+    // `}` lays the next path out with timing shown; the schematic is fitted
+    // afresh without its steps, the layout keeps its camera and steps.
+    keys(&mut app, "+");
+    let zoomed = app.left.camera;
+    assert!(key(&mut app, KeyCode::Char('}')));
+    let sta = app.sta.as_ref().unwrap();
+    assert_eq!(sta.active_path, 1);
+    assert!(sta.show_timing);
+    assert!(has(&app.left.scene, LayerId::TIMING_PATH));
+    assert_eq!(app.right.camera, layout_camera);
+    let fitted = app.left.camera;
+    assert_ne!(fitted, zoomed);
+    keys(&mut app, "z");
+    assert_eq!(app.left.camera, fitted, "the schematic's steps went");
+    app.focus = Focus::RightCanvas;
+    keys(&mut app, "z");
+    assert_ne!(app.right.camera, layout_camera, "the layout's steps stay");
+    let screen = draw(&mut app, 160, 50);
+    assert!(screen.contains("alu_top [Path 2/"), "{screen}");
+}
+
+#[test]
+fn a_layout_without_rtl_takes_no_schematic_focus() {
+    let mut app = App::new_layout(alu_def(), None);
+    app.set_sta(timing());
+    app.set_schematic_focus(SchematicFocus::Path { side_loads: false });
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+}
+
+#[test]
+fn a_cone_focus_stays_pinned_on_picks_and_follows_options_and_its_layer_key() {
+    let design = synth();
+    let seed = instance(&design, "U_OBUF_0");
+    let mut app = App::new(design);
+    draw(&mut app, 120, 40);
+    app.selected = Some(seed);
+    keys(&mut app, "B");
+    app.set_schematic_focus(SchematicFocus::Cone { gate: false });
+    assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: false });
+    assert!(draw(&mut app, 120, 40).contains("alu_top [Cone View]"));
+    let cells = app.left.scene.items.len();
+
+    // Picking another item keeps the cone on its seed.
+    keys(&mut app, "n");
+    assert_ne!(app.selected, Some(seed));
+    assert_eq!(app.cone.as_ref().unwrap().seed, seed);
+
+    // A palette option walks the seed again; the focus stays.
+    let stop = app.cone_options.stop_at_flop;
+    keys(&mut app, ":Stop Cone at Flops");
+    key(&mut app, KeyCode::Enter);
+    let cone = app.cone.as_ref().unwrap();
+    assert!(cone.options.stop_at_flop != stop && cone.seed == seed);
+    assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: false });
+    assert!(
+        app.left.scene.items.len() > cells,
+        "through flops it reaches further"
+    );
+
+    // The cone layer's key ends the cone, and the focus with it.
+    let at = app
+        .left
+        .scene
+        .layers
+        .iter()
+        .position(|l| l.id == LayerId::LOGIC_CONE);
+    let digit = char::from_digit(u32::try_from(at.unwrap()).unwrap() + 1, 10).unwrap();
+    keys(&mut app, &digit.to_string());
+    assert!(app.cone.is_none());
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+}
+
+#[test]
+fn a_focus_in_a_module_too_large_to_draw_has_overlays_and_exports() {
+    let design = fanout(50_001);
+    let top = design.primary_top().unwrap();
+    let u7 = instance(&design, "u7");
+    let mut app = App::new(design);
+    let dir = TempDir::new("too_large");
+    app.export_dir = dir.0.clone();
+    // Whole, it shows cards: no overlays, and `e` saves nothing.
+    keys(&mut app, "e");
+    assert!(app.status.contains("more than 50000"), "{}", app.status);
+    assert!(dir.files().is_empty());
+
+    app.selected = Some(u7);
+    keys(&mut app, "B");
+    app.set_schematic_focus(SchematicFocus::Cone { gate: false });
+    assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: false });
+    assert!(has(&app.left.scene, LayerId::LOGIC_CONE));
+    keys(&mut app, "e");
+    assert_eq!(dir.files(), ["top_cone.svg"], "{}", app.status);
+    assert!(matches!(app.cone.as_ref().unwrap().seed, DesignRef::Instance(m, _) if m == top));
+}
+
+#[test]
+fn reload_keeps_a_path_focus_and_ends_a_cone_one() {
+    let design = synth();
+    let seed = instance(&design, "U_OBUF_0");
+    let mut app = App::new(design);
+    app.set_sta(timing());
+    app.set_schematic_focus(SchematicFocus::Path { side_loads: false });
+    let items = app.left.scene.items.len();
+    app.reload(Err(anyhow::anyhow!("parse error")));
+    assert!(app.status.starts_with("Reload failed"), "{}", app.status);
+    assert_eq!(
+        app.left.scene.items.len(),
+        items,
+        "a failed reload keeps the screen"
+    );
+    app.reload(Ok(synth()));
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::Path { side_loads: false }
+    );
+    assert!(draw(&mut app, 120, 40).contains("alu_top [Path 1/"));
+
+    app.selected = Some(seed);
+    keys(&mut app, "F");
+    app.set_schematic_focus(SchematicFocus::Cone { gate: false });
+    app.reload(Ok(synth()));
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+    assert!(app.cone.is_none());
+    let _: ModuleId = app.module_id();
+}

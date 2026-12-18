@@ -32,7 +32,8 @@ use super::sta_state::StaState;
 use super::waveform::VcdState;
 use crate::export::svg::{SvgTheme, write_svg};
 use crate::ir::{
-    Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind,
+    Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, ModuleKind, NetId,
+    PortId,
 };
 use crate::lab::{LabGuide, LessonPayload, LoadedLesson, MissionGoal};
 use crate::phys::drc::DrcIndex;
@@ -46,15 +47,20 @@ use crate::render::{
     TerminalCaps, TerminalEnv, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, LayerId, Point, Scene};
+use crate::schematic::cluster::cluster_summary_scene;
+use crate::schematic::compact::{
+    CompactError, CompactLayout, CompactPathOptions, layout_subset, layout_timing_path,
+};
 use crate::schematic::cone::{Graph, apply_cone_overlay_clean};
 use crate::schematic::{
     CompareMap, ConeDir, ConeOptions, ConeResult, MAX_SCHEMATIC_NODES, append_compare_highlights,
-    layout_module_with_pg, summary_scene,
+    layout_module_with_pg,
 };
 use crate::sim::{Bit4, SimMetadata};
 use crate::spice::{SpiceCutReport, SpiceDeck, analyze_cut_with_spef};
-use crate::sta::overlay::{apply_clocks_to_schematic_clean, apply_timing_to_schematic_clean};
+use crate::sta::overlay::apply_clocks_to_schematic_clean;
 use crate::sta::{CtsReport, OverlaySummary, StaBundle, apply_sta_to_layout_clean};
+use sililand_core::bit::BitKey;
 
 pub use pane::PaneState;
 
@@ -220,6 +226,37 @@ pub(super) fn too_large(module: &Module) -> bool {
     module.instances.len() + module.assigns.len() + module.ports.len() > MAX_SCHEMATIC_NODES
 }
 
+/// What the schematics isolate (`i`): the whole module, or a compact
+/// sub-schematic of the active timing path, a pinned cone, the SPICE deck's
+/// cut, or cluster cards, on the panes of the design it belongs to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SchematicFocus {
+    #[default]
+    Full,
+    Path {
+        side_loads: bool,
+    },
+    Cone {
+        gate: bool,
+    },
+    SpiceDeck {
+        show_context: bool,
+    },
+    Cluster {
+        gate: bool,
+    },
+    ClusterSubset {
+        gate: bool,
+    },
+}
+
+/// What a pane shows in place of its whole module's schematic.
+pub(in crate::tui) struct FocusMeta {
+    /// After the pane's title (`Path 1/3`); empty for a module too large
+    /// to lay out, which shows its cluster cards without a focus.
+    pub(in crate::tui) label: String,
+}
+
 /// Loaded SPICE deck and its per-design cut-boundary analysis (`--spice`).
 pub(in crate::tui) struct SpiceState {
     pub(in crate::tui) deck: SpiceDeck,
@@ -290,6 +327,8 @@ pub struct App {
     pub(super) inspector_stage: Option<usize>,
     /// The raw report lines of a stage, open in the Inspector.
     pub(super) preview: Option<Preview>,
+    /// What the schematics isolate (`i`).
+    pub schematic_focus: SchematicFocus,
     /// Generation shared across STA / SPEF / DRC overlays to invalidate layout
     /// viewport queries and Inspector caches cleanly without separate counters.
     pub(super) overlay_gen: u64,
@@ -551,6 +590,7 @@ impl App {
             inspector_cache: None,
             inspector_stage: None,
             preview: None,
+            schematic_focus: SchematicFocus::Full,
             overlay_gen: 0,
             sta: None,
             spef: None,
@@ -976,6 +1016,11 @@ impl App {
             self.search_cursor = None;
         }
         self.path = HierarchyPath(found.clone().unwrap_or_default());
+        // Cones name the old design's items; a Path or SPICE focus is found
+        // again in the new one.
+        if matches!(self.schematic_focus, SchematicFocus::Cone { .. }) {
+            self.reset_focus();
+        }
         // The layout's items carry RTL ids of the old design: match the new
         // one before either pane is drawn again, so the overlays bind to it,
         // and query the layout pane again, even with the same camera.

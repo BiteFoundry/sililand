@@ -2,7 +2,7 @@
 //! timing path on screen, and which overlays show. It keeps names only, so
 //! a `--watch` reload binds the overlays to the new design.
 
-use super::app::App;
+use super::app::{App, SchematicFocus};
 use super::modals::Modal;
 use super::search::contains_folded;
 use crate::lab::MissionGoal;
@@ -239,6 +239,7 @@ impl App {
             self.bump_overlay();
             self.requery();
         }
+        self.refresh_focus(true);
     }
 
     /// Attaches SDC constraints read after the viewer showed, keeping the
@@ -442,8 +443,13 @@ impl App {
         // The path drawn and the skew along it.
         self.invalidate_timing_views();
         self.bump_overlay();
-        self.redraw_slot(LayerId::TIMING_PATH);
-        self.redraw_slot(LayerId::CLOCK_SKEW);
+        // A Path focus lays the new path out, on the schematic panes alone.
+        if matches!(self.schematic_focus, SchematicFocus::Path { .. }) {
+            self.refocus();
+        } else {
+            self.redraw_slot(LayerId::TIMING_PATH);
+            self.redraw_slot(LayerId::CLOCK_SKEW);
+        }
         self.requery();
     }
 }

@@ -44,7 +44,9 @@ use ratatui::Terminal;
 use ratatui::backend::{Backend, CrosstermBackend};
 
 pub use analysis::{ActivityMode, ViewerAnalysis};
-pub use app::{App, CompareState, DieViewMode, Focus, LayoutState, PaneState, ViewMode};
+pub use app::{
+    App, CompareState, DieViewMode, Focus, LayoutState, PaneState, SchematicFocus, ViewMode,
+};
 pub use cross_section::{BottomDock, CrossSectionState, CutPick};
 pub use flow_session::{FlowSession, FlowStageEntry};
 pub use loading::{ASYNC_LOAD_MIN_BYTES, LoadOutcome, run_with_spinner};

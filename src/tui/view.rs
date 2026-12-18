@@ -415,7 +415,11 @@ impl App {
         } else {
             Focus::Canvas
         };
-        let title = &self.pane(right).scene.title;
+        let mut title = self.pane(right).scene.title.to_string();
+        // A focus names what it isolates after the module: `alu [Path 1/3]`.
+        if let Some(meta) = self.focus_meta(right).filter(|m| !m.label.is_empty()) {
+            title = format!("{title} [{}]", meta.label);
+        }
         let title = match &self.compare {
             Some(_) if self.is_gate_pane(right) => format!(" {title} [Gate] "),
             Some(_) => format!(" {title} [RTL] "),
