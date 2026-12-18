@@ -10,7 +10,9 @@ Inspired by [`piLeoni/drawland`](https://github.com/piLeoni/drawland), `sililand
 - **Pure-Rust Verilog / SystemVerilog & Synopsys Gate-Level Schematic Viewer**: Multi-file & directory parsing (`sv-parser`, `-I` includes, `-D` defines, `.vg` gate-level netlists), streaming Liberty (`.lib`) parser (`--lib`, repeatable) with truth-table `GateKind` classification (`INV`/`NAND`/`NOR`/`XOR`/`MUX`/`HA`/`FA`/`DFF`/`LATCH`), PG pin hiding & live `P` / `--show-pg` toggle, learning Inspector (`Area`, `Function`, `Seq`, `Cell Area`, `Load Cap`, `[CLK]`/`[PG]`/`Cap`), interactive combinational **Fanin / Fanout Logic Cone** tracing (`B` / `F`, stopping cleanly at sequential `[FF]` boundaries without bridging power/clock rails), Sugiyama hierarchical placement, orthogonal channel routing, drill-down hierarchy, `/` search, `z`/`Z` camera history, `--watch` live reload, and optional `--yosys` / Yosys JSON gate symbols.
 - **Multi-Surface Terminal Rendering & Streaming SVG Export**: `Box`, `Braille` (2×4 + minimap), `HalfBlock` (1×2 dual RGB alpha blending), `Kitty` / `Sixel` (`tiny-skia` + `ratatui-image` with modal cache reuse, interactive low-latency local transmission, and graphics lifecycle cleanup), smooth 60 fps frame-rate-independent camera transitions (log-space cursor-anchored wheel/key zoom, 1:1 mouse drag, zoom LOD hysteresis), zoom-adaptive schematic strokes and physical outline attenuation with thin-wire preservation, smart 2D collision-avoiding label placement (`Overlay > Selected > Title > Port > Detail`, box-inner `…` clipping, cell-confined dark pixel readability backdrops, and interactive `T` toggle between `Auto` / `All` / `Off`), and deterministic streaming SVG (`--theme dark | light | plotter` with hatching and hidden-line removal), gzip-compressed when `-o` ends in `.gz`.
 - **Pure-Rust Streaming VCD Waveform Viewer & Live Schematic Signal Overlay**: Zero-dependency IEEE 1364-2005 VCD reader (`--vcd` on schematic, Compare Split, Layout Split with `--rtl`, and `export --vcd-time <RAW_TICK>`), compact 24 B inline 4-state `LogicVal` (`0`/`1`/`X`/`Z` + arbitrary-width `Wide`), hierarchy/testbench-wrapper scope matcher (`alu_sim.vcd`), bottom docked Unicode waveform panel (`W` toggle, `,`/`;` global step, `Focus::Waveform` `h`/`l`/`j`/`k`/`+`/`-`/`Space`/`f`/`r`, independent 250 ms playback), live 5-color wire/port overlays with whole-or-hidden value badges, Compare dual-link isolation, live pin bit-slice values in the Inspector, and a streaming VCD writer (`e` in Sandbox focus or `:` → `Save Waveform as VCD`) whose dumps the reader reads back value for value, flattened bits such as `\u_rf/regs[0][0]` kept as escaped names.
-- **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`).
+- **Dual-Domain Static Timing Analysis (STA) Learning Overlays**: Pure-Rust parsers for PrimeTime/DC/ICC2 `report_timing` and OpenSTA `report_checks -format full` (`--timing`), static SDC 6-command constraints (`--sdc`), and IEEE 1497 SDF `DELAY/ABSOLUTE` cell/interconnect delays (`--sdf`). Projects critical paths (Setup/Hold slack, `★ max Incr` stage, directional arrows, SDF ns annotations) and SDC clock domains onto both Schematic and Physical Layout (`DEF`/`LEF`) views without intercepting underlying cell/wire selection (`t`, `{`/`}`, `x`, and `p` for a filterable timing path list).
+- **Scoped Export, PNG & Headless Query (`v0.12.0`)**: `export --fit a4|a3|letter[:portrait|:landscape]|WxHmm|WxHpx` page sizing, direct PNG output (`-o *.png`, `--dpi` for mm pages, 4096 px long side by default), `--scope all|path|cone|selection` with `--path N` / `--select REF` and cone filters (`--cone-dir in|out|both`, `--max-depth`, `--exclude-clock`/`--exclude-scan`/`--exclude-reset`, `--through-flops`), `--lef` and `--infer-pins` pin directions for netlist cells no Liberty describes, `/` search by wildcard (`*`/`?`), `/regex/` or a pasted PrimeTime hierarchical pin path (`u_rf/U_REG_0/Q`), and `sililand query` (`--cone`, `--search`, `--stats`, `--info`; `--format text|json`; exits 1 when the `--cone`/`--info` object is not there, 2 on a usage or read error).
+- **Path-Centric Sub-Schematics & SPICE Cut-Boundary View (Phase L, unreleased — after `v0.12.0`)**: `export --scope path|cone|selection|spice` lays the subset out on its own as a compact left-to-right sub-schematic, also in modules over the 50,000-node schematic limit (up to 3 one-hop side loads per path net plus a `+N more` stub; `--no-side-loads` drops them, `--keep-coords` cuts the subset out of the whole module's layout instead); modules too large to draw open as clickable block/prefix cluster summary cards (`Enter` drills in, `:Toggle Cluster Summary View` on any module); `i` isolates the active timing path, logic cone or SPICE deck (`i` / `Esc` returns, 7 palette focus commands); and the clean-room `crates/sililand-spice` reads SPICE3/HSPICE path decks (`.SUBCKT`, `X`/`R`/`C`/`V`/`I`, `.PARAM`, `+` continuations, `.sp.gz`; `.INCLUDE`/`.LIB` listed, never opened) to show which nets a deck cuts out of the netlist (`[CUT]`: excluded drivers, loads and ports, with the Liberty pin capacitance left out) and how its capacitance compares with SPEF (`ΔC`: `missing_cap` / `under_extracted` / `over_extracted` / `ok` within a relative `0.15`, which `query --cap-tol` changes) — through `--spice` in the schematic and `layout --rtl` viewers, `export --spice [--scope spice]`, and `query --spice-cut`.
 - **Routing Congestion, Activity / Power & CTS Clock Skew Overlays**: GCell metal-density congestion map on any physical layout (`C`, max % and hotspots in the Inspector), switching activity and power from a PrimeTime PX `report_power` (`--power`), a backward SAIF (`--saif`) or the loaded VCD / live sandbox window (`A` cycles `Power` → `SAIF` → `VCD` → `OFF` over what is loaded) on schematics, Compare and layouts, and CTS clock latencies / launch-capture skew read from the same `--timing` report (PrimeTime `report_timing -path_type full_clock_expanded` or OpenSTA `report_checks -format full_clock_expanded`; `Y`). All three are independent of `--sdc`/STA, sit above the other overlays, and follow every zoom, reload and `e` export.
 - **Zero-Dependency Mini P&R Studio & DEF 5.8 Bridge**: Built-in virtual standard-cell mapper, floorplanner, Force-Directed + Row Legalization + Simulated Annealing placer, and 3-layer A* maze router with live TUI playback (`Space`/`.`/`[`/`]`/`r`/`t`), HPWL sparkline HUD, DEF 5.8 export (`-o *.def`), and direct indexed `PhysicalLayout` conversion (`pnr::to_physical_layout`).
 - **High-Speed Physical Layout Viewer (`GDSII` / `OASIS` / `DEF` / `LEF` / Synopsys `.tf` & `.map` / StarRC `SPEF` / ASCII `DRC`)**: Pure-Rust streaming GDSII (`.gds`, `.gds2`, `.gdsii`), SEMI P39 OASIS (`.oas`, `.oasis` with `C-BLOCK` raw DEFLATE, lazy `ArrayGrid` repetitions, `TRAPEZOID`/`CTRAPEZOID` 0–25), and streaming DEF 5.8 (`BufRead` scanner, `VIAS`/`VIARULE`, `BLOCKAGES`, `ROW`/LEF `SITE`, `SPECIALNETS` stripes/extensions, all 8 orientations) readers; lazy hierarchical `SREF`/`AREF` traversal with compact 28 B `FlatBvh` spatial index and LOD; **Optical Iridescent Silicon Die View** (`DieMap` fixed-resolution density/diffraction map with automatic cross-fade on zoomed-out top chips and `D` toggle between `Auto` and `CAD`); built-in PDK presets (`sky130`, `sg13g2`, `generic`), custom `--layer-map` (`.toml`, Synopsys `.tf`, Milkyway `.map`), streaming StarRC SPEF (`--spef`) RC heatmap (`w`) and Inspector readout (`Cap`, `ΣR`, `0.5ΣR·C`, Top-3 hot nets), ASCII DRC violation overlay (`--drc`, Calibre RVE-compatible ASCII subset with `CN` cell transforms + learning rule-box text; `V` toggle & `(`/`)` jump with Inspector μm coordinates), layer opacity (`o`/`O`), cell depth limit (`<`/`>`), μm distance ruler (`d`), isotropic `--layers` SVG export, and metal-stack cross-section SVG under any cut line (`X` then `e` in the viewer, `export --cross-section X0,Y0,X1,Y1` on the command line).
@@ -187,13 +189,59 @@ sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcel
 
 # 9. Check a timing report: its sums and slacks, its names in a netlist, and (--ref) its rows against another report; exits 1 on a mismatch
 sililand verify --timing fixtures/synopsys/alu_timing.rpt fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib
+
+# 10. Page fit, PNG and a scoped export: report path 2, or the fan-in cone of a register (v0.12.0)
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --timing fixtures/synopsys/alu_timing.rpt --scope path --path 2 --fit a4 -o alu_path2.svg
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --scope cone --select u_rf/U_REG_0 --cone-dir in --max-depth 3 --fit a4:landscape --dpi 300 -o alu_cone.png
+# Pin directions of a netlist without Liberty: from LEF, else guessed from pin and cell names
+sililand export fixtures/synopsys/alu_syn.vg --lef fixtures/layout/alu_sky130.lef --infer-pins -o alu_pins.svg
+
+# 11. Headless answers without the viewer: a logic cone, Search's matches, counts, one object (v0.12.0)
+sililand query fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib --cone u_rf/U_REG_0 --cone-dir in --format json
+sililand query fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib --search 'u_alu/*' --limit 5
+sililand query fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib --stats
+sililand query fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib --info u_alu/u_add/0
 ```
 
-Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg` on a GDSII/DEF/OASIS file, `--layers`/`--lef`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--timing`/`--sdc`/`--sdf`/`--spef`/`--saif`/`--power`/`--vcd`/`--show-pg` on `export --mode pnr`, `--cross-section` on RTL/Yosys JSON input or with `--timing`/`--sdc`/`--sdf`/`--saif`/`--power`/`--spef`, a cut line that is not four finite numbers or whose two points coincide, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. Note that `--watch` reloads only the RTL design (`LoadConfig`); re-run `sililand` to re-parse updated `.rpt`/`.sdc`/`.sdf`/`.spef`/`.saif`/`.rve` auxiliary files.
+Options that do not apply to the chosen input or output (such as `-I`/`-D`/`--yosys`/`--watch`/`--lib`/`--show-pg`/`--vcd`/`--spice` on a GDSII/DEF/OASIS file, `--lef` on a GDSII/OASIS file (only a DEF reads LEF), the RTL options, `--vcd` and `--spice` on `layout` without `--rtl`, `--layers`/`--layer-map`/`--drc` on RTL/Yosys JSON export, `-o *.oas`/`-o *.oasis` overwrite attempts, `--lef`/`--timing`/`--sdc`/`--sdf`/`--spef`/`--saif`/`--power`/`--vcd`/`--spice`/`--show-pg`/`--infer-pins`/`--scope` on `export --mode pnr`, `--cross-section` on RTL/Yosys JSON input or with `--timing`/`--sdc`/`--sdf`/`--saif`/`--power`/`--spef`, a cut line that is not four finite numbers or whose two points coincide, `--scope path`/`--path` without `--timing`, `--scope cone|selection` without `--select`, `--scope spice` without `--spice`, `--keep-coords` with `--scope all`, `--no-side-loads` without `--scope path|spice`, `--dpi` without `-o *.png`, or `-o *.def` without `--mode pnr`) are rejected upfront before reading inputs or modifying any output file. `--lef` is read on RTL/Yosys JSON export, as in the viewer, for the leaf-cell pin directions of a netlist; only `--mode pnr` refuses it. `--watch` watches the folders of the RTL sources and `-I` directories and reloads the design (with `--compare` and `--lib`) when a file there changes, binding the analysis already loaded to the new design; `--timing`/`--sdc`/`--sdf`/`--spef`/`--spice`/`--vcd`/`--saif`/`--power`/`--drc` files are read once, so reopen `sililand` to load changed ones.
+
+`--path N` (in `export` and `query --spice-cut`, as in `verify`) is the path's 1-based number in the order the `--timing` report lists it, the worst slack by default. The viewer ranks the same paths worst slack first: `{`/`}` step through them in that order, and the `p` path list shows each path's rank beside its report `#`.
 
 `--saif` and `--power` apply to the schematic, Compare and layout viewers and to `export`; when both are given, `export` draws `--power` (the viewer cycles them with `A`). Every input also reads gzip-compressed files by their inner extension (`.v.gz`, `.vg.gz`, `.json.gz` as Yosys JSON without `--yosys`, `.def.gz`, `.gds.gz`, `.vcd.gz`, `.rpt.gz`, `.saif.gz`, …); `--compare` still takes a single Yosys JSON file. `export` output is gzip-compressed (one gzip member, read back by every input above) when `-o` ends in `.gz`: `-o out.svg.gz` for any SVG, `--mode pnr -o out.def.gz` for the P&R DEF, and `--cross-section ... -o out.svg.gz`. Viewer inputs of 4 MiB or more in total load behind a spinner card showing the bytes read so far against an estimate of what loading reads (`3.0 / 6.0 MiB (50%)` and a bar); because files can be re-opened and directories or includes add to it, the estimate can reach 100% while parsing and indexing go on, with the elapsed time and spinner still moving (`Esc` / `q` / `Ctrl+C` cancels).
 
 In the viewer, the Inspector shows the same check for the active timing path (`PT Parity`, `[PT !n]` in the top bar when it finds `n` errors), marks each stage `✓` exact / `~` projected / `?` unmatched / `✗` error, and gives the report line of every value; `Enter` on the Inspector shows a stage's raw report lines. Lessons, the sandbox and the mini P&R are labelled `[DEMO]`, `[SIM: …]` and `[MODEL]`. `SILILAND_SURFACE=braille` (or `box`, `halfblock`, …) sets the default `--surface` for every command.
+
+### Path & SPICE Cut-Boundary Debugging (Phase L, unreleased)
+
+Not in a release yet (the version stays `0.12.0`): scoped exports lay their subset out on its own, and a SPICE path deck is checked against the netlist it was cut from and against its SPEF. `fixtures/synopsys/alu_path.sp` is a synthetic deck cut out of `alu_syn.vg` around report path 2:
+
+```bash
+# What the deck cuts out of alu_top, its capacitance against SPEF, and how much of report path 2 it holds
+sililand query fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --spice-cut fixtures/synopsys/alu_path.sp --spef fixtures/synopsys/alu.spef \
+  --timing fixtures/synopsys/alu_timing.rpt --path 2
+
+# The deck's cells and their neighbours on its cut nets, with the [CUT] and ΔC badges, as their own sub-schematic
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --spice fixtures/synopsys/alu_path.sp --spef fixtures/synopsys/alu.spef --scope spice -o alu_spice.svg
+
+# The same in the viewer (i isolates the deck; :Toggle SPICE Cut Context adds its neighbours), alone or beside the DEF
+sililand fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --spice fixtures/synopsys/alu_path.sp --spef fixtures/synopsys/alu.spef --timing fixtures/synopsys/alu_timing.rpt
+sililand layout fixtures/synopsys/alu_icc2.def --lef fixtures/layout/alu_sky130.lef \
+  --layer-map fixtures/synopsys/mini_pdk.tf --rtl fixtures/synopsys/alu_syn.vg \
+  --lib fixtures/synopsys/mini_stdcell.lib --spice fixtures/synopsys/alu_path.sp --spef fixtures/synopsys/alu.spef
+
+# Compact scopes: the worst path without its side loads, or one net's cells cut from the whole module's layout
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --timing fixtures/synopsys/alu_timing.rpt --scope path --no-side-loads -o alu_worst.svg
+sililand export fixtures/synopsys/alu_syn.vg --lib fixtures/synopsys/mini_stdcell.lib \
+  --scope selection --select 'op_a[0]' --keep-coords -o alu_op_a.svg
+```
+
+The query names the deck's 5 cells and the 11 nets it cuts, each with the drivers, loads and ports it leaves out and their Liberty pin capacitance (`op_a[0] (missing pin cap 4.8 fF)`: the inputs of `u_alu/U0`, `u_alu/U2` and `u_alu/U3`), then 6 capacitance rows against the SPEF (`op_a[0] spef 26 fF, deck 18 fF, delta 8 fF: under_extracted`; `--cap-tol` sets the relative difference still called `ok`, `0.15` by default and in the viewer and `export`) and the path's coverage (`cells 3 of 4 in the deck`, `missing u_dec/U0`); `--format json` gives the same as one document. Pass the `--lib` the netlist was synthesized with: without it the cells have no pin directions or capacitance, and only the port the deck cuts shows. The `.INCLUDE`/`.LIB` files a deck names are listed with their line and never opened. In the viewer the Inspector shows the same cut, each row with its `alu_path.sp:` and `alu.spef:` line, and `e` saves a deck focus as `<module>_spice.svg`.
 
 ### ASIC Learning Lab (`fixtures/synopsys/`)
 
@@ -273,7 +321,7 @@ publish_stage route
 
 ## Keybindings
 
-Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 53 rows; 54 in a Lab with `M`); the `:` / `Ctrl+P` palette runs 43 commands by name, `Save Waveform as VCD` and `Save Cross-Section as SVG` included:
+Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 55 rows; 56 in a Lab with `M`); the `:` / `Ctrl+P` palette runs 57 commands by name, `Save Waveform as VCD`, `Save Cross-Section as SVG`, the cone filters (`Exclude Scan/Clock/Reset from Cone`, `Stop Cone at Flops`, cone max depth) and the focus commands (`Focus Timing Path Sub-Schematic`, `Toggle Path Side-Load Stubs`, `Focus Logic Cone Sub-Schematic`, `Focus SPICE Deck Sub-Schematic`, `Toggle SPICE Cut Context`, `Toggle Cluster Summary View`) included:
 
 | Key | Action |
 |---|---|
@@ -287,7 +335,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 53 rows; 54 in a L
 | `Tab`, `Shift+Tab` | Cycle focus (Canvas, Right Canvas, Hierarchy, Layers, Inspector) |
 | `j` / `k` / `Enter` | Move / open in Hierarchy focus |
 | `n` / `N` | Next / previous item |
-| `/` | Search modules, instances, ports, nets (and cells/nets on a layout) |
+| `/` | Search modules, instances, ports, nets (and cells/nets on a layout): a name, a `*`/`?` wildcard, a `/regex/`, or a pasted PrimeTime hierarchical pin path (`u_rf/U_REG_0/Q`) |
 | `1`–`9` | Toggle layer visibility |
 | `j` / `k` / `Space` | Move / toggle in Layers focus |
 | `o` / `O` | Layers focus: lower / raise layer opacity |
@@ -308,11 +356,13 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 53 rows; 54 in a L
 | `A` | Activity overlay: `OFF` / `Power` / `SAIF` / `VCD` |
 | `Y` | Toggle CTS clock skew overlay (needs clock latencies from `--timing`) |
 | `g` | Cycle render surface (`Box`, `Braille`, `HalfBlock`, `Kitty`, `Sixel`) |
+| `i` | Schematic: isolate the active timing path (with side loads), else the logic cone, else the `--spice` deck, as a compact sub-schematic; `i` or `Esc` returns to the whole module |
 | `m` | Toggle Braille minimap |
 | `B` / `F` | Schematic: toggle fanin / fanout logic cone |
 | `P` | Schematic: toggle PG pins |
 | `t` | Schematic/Layout: toggle timing path overlay (P&R: congestion heatmap) |
-| `{` / `}` | STA: previous / next timing path |
+| `{` / `}` | STA: previous / next timing path (worst slack first) |
+| `p` | STA: open the timing path list (filter by text, `Enter` shows the path) |
 | `x` | STA: toggle SDC clock domain overlay |
 | `w` | Toggle SPEF parasitic RC heatmap |
 | `V` | Layout: toggle DRC violation overlay |
@@ -320,7 +370,7 @@ Matches the in-app `?` help modal (`src/tui/modals.rs::HELP`, 53 rows; 54 in a L
 | `D` | Layout: toggle optical die / CAD view |
 | `T` | Cycle label visibility (`Auto` / `All` / `Off`) |
 | `e` | Save current view as `<module>.svg` (Compare: `<module>.rtl.svg` / `<module>.gate.svg`) |
-| `Esc` | Close modal / clear selection / exit ruler |
+| `Esc` | Close modal / exit ruler / leave an `i` focus / clear selection |
 | `q`, `Ctrl+C` | Quit (stops any running `sililand flow` process group) |
 | `z` / `Z` | Undo / redo a view change |
 | `M` | Lab: open lesson picker (available in `sililand lab`; `1`–`9`, `0` for Lesson 10) |
@@ -374,15 +424,18 @@ Compact geometry layout: `size_of::<PhysShape>() == 56 B`, `size_of::<CellRef>()
 ```text
 Built-in lab/ (10 in-memory lessons) ──┐
 Verilog/SV/VG + Liberty (.lib) ────────┤
-Yosys JSON / --yosys           ────────┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare) ──┐
-STA (.rpt/.sdc/.sdf) + SPEF    ────────┤   ▲             └──▶ pnr/ ─────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
-VCD (crates/sililand-vcd)      ────────┘   │                                                │                  └──▶ export/{svg,cross_section}.rs (Dark, Light, Plotter, Isotropic)
-GDSII / OASIS / DEF+LEF + DRC  ────────────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────┘
+Yosys JSON / --yosys           ────────┼──▶ ir::Design ──┬──▶ schematic/ (+ cone/compare/compact/cluster) ──┐
+STA (.rpt/.sdc/.sdf) + SPEF    ────────┤   ▲             └──▶ pnr/ ─────────────────────────────────────────┼──▶ scene::Scene ──▶ render/ (Box, Braille, HalfBlock, Kitty, Sixel)
+VCD (crates/sililand-vcd)      ────────┤   │                                                                │                  └──▶ export/{svg,png,scope,cross_section}.rs (Dark, Light, Plotter, Isotropic)
+SPICE (crates/sililand-spice)  ────────┘   │                                                                │
+GDSII / OASIS / DEF+LEF + DRC  ────────────┴──▶ phys/ (FlatBvh + DieMap + LOD + flow) ──────────────────────┘
                                                   ▲  └─ CrossProbeMap ◀──▶ DesignRef
                                                   └── pnr::export_def / to_physical_layout
 ```
 
-Cargo workspace: the `sililand` library + binary crate over nine `crates/sililand-*` libraries (`core`, `scene`, `liberty`, `netlist`, `spef`, `vcd`, `timing`, `phys`, `playground`; `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `cargo bench --workspace --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
+`export/png.rs` rasterizes `-o *.png`, `export/scope.rs` resolves `--scope`/`--select` for `export` and `query`, `schematic/compact.rs` lays out the path/subset sub-schematics and `schematic/cluster.rs` the cluster summary cards, `query.rs` answers `sililand query` (text or JSON), and `spice.rs` joins a `crates/sililand-spice` cut report to SPEF and draws it on `LayerId::SPICE_CUT`; `crates/sililand-spice` itself parses decks and analyzes their cut boundary without the timing, SDF or power parsers.
+
+Cargo workspace: the `sililand` library + binary crate over ten `crates/sililand-*` libraries (`core`, `scene`, `liberty`, `netlist`, `spef`, `vcd`, `timing`, `phys`, `playground`, and Phase L's `spice`; `unsafe_code = "forbid"`), verified with `cargo fmt --check`, `cargo clippy --workspace --locked --all-targets -- -D warnings`, `cargo test --workspace --locked`, and `cargo bench --workspace --locked --no-run`. `cargo test --test doc_assets` checks that every `docs/assets/` image is whole and linked here; `cargo test --release --test doc_assets -- --ignored` regenerates the six generated ones.
 
 > **Library API note**: `RenderSurface::render` takes an explicit 5-field `FrameContext { scene_gen: 0, obscured: false, interactive: false, die_view: false, label_mode: LabelMode::Auto }` (`Default` values shown; 5-argument `rasterize_scene` defaults to `die_view: true` while 6-argument `rasterize_scene_with_context` takes an explicit `FrameContext`), `Primitive::Symbol(Box<SymbolData>)` keeps `SceneItem <= 64 B`, and `App` groups per-pane and layout state under `app.left` / `app.right` (`PaneState`) and `app.layout` (`LayoutState`). A die map is built with the free function `sililand::phys::build_die_map(&layout) -> Option<DieMap>` (formerly `DieMap::build`); `PhysicalLayout::build_die_map()` still caches it in `layout.die_map`.
 

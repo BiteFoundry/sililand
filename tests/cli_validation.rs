@@ -1190,3 +1190,75 @@ fn lef_and_infer_pins_help_counts_refusals_and_matrix() {
     assert!(fs::read_to_string(&svg).unwrap().starts_with("<svg"));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+const ALU_SP: &str = "fixtures/synopsys/alu_path.sp";
+const ALU_SPEF: &str = "fixtures/synopsys/alu.spef";
+
+#[test]
+fn spice_flag_help_placement_and_refusals() {
+    for (args, spice, cut) in [
+        (&["--help"][..], 1usize, 0usize),
+        (&["schematic", "--help"], 1, 0),
+        (&["layout", "--help"], 1, 0),
+        (&["export", "--help"], 1, 0),
+        (&["query", "--help"], 0, 1),
+        (&["pnr", "--help"], 0, 0),
+        (&["flow", "--help"], 0, 0),
+    ] {
+        let out = sililand(args, None);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let help = String::from_utf8_lossy(&out.stdout);
+        let count = |flag: &str| {
+            let lines = help.lines().map(str::trim_start);
+            lines.filter(|l| l.starts_with(flag)).count()
+        };
+        assert_eq!(
+            (count("--spice "), count("--spice-cut ")),
+            (spice, cut),
+            "{args:?}: {help}"
+        );
+    }
+
+    // Refused before anything is read: the deck named does not exist.
+    let gone = "fixtures/synopsys/gone.sp";
+    for (args, why) in [
+        (vec![GDS, "--spice", gone], "to the layout"),
+        (vec!["schematic", DEF, "--spice", gone], "to the layout"),
+        (vec![ALU_OAS, "--spice", gone], "to the layout"),
+        (
+            vec!["layout", DEF, "--lef", LEF, "--spice", gone],
+            "without --rtl",
+        ),
+    ] {
+        let err = refused(&args, None);
+        assert!(
+            err.contains("--spice does not apply") && err.contains(why),
+            "{args:?}: {err}"
+        );
+    }
+
+    reaches_the_viewer(&[ALU_VG, "--lib", MINI_LIB, "--spice", ALU_SP], None);
+    reaches_the_viewer(
+        &[
+            "schematic",
+            ALU_VG,
+            "--lib",
+            MINI_LIB,
+            "--spice",
+            ALU_SP,
+            "--spef",
+            ALU_SPEF,
+        ],
+        None,
+    );
+    reaches_the_viewer(
+        &[
+            "layout", DEF, "--lef", LEF, "--rtl", ALU_VG, "--lib", MINI_LIB, "--spice", ALU_SP,
+        ],
+        None,
+    );
+}

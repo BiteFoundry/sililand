@@ -107,6 +107,10 @@ struct ViewArgs {
     #[arg(long, value_name = "FILE")]
     vcd: Option<PathBuf>,
 
+    /// SPICE subcircuit/path deck for cut-boundary comparison (--spice)
+    #[arg(long, value_name = "FILE")]
+    spice: Option<PathBuf>,
+
     #[command(flatten)]
     activity: ActivityArgs,
 }
@@ -399,6 +403,10 @@ struct LayoutArgs {
     /// VCD waveform dump shown over the --rtl schematic and in a docked waveform panel (W)
     #[arg(long, value_name = "FILE")]
     vcd: Option<PathBuf>,
+
+    /// SPICE subcircuit/path deck for cut-boundary comparison (--spice)
+    #[arg(long, value_name = "FILE")]
+    spice: Option<PathBuf>,
 
     #[command(flatten)]
     activity: ActivityArgs,
@@ -1326,6 +1334,7 @@ fn open(mut view: ViewArgs) -> Result<()> {
                 ("--compare", !view.compare.is_empty()),
                 ("--compare-top", view.compare_top.is_some()),
                 ("--vcd", view.vcd.is_some()),
+                ("--spice", view.spice.is_some()),
             ]),
             not_verilog(file),
         )?;
@@ -1344,7 +1353,7 @@ fn open(mut view: ViewArgs) -> Result<()> {
             activity,
             ..
         } = view;
-        let sidecars = sidecar_plan(sta, spef, None, None, activity);
+        let sidecars = sidecar_plan(sta, spef, None, None, None, activity);
         let pdk = PdkArgs {
             lef: load.lef,
             ..PdkArgs::default()
@@ -1386,6 +1395,7 @@ fn open(mut view: ViewArgs) -> Result<()> {
     let sidecars = sidecar_plan(
         std::mem::take(&mut view.sta),
         view.spef.take(),
+        view.spice.take(),
         None,
         view.vcd.take(),
         std::mem::take(&mut view.activity),
@@ -1449,6 +1459,7 @@ fn rtl_bytes(view: &ViewArgs) -> Option<u64> {
 fn sidecar_plan(
     sta: StaArgs,
     spef: Option<PathBuf>,
+    spice: Option<PathBuf>,
     drc: Option<PathBuf>,
     vcd: Option<PathBuf>,
     activity: ActivityArgs,
@@ -1458,7 +1469,7 @@ fn sidecar_plan(
         sdc: sta.sdc,
         sdf: sta.sdf,
         spef,
-        spice: None,
+        spice,
         drc,
         vcd,
         saif: activity.saif,
@@ -1564,6 +1575,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
         spef,
         drc,
         vcd,
+        spice,
         activity,
         surface,
     } = args;
@@ -1575,7 +1587,9 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     }
     if rtl.rtl.is_empty() {
         reject(
-            rtl.given().into_iter().chain([("--vcd", vcd.is_some())]),
+            rtl.given()
+                .into_iter()
+                .chain([("--vcd", vcd.is_some()), ("--spice", spice.is_some())]),
             "without --rtl naming the RTL to show beside the layout",
         )?;
     }
@@ -1604,7 +1618,7 @@ fn open_layout(args: LayoutArgs) -> Result<()> {
     } else {
         bytes
     };
-    let sidecars = sidecar_plan(sta, spef, drc, vcd, activity);
+    let sidecars = sidecar_plan(sta, spef, spice, drc, vcd, activity);
     let loaded = load_for_viewer(all, expected, surface_arg(surface), true, move || {
         let (early, lef) = match early {
             Some((design, lef)) => (Some(design), lef),
@@ -2086,7 +2100,7 @@ mod tests {
         assert!(export.timing.is_some() && export.sdc.is_some());
         assert!(StaArgs::default().bundle().unwrap().is_none());
         // The viewer's worker reads the timing with its clock latencies.
-        let plan = sidecar_plan(sta.clone(), None, None, None, ActivityArgs::default());
+        let plan = sidecar_plan(sta.clone(), None, None, None, None, ActivityArgs::default());
         assert_eq!(
             (plan.timing, plan.sdc, plan.sdf),
             (sta.timing, sta.sdc, None)
@@ -2118,7 +2132,7 @@ mod tests {
             &lib,
         ];
         for flag in [
-            "--timing", "--sdc", "--sdf", "--spef", "--vcd", "--saif", "--power",
+            "--timing", "--sdc", "--sdf", "--spef", "--spice", "--vcd", "--saif", "--power",
         ] {
             args.extend([flag, &side]);
         }
