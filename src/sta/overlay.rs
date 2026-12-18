@@ -388,7 +388,7 @@ pub(crate) fn apply_timing_to_filtered_schematic(
 /// The timing overlay on a schematic; `cut` breaks flightlines at stages
 /// that resolve but have nothing drawn.
 #[allow(clippy::too_many_arguments)]
-fn schematic_timing(
+pub(crate) fn schematic_timing(
     scene: &mut Scene,
     design: &Design,
     module_id: ModuleId,
