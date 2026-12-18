@@ -255,6 +255,7 @@ impl App {
                 stages.iter_mut().for_each(|r| *r += at);
                 lines.extend(self.drc_lines());
                 lines.extend(self.analysis_lines());
+                lines.extend(self.spice_lines());
                 wrap_marked(lines, width, &stages)
             }
         };
@@ -1091,6 +1092,35 @@ impl App {
                 ));
             }
             Some(_) => return Vec::new(),
+        }
+        out
+    }
+
+    /// Loaded SPICE deck summary (`--spice`); expanded with full cut/cap details in L4.
+    fn spice_lines(&self) -> Vec<Line<'static>> {
+        let Some(spice) = &self.spice else {
+            return Vec::new();
+        };
+        let mut out = vec![Line::default(), Line::from("SPICE Deck").bold()];
+        if let Some(path) = &spice.deck.source_path
+            && let Some(name) = path.file_name()
+        {
+            out.push(field("File", name.to_string_lossy().into_owned()));
+        }
+        if let Some(title) = &spice.deck.title {
+            out.push(field("Title", title.to_string()));
+        }
+        for (label, report) in [
+            ("RTL", spice.rtl_report.as_ref()),
+            ("Gate", spice.gate_report.as_ref()),
+        ] {
+            if let Some(r) = report {
+                let cuts = r.nets.iter().filter(|n| n.cut).count();
+                out.push(field(
+                    label,
+                    format!("{} inst, {} cut", r.instances.len(), cuts),
+                ));
+            }
         }
         out
     }

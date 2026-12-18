@@ -68,6 +68,7 @@ use crate::render::{
     resolve_surface,
 };
 use crate::sim::SimMetadata;
+use crate::spice::SpiceDeck;
 use crate::sta::StaBundle;
 use crate::vcd::VcdData;
 use crate::verilog::ParseOptions;
@@ -127,6 +128,8 @@ pub struct ViewerOptions {
     pub compare: Option<(Design, ModuleId)>,
     /// Optional VCD dump: its values over the schematics and the waveform panel (`--vcd`).
     pub vcd: Option<VcdData>,
+    /// Optional SPICE deck for cut-boundary comparison (`--spice`).
+    pub spice: Option<SpiceDeck>,
 }
 
 impl LoadConfig {

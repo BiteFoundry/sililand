@@ -17,6 +17,7 @@ use super::app::App;
 use crate::io::install_read_counter;
 use crate::phys::{DrcReport, SpefSummary, load_drc, load_spef};
 use crate::power::{ActivityMap, load_report_power, load_saif};
+use crate::spice::{SpiceDeck, load_spice};
 use crate::sta::{
     CtsReport, SdcConstraints, SdfData, TimingAudit, TimingReport, load_sdc, load_sdf,
     load_timing_with_audit,
@@ -31,6 +32,8 @@ pub struct SidecarPlan {
     pub sdc: Option<PathBuf>,
     pub sdf: Option<PathBuf>,
     pub spef: Option<PathBuf>,
+    /// `--spice`, a SPICE subcircuit/path deck for cut-boundary comparison.
+    pub spice: Option<PathBuf>,
     pub drc: Option<PathBuf>,
     pub vcd: Option<PathBuf>,
     pub saif: Option<PathBuf>,
@@ -45,6 +48,7 @@ enum Sidecar {
     Sdc(SdcConstraints),
     Sdf(SdfData),
     Spef(SpefSummary),
+    Spice(SpiceDeck),
     Drc(DrcReport),
     Vcd(VcdData),
     Activity(ActivityMap),
@@ -65,12 +69,13 @@ impl SidecarPlan {
             sdc,
             sdf,
             spef,
+            spice,
             drc,
             vcd,
             saif,
             power,
         } = self;
-        let all: [(&'static str, Option<PathBuf>, Load); 8] = [
+        let all: [(&'static str, Option<PathBuf>, Load); 9] = [
             ("--timing", timing, |p| {
                 let (timing, cts, audit) = load_timing_with_audit(p)?;
                 Ok(Sidecar::Timing(timing, cts, audit))
@@ -89,6 +94,7 @@ impl SidecarPlan {
             }),
             ("--sdf", sdf, |p| load_sdf(p).map(Sidecar::Sdf)),
             ("--spef", spef, |p| load_spef(p).map(Sidecar::Spef)),
+            ("--spice", spice, |p| load_spice(p).map(Sidecar::Spice)),
             ("--drc", drc, |p| load_drc(p).map(Sidecar::Drc)),
             ("--vcd", vcd, |p| load_vcd(p).map(Sidecar::Vcd)),
             ("--saif", saif, |p| load_saif(p).map(Sidecar::Activity)),
@@ -211,6 +217,7 @@ impl App {
             Sidecar::Sdc(sdc) => self.merge_sdc(sdc),
             Sidecar::Sdf(sdf) => self.merge_sdf(sdf),
             Sidecar::Spef(spef) => self.set_spef(spef),
+            Sidecar::Spice(deck) => self.set_spice(deck),
             Sidecar::Drc(drc) => self.set_drc(drc),
             Sidecar::Vcd(vcd) => self.set_vcd(vcd),
             Sidecar::Activity(map) => self.set_activity(map),
@@ -295,13 +302,15 @@ mod tests {
             sdc: p("c"),
             sdf: p("f"),
             spef: p("s"),
+            spice: p("x"),
             drc: p("d"),
             vcd: p("v"),
             saif: p("a"),
             power: p("p"),
         };
         let order = [
-            "--timing", "--sdc", "--sdf", "--spef", "--drc", "--vcd", "--saif", "--power",
+            "--timing", "--sdc", "--sdf", "--spef", "--spice", "--drc", "--vcd", "--saif",
+            "--power",
         ];
         assert_eq!(flags(all), order);
         let two = SidecarPlan {
@@ -312,6 +321,27 @@ mod tests {
         assert_eq!(flags(two), ["--sdc", "--vcd"]);
         assert!(Sidecars::spawn(SidecarPlan::default()).is_none());
         assert_eq!(sidecar_wait(&alu()), None);
+    }
+
+    #[test]
+    fn spice_deck_arrives_from_worker_and_binds_to_design() {
+        let mut app = alu();
+        app.sidecars = Sidecars::spawn(SidecarPlan {
+            spice: Some(fixture("alu_path.sp")),
+            ..SidecarPlan::default()
+        });
+        assert_eq!(sidecar_wait(&app), Some(Duration::from_millis(50)));
+        settle(&mut app);
+        assert_eq!(sidecar_wait(&app), None);
+        assert!(!app.quit && app.take_sidecar_panic().is_none());
+        assert!(app.sidecar_failures().is_empty());
+
+        let state = app.spice.as_ref().expect("spice deck bound on arrival");
+        assert!(state.deck.source_path.is_some());
+        let rtl = state.rtl_report.as_ref().expect("rtl cut report built");
+        assert!(!rtl.instances.is_empty());
+        assert!(rtl.nets.iter().any(|n| n.cut));
+        assert!(state.gate_report.is_none());
     }
 
     #[test]

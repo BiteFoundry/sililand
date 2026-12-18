@@ -1374,6 +1374,7 @@ fn sidecar_plan(
         sdc: sta.sdc,
         sdf: sta.sdf,
         spef,
+        spice: None,
         drc,
         vcd,
         saif: activity.saif,

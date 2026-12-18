@@ -52,6 +52,7 @@ use crate::schematic::{
     layout_module_with_pg, summary_scene,
 };
 use crate::sim::{Bit4, SimMetadata};
+use crate::spice::{SpiceCutReport, SpiceDeck, analyze_cut_with_spef};
 use crate::sta::overlay::{apply_clocks_to_schematic_clean, apply_timing_to_schematic_clean};
 use crate::sta::{CtsReport, OverlaySummary, StaBundle, apply_sta_to_layout_clean};
 
@@ -219,6 +220,13 @@ pub(super) fn too_large(module: &Module) -> bool {
     module.instances.len() + module.assigns.len() + module.ports.len() > MAX_SCHEMATIC_NODES
 }
 
+/// Loaded SPICE deck and its per-design cut-boundary analysis (`--spice`).
+pub(in crate::tui) struct SpiceState {
+    pub(in crate::tui) deck: SpiceDeck,
+    pub(in crate::tui) rtl_report: Option<SpiceCutReport>,
+    pub(in crate::tui) gate_report: Option<SpiceCutReport>,
+}
+
 pub struct App {
     /// The RTL design; `None` for a physical layout opened on its own.
     pub design: Option<Design>,
@@ -289,6 +297,8 @@ pub struct App {
     pub sta: Option<StaState>,
     /// Per-net SPEF parasitics; `None` without a SPEF.
     pub spef: Option<SpefSummary>,
+    /// Loaded SPICE deck and per-design cut-boundary reports; `None` without `--spice`.
+    pub(in crate::tui) spice: Option<SpiceState>,
     /// Whether the SPEF RC heatmap shows over both panes (`w`).
     pub show_rc_heatmap: bool,
     /// The GCell congestion map built for `layout.overview_gen`, `None`
@@ -446,6 +456,7 @@ impl App {
             drc,
             compare,
             vcd,
+            spice,
         } = opts;
         if show_pg {
             self.show_pg = true;
@@ -487,6 +498,9 @@ impl App {
         if let Some(vcd) = vcd {
             self.vcd = Some(VcdState::new(vcd));
             self.bump_vcd_gen();
+        }
+        if let Some(deck) = spice {
+            self.set_spice(deck);
         }
         self.set_view(self.view_mode);
     }
@@ -540,6 +554,7 @@ impl App {
             overlay_gen: 0,
             sta: None,
             spef: None,
+            spice: None,
             show_rc_heatmap: false,
             congestion: None,
             show_congestion: false,
@@ -740,6 +755,28 @@ impl App {
         if let Some(vcd) = opts.vcd {
             self.set_vcd(vcd);
         }
+        if let Some(deck) = opts.spice {
+            self.set_spice(deck);
+        }
+    }
+
+    /// Binds a loaded SPICE deck to the current RTL and optional Compare gate designs.
+    pub(in crate::tui) fn set_spice(&mut self, deck: SpiceDeck) {
+        let spef = self.spef.as_ref();
+        let rtl_report = self
+            .design
+            .as_ref()
+            .map(|d| analyze_cut_with_spef(&deck, d, self.top, spef, 0.15));
+        let gate_report = self
+            .compare
+            .as_ref()
+            .map(|cmp| analyze_cut_with_spef(&deck, &cmp.design, cmp.top, spef, 0.15));
+        self.spice = Some(SpiceState {
+            deck,
+            rtl_report,
+            gate_report,
+        });
+        self.bump_inspector_overlay();
     }
 
     /// Gives a pane's scene a new generation after it changed.
