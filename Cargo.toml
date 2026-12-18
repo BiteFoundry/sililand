@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BiteFoundry/sililand"
@@ -12,16 +12,16 @@ repository = "https://github.com/BiteFoundry/sililand"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
-sililand-core = { path = "crates/sililand-core", version = "0.12.0" }
-sililand-scene = { path = "crates/sililand-scene", version = "0.12.0" }
-sililand-liberty = { path = "crates/sililand-liberty", version = "0.12.0" }
-sililand-netlist = { path = "crates/sililand-netlist", version = "0.12.0", default-features = false }
-sililand-spef = { path = "crates/sililand-spef", version = "0.12.0" }
-sililand-vcd = { path = "crates/sililand-vcd", version = "0.12.0" }
-sililand-timing = { path = "crates/sililand-timing", version = "0.12.0", default-features = false }
-sililand-phys = { path = "crates/sililand-phys", version = "0.12.0" }
-sililand-playground = { path = "crates/sililand-playground", version = "0.12.0" }
-sililand-spice = { path = "crates/sililand-spice", version = "0.12.0" }
+sililand-core = { path = "crates/sililand-core", version = "0.13.0" }
+sililand-scene = { path = "crates/sililand-scene", version = "0.13.0" }
+sililand-liberty = { path = "crates/sililand-liberty", version = "0.13.0" }
+sililand-netlist = { path = "crates/sililand-netlist", version = "0.13.0", default-features = false }
+sililand-spef = { path = "crates/sililand-spef", version = "0.13.0" }
+sililand-vcd = { path = "crates/sililand-vcd", version = "0.13.0" }
+sililand-timing = { path = "crates/sililand-timing", version = "0.13.0", default-features = false }
+sililand-phys = { path = "crates/sililand-phys", version = "0.13.0" }
+sililand-playground = { path = "crates/sililand-playground", version = "0.13.0" }
+sililand-spice = { path = "crates/sililand-spice", version = "0.13.0" }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
