@@ -9,8 +9,8 @@ use smol_str::{SmolStr, format_smolstr};
 use sililand_core::bit::{BitKey, expand_bit_keys, resolve_net_bit};
 
 use crate::ir::{
-    Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, NetId, Port, PortDir,
-    PortId,
+    Design, DesignRef, HierarchyPath, Instance, InstanceId, Module, ModuleId, NetId, Port,
+    PortConn, PortDir, PortId,
 };
 use crate::name::{plain, strip_bus_bit};
 use crate::scene::{Anchor, LayerId, Primitive, Rgba, Scene, SceneItem};
@@ -370,8 +370,22 @@ fn port_net(module: &Module, port: &Port) -> Option<NetId> {
     port.net_id.or_else(|| module.find_net(&port.name))
 }
 
+/// The child port `c` connects to, by name.
+pub(super) fn conn_name<'a>(
+    design: &'a Design,
+    inst: &'a Instance,
+    c: &'a PortConn,
+) -> Option<&'a str> {
+    let child = design.module(inst.module_id);
+    let port = c
+        .port_name
+        .as_ref()
+        .or_else(|| Some(&child.ports.get(c.port_index)?.name));
+    port.map(SmolStr::as_str)
+}
+
 /// The direction pin `name` of `child` works in.
-fn pin_dir(design: &Design, child: ModuleId, name: &str) -> PortDir {
+pub(super) fn pin_dir(design: &Design, child: ModuleId, name: &str) -> PortDir {
     let m = design.module(child);
     let declared = m.find_port(name).map_or(PortDir::InOut, |p| m.port(p).dir);
     design.effective_pin_dir(child, name, declared).0
@@ -490,13 +504,8 @@ fn side_loads(design: &Design, module: &Module, el: &PathElements, cap: usize) -
     let mut hits = Vec::new();
     for inst in module.instances.iter().filter(|i| !on_path[i.id.index()]) {
         hits.clear();
-        let child = design.module(inst.module_id);
         for c in &inst.connections {
-            let name = c
-                .port_name
-                .as_ref()
-                .or_else(|| Some(&child.ports.get(c.port_index)?.name));
-            let Some(name) = name else {
+            let Some(name) = conn_name(design, inst, c) else {
                 continue;
             };
             if pin_dir(design, inst.module_id, name) == PortDir::Output

@@ -8,6 +8,7 @@
 //! enter a channel from opposite sides never share a row. A pin connected to
 //! several nets takes one row per net.
 
+pub mod cluster;
 pub mod compact;
 pub mod compare;
 pub mod cone;
@@ -1514,6 +1515,16 @@ mod tests {
             cell_lib: None,
             pin_hints: None,
         }
+    }
+
+    #[test]
+    fn repeated_empty_cells_sum_up_as_the_plain_summary() {
+        let design = fan(50_001, 0);
+        let top = ModuleId(0);
+        let here = crate::ir::HierarchyPath(Vec::new());
+        let s = cluster::cluster_summary_scene(&design, top, &here, None, 0, None, None);
+        assert!(s.cards.is_empty());
+        assert_eq!(s.scene, summary_scene(&design, top));
     }
 
     #[test]

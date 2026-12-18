@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use sililand::ir::{Design, DesignRef, HierarchyPath, InstanceId, ModuleId, NetId, PortId};
 use sililand::liberty::parse_liberty_str;
+use sililand::phys::parse_spef;
 use sililand::scene::{Aabb, LayerId, Point, Primitive, Scene};
+use sililand::schematic::cluster::{ClusterKey, cluster_members, cluster_summary_scene};
 use sililand::schematic::compact::{
     CompactError, CompactPathOptions, PathStage, layout_subset, layout_timing_path,
     resolve_path_elements,
@@ -621,5 +623,269 @@ fn an_rtl_submodule_path_runs_through_its_assign() {
     assert!(
         names.contains(&"a [0]") && names.contains(&"y [0]"),
         "{names:?}"
+    );
+}
+
+/// `top` with one chain of inverters through each group of `(prefix, n)`
+/// cells, named `prefix/u0` ... in order.
+fn chain(groups: &[(&str, usize)]) -> Design {
+    let total: usize = groups.iter().map(|g| g.1).sum();
+    let mut src = String::from("module top (input a, output y);\n");
+    for i in 0..=total {
+        writeln!(src, "  wire w{i};").unwrap();
+    }
+    writeln!(src, "  assign w0 = a;\n  assign y = w{total};").unwrap();
+    let mut k = 0;
+    for &(g, n) in groups {
+        for i in 0..n {
+            writeln!(src, "  INV_X1 \\{g}/u{i} (.A(w{k}), .Y(w{}));", k + 1).unwrap();
+            k += 1;
+        }
+    }
+    src.push_str("endmodule\n");
+    gates(&src)
+}
+
+/// The cards' keys and the bundle counts drawn.
+fn summary(d: &Design, groups: Option<&[InstanceId]>) -> (Vec<ClusterKey>, Vec<String>, usize) {
+    let s = cluster_summary_scene(d, top(d), &here(), groups, 0, None, None);
+    let counts = (s.scene.items.iter())
+        .filter(|it| it.layer == LayerId::LABELS)
+        .filter_map(|it| match &it.primitive {
+            Primitive::Label { text, .. } if text.parse::<u32>().is_ok() => Some(text.to_string()),
+            _ => None,
+        })
+        .collect();
+    for c in &s.cards {
+        let members = cluster_members(d, top(d), groups, 0, &c.key);
+        assert_eq!(members.len(), c.cell_count, "{:?}", c.key);
+        assert_eq!(
+            boxes(&s.scene, None)
+                .iter()
+                .filter(|b| **b == c.bounds)
+                .count(),
+            1
+        );
+    }
+    (
+        s.cards.into_iter().map(|c| c.key).collect(),
+        counts,
+        s.depth,
+    )
+}
+
+fn prefix(p: &str) -> ClusterKey {
+    ClusterKey::Prefix(p.into())
+}
+
+#[test]
+fn two_and_three_prefixes_are_cards_with_their_bundles() {
+    let d = chain(&[("g0", 3), ("g1", 2)]);
+    let (keys, counts, depth) = summary(&d, None);
+    assert_eq!(
+        (keys, counts, depth),
+        (vec![prefix("g0"), prefix("g1")], vec!["1".into()], 0)
+    );
+
+    // Three prefixes, largest first, a tie broken by name.
+    let d = chain(&[("c", 2), ("b", 4), ("a", 2)]);
+    let (keys, counts, _) = summary(&d, None);
+    assert_eq!(keys, [prefix("b"), prefix("a"), prefix("c")]);
+    assert_eq!(counts, ["1"; 2]);
+    // An empty subset draws no card.
+    let none = cluster_summary_scene(&d, top(&d), &here(), Some(&[]), 0, None, None);
+    assert!(none.cards.is_empty());
+}
+
+#[test]
+fn past_twenty_four_clusters_the_rest_share_an_other_card() {
+    // One cell per group, named from `g24` down, so names break the ties.
+    let names: Vec<String> = (0..25).rev().map(|i| format!("g{i:02}")).collect();
+    let groups: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+
+    let d = chain(&groups[1..]);
+    let (keys, _, _) = summary(&d, None);
+    assert_eq!(keys.len(), 24);
+    assert!(keys.iter().all(|k| matches!(k, ClusterKey::Prefix(_))));
+
+    let d = chain(&groups);
+    let (keys, counts, _) = summary(&d, None);
+    let first: Vec<ClusterKey> = (0..23).map(|i| prefix(&format!("g{i:02}"))).collect();
+    let other = ClusterKey::Other(vec![prefix("g23"), prefix("g24")]);
+    assert_eq!(keys, [first, vec![other.clone()]].concat());
+    // The chain runs g24 -> g23 -> ... -> g00: one bundle per step, the
+    // first inside `(other)`.
+    assert_eq!(counts.len(), 23);
+
+    // `(other)` opens on exactly its members.
+    let members = cluster_members(&d, top(&d), None, 0, &other);
+    let names: Vec<&str> = members
+        .iter()
+        .map(|&i| d.module(top(&d)).instance(i).name.as_str())
+        .collect();
+    assert_eq!(names, ["g24/u0", "g23/u0"]);
+    let (inner, counts, _) = summary(&d, Some(&members));
+    assert_eq!(
+        (inner, counts),
+        (vec![prefix("g23"), prefix("g24")], vec!["1".into()])
+    );
+}
+
+#[test]
+fn a_wrapper_is_skipped_and_a_dominant_prefix_split_keeping_its_siblings() {
+    let d = chain(&[("chip/core/alu", 10), ("chip/core/rf", 8), ("chip/io", 2)]);
+    let (keys, _, depth) = summary(&d, None);
+    assert_eq!(depth, 1);
+    assert_eq!(
+        keys,
+        [
+            prefix("chip/core/alu"),
+            prefix("chip/core/rf"),
+            prefix("chip/io")
+        ]
+    );
+    let m = top(&d);
+    let alu = cluster_members(&d, m, None, 0, &prefix("chip/core/alu"));
+    assert_eq!(alu.len(), 10);
+    // Opened again one level down, the split prefix stays split.
+    let core: Vec<InstanceId> = [
+        alu,
+        cluster_members(&d, m, None, 0, &prefix("chip/core/rf")),
+    ]
+    .concat();
+    let s = cluster_summary_scene(&d, m, &here(), Some(&core), 2, None, None);
+    let keys: Vec<ClusterKey> = s.cards.into_iter().map(|c| c.key).collect();
+    assert_eq!(
+        (keys, s.depth),
+        (vec![prefix("chip/core/alu"), prefix("chip/core/rf")], 2)
+    );
+}
+
+#[test]
+fn submodule_instances_are_real_cards() {
+    let d = parse_verilog(&ParseOptions {
+        paths: vec![fixture("verilog/02_alu_hier.v")],
+        ..Default::default()
+    })
+    .unwrap();
+    let t = top(&d);
+    let s = cluster_summary_scene(&d, t, &here(), None, 0, None, None);
+    assert_eq!(s.cards.len(), 3);
+    for c in &s.cards {
+        let ClusterKey::Instance(i) = c.key else {
+            panic!("{:?}", c.key);
+        };
+        let child = d.module(d.module(t).instance(i).module_id);
+        assert_eq!(c.cell_count, child.instances.len() + child.assigns.len());
+        assert_eq!(boxes(&s.scene, Some(DesignRef::Instance(t, i))), [c.bounds]);
+    }
+}
+
+#[test]
+fn clock_and_reset_nets_make_no_bundles() {
+    let d = gates(
+        "module top (input d, input clk, output q);
+           wire gclk, n1, rst;
+           BUF_X1 \\g0/cb (.A(clk), .Y(gclk));
+           BUF_X1 \\g0/rb (.A(d), .Y(rst));
+           DFFR_X1 \\g0/r (.D(d), .CK(gclk), .RN(rst), .Q(n1));
+           DFFR_X1 \\g1/r (.D(n1), .CK(gclk), .RN(rst), .Q(q));
+         endmodule",
+    );
+    let s = cluster_summary_scene(&d, top(&d), &here(), None, 0, None, None);
+    let seq: Vec<usize> = s.cards.iter().map(|c| c.seq_count).collect();
+    assert_eq!(seq, [1, 1]);
+    // Only `n1`: `gclk` and `rst` reach `g1` on clock and reset pins.
+    let edges = (s.scene.items.iter())
+        .filter(|it| it.layer == LayerId::BUSES)
+        .count();
+    assert_eq!(edges, 1);
+    assert!(labels(&s.scene).contains(&"1"));
+}
+
+const RC_SPEF: &str = "*SPEF \"IEEE 1481-1998\"
+*DESIGN \"alu_top\"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER []
+*T_UNIT 1 PS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+*L_UNIT 1 HENRY
+
+*D_NET op_a[0] 200
+*CAP
+1 op_a[0]:1 200
+*RES
+1 op_a[0]:1 op_a[0]:2 300
+*END
+
+*D_NET u_alu/n1 100
+*CAP
+1 u_alu/n1:1 100
+*RES
+1 u_alu/n1:1 u_alu/n1:2 200
+*END
+
+*D_NET u_rf/regs[0][0] 40
+*CAP
+1 u_rf/regs[0][0]:1 40
+*RES
+1 u_rf/regs[0][0]:1 u_rf/regs[0][0]:2 100
+*END
+
+*D_NET u_alu/sum[0] 10
+*CAP
+1 u_alu/sum[0]:1 10
+*RES
+1 u_alu/sum[0]:1 u_alu/sum[0]:2 100
+*END
+
+*D_NET u_dec/n9 5
+*CAP
+1 u_dec/n9:1 5
+*END
+";
+
+#[test]
+fn cards_show_the_worst_path_and_the_hottest_net_under_them() {
+    let (d, report) = (synth(), alu_report());
+    let spef = parse_spef(RC_SPEF.as_bytes()).unwrap();
+    let m = top(&d);
+    let s = cluster_summary_scene(&d, m, &here(), None, 0, Some(&report), Some(&spef));
+    let badge = |k: ClusterKey| {
+        let c = s.cards.iter().find(|c| c.key == k).unwrap();
+        (
+            c.cell_count,
+            c.seq_count,
+            c.worst_slack_ns,
+            c.worst_path_rank,
+            c.hottest_rc_ps,
+        )
+    };
+    // Path 0 (-0.42 ns) runs through `u_rf` and `u_alu`, path 1 (1.15 ns)
+    // through `u_dec` and the output buffer.
+    assert_eq!(
+        badge(prefix("u_alu")),
+        (11, 0, Some(-0.42), Some(0), Some(10.0))
+    );
+    assert_eq!(
+        badge(prefix("u_rf")),
+        (9, 2, Some(-0.42), Some(0), Some(2.0))
+    );
+    assert_eq!(badge(prefix("u_dec")), (6, 0, Some(1.15), Some(1), None));
+    let buf = ClusterKey::CellType("BUF_X1".into());
+    assert_eq!(badge(buf), (1, 0, Some(1.15), Some(1), None));
+    let names = labels(&s.scene);
+    assert!(
+        names.contains(&"slack -0.420 ns #1") && names.contains(&"RC 10.0 ps"),
+        "{names:?}"
+    );
+    // Without sidecars the cards carry no badges.
+    let bare = cluster_summary_scene(&d, m, &here(), None, 0, None, None);
+    assert!(
+        bare.cards
+            .iter()
+            .all(|c| c.worst_slack_ns.is_none() && c.hottest_rc_ps.is_none())
     );
 }
