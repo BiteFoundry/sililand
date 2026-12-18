@@ -41,7 +41,7 @@ use sililand::sim::SimMetadata;
 use sililand::spice;
 use sililand::sta::{
     OverlaySummary, StaBundle, Target, TimingReport, VerifyOptions, apply_clocks_to_schematic,
-    apply_sta_to_layout_clean, apply_timing_to_schematic, load_timing_with_audit,
+    apply_sta_to_layout_clean, apply_timing_to_schematic, load_timing, load_timing_with_audit,
     verify_report_parity,
 };
 use sililand::tui::{self, LoadConfig, LoadOutcome, ViewerOptions, parse_define};
@@ -201,7 +201,7 @@ enum Command {
 
 #[derive(Debug, Args)]
 #[command(
-    group(ArgGroup::new("mode").required(true).multiple(false).args(["cone", "search", "stats", "info"])),
+    group(ArgGroup::new("mode").required(true).multiple(false).args(["cone", "search", "stats", "info", "spice_cut"])),
     after_help = "Example: sililand query top.v --search 'u_*' --format json"
 )]
 struct QueryArgs {
@@ -221,7 +221,7 @@ struct QueryArgs {
     /// Most matches --search lists; 0 lists them all
     // `requires` alone lets `--stats --limit 3` through: clap excuses a
     // missing argument that conflicts with one given, as `mode` makes them.
-    #[arg(long, value_name = "N", default_value_t = 200, requires = "search", conflicts_with_all = ["cone", "stats", "info"])]
+    #[arg(long, value_name = "N", default_value_t = 200, requires = "search", conflicts_with_all = ["cone", "stats", "info", "spice_cut"])]
     limit: usize,
     /// Counts of the top module: instances, nets, pins, registers and child modules
     #[arg(long)]
@@ -229,6 +229,21 @@ struct QueryArgs {
     /// Details of one instance, port, net or pin by its path from the top (u_alu/u_add/A)
     #[arg(long, value_name = "PATH")]
     info: Option<String>,
+    /// What a SPICE deck cuts out of the top module: its cells, the nets it cuts and, with --spef, their capacitance
+    #[arg(long, value_name = "FILE")]
+    spice_cut: Option<PathBuf>,
+    /// SPEF the --spice-cut deck's capacitance is checked against
+    #[arg(long, value_name = "FILE", requires = "spice_cut", conflicts_with_all = ["cone", "search", "stats", "info"])]
+    spef: Option<PathBuf>,
+    /// Timing report whose path --spice-cut says how much of the deck holds
+    #[arg(long, value_name = "FILE", requires = "spice_cut", conflicts_with_all = ["cone", "search", "stats", "info"])]
+    timing: Option<PathBuf>,
+    /// The --timing path for --spice-cut: its 1-based number in the report [default: the worst]
+    #[arg(long, value_name = "N", requires = "spice_cut", requires = "timing", conflicts_with_all = ["cone", "search", "stats", "info"])]
+    path: Option<usize>,
+    /// Relative capacitance difference --spice-cut still calls ok [default: 0.15]
+    #[arg(long, value_name = "TOL", value_parser = parse_cap_tol, allow_negative_numbers = true, requires = "spice_cut", conflicts_with_all = ["cone", "search", "stats", "info"])]
+    cap_tol: Option<f64>,
     /// Readable text, or one JSON document
     #[arg(long, value_enum, default_value_t = FormatArg::Text)]
     format: FormatArg,
@@ -308,6 +323,15 @@ fn parse_dpi(s: &str) -> Result<f64, String> {
         Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
         _ => Err(format!(
             "expected a positive number of pixels per inch, got {s}"
+        )),
+    }
+}
+
+fn parse_cap_tol(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+        _ => Err(format!(
+            "expected a relative tolerance of 0 or more, got {s}"
         )),
     }
 }
@@ -1924,10 +1948,24 @@ fn query_design(args: QueryArgs) -> Result<()> {
     if args.load.paths.iter().any(|p| is_layout(p)) {
         bail!("query reads RTL or a netlist, not a GDSII, DEF or OASIS layout");
     }
-    let query = match (&args.cone, &args.search, &args.info) {
+    let deck = args
+        .spice_cut
+        .as_deref()
+        .map(spice::load_spice)
+        .transpose()?;
+    let spef = args.spef.as_deref().map(load_spef).transpose()?;
+    let timing = args.timing.as_deref().map(load_timing).transpose()?;
+    let index = chosen_path(args.path, timing.as_ref())?;
+    let query = match (&args.cone, &args.search, &args.info, &deck) {
         (Some(name), ..) => Query::Cone(name, args.cone_filter.dir(), args.cone_filter.options()),
-        (_, Some(pattern), _) => Query::Search(pattern, (args.limit > 0).then_some(args.limit)),
-        (.., Some(name)) => Query::Info(name),
+        (_, Some(pattern), ..) => Query::Search(pattern, (args.limit > 0).then_some(args.limit)),
+        (_, _, Some(name), _) => Query::Info(name),
+        (.., Some(deck)) => Query::SpiceCut {
+            deck,
+            spef: spef.as_ref(),
+            path: (timing.as_ref().and_then(|t| t.paths.get(index))).map(|p| (index + 1, p)),
+            cap_tol: args.cap_tol.unwrap_or(0.15),
+        },
         _ => Query::Stats,
     };
     let load = LoadConfig {

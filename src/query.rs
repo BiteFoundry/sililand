@@ -1,6 +1,7 @@
 //! `sililand query`: one answer about a design without the viewer: the
 //! logic cone of a `--top` object, Search's matches, the `--top` module's
-//! counts, or one object's details, as text or one JSON document.
+//! counts, one object's details, or what a SPICE deck cuts out of `--top`,
+//! as text or one JSON document.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -14,7 +15,11 @@ use crate::ir::{
     NetId, NetKind, PinSource, PortDir, PortId, SeqKind,
 };
 use crate::name::{cuts, plain, strip_bus_bit, unescape_def};
+use crate::phys::spef::SpefSummary;
+use crate::schematic::compact::{PathStage, resolve_path_elements};
 use crate::schematic::{ConeDir, ConeExcluded, ConeOptions, compute_cone_with_options};
+use crate::spice::{CapStatus, DeckLine, PinRef, SpiceDeck, analyze_cut_with_spef};
+use crate::sta::TimingPath;
 use crate::tui::{SearchHit, find_design_path, search_design};
 
 /// What `sililand query` asks of a design.
@@ -29,6 +34,16 @@ pub enum Query<'a> {
     Stats,
     /// One instance, port, net or pin by its path from the top.
     Info(&'a str),
+    /// What a SPICE deck cuts out of `--top`: its cells, the nets it cuts
+    /// and, against `spef`, their capacitance within `cap_tol`; with a
+    /// timing path (its 1-based number in its report), how much of it the
+    /// deck holds.
+    SpiceCut {
+        deck: &'a SpiceDeck,
+        spef: Option<&'a SpefSummary>,
+        path: Option<(usize, &'a TimingPath)>,
+        cap_tol: f64,
+    },
 }
 
 /// Why a query has no answer.
@@ -63,6 +78,12 @@ pub fn run(
         Query::Search(pattern, limit) => Answer::Search(search(design, top, pattern, limit)?),
         Query::Stats => Answer::Stats(stats(design, top)),
         Query::Info(name) => Answer::Info(info(design, top, name)?),
+        Query::SpiceCut {
+            deck,
+            spef,
+            path,
+            cap_tol,
+        } => Answer::SpiceCut(spice_cut(design, top, deck, spef, path, cap_tol)),
     };
     let mut out = String::new();
     if json {
@@ -81,6 +102,7 @@ enum Answer {
     Search(Found),
     Stats(Stats),
     Info(Info),
+    SpiceCut(SpiceCut),
 }
 
 #[derive(Serialize)]
@@ -233,8 +255,8 @@ fn cone(
     dir: ConeDir,
     options: ConeOptions,
 ) -> Result<Cone, QueryError> {
-    let seed = scope::select(design, top, name)
-        .map_err(|e| refused(format!("--cone {name}"), name, &e))?;
+    let seed = scope::resolve_exact(design, top, name)
+        .map_err(|why| QueryError::NotFound(format!("--cone {name}: {why}")))?;
     let c = compute_cone_with_options(design, top, seed, dir, false, options);
     let m = design.module(top);
     let (seed_kind, seed_name) = named(design, seed);
@@ -365,15 +387,6 @@ fn named(design: &Design, r: DesignRef) -> (&'static str, &SmolStr) {
     }
 }
 
-/// `export --select`'s refusal of `selected`, said of the option `asked`.
-fn refused(asked: String, selected: &str, e: &anyhow::Error) -> QueryError {
-    let e = e.to_string();
-    let why = e
-        .strip_prefix(&format!("--select {selected}: "))
-        .unwrap_or(&e);
-    QueryError::NotFound(format!("{asked}: {why}"))
-}
-
 fn stats(design: &Design, top: ModuleId) -> Stats {
     let m = design.module(top);
     let seq: Vec<_> = (m.instances.iter())
@@ -427,7 +440,7 @@ fn info(design: &Design, top: ModuleId, name: &str) -> Result<Info, QueryError> 
         None => None,
     };
     let strict = format!("{own}{}", unescape_def(tail.unwrap_or_default()));
-    match scope::select(design, m, &strict) {
+    match scope::resolve_exact(design, m, &strict) {
         Ok(r) if r == target => {}
         Ok(_) => {
             let m = &design.module(m).name;
@@ -435,7 +448,7 @@ fn info(design: &Design, top: ModuleId, name: &str) -> Result<Info, QueryError> 
                 "{asked}: several objects in {m} share that name"
             )));
         }
-        Err(e) => return Err(refused(asked, &strict, &e)),
+        Err(why) => return Err(QueryError::NotFound(format!("{asked}: {why}"))),
     }
     push_segment(&mut path, &own);
     Ok(match target {
@@ -600,6 +613,200 @@ fn dir_name(dir: PortDir) -> &'static str {
     }
 }
 
+#[derive(Serialize)]
+struct SpiceCut {
+    deck_path: Option<String>,
+    title: Option<String>,
+    module: String,
+    includes: Vec<Include>,
+    included_instances: Vec<DeckCell>,
+    unmatched_instances: Vec<UnmatchedCell>,
+    cut_nets: Vec<CutNet>,
+    cap_deltas: Vec<CapRow>,
+    timing_path_coverage: Option<Coverage>,
+}
+
+#[derive(Serialize)]
+struct Include {
+    path: String,
+    corner: Option<String>,
+    line: u32,
+}
+
+/// A deck `X` line and the instance it names.
+#[derive(Serialize)]
+struct DeckCell {
+    name: String,
+    subckt: String,
+    instance: String,
+    cell_mismatch: bool,
+    line: u32,
+}
+
+#[derive(Serialize)]
+struct UnmatchedCell {
+    name: String,
+    subckt: String,
+    line: u32,
+}
+
+/// A net with a driver, load or port outside the deck; each list by name.
+#[derive(Serialize)]
+struct CutNet {
+    net: String,
+    has_source: bool,
+    excluded_drivers: Vec<Pin>,
+    excluded_loads: Vec<Pin>,
+    excluded_ports: Vec<String>,
+    missing_pin_cap_ff: Option<f64>,
+    on_timing_path: Option<bool>,
+}
+
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Pin {
+    instance: String,
+    pin: String,
+}
+
+/// The deck's capacitance of one net against SPEF; judged rows first.
+#[derive(Serialize)]
+struct CapRow {
+    net: String,
+    spef_cap_ff: f64,
+    deck_cap_ff: Option<f64>,
+    delta_ff: Option<f64>,
+    status: Option<&'static str>,
+    missing_res: bool,
+    spef_line: u32,
+    deck_line: Option<u32>,
+    on_timing_path: Option<bool>,
+}
+
+/// How much of one timing path the deck holds: its distinct cells (a
+/// register it starts and ends at counts once) and the bits it runs on.
+#[derive(Serialize)]
+struct Coverage {
+    path: usize,
+    startpoint: String,
+    endpoint: String,
+    slack_ns: f64,
+    cells: usize,
+    cells_in_deck: usize,
+    nets: usize,
+    nets_in_deck: usize,
+    missing_cells: Vec<String>,
+}
+
+fn spice_cut(
+    design: &Design,
+    top: ModuleId,
+    deck: &SpiceDeck,
+    spef: Option<&SpefSummary>,
+    path: Option<(usize, &TimingPath)>,
+    cap_tol: f64,
+) -> SpiceCut {
+    let report = analyze_cut_with_spef(deck, design, top, spef, cap_tol);
+    let m = design.module(top);
+    let inst = |i: InstanceId| plain(&m.instance(i).name).into_owned();
+    let pins = |list: &[PinRef]| {
+        let mut pins: Vec<Pin> = (list.iter())
+            .map(|p| Pin {
+                instance: inst(p.inst),
+                pin: p.pin.to_string(),
+            })
+            .collect();
+        pins.sort();
+        pins
+    };
+    let walk = path.map(|(_, p)| resolve_path_elements(design, top, &HierarchyPath::default(), p));
+    let on_path = |k| walk.as_ref().map(|w| w.bits.iter().any(|b| b.overlaps(k)));
+    let coverage = path.zip(walk.as_ref()).map(|((number, p), w)| {
+        let in_deck: HashSet<InstanceId> = report.instances.iter().map(|x| x.inst).collect();
+        let cells: HashSet<InstanceId> = (w.stages.iter())
+            .filter_map(|s| match s {
+                PathStage::Instance(i) => Some(*i),
+                _ => None,
+            })
+            .collect();
+        let mut missing_cells: Vec<String> = (cells.iter())
+            .filter(|i| !in_deck.contains(i))
+            .map(|&i| inst(i))
+            .collect();
+        missing_cells.sort();
+        Coverage {
+            path: number,
+            startpoint: plain(&p.startpoint).into_owned(),
+            endpoint: plain(&p.endpoint).into_owned(),
+            slack_ns: p.slack_ns,
+            cells: cells.len(),
+            cells_in_deck: cells.len() - missing_cells.len(),
+            nets: w.bits.len(),
+            nets_in_deck: (w.bits.iter())
+                .filter(|&&b| report.nets.iter().any(|n| n.key.overlaps(b)))
+                .count(),
+            missing_cells,
+        }
+    });
+    SpiceCut {
+        deck_path: (deck.source_path.as_ref()).map(|p| p.display().to_string()),
+        title: deck.title.as_ref().map(|t| t.to_string()),
+        module: m.name.to_string(),
+        includes: (deck.includes.iter())
+            .map(|i| Include {
+                path: i.path.to_string(),
+                corner: i.corner.as_ref().map(|c| c.to_string()),
+                line: i.line,
+            })
+            .collect(),
+        included_instances: (report.instances.iter())
+            .map(|x| DeckCell {
+                name: x.name.to_string(),
+                subckt: x.subckt.to_string(),
+                instance: inst(x.inst),
+                cell_mismatch: x.cell_mismatch,
+                line: x.line,
+            })
+            .collect(),
+        unmatched_instances: (report.unmatched_instances.iter())
+            .map(|x| UnmatchedCell {
+                name: x.name.to_string(),
+                subckt: x.subckt.to_string(),
+                line: x.line,
+            })
+            .collect(),
+        cut_nets: (report.nets.iter().filter(|n| n.cut))
+            .map(|n| CutNet {
+                net: n.name.to_string(),
+                has_source: n.has_source,
+                excluded_drivers: pins(&n.excluded_drivers),
+                excluded_loads: pins(&n.excluded_loads),
+                excluded_ports: sorted(n.excluded_ports.iter().map(|&p| (&m.port(p).name, p))),
+                missing_pin_cap_ff: n.missing_pin_cap_ff,
+                on_timing_path: on_path(n.key),
+            })
+            .collect(),
+        cap_deltas: (report.caps.iter())
+            .map(|c| CapRow {
+                net: c.net.to_string(),
+                spef_cap_ff: c.spef_cap_ff,
+                deck_cap_ff: c.deck_cap_ff,
+                delta_ff: c.delta_ff,
+                status: c.status.map(|s| match s {
+                    CapStatus::MissingCap => "missing_cap",
+                    CapStatus::UnderExtracted => "under_extracted",
+                    CapStatus::OverExtracted => "over_extracted",
+                    CapStatus::Ok => "ok",
+                }),
+                missing_res: c.missing_res,
+                spef_line: c.spef_line,
+                deck_line: c.deck_line.map(DeckLine::line),
+                on_timing_path: on_path(c.key),
+            })
+            .collect(),
+        timing_path_coverage: coverage,
+    }
+}
+
 fn source_name(source: Option<PinSource>) -> &'static str {
     match source {
         Some(PinSource::Declared) => "declared",
@@ -710,6 +917,104 @@ impl Answer {
                         let pin = e.pin.as_ref().map_or(String::new(), |p| format!("/{p}"));
                         writeln!(out, "  {:<6} {}{pin}", e.kind, e.name)?;
                     }
+                }
+                Ok(())
+            }
+            Self::SpiceCut(s) => s.text(out),
+        }
+    }
+}
+
+impl SpiceCut {
+    fn text(&self, out: &mut String) -> fmt::Result {
+        // Rounded to 0.001: sums of fF values carry float noise.
+        let dash =
+            |v: Option<f64>| v.map_or("-".to_owned(), |v| ((v * 1e3).round() / 1e3).to_string());
+        writeln!(
+            out,
+            "deck         {}",
+            self.deck_path.as_deref().unwrap_or("-")
+        )?;
+        writeln!(out, "title        {}", self.title.as_deref().unwrap_or("-"))?;
+        writeln!(out, "module       {}", self.module)?;
+        for i in &self.includes {
+            let corner = i.corner.as_ref().map_or(String::new(), |c| format!(" {c}"));
+            writeln!(out, "include      {}{corner} (line {})", i.path, i.line)?;
+        }
+        writeln!(out, "instances    {}", self.included_instances.len())?;
+        for x in &self.included_instances {
+            let mismatch = if x.cell_mismatch {
+                ", cell mismatch"
+            } else {
+                ""
+            };
+            writeln!(
+                out,
+                "  {} {} -> {} (line {}{mismatch})",
+                x.name, x.subckt, x.instance, x.line
+            )?;
+        }
+        writeln!(out, "unmatched    {}", self.unmatched_instances.len())?;
+        for x in &self.unmatched_instances {
+            writeln!(out, "  {} {} (line {})", x.name, x.subckt, x.line)?;
+        }
+        writeln!(out, "cut nets     {}", self.cut_nets.len())?;
+        for n in &self.cut_nets {
+            let source = if n.has_source { ", source" } else { "" };
+            let on = if n.on_timing_path == Some(true) {
+                ", on path"
+            } else {
+                ""
+            };
+            let cap = dash(n.missing_pin_cap_ff);
+            writeln!(out, "  {} (missing pin cap {cap} fF{source}{on})", n.net)?;
+            for (label, pins) in [("driver", &n.excluded_drivers), ("load", &n.excluded_loads)] {
+                for p in pins {
+                    writeln!(out, "    {label:<6} {}/{}", p.instance, p.pin)?;
+                }
+            }
+            for p in &n.excluded_ports {
+                writeln!(out, "    port   {p}")?;
+            }
+        }
+        writeln!(out, "cap deltas   {}", self.cap_deltas.len())?;
+        for c in &self.cap_deltas {
+            let on = if c.on_timing_path == Some(true) {
+                ", on path"
+            } else {
+                ""
+            };
+            let res = if c.missing_res { ", missing R" } else { "" };
+            writeln!(
+                out,
+                "  {} spef {} fF, deck {} fF, delta {} fF: {}{res}{on}",
+                c.net,
+                dash(Some(c.spef_cap_ff)),
+                dash(c.deck_cap_ff),
+                dash(c.delta_ff),
+                c.status.unwrap_or("-"),
+            )?;
+        }
+        match &self.timing_path_coverage {
+            None => writeln!(out, "timing path  -"),
+            Some(c) => {
+                writeln!(
+                    out,
+                    "timing path  {}: {} -> {}, slack {} ns",
+                    c.path, c.startpoint, c.endpoint, c.slack_ns
+                )?;
+                writeln!(
+                    out,
+                    "  cells      {} of {} in the deck",
+                    c.cells_in_deck, c.cells
+                )?;
+                writeln!(
+                    out,
+                    "  nets       {} of {} in the deck",
+                    c.nets_in_deck, c.nets
+                )?;
+                for cell in &c.missing_cells {
+                    writeln!(out, "  missing    {cell}")?;
                 }
                 Ok(())
             }

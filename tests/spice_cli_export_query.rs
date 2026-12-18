@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use serde_json::{Value, json};
 use sililand::export::scope::{Scope, Subset, layout_compact};
 use sililand::ir::{Design, DesignRef, ModuleId};
 use sililand::phys::spef::load_spef;
@@ -14,6 +15,7 @@ use sililand::schematic::layout_module_with_pg;
 use sililand::spice::{
     SpiceCutReport, analyze_cut_with_spef, apply_spice_cut_to_schematic_clean, load_spice,
 };
+use sililand::sta::load_timing;
 use sililand::tui::LoadConfig;
 
 const VG: &str = "fixtures/synopsys/alu_syn.vg";
@@ -480,4 +482,295 @@ fn spice_options_are_refused_before_anything_is_written() {
         );
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+// ---- query --spice-cut ------------------------------------------------------
+
+/// \`query VG --lib LIB args\`: its exit code, stdout and stderr.
+fn query(args: &[&str]) -> (i32, String, String) {
+    let o = sililand(&[&["query", VG, "--lib", LIB], args].concat());
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    (
+        o.status.code().unwrap(),
+        String::from_utf8(o.stdout).unwrap(),
+        err,
+    )
+}
+
+/// \`query --format json\`, which must answer.
+fn answer(args: &[&str]) -> Value {
+    let (code, out, err) = query(&[args, &["--format", "json"]].concat());
+    assert_eq!(code, 0, "{args:?}: {err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+fn cut_net<'v>(v: &'v Value, name: &str) -> &'v Value {
+    let nets = v["cut_nets"].as_array().unwrap();
+    nets.iter().find(|n| n["net"] == name).unwrap()
+}
+
+#[test]
+fn spice_cut_answers_the_same_bytes_every_run() {
+    let full = [
+        "--spice-cut",
+        DECK,
+        "--spef",
+        SPEF,
+        "--timing",
+        RPT,
+        "--path",
+        "2",
+    ];
+    for args in [&full[..2], &full[..]] {
+        for format in ["text", "json"] {
+            let args = [args, &["--format", format]].concat();
+            let (code, first, err) = query(&args);
+            assert_eq!(code, 0, "{args:?}: {err}");
+            for _ in 0..3 {
+                assert_eq!(query(&args).1, first, "{args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn spice_cut_names_the_deck_its_cells_and_the_nets_it_cuts() {
+    let v = answer(&["--spice-cut", DECK]);
+    assert_eq!(v["deck_path"], DECK);
+    assert_eq!(v["module"], "alu_top");
+    assert!(
+        v["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("* alu_path.sp -- ")
+    );
+    let include = json!([{"path": "mini_cells.sp", "corner": null, "line": 13}]);
+    assert_eq!(v["includes"], include);
+    let cells: Vec<&str> = (v["included_instances"].as_array().unwrap().iter())
+        .map(|x| x["instance"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cells,
+        [
+            "u_rf/U5",
+            "u_alu/u_add/0",
+            "u_alu/U_MUX_0",
+            "u_alu/U5",
+            "U_OBUF_0"
+        ]
+    );
+    let first = json!({
+        "name": "Xu_rf/U5", "subckt": "MUX2_X1", "instance": "u_rf/U5",
+        "cell_mismatch": false, "line": 39
+    });
+    assert_eq!(v["included_instances"][0], first);
+    assert_eq!(v["unmatched_instances"], json!([]));
+    // Without --spef and --timing: no rows to judge, no path to cover.
+    assert_eq!(v["cap_deltas"], json!([]));
+    assert_eq!(v["timing_path_coverage"], Value::Null);
+    let nets: Vec<&str> = (v["cut_nets"].as_array().unwrap().iter())
+        .map(|n| n["net"].as_str().unwrap())
+        .collect();
+    assert_eq!(nets.len(), 11);
+    assert!(nets.is_sorted(), "{nets:?}");
+    let op_a = cut_net(&v, "op_a[0]");
+    let loads = json!([
+        {"instance": "u_alu/U0", "pin": "A"},
+        {"instance": "u_alu/U2", "pin": "A"},
+        {"instance": "u_alu/U3", "pin": "A1"}
+    ]);
+    assert_eq!(op_a["excluded_loads"], loads);
+    assert!((op_a["missing_pin_cap_ff"].as_f64().unwrap() - 4.8).abs() < 1e-9);
+    assert_eq!(op_a["on_timing_path"], Value::Null);
+    let out = cut_net(&v, "result_out[0]");
+    assert_eq!(out["excluded_ports"], json!(["result_out"]));
+    assert_eq!(
+        (&out["has_source"], &out["excluded_loads"]),
+        (&json!(false), &json!([]))
+    );
+    let op = cut_net(&v, "alu_op[0]");
+    assert_eq!(op["has_source"], true);
+    assert_eq!(
+        op["excluded_drivers"],
+        json!([{"instance": "u_dec/U0", "pin": "Y"}])
+    );
+}
+
+#[test]
+fn spice_cut_judges_caps_against_spef_and_covers_a_timing_path() {
+    let v = answer(&[
+        "--spice-cut",
+        DECK,
+        "--spef",
+        SPEF,
+        "--timing",
+        RPT,
+        "--path",
+        "2",
+    ]);
+    let rows: Vec<(&str, &str)> = (v["cap_deltas"].as_array().unwrap().iter())
+        .map(|c| (c["net"].as_str().unwrap(), c["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("alu_op[0]", "missing_cap"),
+            ("alu_result[0]", "ok"),
+            ("op_a[0]", "under_extracted"),
+            ("op_b[0]", "ok"),
+            ("rs1[0]", "ok"),
+            ("result_out[0]", "over_extracted"),
+        ]
+    );
+    let op_a = json!({
+        "net": "op_a[0]", "spef_cap_ff": 26.0, "deck_cap_ff": 18.0, "delta_ff": 8.0,
+        "status": "under_extracted", "missing_res": false, "spef_line": 152,
+        "deck_line": 47, "on_timing_path": false
+    });
+    assert_eq!(v["cap_deltas"][2], op_a);
+    assert_eq!(v["cap_deltas"][0]["on_timing_path"], true);
+    let coverage = json!({
+        "path": 2, "startpoint": "instr[28]", "endpoint": "result_out[0]", "slack_ns": 1.15,
+        "cells": 4, "cells_in_deck": 3, "nets": 5, "nets_in_deck": 4,
+        "missing_cells": ["u_dec/U0"]
+    });
+    assert_eq!(v["timing_path_coverage"], coverage);
+    assert_eq!(cut_net(&v, "alu_op[0]")["on_timing_path"], true);
+    assert_eq!(cut_net(&v, "op_a[0]")["on_timing_path"], false);
+    // --timing alone covers the worst path, numbered as the report lists it.
+    let report = load_timing(&root().join(RPT)).unwrap();
+    let worst = (report.paths.iter().enumerate())
+        .min_by(|a, b| a.1.slack_ns.total_cmp(&b.1.slack_ns))
+        .unwrap();
+    let v = answer(&["--spice-cut", DECK, "--timing", RPT]);
+    assert_eq!(v["timing_path_coverage"]["path"], worst.0 + 1);
+    assert_eq!(v["timing_path_coverage"]["slack_ns"], worst.1.slack_ns);
+    // It starts and ends at u_rf/U_REG_0, which counts once.
+    assert_eq!(v["timing_path_coverage"]["startpoint"], "u_rf/U_REG_0");
+    assert_eq!(v["timing_path_coverage"]["cells"], 6);
+    let missing = json!(["u_rf/U3", "u_rf/U_REG_0"]);
+    assert_eq!(v["timing_path_coverage"]["missing_cells"], missing);
+    assert_eq!(v["cap_deltas"], json!([]));
+    // The same answer as readable lines.
+    let args = [
+        "--spice-cut",
+        DECK,
+        "--spef",
+        SPEF,
+        "--timing",
+        RPT,
+        "--path",
+        "2",
+    ];
+    let (_, text, _) = query(&args);
+    for line in [
+        "cut nets     11\n",
+        "  op_a[0] (missing pin cap 4.8 fF)\n    load   u_alu/U0/A\n",
+        "    port   result_out\n",
+        "cap deltas   6\n",
+        "  op_a[0] spef 26 fF, deck 18 fF, delta 8 fF: under_extracted\n",
+        "timing path  2: instr[28] -> result_out[0], slack 1.15 ns\n",
+        "  cells      3 of 4 in the deck\n  nets       4 of 5 in the deck\n",
+        "  missing    u_dec/U0\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in\n{text}");
+    }
+}
+
+#[test]
+fn an_unvalued_deck_cap_comes_after_the_judged_rows_as_null() {
+    let dir = tmp("unvalued");
+    let deck = dir.join("unvalued.sp");
+    let text = fs::read_to_string(root().join(DECK)).unwrap();
+    fs::write(
+        &deck,
+        text.replace(".TRAN 1p 2n", "C_ob2 op_b[0] 0\n.TRAN 1p 2n"),
+    )
+    .unwrap();
+    let v = answer(&["--spice-cut", s(&deck), "--spef", SPEF]);
+    let rows = v["cap_deltas"].as_array().unwrap();
+    let last = rows.last().unwrap();
+    assert_eq!(last["net"], "op_b[0]");
+    for key in ["deck_cap_ff", "delta_ff", "status"] {
+        assert_eq!(last[key], Value::Null, "{key}");
+    }
+    assert!(
+        rows[..rows.len() - 1]
+            .iter()
+            .all(|c| c["status"].is_string())
+    );
+    let (_, text, _) = query(&["--spice-cut", s(&deck), "--spef", SPEF]);
+    assert!(
+        text.contains("  op_b[0] spef 29 fF, deck - fF, delta - fF: -"),
+        "{text}"
+    );
+    // A deck naming no instance of the design is still an answer.
+    fs::write(&deck, "* nothing here\nXghost a b NO_SUCH_CELL\n.end\n").unwrap();
+    let v = answer(&["--spice-cut", s(&deck)]);
+    let ghost = json!([{"name": "Xghost", "subckt": "NO_SUCH_CELL", "line": 2}]);
+    assert_eq!(v["unmatched_instances"], ghost);
+    assert_eq!(
+        (&v["included_instances"], &v["cut_nets"]),
+        (&json!([]), &json!([]))
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn spice_cut_options_are_refused_with_exit_2() {
+    let refused = |args: &[&str], said: &str| {
+        let (code, out, err) = query(args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+        assert!(err.contains(said), "{args:?}: {err}");
+    };
+    let modes: [&[&str]; 4] = [
+        &["--cone", "u_rf/U5"],
+        &["--search", "u_*"],
+        &["--stats"],
+        &["--info", "u_rf/U5"],
+    ];
+    let options: [&[&str]; 4] = [
+        &["--spef", SPEF],
+        &["--timing", RPT],
+        &["--path", "1"],
+        &["--cap-tol", "0.1"],
+    ];
+    for mode in modes {
+        for option in options {
+            refused(&[mode, option].concat(), "cannot be used with");
+        }
+    }
+    let cut = ["--spice-cut", DECK];
+    refused(
+        &[&cut[..], &["--limit", "5"]].concat(),
+        "cannot be used with",
+    );
+    refused(&[&cut[..], &["--stats"]].concat(), "cannot be used with");
+    refused(&["--spef", SPEF], "required arguments were not provided");
+    refused(&[&cut[..], &["--path", "2"]].concat(), "--timing <FILE>");
+    for (n, said) in [
+        ("0", "--path 0: expected 1 to 3"),
+        ("4", "--path 4: expected 1 to 3"),
+    ] {
+        refused(&[&cut[..], &["--timing", RPT, "--path", n]].concat(), said);
+    }
+    for tol in ["NaN", "-0.1", "inf"] {
+        let said = format!("expected a relative tolerance of 0 or more, got {tol}");
+        refused(&[&cut[..], &["--cap-tol", tol]].concat(), &said);
+    }
+    refused(
+        &["--spice-cut", "no/such/deck.sp"],
+        "cannot open SPICE deck no/such/deck.sp",
+    );
+    let o = sililand(&["query", DEF, "--spice-cut", DECK]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(err.contains("not a GDSII, DEF or OASIS layout"), "{err}");
+    // A name not there is still exit 1, said of the option asked.
+    let (code, _, err) = query(&["--cone", "u_rf/U_REG_0/ZZ"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err,
+        "error: --cone u_rf/U_REG_0/ZZ: u_rf/U_REG_0 has no pin ZZ\n"
+    );
 }
