@@ -1,8 +1,9 @@
-//! Phase L1: the clean-room SPICE deck reader, and where a deck cuts a
-//! design, on synthetic decks and `fixtures/synopsys/alu_syn.vg`.
+//! Phase L1: the clean-room SPICE deck reader, where a deck cuts a design,
+//! its parasitics against SPEF, and the `LayerId::SPICE_CUT` overlay, on
+//! synthetic decks and `fixtures/synopsys/alu_path.sp`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,11 +14,15 @@ use flate2::write::GzEncoder;
 use sililand::io::install_read_counter;
 use sililand::ir::{Design, ModuleId, PortDir};
 use sililand::liberty::{load_liberty, parse_liberty_str};
-use sililand::verilog::{ParseOptions, parse_verilog_str, parse_verilog_with_lib};
-use sililand_spice::{
-    CapDelta, CapKind, CapStatus, CutNet, PinRef, RefNetCap, SpiceCutReport, SpiceDeck,
-    SpiceInclude, analyze_cut, load_spice, parse_spice,
+use sililand::phys::spef::{load_spef, parse_spef};
+use sililand::scene::{LayerId, Primitive, Rgba, Scene};
+use sililand::schematic::layout_module;
+use sililand::spice::{
+    CapDelta, CapKind, CapStatus, CutNet, DeckLine, RefNetCap, SpiceCutReport, SpiceDeck,
+    SpiceInclude, analyze_cut, analyze_cut_with_spef, apply_spice_cut_to_schematic_clean,
+    load_spice, parse_spice,
 };
+use sililand::verilog::{ParseOptions, parse_verilog_str, parse_verilog_with_lib};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -430,7 +435,7 @@ fn cap<'r>(r: &'r SpiceCutReport, name: &str) -> &'r CapDelta {
 }
 
 /// `instance.pin` of each pin.
-fn pins(d: &Design, top: ModuleId, pins: &[PinRef]) -> Vec<String> {
+fn pins(d: &Design, top: ModuleId, pins: &[sililand::spice::PinRef]) -> Vec<String> {
     let m = d.module(top);
     pins.iter()
         .map(|p| format!("{}.{}", m.instance(p.inst).name, p.pin))
@@ -700,4 +705,346 @@ V2 rd[0] 0 0
     assert_eq!(rows, want);
     assert_eq!(cap(&r, "op_a[0]").deck_res_ohm, None);
     assert_eq!(cap(&r, "op_b[0]").deck_res_ohm, Some(0.0));
+}
+
+// ---- capacitance against SPEF ----------------------------------------------
+
+const SPEF: &str = "*SPEF \"IEEE 1481-1998\"
+*DESIGN \"alu_top\"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER []
+*T_UNIT 1 NS
+*C_UNIT 1 FF
+*R_UNIT 1 OHM
+
+*D_NET op_a 40
+*END
+
+*D_NET alu_op[3] 50
+*END
+
+*D_NET u_alu/sum\\[0\\] 9
+*RES
+1 u_alu/sum\\[0\\] u_alu/sum\\[0\\]:1 0
+*END
+
+*D_NET op_b[0] 20
+*END
+
+*D_NET rs1[0] 8
+*RES
+1 rs1[0] rs1[0]:1 18
+*END
+";
+
+#[test]
+fn spef_values_come_from_the_exact_net_and_bit_only() {
+    let (d, top) = alu_syn();
+    let spef = parse_spef(BufReader::new(SPEF.as_bytes())).unwrap();
+    // The lookups the adapter does not rely on: a base name for a bit, and
+    // the worst bit for a bus.
+    assert_eq!(spef.lookup("op_a[0]").unwrap().net_name, "op_a");
+    assert_eq!(spef.lookup("alu_op").unwrap().net_name, "alu_op[3]");
+    let text = "t
+C1 op_a[0] 0 30f
+C2 alu_op[0] 0 30f
+C3 u_alu/sum[0] 0 9f
+C4 op_b[0] 0 20f
+C5 rs1[0] 0 8f
+C6 alu_op 0 30f
+";
+    let r = analyze_cut_with_spef(&deck(text), &d, top, Some(&spef), 0.15);
+    let rows: Vec<_> = (r.caps.iter())
+        .map(|c| (c.net.as_str(), c.spef_cap_ff, c.spef_res_ohm, c.missing_res))
+        .collect();
+    // An explicit 0 ohm *RES, no *RES, and a resistance the deck lacks.
+    let want = [
+        ("op_b[0]", 20.0, None, false),
+        ("rs1[0]", 8.0, Some(18.0), true),
+        ("u_alu/sum[0]", 9.0, Some(0.0), false),
+    ];
+    assert_eq!(rows, want);
+    assert!(
+        r.caps
+            .iter()
+            .all(|c| c.status == Some(CapStatus::Ok) && c.spef_file.is_empty())
+    );
+    assert!(
+        analyze_cut_with_spef(&deck(text), &d, top, None, 0.15)
+            .caps
+            .is_empty()
+    );
+}
+
+#[test]
+fn alu_result_is_ok_inside_its_fifteen_percent_band() {
+    let (d, top) = alu_syn();
+    let spef = load_spef(&fixture("synopsys/alu.spef")).unwrap();
+    let status = |line: &str| {
+        let text = format!("t\n{line}\n");
+        let r = analyze_cut_with_spef(&deck(&text), &d, top, Some(&spef), 0.15);
+        let row = cap(&r, "alu_result[0]");
+        assert_eq!(row.spef_cap_ff, 185.0);
+        row.status.unwrap()
+    };
+    use CapStatus::{MissingCap, OverExtracted, UnderExtracted};
+    assert_eq!(status("C1 alu_result[0] 0 157.25f"), CapStatus::Ok);
+    assert_eq!(status("C1 alu_result[0] 0 212.75f"), CapStatus::Ok);
+    assert_eq!(status("C1 alu_result[0] 0 157.2f"), UnderExtracted);
+    assert_eq!(status("C1 alu_result[0] 0 212.8f"), OverExtracted);
+    assert_eq!(status("C1 alu_result[0] 0 0"), MissingCap);
+    assert_eq!(status("R1 alu_result[0] alu_result[0]:1 5"), MissingCap);
+}
+
+// ---- alu_path.sp -----------------------------------------------------------
+
+struct AluPath {
+    design: Design,
+    top: ModuleId,
+    report: SpiceCutReport,
+}
+
+fn alu_path() -> AluPath {
+    let (design, top) = alu_syn();
+    let deck = load_spice(&fixture("synopsys/alu_path.sp")).unwrap();
+    let spef = load_spef(&fixture("synopsys/alu.spef")).unwrap();
+    let report = analyze_cut_with_spef(&deck, &design, top, Some(&spef), 0.15);
+    AluPath {
+        design,
+        top,
+        report,
+    }
+}
+
+/// The 1-based line of `file` that starts with `prefix`.
+fn line_of(file: &str, prefix: &str) -> u32 {
+    let text = fs::read_to_string(fixture(file)).unwrap();
+    let i = text.lines().position(|l| l.starts_with(prefix)).unwrap();
+    u32::try_from(i + 1).unwrap()
+}
+
+#[test]
+fn alu_path_reads_as_written() {
+    let deck = load_spice(&fixture("synopsys/alu_path.sp")).unwrap();
+    assert!(deck.title.as_deref().unwrap().starts_with("* alu_path.sp"));
+    assert_eq!(deck.includes.len(), 1);
+    assert_eq!(deck.globals, ["VDD", "VSS"]);
+    assert_eq!(deck.subckts[0].pins, ["A", "Y", "VDD", "VSS"]);
+    assert_eq!(deck.subckts[0].body.capacitors.len(), 1);
+    let fa = &deck.top.instances[1];
+    assert_eq!((fa.nodes.len(), &*fa.subckt), (7, "FA_X1"));
+    let c = &deck.top.capacitors;
+    assert_eq!((c[2].name.as_str(), c[2].cap_ff), ("C_oa3", Some(4.5)));
+    assert_eq!(deck.top.resistors[1].ohm, Some(42.0));
+}
+
+#[test]
+fn alu_path_cuts_op_a_short_of_its_three_side_loads() {
+    let AluPath {
+        design: d,
+        top,
+        report: r,
+    } = alu_path();
+    let m = d.module(top);
+    let names: Vec<_> = r
+        .instances
+        .iter()
+        .map(|i| m.instance(i.inst).name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "u_rf/U5",
+            "u_alu/u_add/0",
+            "u_alu/U_MUX_0",
+            "u_alu/U5",
+            "U_OBUF_0"
+        ]
+    );
+    assert!(r.instances.iter().all(|i| !i.cell_mismatch) && r.unmatched_instances.is_empty());
+    assert_eq!(r.unmatched_nodes, ["fa_co_open"]);
+
+    let op_a = net(&r, "op_a[0]");
+    assert_eq!(
+        pins(&d, top, &op_a.included_pins),
+        ["u_rf/U5.Y", "u_alu/u_add/0.A"]
+    );
+    assert_eq!(
+        pins(&d, top, &op_a.excluded_loads),
+        ["u_alu/U0.A", "u_alu/U2.A", "u_alu/U3.A1"]
+    );
+    assert!(op_a.cut && op_a.excluded_drivers.is_empty() && op_a.excluded_ports.is_empty());
+    assert!((op_a.missing_pin_cap_ff.unwrap() - 4.8).abs() < 1e-9);
+
+    let result = net(&r, "alu_result[0]");
+    assert_eq!(
+        pins(&d, top, &result.included_pins),
+        ["u_alu/U5.Y", "U_OBUF_0.A"]
+    );
+    assert_eq!(
+        pins(&d, top, &result.excluded_loads),
+        ["u_rf/U3.B", "u_rf/U4.B", "u_alu/U6.A"]
+    );
+    for inner in ["u_alu/sum[0]", "u_alu/n1"] {
+        let n = net(&r, inner);
+        assert!(!n.cut && n.excluded_loads.is_empty() && n.excluded_drivers.is_empty());
+    }
+    let out = net(&r, "result_out[0]");
+    assert!(out.cut && out.excluded_ports.len() == 1 && !out.has_source);
+    let side = net(&r, "alu_op[0]");
+    assert!(side.cut && side.has_source && side.excluded_drivers.len() == 1);
+}
+
+#[test]
+fn alu_path_judges_every_status_and_sorts_by_missing_capacitance() {
+    let AluPath { report: r, .. } = alu_path();
+    use CapStatus::{MissingCap, Ok, OverExtracted, UnderExtracted};
+    let rows: Vec<_> = r
+        .caps
+        .iter()
+        .map(|c| (c.net.as_str(), c.status.unwrap()))
+        .collect();
+    let want = [
+        ("alu_op[0]", MissingCap),
+        ("alu_result[0]", Ok),
+        ("op_a[0]", UnderExtracted),
+        ("op_b[0]", Ok),
+        ("rs1[0]", Ok),
+        ("result_out[0]", OverExtracted),
+    ];
+    assert_eq!(rows, want);
+    let op_a = cap(&r, "op_a[0]");
+    assert_eq!(
+        (op_a.spef_cap_ff, op_a.deck_cap_ff, op_a.delta_ff),
+        (26.0, Some(18.0), Some(8.0))
+    );
+    assert!(!op_a.missing_res && op_a.deck_res_ohm == Some(72.0));
+    let result = cap(&r, "alu_result[0]");
+    assert!((result.deck_cap_ff.unwrap() - 176.5).abs() < 1e-9);
+    assert!((result.spef_res_ohm.unwrap() - 1120.0).abs() < 1e-9);
+    assert!((result.deck_res_ohm.unwrap() - 1120.0).abs() < 1e-9);
+}
+
+#[test]
+fn alu_path_rows_name_the_spef_and_deck_lines_they_come_from() {
+    let AluPath { report: r, .. } = alu_path();
+    let op_a = cap(&r, "op_a[0]");
+    assert_eq!(op_a.spef_file, "alu.spef");
+    assert_eq!(op_a.spef_line, line_of("synopsys/alu.spef", "*D_NET *8 "));
+    assert_eq!(op_a.deck_file.as_deref(), Some("alu_path.sp"));
+    let r_oa1 = line_of("synopsys/alu_path.sp", "R_oa1 ");
+    assert_eq!(op_a.deck_line, Some(DeckLine::Device(r_oa1)));
+    // A net with no R or C in the deck points at the X line binding it.
+    let side = cap(&r, "alu_op[0]");
+    let x = line_of("synopsys/alu_path.sp", "Xu_alu/U_MUX_0 ");
+    assert_eq!(side.deck_line, Some(DeckLine::Instance(x)));
+    assert_eq!(side.spef_line, line_of("synopsys/alu.spef", "*D_NET *3 "));
+}
+
+// ---- the overlay -----------------------------------------------------------
+
+const INCLUDED: Rgba = Rgba::rgb(45, 212, 191);
+const CONTEXT: Rgba = Rgba::rgb(255, 176, 32);
+
+fn overlay(scene: &Scene) -> Vec<&Primitive> {
+    (scene.items.iter())
+        .filter(|i| i.layer == LayerId::SPICE_CUT)
+        .inspect(|i| assert_eq!(i.design_ref, None))
+        .map(|i| &i.primitive)
+        .collect()
+}
+
+fn labels<'s>(prims: &[&'s Primitive]) -> Vec<&'s str> {
+    (prims.iter())
+        .filter_map(|p| match p {
+            Primitive::Label { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn outlines(prims: &[&Primitive], color: Rgba) -> usize {
+    let hit = |p: &&&Primitive| matches!(p, Primitive::Rect { stroke, .. } if *stroke == color);
+    prims.iter().filter(hit).count()
+}
+
+#[test]
+fn spice_cut_overlay_draws_the_alu_path_cut_on_its_own_layer() {
+    assert!(LayerId::SPICE_CUT.is_overlay());
+    let AluPath {
+        design: d,
+        top,
+        report: r,
+    } = alu_path();
+    let base = layout_module(&d, top);
+    let base_items = base.items.len();
+
+    let mut scene = base.clone();
+    apply_spice_cut_to_schematic_clean(&mut scene, &r, false, true);
+    let layer = scene
+        .layers
+        .iter()
+        .find(|l| l.id == LayerId::SPICE_CUT)
+        .unwrap();
+    assert_eq!((layer.z_order, layer.visible), (940, true));
+    let prims = overlay(&scene);
+    assert_eq!(scene.items.len(), base_items + prims.len());
+    assert_eq!(outlines(&prims, INCLUDED), r.instances.len());
+    assert_eq!(outlines(&prims, CONTEXT), 0);
+    let cut_nets: std::collections::BTreeSet<_> = r
+        .nets
+        .iter()
+        .filter(|n| n.cut)
+        .map(|n| n.key.net())
+        .collect();
+    let texts = labels(&prims);
+    assert_eq!(
+        texts.iter().filter(|t| **t == "[CUT]").count(),
+        cut_nets.len()
+    );
+    // op_a[0] under, result_out[0] over.
+    assert_eq!(texts.iter().filter(|t| **t == "ΔC").count(), 2);
+    let bounds = scene.bounds;
+    for p in &prims {
+        let b = sililand::scene::SceneItem {
+            layer: LayerId::SPICE_CUT,
+            design_ref: None,
+            primitive: (*p).clone(),
+        }
+        .bounds();
+        assert!(b.min_x >= bounds.min_x && b.max_x <= bounds.max_x);
+        assert!(b.min_y >= bounds.min_y && b.max_y <= bounds.max_y);
+    }
+
+    let mut context = base.clone();
+    apply_spice_cut_to_schematic_clean(&mut context, &r, true, false);
+    let prims = overlay(&context);
+    assert!(outlines(&prims, CONTEXT) > 0);
+    assert!(
+        !context
+            .layers
+            .iter()
+            .find(|l| l.id == LayerId::SPICE_CUT)
+            .unwrap()
+            .visible
+    );
+}
+
+#[test]
+fn spice_cut_overlay_adds_nothing_when_nothing_applies() {
+    let AluPath { design: d, top, .. } = alu_path();
+    let empty = analyze_cut(&deck("t\nR1 nowhere 0 1\n"), &d, top, |_, _| None, 0.15);
+    let mut scene = layout_module(&d, top);
+    let before = (scene.items.len(), scene.layers.len());
+    apply_spice_cut_to_schematic_clean(&mut scene, &empty, true, true);
+    assert_eq!((scene.items.len(), scene.layers.len()), before);
+
+    // Another module's scene is left alone.
+    let other = SpiceCutReport {
+        module: ModuleId(u32::MAX),
+        ..alu_path().report
+    };
+    apply_spice_cut_to_schematic_clean(&mut scene, &other, true, true);
+    assert_eq!((scene.items.len(), scene.layers.len()), before);
 }

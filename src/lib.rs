@@ -7,6 +7,7 @@ pub mod query;
 pub mod render;
 pub mod schematic;
 pub mod sim;
+pub mod spice;
 pub mod sta;
 pub mod tui;
 pub mod vcd;

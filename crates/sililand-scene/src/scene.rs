@@ -151,6 +151,7 @@ impl LayerId {
     pub const PHYS_CONGESTION: LayerId = LayerId(21);
     pub const ACTIVITY_POWER: LayerId = LayerId(22);
     pub const CLOCK_SKEW: LayerId = LayerId(23);
+    pub const SPICE_CUT: LayerId = LayerId(24);
 
     // P&R physical layout layers (disjoint from schematic IDs 0..=4)
     pub const DIE: LayerId = LayerId(10);
@@ -183,7 +184,7 @@ impl LayerId {
     }
 
     pub fn is_overlay(self) -> bool {
-        matches!(self.0, 5..=9 | 20..=23)
+        matches!(self.0, 5..=9 | 20..=24)
     }
 }
 
@@ -260,6 +261,17 @@ impl Layer {
             z_order: 915,
             visible,
             color: Rgba::rgb(56, 189, 248),
+            opacity: 255,
+        }
+    }
+
+    pub fn spice_cut(visible: bool) -> Self {
+        Self {
+            id: LayerId::SPICE_CUT,
+            name: SmolStr::new_static("SpiceCut"),
+            z_order: 940,
+            visible,
+            color: Rgba::rgb(255, 127, 80),
             opacity: 255,
         }
     }
