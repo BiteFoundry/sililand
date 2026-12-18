@@ -2383,6 +2383,7 @@ dependencies = [
  "sililand-playground",
  "sililand-scene",
  "sililand-spef",
+ "sililand-spice",
  "sililand-timing",
  "sililand-vcd",
  "smol_str",
@@ -2461,6 +2462,16 @@ dependencies = [
  "foldhash",
  "hashbrown 0.17.2",
  "memchr",
+ "sililand-core",
+ "smol_str",
+]
+
+[[package]]
+name = "sililand-spice"
+version = "0.12.0"
+dependencies = [
+ "anyhow",
+ "foldhash",
  "sililand-core",
  "smol_str",
 ]

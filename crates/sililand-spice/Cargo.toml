@@ -1,0 +1,16 @@
+[package]
+name = "sililand-spice"
+version.workspace = true
+edition.workspace = true
+description = "Clean-room SPICE deck reader and cut-boundary analyzer for sililand"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+sililand-core.workspace = true
+anyhow.workspace = true
+foldhash.workspace = true
+smol_str.workspace = true
+
+[lints]
+workspace = true

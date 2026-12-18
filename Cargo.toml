@@ -21,6 +21,7 @@ sililand-vcd = { path = "crates/sililand-vcd", version = "0.12.0" }
 sililand-timing = { path = "crates/sililand-timing", version = "0.12.0", default-features = false }
 sililand-phys = { path = "crates/sililand-phys", version = "0.12.0" }
 sililand-playground = { path = "crates/sililand-playground", version = "0.12.0" }
+sililand-spice = { path = "crates/sililand-spice", version = "0.12.0" }
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = "0.29"
@@ -79,6 +80,7 @@ sililand-vcd.workspace = true
 sililand-timing = { workspace = true, features = ["vcd"] }
 sililand-phys.workspace = true
 sililand-playground.workspace = true
+sililand-spice.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
