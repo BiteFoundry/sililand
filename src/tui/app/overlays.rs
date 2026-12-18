@@ -66,6 +66,8 @@ impl App {
     pub fn set_spef(&mut self, spef: SpefSummary) {
         self.spef = Some(spef);
         self.show_rc_heatmap = true;
+        self.analyze_spice();
+        self.redraw_slot(LayerId::SPICE_CUT);
         self.refresh_slot(LayerId::PARASITIC_RC);
         self.refresh_focus(false);
     }
@@ -365,7 +367,27 @@ impl App {
             LayerId::LOGIC_CONE => self.cone_overlay(right, scene),
             LayerId::ACTIVITY_POWER => self.schematic_activity(scene, right),
             LayerId::CLOCK_SKEW => self.schematic_cts(scene, right),
+            LayerId::SPICE_CUT => self.schematic_spice(scene, right),
             _ => {}
+        }
+    }
+
+    /// The SPICE deck's cut on a pane's schematic of its module, with the
+    /// items it leaves off in a `SpiceDeck { show_context: true }` focus.
+    fn schematic_spice(&self, scene: &mut Scene, right: bool) {
+        let gate = self.is_gate_pane(right);
+        if let (Some(spice), Some(report)) = (&self.spice, self.spice_report(gate)) {
+            let context =
+                self.schematic_focus == (SchematicFocus::SpiceDeck { show_context: true });
+            apply_spice_cut_to_schematic_clean(scene, report, context, spice.show_cut);
+        }
+    }
+
+    /// The SPICE cut layer's key: shows or hides the deck's cut.
+    pub(in crate::tui) fn toggle_spice_cut(&mut self) {
+        if let Some(spice) = &mut self.spice {
+            spice.show_cut = !spice.show_cut;
+            self.refresh_slot(LayerId::SPICE_CUT);
         }
     }
 

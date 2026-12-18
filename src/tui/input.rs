@@ -666,6 +666,7 @@ impl App {
                 });
                 match &mut self.ruler {
                     Some(ruler) if ruler.right == right => ruler.click(world),
+                    _ if hit.is_none() => self.select_card(right, world),
                     _ => self.select_ref(hit, self.is_gate_pane(right)),
                 }
             }
@@ -724,6 +725,7 @@ impl App {
                 Some(LayerId::WAVEFORM) => return self.toggle_vcd_overlay(),
                 Some(LayerId::ACTIVITY_POWER) => return self.cycle_activity(),
                 Some(LayerId::CLOCK_SKEW) => return self.toggle_cts_skew(),
+                Some(LayerId::SPICE_CUT) => return self.toggle_spice_cut(),
                 Some(LayerId::LOGIC_CONE) => {
                     *self.cone_slot(self.is_gate_pane(right)) = None;
                     return self.cones_changed();

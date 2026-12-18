@@ -47,7 +47,9 @@ use crate::render::{
     TerminalCaps, TerminalEnv, available_surfaces, create_surface,
 };
 use crate::scene::{Aabb, Camera, Layer, LayerId, Point, Scene};
-use crate::schematic::cluster::cluster_summary_scene;
+use crate::schematic::cluster::{
+    ClusterCard, ClusterKey, ClusterSummary, cluster_members, cluster_summary_scene,
+};
 use crate::schematic::compact::{
     CompactError, CompactLayout, CompactPathOptions, layout_subset, layout_timing_path,
 };
@@ -57,7 +59,9 @@ use crate::schematic::{
     layout_module_with_pg,
 };
 use crate::sim::{Bit4, SimMetadata};
-use crate::spice::{SpiceCutReport, SpiceDeck, analyze_cut_with_spef};
+use crate::spice::{
+    SpiceCutReport, SpiceDeck, analyze_cut_with_spef, apply_spice_cut_to_schematic_clean,
+};
 use crate::sta::overlay::apply_clocks_to_schematic_clean;
 use crate::sta::{CtsReport, OverlaySummary, StaBundle, apply_sta_to_layout_clean};
 use sililand_core::bit::BitKey;
@@ -251,10 +255,24 @@ pub enum SchematicFocus {
 }
 
 /// What a pane shows in place of its whole module's schematic.
+#[derive(Default)]
 pub(in crate::tui) struct FocusMeta {
     /// After the pane's title (`Path 1/3`); empty for a module too large
     /// to lay out, which shows its cluster cards without a focus.
     pub(in crate::tui) label: String,
+    /// The cluster cards drawn, and the one clicked.
+    pub(in crate::tui) cards: Vec<ClusterCard>,
+    pub(in crate::tui) selected_card: Option<usize>,
+    /// The prefix depth the cards are cut at.
+    pub(in crate::tui) depth: usize,
+}
+
+/// A cluster card opened (`Enter`): its members, whose own cards are cut
+/// one prefix level deeper.
+pub(in crate::tui) struct ClusterDrillFrame {
+    pub(in crate::tui) key: ClusterKey,
+    pub(in crate::tui) members: Vec<InstanceId>,
+    pub(in crate::tui) depth: usize,
 }
 
 /// Loaded SPICE deck and its per-design cut-boundary analysis (`--spice`).
@@ -262,6 +280,8 @@ pub(in crate::tui) struct SpiceState {
     pub(in crate::tui) deck: SpiceDeck,
     pub(in crate::tui) rtl_report: Option<SpiceCutReport>,
     pub(in crate::tui) gate_report: Option<SpiceCutReport>,
+    /// Whether the cut shows on the schematics.
+    pub(in crate::tui) show_cut: bool,
 }
 
 pub struct App {
@@ -329,6 +349,8 @@ pub struct App {
     pub(super) preview: Option<Preview>,
     /// What the schematics isolate (`i`).
     pub schematic_focus: SchematicFocus,
+    /// The cluster cards opened on the RTL, then on the Gate netlist.
+    pub(in crate::tui) cluster_stack: [Vec<ClusterDrillFrame>; 2],
     /// Generation shared across STA / SPEF / DRC overlays to invalidate layout
     /// viewport queries and Inspector caches cleanly without separate counters.
     pub(super) overlay_gen: u64,
@@ -591,6 +613,7 @@ impl App {
             inspector_stage: None,
             preview: None,
             schematic_focus: SchematicFocus::Full,
+            cluster_stack: Default::default(),
             overlay_gen: 0,
             sta: None,
             spef: None,
@@ -800,23 +823,31 @@ impl App {
         }
     }
 
-    /// Binds a loaded SPICE deck to the current RTL and optional Compare gate designs.
+    /// Binds a loaded SPICE deck to the current RTL and optional Compare
+    /// gate designs, its cut drawn on the schematics.
     pub(in crate::tui) fn set_spice(&mut self, deck: SpiceDeck) {
-        let spef = self.spef.as_ref();
-        let rtl_report = self
-            .design
-            .as_ref()
-            .map(|d| analyze_cut_with_spef(&deck, d, self.top, spef, 0.15));
-        let gate_report = self
-            .compare
-            .as_ref()
-            .map(|cmp| analyze_cut_with_spef(&deck, &cmp.design, cmp.top, spef, 0.15));
         self.spice = Some(SpiceState {
             deck,
-            rtl_report,
-            gate_report,
+            rtl_report: None,
+            gate_report: None,
+            show_cut: true,
         });
-        self.bump_inspector_overlay();
+        self.analyze_spice();
+        self.refresh_slot(LayerId::SPICE_CUT);
+        self.refresh_focus(false);
+    }
+
+    /// The SPICE deck's cut reports for the designs and SPEF loaded now.
+    pub(in crate::tui) fn analyze_spice(&mut self) {
+        let Some(mut spice) = self.spice.take() else {
+            return;
+        };
+        let (deck, spef) = (&spice.deck, self.spef.as_ref());
+        spice.rtl_report =
+            (self.design.as_ref()).map(|d| analyze_cut_with_spef(deck, d, self.top, spef, 0.15));
+        spice.gate_report = (self.compare.as_ref())
+            .map(|cmp| analyze_cut_with_spef(deck, &cmp.design, cmp.top, spef, 0.15));
+        self.spice = Some(spice);
     }
 
     /// Gives a pane's scene a new generation after it changed.
@@ -1016,11 +1047,13 @@ impl App {
             self.search_cursor = None;
         }
         self.path = HierarchyPath(found.clone().unwrap_or_default());
-        // Cones name the old design's items; a Path or SPICE focus is found
-        // again in the new one.
+        // Cones and opened clusters name the old design's items; a Path or
+        // SPICE focus is found again in the new one.
+        self.cluster_stack = Default::default();
         if matches!(self.schematic_focus, SchematicFocus::Cone { .. }) {
             self.reset_focus();
         }
+        self.analyze_spice();
         // The layout's items carry RTL ids of the old design: match the new
         // one before either pane is drawn again, so the overlays bind to it,
         // and query the layout pane again, even with the same camera.

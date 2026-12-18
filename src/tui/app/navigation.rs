@@ -6,6 +6,11 @@ impl App {
     pub(in crate::tui) fn select_ref(&mut self, target: Option<DesignRef>, is_gate: bool) {
         self.selected = target;
         self.selected_pin = None;
+        for pane in [&mut self.left, &mut self.right] {
+            pane.focus_meta
+                .iter_mut()
+                .for_each(|m| m.selected_card = None);
+        }
         let mut redraw = (self.compare.as_mut())
             .map(|c| c.selected_is_gate = is_gate)
             .is_some();
@@ -52,6 +57,8 @@ impl App {
         if let Some(vcd) = &mut self.vcd {
             vcd.root_scopes[1] = None;
         }
+        self.cluster_stack[1].clear();
+        self.analyze_spice();
         self.set_view(ViewMode::Split);
     }
 
@@ -423,7 +430,11 @@ impl App {
             self.fit();
         }
         self.select_ref(target, false);
-        if centre && let Some(target) = target {
+        if centre
+            && let Some(target) = target
+            && !self.center_pane_on(false, &[target])
+            && self.reveal(target)
+        {
             self.center_pane(false, target);
         }
         // Another level shows where it ends up, without a glide.
@@ -508,12 +519,6 @@ impl App {
     /// Lays the schematics on screen out again for [`App::schematic_focus`],
     /// with the kept layer visibility, PG setting and overlays; the cameras stay.
     pub(in crate::tui) fn rebuild_schematic(&mut self) {
-        // A focus whose cone is gone shows the whole module.
-        if let SchematicFocus::Cone { gate } = self.schematic_focus
-            && self.cone_of(gate).is_none()
-        {
-            self.schematic_focus = SchematicFocus::Full;
-        }
         for right in [false, true] {
             if !self.schematic_shown(right) {
                 continue;
@@ -523,6 +528,11 @@ impl App {
                 SchematicFocus::Path { side_loads } => self.path_scene(gate, side_loads),
                 SchematicFocus::Cone { gate: g } if g == gate => self.cone_scene(gate),
                 SchematicFocus::SpiceDeck { show_context } => self.spice_scene(gate, show_context),
+                SchematicFocus::Cluster { gate: g } | SchematicFocus::ClusterSubset { gate: g }
+                    if g == gate =>
+                {
+                    self.cluster_scene(gate)
+                }
                 _ => None,
             };
             let (scene, summary, meta) = focused.unwrap_or_else(|| self.full_scene(gate));
@@ -531,21 +541,92 @@ impl App {
             (pane.is_summary, pane.focus_meta) = (summary, meta);
             self.put_schematic(right, scene);
         }
+        // A focus no pane shows gives way to the whole module.
+        if self.focus_label().is_none() {
+            self.reset_focus();
+        }
     }
 
     /// A design's whole module, or the cluster cards of one too large to lay out.
     fn full_scene(&self, gate: bool) -> Shown {
         let (design, module) = self.design_of(gate);
         if too_large(design.module(module)) {
-            let timing = self.sta.as_ref().and_then(|s| s.bundle.timing.as_ref());
-            let path = self.hier_path(gate);
-            let s =
-                cluster_summary_scene(design, module, &path, None, 0, timing, self.spef.as_ref());
-            let label = String::new();
-            return (s.scene, true, Some(FocusMeta { label }));
+            return shown_cards(self.cluster_cards(gate, None, 0), String::new());
         }
         let scene = layout_module_with_pg(design, module, self.show_pg);
         (self.with_layers(scene), false, None)
+    }
+
+    /// A design's cluster cards, of `subset` cut at prefix `depth`.
+    fn cluster_cards(
+        &self,
+        gate: bool,
+        subset: Option<&[InstanceId]>,
+        depth: usize,
+    ) -> ClusterSummary {
+        let (design, module) = self.design_of(gate);
+        let timing = self.sta.as_ref().and_then(|s| s.bundle.timing.as_ref());
+        let path = self.hier_path(gate);
+        cluster_summary_scene(
+            design,
+            module,
+            &path,
+            subset,
+            depth,
+            timing,
+            self.spef.as_ref(),
+        )
+    }
+
+    /// A design's cluster cards in a Cluster focus, of the card opened last:
+    /// its members laid out in a ClusterSubset focus, or once they make
+    /// fewer than two cards, unless they are too many to lay out.
+    fn cluster_scene(&mut self, gate: bool) -> Option<Shown> {
+        let (design, module) = self.design_of(gate);
+        let frame = self.cluster_stack[usize::from(gate)].last();
+        let label = frame.map_or_else(
+            || "Clusters".to_string(),
+            |f| match &f.key {
+                ClusterKey::Instance(id) => design.module(module).instance(*id).name.to_string(),
+                ClusterKey::Prefix(p) => format!("{p}/"),
+                ClusterKey::CellType(t) => t.to_string(),
+                ClusterKey::Other(_) => "(other)".to_string(),
+            },
+        );
+        let (members, depth) = frame.map_or((None, 0), |f| (Some(f.members.clone()), f.depth));
+        let cards = (self.schematic_focus == SchematicFocus::Cluster { gate })
+            .then(|| self.cluster_cards(gate, members.as_deref(), depth));
+        let members = match (cards, members) {
+            (Some(s), _) if s.cards.len() >= 2 => return Some(shown_cards(s, label)),
+            (_, None) => {
+                self.status = format!("{}: no clusters to show", design.module(module).name);
+                return None;
+            }
+            (_, Some(members)) => members,
+        };
+        let m = design.module(module);
+        let nets = (members.iter())
+            .flat_map(|&i| &m.instance(i).connections)
+            .flat_map(|c| c.net_ids.iter().copied());
+        let laid = layout_subset(
+            design,
+            module,
+            &members,
+            &[],
+            &whole(nets.collect()),
+            self.show_pg,
+            &m.name,
+        );
+        if let Err(CompactError::TooLarge { nodes, limit }) = laid {
+            self.status = format!("{label}: {nodes} boxes, over {limit}; its clusters show");
+            self.schematic_focus = SchematicFocus::Cluster { gate };
+            return Some(shown_cards(
+                self.cluster_cards(gate, Some(&members), depth),
+                label,
+            ));
+        }
+        self.schematic_focus = SchematicFocus::ClusterSubset { gate };
+        self.compact(gate, laid, label)
     }
 
     /// `scene` with the schematic layers shown as the viewer shows them.
@@ -568,7 +649,11 @@ impl App {
         match laid {
             Ok(mut c) => {
                 c.scene.title = name;
-                Some((self.with_layers(c.scene), false, Some(FocusMeta { label })))
+                let meta = FocusMeta {
+                    label,
+                    ..FocusMeta::default()
+                };
+                Some((self.with_layers(c.scene), false, Some(meta)))
             }
             Err(err) => {
                 self.status = match err {
@@ -709,26 +794,117 @@ impl App {
         self.reset_focus();
         self.schematic_focus = focus;
         self.refocus();
-        let shown = [false, true].into_iter().find_map(|right| {
-            let meta = self.focus_meta(right)?;
-            (!meta.label.is_empty()).then(|| meta.label.clone())
-        });
-        match shown {
-            Some(label) => self.status = format!("Focus: {label} (Esc: whole module)"),
-            None if focus != SchematicFocus::Full => {
-                self.schematic_focus = SchematicFocus::Full;
-                if !self.any_schematic_shown() {
-                    self.status = "Focus needs a schematic on screen".to_string();
-                }
-            }
-            None => {}
+        if let Some(label) = self.focus_label() {
+            self.status = format!("Focus: {label} (Esc: whole module)");
+        } else if focus != SchematicFocus::Full && !self.any_schematic_shown() {
+            self.schematic_focus = SchematicFocus::Full;
+            self.status = "Focus needs a schematic on screen".to_string();
         }
         self.requery();
+    }
+
+    /// The label of the focus a pane on screen shows.
+    fn focus_label(&self) -> Option<String> {
+        [false, true].into_iter().find_map(|right| {
+            let meta = self.focus_meta(right)?;
+            (!meta.label.is_empty()).then(|| meta.label.clone())
+        })
     }
 
     /// The whole module again, with no cluster opened.
     pub(super) fn reset_focus(&mut self) {
         self.schematic_focus = SchematicFocus::Full;
+        self.cluster_stack = Default::default();
+    }
+
+    /// A click over no item of a pane: nothing selected, or the cluster card
+    /// there, read from the top when it is another.
+    pub(in crate::tui) fn select_card(&mut self, right: bool, world: Point) {
+        let meta = self.pane(right).focus_meta.as_ref();
+        let was = meta.and_then(|m| m.selected_card);
+        let at = meta.and_then(|m| m.cards.iter().position(|c| c.bounds.contains(world)));
+        self.select_ref(None, self.is_gate_pane(right));
+        let Some(at) = at else { return };
+        if let Some(meta) = &mut self.pane_mut(right).focus_meta {
+            meta.selected_card = Some(at);
+        }
+        if was != Some(at) {
+            (self.inspector_scroll.at, self.preview) = (0, None);
+        }
+        self.bump_inspector_overlay();
+    }
+
+    /// `Enter` on cluster card `at` of a pane: its members as cards again
+    /// when there are over 500 of them, else laid out; `false` when they
+    /// are all of the card opened last.
+    pub(in crate::tui) fn open_card(&mut self, right: bool, at: usize) -> bool {
+        let gate = self.is_gate_pane(right);
+        let Some(meta) = self.focus_meta(right) else {
+            return false;
+        };
+        let (key, depth) = (meta.cards[at].key.clone(), meta.depth);
+        let (design, module) = self.design_of(gate);
+        let top = self.cluster_stack[usize::from(gate)].last();
+        let members = cluster_members(design, module, top.map(|f| &f.members[..]), depth, &key);
+        if top.is_some_and(|f| f.members.len() == members.len()) {
+            self.status = format!("{}: no smaller clusters", meta.cards[at].label);
+            return false;
+        }
+        self.schematic_focus = if members.len() > 500 {
+            SchematicFocus::Cluster { gate }
+        } else {
+            SchematicFocus::ClusterSubset { gate }
+        };
+        let frame = ClusterDrillFrame {
+            key,
+            members,
+            depth: depth + 1,
+        };
+        self.cluster_stack[usize::from(gate)].push(frame);
+        self.refocus();
+        true
+    }
+
+    /// `u`: the cluster cards the opened card was among; `false` when none is open.
+    fn close_card(&mut self) -> bool {
+        let (SchematicFocus::Cluster { gate } | SchematicFocus::ClusterSubset { gate }) =
+            self.schematic_focus
+        else {
+            return false;
+        };
+        if self.cluster_stack[usize::from(gate)].pop().is_none() {
+            return false;
+        }
+        self.schematic_focus = SchematicFocus::Cluster { gate };
+        self.refocus();
+        true
+    }
+
+    /// Search found `target` where the RTL schematic hides it: the whole
+    /// module shows, then each cluster card holding it opens; `false` when
+    /// nothing was hidden.
+    fn reveal(&mut self, target: DesignRef) -> bool {
+        let hidden = self.schematic_focus != SchematicFocus::Full || self.left.is_summary;
+        if !hidden || !self.schematic_shown(false) || self.is_gate_pane(false) {
+            return false;
+        }
+        self.reset_focus();
+        self.refocus();
+        if let DesignRef::Instance(_, inst) = target {
+            while let Some(at) = self.card_holding(inst)
+                && self.open_card(false, at)
+            {}
+        }
+        true
+    }
+
+    /// The RTL cluster card on screen holding instance `inst`.
+    fn card_holding(&self, inst: InstanceId) -> Option<usize> {
+        let meta = self.focus_meta(false).filter(|_| self.left.is_summary)?;
+        let (design, module) = self.design_of(false);
+        let top = self.cluster_stack[0].last().map(|f| &f.members[..]);
+        (meta.cards.iter())
+            .position(|c| cluster_members(design, module, top, meta.depth, &c.key).contains(&inst))
     }
 
     /// Timing, SPEF or a SPICE deck arrived: a Path focus (`timing`) or a
@@ -839,6 +1015,11 @@ impl App {
     }
 
     pub(in crate::tui) fn drill_down(&mut self) {
+        let right = self.right_active();
+        if let Some(at) = self.focus_meta(right).and_then(|m| m.selected_card) {
+            self.open_card(right, at);
+            return;
+        }
         let Some(DesignRef::Instance(mod_id, id)) = self.selected else {
             return;
         };
@@ -868,6 +1049,9 @@ impl App {
     }
 
     pub(in crate::tui) fn go_up(&mut self) {
+        if self.close_card() {
+            return;
+        }
         let mut path = self.path.clone();
         if let Some(id) = path.pop() {
             // The parent stays fitted, its cone following the instance left.
@@ -969,6 +1153,17 @@ impl App {
 
 /// A pane's scene, whether it shows cluster cards, and what it focuses.
 type Shown = (Scene, bool, Option<FocusMeta>);
+
+/// Cluster cards shown under `label`.
+fn shown_cards(s: ClusterSummary, label: String) -> Shown {
+    let meta = FocusMeta {
+        label,
+        cards: s.cards,
+        selected_card: None,
+        depth: s.depth,
+    };
+    (s.scene, true, Some(meta))
+}
 
 /// Whole nets, each once, as the bits a compact layout keeps.
 fn whole(mut nets: Vec<NetId>) -> Vec<BitKey> {

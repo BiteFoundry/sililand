@@ -4,15 +4,19 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use sililand::ir::{Design, DesignRef, ModuleId};
+use sililand::liberty::parse_liberty_str;
+use sililand::phys::spef::load_spef;
 use sililand::phys::{CrossProbeMap, PdkPreset, PhysicalLayout, load_def, load_lef};
-use sililand::scene::{LayerId, Scene};
+use sililand::scene::{LayerId, Point, Primitive, Scene};
+use sililand::spice::{SpiceDeck, load_spice};
 use sililand::sta::{StaBundle, parse_timing_with_audit};
-use sililand::tui::{App, Focus, LoadConfig, SchematicFocus};
+use sililand::tui::{App, Focus, LoadConfig, SchematicFocus, ViewerOptions};
 use sililand::verilog::parse_verilog_str;
 
 fn fixture(rel: &str) -> PathBuf {
@@ -59,6 +63,111 @@ fn fanout(n: usize) -> Design {
     }
     src.push_str("endmodule\n");
     parse_verilog_str(&src, "fanout.v", None).unwrap()
+}
+
+/// `top` of `INV_X1` cells on `clk`, `n` of them named `{group}/u{i}` per group.
+fn grouped(groups: &[(String, usize)]) -> Design {
+    let mut src = String::from("module top (input wire clk);\n");
+    for (group, n) in groups {
+        for i in 0..*n {
+            writeln!(src, "    INV_X1 \\{group}/u{i} (.A(clk));").unwrap();
+        }
+    }
+    src.push_str("endmodule\n");
+    let lib = fs::read_to_string(fixture("synopsys/mini_stdcell.lib")).unwrap();
+    let lib = Arc::new(parse_liberty_str(&lib, "mini_stdcell.lib").unwrap());
+    parse_verilog_str(&src, "grouped.v", Some(lib)).unwrap()
+}
+
+/// `big/` of 700 cells under 7 prefixes, then 29 groups of 20: 24 cards,
+/// the last `(other)` with 7 groups.
+fn clustered() -> Design {
+    let mut groups: Vec<(String, usize)> = (0..7).map(|j| (format!("big/a{j}"), 100)).collect();
+    groups.extend((0..29).map(|k| (format!("g{k:02}"), 20)));
+    grouped(&groups)
+}
+
+fn deck() -> SpiceDeck {
+    load_spice(&fixture("synopsys/alu_path.sp")).unwrap()
+}
+
+/// Opens the SPICE deck as `--spice` does.
+fn with_deck(app: &mut App) {
+    app.apply_options(ViewerOptions {
+        spice: Some(deck()),
+        ..ViewerOptions::default()
+    });
+}
+
+/// The texts of a scene's labels.
+fn labels(scene: &Scene) -> Vec<&str> {
+    (scene.items.iter())
+        .filter_map(|it| match &it.primitive {
+            Primitive::Label { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a scene draws, in order.
+fn drawn(scene: &Scene) -> Vec<String> {
+    (scene.items.iter())
+        .map(|it| format!("{:?} {:?}", it.layer, it.primitive))
+        .collect()
+}
+
+/// Clicks world point `at` of a pane, centred on a 120×40 screen first.
+fn click_at(app: &mut App, right: bool, at: Point) {
+    draw(app, 120, 40);
+    let area = if right {
+        app.right_canvas()
+    } else {
+        app.canvas()
+    };
+    let camera = &mut app.pane_mut(right).camera;
+    camera.zoom = camera.zoom.max(1.0);
+    camera.offset_x = at.x - f64::from(area.width) / (2.0 * camera.zoom);
+    camera.offset_y = at.y - f64::from(area.height) / (2.0 * camera.zoom);
+    draw(app, 120, 40);
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: area.x + area.width / 2,
+            row: area.y + area.height / 2,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+}
+
+/// Clicks the left pane's cluster card whose first line starts with `label`.
+fn click_card(app: &mut App, label: &str) {
+    let scene = &app.left.scene;
+    let at = (scene.items.iter())
+        .find_map(|it| match &it.primitive {
+            Primitive::Label { pos, text, .. } if text.starts_with(label) => Some(*pos),
+            _ => None,
+        })
+        .expect(label);
+    let card = (scene.items.iter())
+        .filter(|it| it.layer == LayerId::BLOCKS)
+        .map(|it| it.bounds())
+        .find(|b| b.contains(at))
+        .unwrap();
+    click_at(app, false, card.center());
+}
+
+/// Clicks `target`'s box on a pane.
+fn click_item(app: &mut App, right: bool, target: DesignRef) {
+    let scene = &app.pane(right).scene;
+    let item = scene
+        .items
+        .iter()
+        .find(|it| it.layer == LayerId::BLOCKS && it.design_ref == Some(target));
+    let at = item.unwrap().bounds().center();
+    click_at(app, right, at);
 }
 
 fn key(app: &mut App, code: KeyCode) -> bool {
@@ -270,3 +379,175 @@ fn reload_keeps_a_path_focus_and_ends_a_cone_one() {
     assert!(app.cone.is_none());
     let _: ModuleId = app.module_id();
 }
+
+#[test]
+fn cluster_cards_open_on_click_and_enter_and_close_on_u() {
+    let mut app = App::new(clustered());
+    let dir = TempDir::new("clusters");
+    app.export_dir = dir.0.clone();
+    draw(&mut app, 120, 40);
+    app.set_schematic_focus(SchematicFocus::Cluster { gate: false });
+    assert!(draw(&mut app, 120, 40).contains("top: 24 clusters [Clusters]"));
+
+    // Over 500 cells that split again open as cards of their own; cards
+    // are no schematic to save.
+    click_card(&mut app, "big/");
+    assert_eq!(app.selected, None);
+    key(&mut app, KeyCode::Enter);
+    assert!(draw(&mut app, 120, 40).contains("top: 7 clusters [big/]"));
+    keys(&mut app, "e");
+    assert!(app.status.contains("shows cluster cards"), "{}", app.status);
+
+    // `u` closes the card before it leaves the level.
+    keys(&mut app, "u");
+    assert!(draw(&mut app, 120, 40).contains("top: 24 clusters [Clusters]"));
+
+    // The (other) card's 140 cells are laid out, and saved as such.
+    click_card(&mut app, "(other) 7 clusters");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::ClusterSubset { gate: false }
+    );
+    assert!(draw(&mut app, 120, 40).contains("top [(other)]"));
+    keys(&mut app, "e");
+    assert_eq!(dir.files(), ["top_cluster.svg"], "{}", app.status);
+
+    // A reload drops the opened cards.
+    app.reload(Ok(clustered()));
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+}
+
+#[test]
+fn search_opens_the_cluster_holding_a_cell_too_deep_in_a_large_module() {
+    let design = grouped(&[("big".to_string(), 49_900), ("small".to_string(), 101)]);
+    let target = instance(&design, "small/u7");
+    let mut app = App::new(design);
+    assert!(draw(&mut app, 120, 40).contains("top: 2 clusters"));
+    keys(&mut app, "/small/u7/A");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.selected, Some(target));
+    assert_eq!(app.selected_pin, Some(("A".into(), true)));
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::ClusterSubset { gate: false }
+    );
+    assert!(draw(&mut app, 120, 40).contains("top [small/]"));
+}
+
+#[test]
+fn search_leaves_a_focus_that_hides_its_find() {
+    let design = synth();
+    let target = instance(&design, "u_dec/U5");
+    let mut app = App::new(design);
+    app.set_sta(timing());
+    app.set_schematic_focus(SchematicFocus::Path { side_loads: false });
+    keys(&mut app, "/u_dec/U5");
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.schematic_focus, SchematicFocus::Full);
+    assert_eq!(app.selected, Some(target));
+}
+
+#[test]
+fn timing_and_spef_arriving_fill_the_cluster_cards() {
+    let mut app = App::new(synth());
+    app.set_schematic_focus(SchematicFocus::Cluster { gate: false });
+    assert_eq!(app.schematic_focus, SchematicFocus::Cluster { gate: false });
+    let marked =
+        |app: &App, head: &str| labels(&app.left.scene).iter().any(|l| l.starts_with(head));
+    assert!(!marked(&app, "slack ") && !marked(&app, "RC "));
+    app.set_sta(timing());
+    assert!(marked(&app, "slack "));
+    // The fixture's SPEF names top-level nets alone; one under `u_alu`.
+    let dir = TempDir::new("spef");
+    let spef = dir.0.join("alu_inner.spef");
+    fs::write(&spef, INNER_SPEF).unwrap();
+    app.set_spef(load_spef(&spef).unwrap());
+    assert!(marked(&app, "RC "), "{:?}", labels(&app.left.scene));
+}
+
+#[test]
+fn the_spice_cut_is_one_overlay_slot_drawn_last() {
+    let mut app = App::new(synth());
+    app.set_sta(timing());
+    assert!(!has(&app.left.scene, LayerId::SPICE_CUT));
+    with_deck(&mut app);
+    let ids: Vec<LayerId> = app.left.scene.layers.iter().map(|l| l.id).collect();
+    assert_eq!(ids.last(), Some(&LayerId::SPICE_CUT));
+    let whole = drawn(&app.left.scene);
+
+    // Its layer key hides the cut, then draws it again in its slot.
+    let at = ids.len().to_string();
+    keys(&mut app, &at);
+    let layer = app.left.scene.layers.last().unwrap();
+    assert!(layer.id == LayerId::SPICE_CUT && !layer.visible);
+    keys(&mut app, &at);
+    assert_eq!(drawn(&app.left.scene), whole);
+    // A cone drawn later keeps it last.
+    app.selected = Some(instance(app.design.as_ref().unwrap(), "U_OBUF_0"));
+    keys(&mut app, "B");
+    assert_eq!(app.left.scene.layers.last().unwrap().id, LayerId::SPICE_CUT);
+}
+
+#[test]
+fn compare_binds_the_deck_and_each_focus_to_its_own_design() {
+    let rtl = LoadConfig {
+        paths: vec![fixture("verilog/02_alu_hier.v")],
+        ..LoadConfig::default()
+    }
+    .load()
+    .unwrap();
+    let mut app = App::new(rtl);
+    with_deck(&mut app);
+    let gate = synth();
+    let (top, seed) = (gate.primary_top().unwrap(), instance(&gate, "U_OBUF_0"));
+    app.set_compare(gate, top);
+    assert!(
+        has(&app.right.scene, LayerId::SPICE_CUT),
+        "the Gate pane has the deck's cut"
+    );
+
+    app.set_schematic_focus(SchematicFocus::SpiceDeck {
+        show_context: false,
+    });
+    let screen = draw(&mut app, 160, 50);
+    assert_eq!(
+        app.schematic_focus,
+        SchematicFocus::SpiceDeck {
+            show_context: false
+        }
+    );
+    assert!(screen.contains("alu_top [SPICE]"), "{screen}");
+
+    // A Gate cone focuses the Gate pane alone, wherever `v` shows it.
+    app.set_schematic_focus(SchematicFocus::Full);
+    click_item(&mut app, true, seed);
+    assert_eq!(app.selected, Some(seed));
+    keys(&mut app, "B");
+    app.set_schematic_focus(SchematicFocus::Cone { gate: true });
+    let screen = draw(&mut app, 160, 50);
+    assert_eq!(screen.matches("[Cone View]").count(), 1, "{screen}");
+    keys(&mut app, "v");
+    assert_eq!(app.schematic_focus, SchematicFocus::Cone { gate: true });
+    assert!(draw(&mut app, 160, 50).contains("[Cone View]"));
+}
+
+/// One RC net of `alu_syn.vg` named under `u_alu`.
+const INNER_SPEF: &str = "*SPEF \"IEEE 1481-1998\"
+*DESIGN \"alu_top\"
+*DIVIDER /
+*DELIMITER :
+*BUS_DELIMITER []
+*T_UNIT 1 NS
+*C_UNIT 1 PF
+*R_UNIT 1 KOHM
+
+*D_NET u_alu/n0 0.010
+*CONN
+*I u_alu/U1:A I
+*CAP
+1 u_alu/n0:1 0.010
+*RES
+1 u_alu/n0:1 u_alu/U1:A 0.1
+*END
+";

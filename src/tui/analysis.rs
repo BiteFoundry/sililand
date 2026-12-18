@@ -526,9 +526,9 @@ impl App {
 }
 
 /// The overlays of a schematic in the order it draws them, after its own
-/// layers; activity and clock skew come last, so a redrawn cone keeps its
-/// number key.
-pub(super) const OVERLAY_SLOTS: [LayerId; 7] = [
+/// layers; activity, clock skew and the SPICE cut come last, so a redrawn
+/// cone keeps its number key.
+pub(super) const OVERLAY_SLOTS: [LayerId; 8] = [
     LayerId::PARASITIC_RC,
     LayerId::CLOCK_TREE,
     LayerId::WAVEFORM,
@@ -536,6 +536,7 @@ pub(super) const OVERLAY_SLOTS: [LayerId; 7] = [
     LayerId::LOGIC_CONE,
     LayerId::ACTIVITY_POWER,
     LayerId::CLOCK_SKEW,
+    LayerId::SPICE_CUT,
 ];
 
 /// Puts the layers and items of a scene with a redrawn overlay back in the
