@@ -242,6 +242,38 @@ impl CellMeta {
     pub fn find_pin(&self, name: &str) -> Option<&CellPinMeta> {
         self.pins.iter().find(|p| p.name == name)
     }
+
+    /// The member pins of bus `name` (`name[0]`, `name<1>`, ...), which a
+    /// Liberty `bus` with member `pin`s keeps instead of `name` itself.
+    pub fn bus_pins<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a CellPinMeta> {
+        self.pins.iter().filter(move |p| {
+            [('[', ']'), ('<', '>')]
+                .into_iter()
+                .any(|bus| name::strip_bus_bit(&p.name, bus) == Some(name))
+        })
+    }
+
+    /// The direction of pin `name`, else the one every member of bus
+    /// `name` shares.
+    fn pin_dir(&self, name: &str) -> Option<PortDir> {
+        if let Some(p) = self.find_pin(name) {
+            return Some(p.dir);
+        }
+        let mut dirs = self.bus_pins(name).map(|p| p.dir);
+        let dir = dirs.next()?;
+        dirs.all(|d| d == dir).then_some(dir)
+    }
+
+    /// The `[pg, clock, reset, scan]` roles of pin `name`, else of bus
+    /// `name`: power when every member is, any other role one member has.
+    fn pin_roles(&self, name: &str) -> Option<[bool; 4]> {
+        let roles = |p: &CellPinMeta| [p.is_pg, p.is_clock, p.is_reset, p.is_scan];
+        if let Some(p) = self.find_pin(name) {
+            return Some(roles(p));
+        }
+        (self.bus_pins(name).map(roles))
+            .reduce(|a, b| [a[0] && b[0], a[1] || b[1], a[2] || b[2], a[3] || b[3]])
+    }
 }
 
 impl PartialEq for CellMeta {
@@ -458,11 +490,12 @@ impl Design {
         self.cell_lib.as_deref()?.get(module.name.as_str())
     }
 
-    /// Whether `port_name` on leaf module `child_id` is declared as a Liberty `pg_pin`.
+    /// Whether `port_name` on leaf module `child_id` is declared as a Liberty
+    /// `pg_pin`, or names a bus of only `pg_pin`s.
     pub fn is_pg_pin(&self, child_id: ModuleId, port_name: &str) -> bool {
         self.cell_meta(child_id)
-            .and_then(|cell| cell.find_pin(port_name))
-            .is_some_and(|pin| pin.is_pg)
+            .and_then(|cell| cell.pin_roles(port_name))
+            .is_some_and(|roles| roles[0])
     }
 
     /// The direction port `port_name` of leaf `child_id` works in, and where
@@ -480,9 +513,9 @@ impl Design {
             return (port_dir, Some(PinSource::Declared));
         }
         if matches!(module.kind, ModuleKind::PrimitiveGate(_))
-            && let Some(pin) = self.cell_meta(child_id).and_then(|c| c.find_pin(port_name))
+            && let Some(dir) = self.cell_meta(child_id).and_then(|c| c.pin_dir(port_name))
         {
-            return (pin.dir, Some(PinSource::Liberty));
+            return (dir, Some(PinSource::Liberty));
         }
         if port_dir != PortDir::InOut {
             return (port_dir, Some(PinSource::Declared));
@@ -522,8 +555,7 @@ impl Design {
         if fixed {
             return roles;
         }
-        if let Some(p) = meta.and_then(|c| c.find_pin(port_name)) {
-            let flags = [p.is_pg, p.is_clock, p.is_reset, p.is_scan];
+        if let Some(flags) = meta.and_then(|c| c.pin_roles(port_name)) {
             roles.adopt(flags, PinSource::Liberty);
         }
         if let Some(h) = self.lef_hint(&module.name, port_name) {

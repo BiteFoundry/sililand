@@ -262,7 +262,8 @@ fn set_pin_hints(
 }
 
 /// Guessed pins of each leaf cell type, from the ports of all its modules;
-/// a Liberty cell only for the pins Liberty lacks.
+/// a Liberty cell only for the pins Liberty lacks, as a pin or as a bus,
+/// so a bus whose members disagree on a direction is not given one.
 fn inferred_pin_hints(design: &Design) -> BTreeMap<SmolStr, CellPinHints> {
     let mut inferred = BTreeMap::new();
     for (name, modules) in pin_infer::leaf_cells(design) {
@@ -270,7 +271,11 @@ fn inferred_pin_hints(design: &Design) -> BTreeMap<SmolStr, CellPinHints> {
         let ports = || modules.iter().flat_map(|m| &m.ports);
         let ctx = pin_infer::cell_context(design, &modules);
         let pins: BTreeMap<SmolStr, PinHint> = ports()
-            .filter(|p| meta.is_none_or(|c| c.find_pin(&p.name).is_none()))
+            .filter(|p| {
+                meta.is_none_or(|c| {
+                    c.find_pin(&p.name).is_none() && c.bus_pins(&p.name).next().is_none()
+                })
+            })
             .filter_map(|p| Some((p.name.clone(), ctx.classify_pin(&p.name)?)))
             .collect();
         let seq = ctx.seq.filter(|_| meta.is_none());

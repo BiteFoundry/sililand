@@ -15,7 +15,7 @@ mod route;
 pub use compare::{CompareMap, CompareSummary, append_compare_highlights};
 pub use cone::{
     ConeDir, ConeExcluded, ConeOptions, ConeResult, apply_cone_overlay, compute_cone,
-    compute_cone_with_options, strip_cone_overlay,
+    compute_cone_with_options, compute_cone_with_options_bit, strip_cone_overlay,
 };
 
 use std::collections::HashMap;

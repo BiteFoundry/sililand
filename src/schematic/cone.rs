@@ -492,18 +492,8 @@ impl Graph {
     }
 
     /// The cone of `seed`, an instance, port or net of `module` (the module
-    /// the graph was built from), in `dir`.
-    pub(crate) fn cone(
-        &mut self,
-        module: &Module,
-        module_id: ModuleId,
-        seed: DesignRef,
-        dir: ConeDir,
-    ) -> ConeResult {
-        self.cone_with_options(module, module_id, seed, dir, ConeOptions::default())
-    }
-
-    /// [`Self::cone`] with `options`; no walk before it changes this one.
+    /// the graph was built from), in `dir` without the pins and depths
+    /// `options` name; no walk before it changes this one.
     pub(crate) fn cone_with_options(
         &mut self,
         module: &Module,
@@ -512,9 +502,23 @@ impl Graph {
         dir: ConeDir,
         options: ConeOptions,
     ) -> ConeResult {
+        self.cone_with_options_bit(module, module_id, seed, None, dir, options)
+    }
+
+    /// [`Self::cone_with_options`] starting a port or net `seed` only from
+    /// the groups of `seed_bit`, a key of its net.
+    pub(crate) fn cone_with_options_bit(
+        &mut self,
+        module: &Module,
+        module_id: ModuleId,
+        seed: DesignRef,
+        seed_bit: Option<BitKey>,
+        dir: ConeDir,
+        options: ConeOptions,
+    ) -> ConeResult {
         let mut res = ConeResult::empty_with_options(module_id, seed, dir, options);
         if dir.has_fanin() {
-            let w = self.walk(module, seed, false, &options);
+            let w = self.walk(module, (seed, seed_bit), false, &options);
             res.used_name_filter |= w.name_filter;
             res.used_inferred_hints |= w.inferred;
             res.fanin_instances = w.instances;
@@ -526,7 +530,7 @@ impl Graph {
             res.fanin_excluded = w.excluded;
         }
         if dir.has_fanout() {
-            let w = self.walk(module, seed, true, &options);
+            let w = self.walk(module, (seed, seed_bit), true, &options);
             res.used_name_filter |= w.name_filter;
             res.used_inferred_hints |= w.inferred;
             res.fanout_instances = w.instances;
@@ -545,13 +549,15 @@ impl Graph {
     fn seed_groups(
         &mut self,
         module: &Module,
-        seed: DesignRef,
+        (seed, bit): (DesignRef, Option<BitKey>),
         fanout: bool,
         opts: &ConeOptions,
     ) -> Walk {
         let mut w = Walk::default();
         let out = &mut self.starts;
         out.clear();
+        let groups = &self.groups;
+        let key = |net: NetId| bit.filter(|b| b.net() == net).unwrap_or(BitKey::Whole(net));
         match seed {
             DesignRef::Instance(_, id) => {
                 let list = if fanout { CELL_OUT } else { CELL_IN };
@@ -578,13 +584,13 @@ impl Graph {
                 let dir = module.port(id).dir;
                 let starts = dir == PortDir::InOut || (dir == PortDir::Input) == fanout;
                 if let Some(net) = port_net(module, id).filter(|_| starts) {
-                    self.groups
-                        .each(BitKey::Whole(net), fanout, |g| out.push(gid(g)));
+                    groups.each(key(net), fanout, |g| out.push(gid(g)));
                 }
             }
-            DesignRef::Net(_, id) if is_signal(module, id) => {
-                out.extend(self.groups.of_net(id).map(gid));
-            }
+            DesignRef::Net(_, id) if is_signal(module, id) => match key(id) {
+                BitKey::Whole(_) => out.extend(groups.of_net(id).map(gid)),
+                bits => groups.each(bits, fanout, |g| out.push(gid(g))),
+            },
             _ => {}
         }
         w
@@ -593,7 +599,13 @@ impl Graph {
     /// 0-1 BFS from `seed`: assigns cost 0, combinational cells 1, and
     /// sequential cells stop the cone without adding depth (or, unless
     /// `stop_at_flop`, cost 1 like the rest). Skipped pins are not followed.
-    fn walk(&mut self, module: &Module, seed: DesignRef, fanout: bool, opts: &ConeOptions) -> Walk {
+    fn walk(
+        &mut self,
+        module: &Module,
+        seed: (DesignRef, Option<BitKey>),
+        fanout: bool,
+        opts: &ConeOptions,
+    ) -> Walk {
         let mut w = self.seed_groups(module, seed, fanout, opts);
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
@@ -881,6 +893,19 @@ pub fn compute_cone_with_options(
     _show_pg: bool,
     options: ConeOptions,
 ) -> ConeResult {
+    compute_cone_with_options_bit(design, module_id, seed, None, dir, options)
+}
+
+/// [`compute_cone_with_options`] starting a port or net `seed` only from the
+/// bits of `seed_bit` (`instr[28]` of `instr`) when it keys the seed's net.
+pub fn compute_cone_with_options_bit(
+    design: &Design,
+    module_id: ModuleId,
+    seed: DesignRef,
+    seed_bit: Option<BitKey>,
+    dir: ConeDir,
+    options: ConeOptions,
+) -> ConeResult {
     let in_module = match seed {
         DesignRef::Instance(m, _) | DesignRef::Port(m, _) | DesignRef::Net(m, _) => m == module_id,
         _ => false,
@@ -889,7 +914,8 @@ pub fn compute_cone_with_options(
         return ConeResult::empty_with_options(module_id, seed, dir, options);
     }
     let module = design.module(module_id);
-    Graph::new(design, module).cone_with_options(module, module_id, seed, dir, options)
+    Graph::new(design, module)
+        .cone_with_options_bit(module, module_id, seed, seed_bit, dir, options)
 }
 
 /// Removes any `LayerId::LOGIC_CONE` overlay layer and its items from `scene`.
@@ -1096,7 +1122,9 @@ mod tests {
         .chain(module.ports.iter().map(|p| DesignRef::Port(m, p.id)))
         .chain(module.nets.iter().map(|n| DesignRef::Net(m, n.id)));
         seeds
-            .map(|seed| graph.cone(module, m, seed, ConeDir::Both))
+            .map(|seed| {
+                graph.cone_with_options(module, m, seed, ConeDir::Both, ConeOptions::default())
+            })
             .collect()
     }
 

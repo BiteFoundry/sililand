@@ -530,12 +530,7 @@ impl App {
             *slot = Some((module_id, Graph::new(design, module)));
         }
         let (_, graph) = slot.as_mut().expect("filled above");
-        // `Graph::cone` is the default walk; outside tests only this calls it.
-        if options == ConeOptions::default() {
-            graph.cone(module, module_id, seed, dir)
-        } else {
-            graph.cone_with_options(module, module_id, seed, dir, options)
-        }
+        graph.cone_with_options(module, module_id, seed, dir, options)
     }
 
     /// The cones on screen walked again from their seeds for new

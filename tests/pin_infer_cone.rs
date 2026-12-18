@@ -15,7 +15,7 @@ use sililand::phys::{LefLibrary, parse_lef_str};
 use sililand::scene::{Anchor, LayerId, Primitive, Scene};
 use sililand::schematic::{
     ConeDir, ConeExcluded, ConeOptions, ConeResult, compute_cone, compute_cone_with_options,
-    layout_module, layout_module_with_pg,
+    compute_cone_with_options_bit, layout_module, layout_module_with_pg,
 };
 use sililand::sim::SimSession;
 use sililand::sta::{
@@ -23,6 +23,7 @@ use sililand::sta::{
 };
 use sililand::tui::{LoadConfig, apply_pin_hints};
 use sililand::verilog::parse_verilog_str;
+use sililand_core::bit::{BitKey, resolve_net_bit};
 use sililand_core::pin_infer::CellContext;
 
 use ConeDir::{Both, Fanin, Fanout};
@@ -51,6 +52,14 @@ const LIB: &str = r#"library (k1a) {
     bus (T) { bus_type : bus2 ; direction : input ; signal_type : test_scan_clock ; pin (T[0]) { clock : false ; } }
     bus (U) { bus_type : bus2 ; direction : input ; pin (U[0]) { } signal_type : test_scan_clock ; }
     pin (Y) { direction : output ; function : "T[0]" ; }
+  }
+  cell (MIXBUS_X1) {
+    bus (Q) { bus_type : bus2 ; direction : input ; pin (Q[1]) { direction : output ; } pin (Q[0]) { } }
+    pin (VDD[0]) { direction : input ; }
+    pg_pin (VDD[1]) { }
+    pg_pin (VSS[0]) { }
+    pg_pin (VSS[1]) { }
+    bus (EN) { bus_type : bus2 ; direction : input ; pin (EN[0]) { clock : true ; } pin (EN[1]) { } }
   }
   cell (LATCH_TE) {
     latch (IQ, IQN) { enable : "TE" ; data_in : "D" ; }
@@ -1184,6 +1193,7 @@ fn every_load_path_reads_the_same_hints() {
   SDFFRS_X1 r (.CK(ck), .D(d[0]), .RN(clr), .SN(clr), .SI(si), .TC(tc), .Q(y));
   SCANBUS_X1 s (.T(d), .U(d), .Y(si));
   DFFX_X1 x (.CK(ck), .D(d[1]), .RN(clr));
+  MIXBUS_X1 mx (.Q(d), .VDD(d), .VSS(d), .EN(d));
 endmodule
 ";
     let v = tmp_file("bank.v", src);
@@ -1207,14 +1217,75 @@ endmodule
         ..config.clone()
     };
     assert_eq!(d, no_lef.load_with_lef(Some(&lef)).unwrap());
-    // LEF: `DFFX_X1`; inferred: `DFFX_X1` and the bus `D` Liberty names
-    // only bit by bit.
-    assert_eq!(d.pin_hint_counts(), (1, 2));
-    assert_eq!(dir(&d, top(&d, "BANK2_X1"), "D"), (Input, Some(Inferred)));
+    // LEF and inferred: `DFFX_X1`. Liberty names the buses `D`, `Q`,
+    // `VDD`, `VSS` and `EN` only bit by bit, and nothing guesses them.
+    assert_eq!(d.pin_hint_counts(), (1, 1));
+    assert_eq!(
+        dir(&d, top(&d, "BANK2_X1"), "D"),
+        (Input, Some(PinSource::Liberty))
+    );
     assert_eq!(
         dir(&d, top(&d, "BANK2_X1"), "D[0]"),
         (Input, Some(PinSource::Liberty))
     );
+    let mx = top(&d, "MIXBUS_X1");
+    let cell = |m| d.cell_meta(m).unwrap();
+    assert!(cell(top(&d, "BANK2_X1")).find_pin("D").is_none() && cell(mx).find_pin("Q").is_none());
+    assert!(
+        !d.pin_hints
+            .as_ref()
+            .unwrap()
+            .inferred
+            .contains_key("MIXBUS_X1")
+    );
+    assert!(d.is_pg_pin(mx, "VSS") && !d.is_pg_pin(mx, "VDD"));
+    // The same pins through Yosys JSON.
+    let json = tmp_file("bank.json", BANK_JSON);
+    let yosys = LoadConfig {
+        paths: vec![json.clone()],
+        lef: Vec::new(),
+        ..config.clone()
+    }
+    .load()
+    .unwrap();
+    for (cell, pin, want) in [
+        (
+            "BANK2_X1",
+            "D",
+            (Input, Some(PinSource::Liberty), [None; 4]),
+        ),
+        (
+            "SCANBUS_X1",
+            "T",
+            (Input, Some(PinSource::Liberty), SCAN_CLOCK),
+        ),
+        (
+            "SCANBUS_X1",
+            "U",
+            (Input, Some(PinSource::Liberty), SCAN_CLOCK),
+        ),
+        // Its members disagree on a direction, and on being power.
+        ("MIXBUS_X1", "Q", (InOut, None, [None; 4])),
+        ("MIXBUS_X1", "VDD", (InOut, None, [None; 4])),
+        ("MIXBUS_X1", "VSS", (InOut, Some(PinSource::Liberty), PG)),
+        // A role any member has holds for the bus.
+        (
+            "MIXBUS_X1",
+            "EN",
+            (Input, Some(PinSource::Liberty), CLOCK_ROLE),
+        ),
+    ] {
+        for (from, d) in [("verilog", &d), ("yosys", &yosys)] {
+            let m = top(d, cell);
+            let r = d.effective_pin_roles(m, pin);
+            let got = dir(d, m, pin);
+            assert_eq!(
+                (got.0, got.1, [r.pg, r.clock, r.reset, r.scan]),
+                want,
+                "{from} {cell}.{pin}"
+            );
+        }
+    }
     let x = top(&d, "DFFX_X1");
     assert_eq!(dir(&d, x, "D"), (Input, Some(Lef)));
     assert_eq!(d.effective_pin_roles(x, "RN").reset, Some(Inferred));
@@ -1228,8 +1299,57 @@ endmodule
     .unwrap();
     assert!(bare.pin_hints.is_none());
     assert_eq!((&bare.modules, &bare.cell_lib), (&d.modules, &d.cell_lib));
-    for p in [lib_path, v, lef_path] {
+    for p in [lib_path, v, lef_path, json] {
         fs::remove_file(p).unwrap();
+    }
+}
+
+const SCAN_CLOCK: [Option<PinSource>; 4] = [
+    None,
+    Some(PinSource::Liberty),
+    None,
+    Some(PinSource::Liberty),
+];
+const PG: [Option<PinSource>; 4] = [Some(PinSource::Liberty), None, None, None];
+const CLOCK_ROLE: [Option<PinSource>; 4] = [None, Some(PinSource::Liberty), None, None];
+
+/// `bank` of [`every_load_path_reads_the_same_hints`] as Yosys writes it,
+/// with no port directions on the cells.
+const BANK_JSON: &str = r#"{"modules": {"bank": {
+  "attributes": {"top": "00000000000000000000000000000001"},
+  "ports": {"ck": {"direction": "input", "bits": [2]}, "clr": {"direction": "input", "bits": [3]},
+            "d": {"direction": "input", "bits": [4, 5]}, "q": {"direction": "output", "bits": [6, 7]}},
+  "cells": {
+    "b": {"type": "BANK2_X1", "connections": {"CK": [2], "CLR": [3], "D": [4, 5], "Q": [6, 7]}},
+    "s": {"type": "SCANBUS_X1", "connections": {"T": [4, 5], "U": [4, 5], "Y": [8]}},
+    "mx": {"type": "MIXBUS_X1", "connections": {"Q": [4, 5], "VDD": [4, 5], "VSS": [4, 5], "EN": [4, 5]}}
+  },
+  "netnames": {}
+}}}"#;
+
+#[test]
+fn a_bus_bit_seed_starts_the_cone_from_its_bit_only() {
+    let d = verilog(
+        "module bits (input [1:0] a, output y0, y1);
+  INVX u0 (.A(a[0]), .Y(y0));
+  INVX u1 (.A(a[1]), .Y(y1));
+endmodule
+",
+    );
+    let m = top(&d, "bits");
+    let module = d.module(m);
+    let bit = resolve_net_bit(module, "a[0]");
+    assert!(matches!(bit, Some(BitKey::Bits(_, 0, 0))));
+    let o = ConeOptions::default();
+    for seed in [port(&d, m, "a"), net(&d, m, "a")] {
+        let cone = |bit| compute_cone_with_options_bit(&d, m, seed, bit, Fanout, o);
+        assert_eq!(names(&d, m, &cone(bit).fanout_instances), set(&["u0"]));
+        // No bit, or a key of another net, starts from every bit.
+        let whole = compute_cone_with_options(&d, m, seed, Fanout, false, o);
+        assert_eq!(cone(None), whole);
+        assert_eq!(names(&d, m, &whole.fanout_instances), set(&["u0", "u1"]));
+        let y0 = resolve_net_bit(module, "y0");
+        assert_eq!(cone(y0).fanout_instances, whole.fanout_instances);
     }
 }
 
