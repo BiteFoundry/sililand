@@ -22,11 +22,12 @@ use std::collections::HashMap;
 use std::iter;
 use std::ops::Range;
 
+use sililand_core::bit::{BitKey, bit_keys};
 use smol_str::{SmolStr, format_smolstr};
 
 use crate::ir::{
-    Design, DesignRef, InstanceId, Module, ModuleId, ModuleKind, Net, NetId, NetKind, Port,
-    PortDir, PortId,
+    Design, DesignRef, InstanceId, Module, ModuleId, ModuleKind, NetId, NetKind, Port, PortDir,
+    PortId,
 };
 use crate::scene::{
     Anchor, LayerId, MarkerKind, Point, Primitive, Rgba, Scene, SceneItem, SymbolData,
@@ -1024,157 +1025,6 @@ fn rect(x0: i64, y0: i64, x1: i64, y1: i64, stroke: Rgba, double_border: bool) -
     }
 }
 
-/// The bits of one net a connection carries: all of them, or the declared
-/// indices `lo..=hi` (`lo <= hi` whichever way the net is declared).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BitKey {
-    Whole(NetId),
-    Bits(NetId, i32, i32),
-}
-
-impl BitKey {
-    fn net(self) -> NetId {
-        match self {
-            Self::Whole(n) | Self::Bits(n, ..) => n,
-        }
-    }
-
-    /// By net, a whole key first, then by range.
-    fn order(self) -> (NetId, bool, i32, i32) {
-        match self {
-            Self::Whole(n) => (n, false, 0, 0),
-            Self::Bits(n, lo, hi) => (n, true, lo, hi),
-        }
-    }
-}
-
-/// The bits of `nets` (ascending, distinct) that `expr`, the unescaped text
-/// of their connection, carries: sorted by net with each net at least once,
-/// or empty when every net is carried whole. Names, constants, constant
-/// `[i]`, `[m:l]`, `[b+:w]` and `[b-:w]` selects, concatenations and
-/// replications are split; any other expression carries its nets whole.
-fn bit_keys(module: &Module, nets: &[NetId], expr: &str) -> Vec<BitKey> {
-    if !nets.iter().any(|&n| module.net(n).is_bus()) {
-        return Vec::new();
-    }
-    let by_name: HashMap<&str, NetId> = if nets.len() > 16 {
-        (nets.iter())
-            .map(|&n| (module.net(n).name.as_str(), n))
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let find = |name: &str| {
-        if by_name.is_empty() {
-            nets.iter().copied().find(|&n| module.net(n).name == name)
-        } else {
-            by_name.get(name).copied()
-        }
-    };
-    // A whole name first: an escaped name may hold any character.
-    if find(expr.trim()).is_some() {
-        return Vec::new();
-    }
-    let mut keys = Vec::new();
-    let mut term = |t: &str| {
-        let t = t.trim();
-        if let Some(n) = find(t) {
-            keys.push(BitKey::Whole(n));
-            return true;
-        }
-        // Empty, a constant or a replication count.
-        if t.is_empty() || t.starts_with(|c: char| c.is_ascii_digit() || c == '\'') {
-            return true;
-        }
-        let Some((base, sel)) = t.strip_suffix(']').and_then(|t| t.rsplit_once('[')) else {
-            return false;
-        };
-        let key = find(base.trim_end()).and_then(|n| select(module.net(n), n, sel));
-        keys.extend(key);
-        key.is_some()
-    };
-    let (mut depth, mut start) = (0usize, 0);
-    for (i, c) in expr.char_indices() {
-        match c {
-            '[' => depth += 1,
-            ']' => depth = depth.saturating_sub(1),
-            '{' | '}' | ',' if depth == 0 => {
-                if !term(&expr[start..i]) {
-                    return Vec::new();
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if !term(&expr[start..]) {
-        return Vec::new();
-    }
-    // Per net: a whole key absorbs the rest, and touching ranges join.
-    keys.sort_unstable_by_key(|k| k.order());
-    let mut merged: Vec<BitKey> = Vec::with_capacity(keys.len());
-    for k in keys {
-        match (merged.last_mut(), k) {
-            (Some(last @ BitKey::Whole(_)), _) if last.net() == k.net() => {}
-            (Some(BitKey::Bits(n, _, hi)), BitKey::Bits(m, lo, top))
-                if *n == m && i64::from(lo) <= i64::from(*hi) + 1 =>
-            {
-                *hi = (*hi).max(top);
-            }
-            _ => merged.push(k),
-        }
-    }
-    for k in &mut merged {
-        if let BitKey::Bits(n, lo, hi) = *k
-            && declared(module.net(n)) == Some((lo, hi))
-        {
-            *k = BitKey::Whole(n);
-        }
-    }
-    let covers = (merged.chunk_by(|a, b| a.net() == b.net()))
-        .map(|run| run[0].net())
-        .eq(nets.iter().copied());
-    if !covers || merged.iter().all(|k| matches!(k, BitKey::Whole(_))) {
-        return Vec::new();
-    }
-    merged
-}
-
-/// The key of the constant select `sel` of net `n`, clipped to its declared
-/// bits; `None` when `sel` is not a constant select.
-fn select(net: &Net, n: NetId, sel: &str) -> Option<BitKey> {
-    let int = |s: &str| s.trim().parse::<i32>().ok();
-    let width = |s: &str| int(s).filter(|&w| w > 0).map(|w| w - 1);
-    let (a, b) = if let Some((base, w)) = sel.split_once("+:") {
-        let base = int(base)?;
-        (base, base.checked_add(width(w)?)?)
-    } else if let Some((base, w)) = sel.split_once("-:") {
-        let base = int(base)?;
-        (base, base.checked_sub(width(w)?)?)
-    } else if let Some((m, l)) = sel.split_once(':') {
-        (int(m)?, int(l)?)
-    } else {
-        let i = int(sel)?;
-        (i, i)
-    };
-    let Some((first, last)) = declared(net) else {
-        return Some(BitKey::Whole(n));
-    };
-    let (lo, hi) = (a.min(b).max(first), a.max(b).min(last));
-    Some(if lo > hi || (lo, hi) == (first, last) {
-        BitKey::Whole(n)
-    } else {
-        BitKey::Bits(n, lo, hi)
-    })
-}
-
-/// The lowest and highest declared index of a net with a numeric range.
-fn declared(net: &Net) -> Option<(i32, i32)> {
-    let range = net.range.as_ref()?;
-    let (msb, lsb) = (range.msb?, range.lsb?);
-    Some((msb.min(lsb), msb.max(lsb)))
-}
-
 /// Bit groups of a module's nets, numbered so that a driver key and a load
 /// key share a group exactly when their bits overlap. A net no `Bits` key
 /// splits is one group. A split net has a group for drivers of any of its
@@ -1353,7 +1203,7 @@ pub(crate) fn summary_scene(design: &Design, module_id: ModuleId) -> Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BitRange, Instance, PortConn};
+    use crate::ir::{BitRange, Instance, Net, PortConn};
 
     fn module(id: u32, name: &str) -> Module {
         Module {
