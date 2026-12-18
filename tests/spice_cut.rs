@@ -1,8 +1,9 @@
-//! Phase L1: the clean-room SPICE deck reader on synthetic decks.
+//! Phase L1: the clean-room SPICE deck reader, and where a deck cuts a
+//! design, on synthetic decks and `fixtures/synopsys/alu_syn.vg`.
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,7 +11,19 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 
 use sililand::io::install_read_counter;
-use sililand_spice::{CapKind, SpiceDeck, SpiceInclude, load_spice, parse_spice};
+use sililand::ir::{Design, ModuleId, PortDir};
+use sililand::liberty::{load_liberty, parse_liberty_str};
+use sililand::verilog::{ParseOptions, parse_verilog_str, parse_verilog_with_lib};
+use sililand_spice::{
+    CapDelta, CapKind, CapStatus, CutNet, PinRef, RefNetCap, SpiceCutReport, SpiceDeck,
+    SpiceInclude, analyze_cut, load_spice, parse_spice,
+};
+
+fn fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(rel)
+}
 
 fn deck(text: &str) -> SpiceDeck {
     parse_spice(text).unwrap()
@@ -337,4 +350,354 @@ fn equality_ignores_source_paths_and_lines_at_every_depth() {
     let loaded = load_spice(&dir.file("a.sp", a.as_bytes())).unwrap();
     assert!(loaded.source_path.is_some());
     assert_eq!(loaded, deck(a));
+}
+
+// ---- the cut --------------------------------------------------------------
+
+const LIB: &str = r#"library (spice_l1) {
+  capacitive_load_unit (1, pf) ;
+  cell (INV_X1) {
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (Y) { direction : output ; function : "!A" ; }
+  }
+  cell (BUF_X1) {
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (Y) { direction : output ; function : "A" ; }
+  }
+  cell (NAND2_X1) {
+    pin (A) { direction : input ; capacitance : 0.0016 ; }
+    pin (B) { direction : input ; capacitance : 0.0017 ; }
+    pin (Y) { direction : output ; function : "!(A&B)" ; }
+  }
+  cell (BANK2_X1) {
+    bus (D) {
+      bus_type : bus2 ; direction : input ;
+      pin (D[1]) { capacitance : 0.002 ; }
+      pin (D[0]) { capacitance : 0.003 ; }
+    }
+    pin (Y) { direction : output ; function : "D[0]" ; }
+  }
+  cell (MYSTERY) {
+    pin (P) { direction : input ; capacitance : 0.001 ; }
+  }
+}
+"#;
+
+/// Module `t` of `src`, linked to [`LIB`] when `lib`.
+fn design(src: &str, lib: bool) -> (Design, ModuleId) {
+    let lib = lib.then(|| Arc::new(parse_liberty_str(LIB, "spice_l1.lib").unwrap()));
+    let d = parse_verilog_str(src, "t.v", lib).unwrap();
+    let top = d.find_module("t").unwrap();
+    (d, top)
+}
+
+/// `alu_syn.vg` linked to `mini_stdcell.lib`, and its top `alu_top`.
+fn alu_syn() -> (Design, ModuleId) {
+    let lib = load_liberty(&[fixture("synopsys/mini_stdcell.lib")]).unwrap();
+    let opts = ParseOptions {
+        paths: vec![fixture("synopsys/alu_syn.vg")],
+        ..ParseOptions::default()
+    };
+    let d = parse_verilog_with_lib(&opts, Some(Arc::new(lib))).unwrap();
+    let top = d.find_module("alu_top").unwrap();
+    (d, top)
+}
+
+fn cut(deck_text: &str, (d, top): &(Design, ModuleId)) -> SpiceCutReport {
+    analyze_cut(&deck(deck_text), d, *top, |_, _| None, 0.15)
+}
+
+/// A reference for every net: `cap` fF and `res` ohm.
+fn every(cap: f64, res: Option<f64>) -> impl Fn(&str, Option<i32>) -> Option<RefNetCap> {
+    move |net, bit| {
+        Some(RefNetCap {
+            net_name: bit.map_or(net.into(), |b| format!("{net}[{b}]").into()),
+            total_cap_ff: cap,
+            total_res_ohm: res,
+            line: 1,
+            file_name: "ref.spef".into(),
+        })
+    }
+}
+
+fn net<'r>(r: &'r SpiceCutReport, name: &str) -> &'r CutNet {
+    let names: Vec<_> = r.nets.iter().map(|n| n.name.as_str()).collect();
+    (r.nets.iter().find(|n| n.name == name)).unwrap_or_else(|| panic!("no net {name} in {names:?}"))
+}
+
+fn cap<'r>(r: &'r SpiceCutReport, name: &str) -> &'r CapDelta {
+    (r.caps.iter().find(|c| c.net == name)).unwrap_or_else(|| panic!("no cap row {name}"))
+}
+
+/// `instance.pin` of each pin.
+fn pins(d: &Design, top: ModuleId, pins: &[PinRef]) -> Vec<String> {
+    let m = d.module(top);
+    pins.iter()
+        .map(|p| format!("{}.{}", m.instance(p.inst).name, p.pin))
+        .collect()
+}
+
+/// Each net of the report with the pins the deck binds on it.
+fn bound(d: &Design, top: ModuleId, r: &SpiceCutReport) -> Vec<(String, Vec<String>)> {
+    (r.nets.iter())
+        .map(|n| (n.name.to_string(), pins(d, top, &n.included_pins)))
+        .collect()
+}
+
+#[test]
+fn instances_match_by_x_prefixes_then_case_and_ties_settle_by_cell() {
+    let dt = design(
+        "module t (input a, output y);
+  wire n1, n2, n3, n4, n5;
+  INV_X1 u1 (.A(a), .Y(n1));
+  BUF_X1 u3 (.A(n1), .Y(n2));
+  INV_X1 u4 (.A(n2), .Y(n3));
+  BUF_X1 u5 (.A(n3), .Y(n4));
+  INV_X1 AB (.A(n4), .Y(n5));
+  BUF_X1 aB (.A(n5), .Y(y));
+endmodule",
+        true,
+    );
+    let r = cut(
+        "t
+Xu1 a n1 INV_X1
+X_u3 n1 n2 BUF_X1
+X/u4 n2 n3 INV_X1
+XU5 n3 n4 BUF_X1
+Xab n4 n5 INV_X1
+XAb n5 y NAND2_X1
+Xu1 a n1 BUF_X1
+Xnowhere a y INV_X1
+",
+        &dt,
+    );
+    let m = dt.0.module(dt.1);
+    let got: Vec<_> = (r.instances.iter())
+        .map(|i| {
+            (
+                i.name.as_str(),
+                m.instance(i.inst).name.as_str(),
+                i.cell_mismatch,
+                i.line,
+            )
+        })
+        .collect();
+    let want = [
+        ("Xu1", "u1", false, 2),
+        ("X_u3", "u3", false, 3),
+        ("X/u4", "u4", false, 4),
+        ("XU5", "u5", false, 5),
+        ("Xab", "AB", false, 6),
+        ("Xu1", "u1", true, 8),
+    ];
+    assert_eq!(got, want);
+    let unmatched: Vec<_> = r
+        .unmatched_instances
+        .iter()
+        .map(|u| (u.name.as_str(), u.line))
+        .collect();
+    assert_eq!(unmatched, [("XAb", 7), ("Xnowhere", 9)]);
+}
+
+#[test]
+fn a_defined_subckt_binds_formal_pins_in_order_and_an_external_one_by_net() {
+    let dt = design(
+        "module t (input na, input nb, output ny);
+  NAND2_X1 u1 (.A(na), .B(nb), .Y(ny));
+endmodule",
+        true,
+    );
+    let all = [
+        ("na".to_string(), vec!["u1.A".to_string()]),
+        ("nb".to_string(), vec!["u1.B".to_string()]),
+        ("ny".to_string(), vec!["u1.Y".to_string()]),
+    ];
+    // External: the nets decide, whatever order the nodes come in.
+    for text in ["t\nXu1 na nb ny NAND2_X1\n", "t\nXu1 nb ny na NAND2_X1\n"] {
+        assert_eq!(bound(&dt.0, dt.1, &cut(text, &dt)), all, "{text}");
+    }
+    let defined = "t\n.SUBCKT NAND2_X1 A B Y\n.ENDS\nXu1 na nb ny NAND2_X1\n";
+    assert_eq!(bound(&dt.0, dt.1, &cut(defined, &dt)), all);
+    // Formal B and A take na and nb: neither pin is on that net.
+    let swapped = "t\n.SUBCKT NAND2_X1 B A Y\n.ENDS\nXu1 na nb ny NAND2_X1\n";
+    let r = cut(swapped, &dt);
+    assert_eq!(
+        bound(&dt.0, dt.1, &r),
+        [("ny".to_string(), vec!["u1.Y".to_string()])]
+    );
+}
+
+#[test]
+fn a_black_box_inout_without_a_library_is_no_confirmed_load() {
+    let src = "module t (input a, output y);
+  wire n;
+  INV_X1 u1 (.A(a), .Y(n));
+  MYSTERY bb (.P(n));
+  INV_X1 u2 (.A(n), .Y(y));
+endmodule";
+    let text = "t\nXu1 a n INV_X1\nXu2 n y INV_X1\n";
+    let bare = design(src, false);
+    let bb = bare.0.find_module("MYSTERY").unwrap();
+    assert_eq!(
+        bare.0.effective_pin_dir(bb, "P", PortDir::InOut),
+        (PortDir::InOut, None)
+    );
+    let r = cut(text, &bare);
+    let n = net(&r, "n");
+    assert!(n.excluded_loads.is_empty() && n.excluded_drivers.is_empty() && !n.cut);
+    assert_eq!(pins(&bare.0, bare.1, &n.included_pins), ["u1.Y", "u2.A"]);
+
+    let linked = design(src, true);
+    let r = cut(text, &linked);
+    let n = net(&r, "n");
+    assert_eq!(pins(&linked.0, linked.1, &n.excluded_loads), ["bb.P"]);
+    assert!(n.cut);
+    assert_eq!(n.missing_pin_cap_ff, Some(1.0));
+}
+
+#[test]
+fn a_bus_pin_puts_the_capacitance_of_its_formal_bit_on_the_signal_bit() {
+    let deck_text = "t\nXua instr[28] z BUF_X1\n";
+    let src = |d: &str| {
+        format!(
+            "module t (input [31:0] instr, output y, output z);
+  BUF_X1 ua (.A(instr[28]), .Y(z));
+  BANK2_X1 ub (.D({d}), .Y(y));
+endmodule"
+        )
+    };
+    // instr[29:28]: D[1] on instr[29], D[0] on instr[28], never D[28].
+    let r = cut(deck_text, &design(&src("instr[29:28]"), true));
+    let n = net(&r, "instr[28]");
+    assert_eq!(n.excluded_loads.len(), 1);
+    assert_eq!(n.missing_pin_cap_ff, Some(3.0));
+    assert!(n.cut && !n.excluded_ports.is_empty());
+    assert!(r.nets.iter().all(|n| n.name != "instr[29]"));
+    // Swapped in a concatenation, instr[28] is on D[1].
+    let r = cut(deck_text, &design(&src("{instr[28], instr[29]}"), true));
+    assert_eq!(net(&r, "instr[28]").missing_pin_cap_ff, Some(2.0));
+    // One bit on a two-bit bus lines up with no member.
+    let r = cut(deck_text, &design(&src("instr[28]"), true));
+    let n = net(&r, "instr[28]");
+    assert_eq!((n.excluded_loads.len(), n.missing_pin_cap_ff), (1, None));
+}
+
+#[test]
+fn the_cut_is_bit_accurate_on_a_bus() {
+    let alu = alu_syn();
+    let r = cut("t\nXu_dec/U0 instr[28] alu_op[0] BUF_X1\n", &alu);
+    let names: Vec<_> = r.nets.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["alu_op[0]", "instr[28]"]);
+    let instr = net(&r, "instr[28]");
+    assert!(instr.cut && instr.excluded_loads.is_empty() && instr.excluded_ports.len() == 1);
+    let op = net(&r, "alu_op[0]");
+    assert_eq!(
+        pins(&alu.0, alu.1, &op.excluded_loads),
+        ["u_alu/U_MUX_0.S", "u_alu/U_MUX_1.S"]
+    );
+
+    let r = cut(
+        "t\nXu_dec/U0 instr[28] alu_op[0] BUF_X1\nXu_dec/U1 instr[29] alu_op[1] BUF_X1\n",
+        &alu,
+    );
+    assert_eq!(
+        pins(&alu.0, alu.1, &net(&r, "instr[28]").included_pins),
+        ["u_dec/U0.A"]
+    );
+    assert_eq!(
+        pins(&alu.0, alu.1, &net(&r, "instr[29]").included_pins),
+        ["u_dec/U1.A"]
+    );
+}
+
+#[test]
+fn coupling_counts_across_components_once_per_side_and_not_within_one() {
+    let (d, top) = alu_syn();
+    let text = "t
+Xu_alu/U0 op_a[0] op_b[0] u_alu/n0 NAND2_X1
+R1 op_a[0] op_a[0]:1 10
+C1 op_a[0] op_a[0]:1 5f
+C2 op_a[0]:1 op_b[0] 3f
+C3 VDD 0 1f
+C4 op_a[0] 0 2f
+C5 op_b[0] VSS 4f
+C6 op_b[0] op_a[0] 1f
+";
+    let r = analyze_cut(&deck(text), &d, top, every(100.0, None), 0.15);
+    assert_eq!(cap(&r, "op_a[0]").deck_cap_ff, Some(6.0));
+    assert_eq!(cap(&r, "op_b[0]").deck_cap_ff, Some(8.0));
+    assert_eq!(cap(&r, "u_alu/n0").status, Some(CapStatus::MissingCap));
+    assert_eq!(cap(&r, "op_a[0]").deck_res_ohm, Some(10.0));
+}
+
+#[test]
+fn a_source_stands_in_for_ports_only() {
+    let alu = alu_syn();
+    let x = "t\nXU_OBUF_0 alu_result[0] result_out[0] BUF_X1\n";
+    let r = cut(x, &alu);
+    let out = net(&r, "result_out[0]");
+    assert!(out.cut && !out.has_source && out.excluded_ports.len() == 1);
+
+    let r = cut(
+        &format!("{x}Io result_out[0] 0 1u\nVa alu_result[0] 0 0\n"),
+        &alu,
+    );
+    let out = net(&r, "result_out[0]");
+    assert!(!out.cut && out.has_source && out.excluded_ports.len() == 1);
+    let res = net(&r, "alu_result[0]");
+    assert!(res.cut && res.has_source && !res.excluded_drivers.is_empty());
+}
+
+#[test]
+fn unvalued_and_resistance_only_rows_have_no_status_and_sort_last() {
+    let (d, top) = alu_syn();
+    let refs = |net: &str, bit: Option<i32>| {
+        let (cap, res) = match (net, bit?) {
+            ("op_a", 0) => (26.0, Some(72.0)),
+            ("op_b", 0) | ("rs1", 0) => (0.3, Some(50.0)),
+            ("alu_op", 0) | ("rs2", 0) => (10.0, None),
+            ("rd", 0) => (0.3, Some(0.0)),
+            _ => return None,
+        };
+        every(cap, res)(net, Some(0))
+    };
+    let text = "t
+C1 op_a[0] 0 'k*2'
+R1 op_a[0] op_a[0]:1 'k'
+V1 op_b[0] 0 0
+R2 rs1[0] rs1[0]:1 5
+C2 alu_op[0] 0 2f
+C3 rs2[0] 0 10f
+V2 rd[0] 0 0
+";
+    let r = analyze_cut(&deck(text), &d, top, refs, 0.15);
+    let rows: Vec<_> = (r.caps.iter())
+        .map(|c| {
+            (
+                c.net.as_str(),
+                c.status,
+                c.deck_cap_ff,
+                c.delta_ff,
+                c.missing_res,
+            )
+        })
+        .collect();
+    let want = [
+        (
+            "alu_op[0]",
+            Some(CapStatus::UnderExtracted),
+            Some(2.0),
+            Some(8.0),
+            false,
+        ),
+        ("rs2[0]", Some(CapStatus::Ok), Some(10.0), Some(0.0), false),
+        // A C without a value: no judgement; nor is resistance missing
+        // next to an R without one.
+        ("op_a[0]", None, None, None, false),
+        // Below 0.5 fF only the missing resistance is reported.
+        ("op_b[0]", None, None, None, true),
+    ];
+    assert_eq!(rows, want);
+    assert_eq!(cap(&r, "op_a[0]").deck_res_ohm, None);
+    assert_eq!(cap(&r, "op_b[0]").deck_res_ohm, Some(0.0));
 }
